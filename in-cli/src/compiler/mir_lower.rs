@@ -710,6 +710,17 @@ pub fn lower_boot_image(
     entry: &str,
     target_triple: Option<&str>,
 ) -> Result<(MirModule, Vec<u8>, Vec<(String, u32)>, Vec<u8>), String> {
+    lower_boot_image_with_data_base(module, entry, target_triple, 0x200000)
+}
+
+/// Like [`lower_boot_image`], placing writable globals at an explicit physical
+/// `data_base` when code and exports outgrow the legacy `0x200000` address.
+pub fn lower_boot_image_with_data_base(
+    module: &UnifiedModule,
+    entry: &str,
+    target_triple: Option<&str>,
+    data_base: u64,
+) -> Result<(MirModule, Vec<u8>, Vec<(String, u32)>, Vec<u8>), String> {
     let triple = target_triple.unwrap_or("x86_64-unknown-none");
     let (code, exports, data) = if triple.contains("aarch64") || triple.contains("arm64") {
         let result = crate::native_emit::lower::lower_module(
@@ -738,7 +749,7 @@ pub fn lower_boot_image(
             module,
             entry,
             0x101100,
-            0x200000,
+            data_base,
             crate::native_emit::x86_64_lower::X86StringLayout::Cstring,
         )?;
         result.require_resolved_imports()?;
@@ -821,6 +832,27 @@ mod tests {
             assert_eq!(&data[offset..offset + expected.len()], expected);
         }
         assert_eq!(u64::from_le_bytes(data[8..16].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn x86_boot_relocates_globals_and_data_pointers_to_explicit_data_base() {
+        let module = crate::in_lang_parse::parse_in_source(
+            "var label: String = \"relocated\";\nvar count: Int = 7;\nfn main() -> Int { return count; }",
+        )
+        .unwrap();
+        let data_base = 0x310000u64;
+        let (_, code, _, data) =
+            lower_boot_image_with_data_base(&module, "main", Some("x86_64-unknown-none"), data_base)
+                .unwrap();
+        let label_ptr = u64::from_le_bytes(data[0..8].try_into().unwrap());
+        let label_off = usize::try_from(label_ptr.checked_sub(data_base).unwrap()).unwrap();
+        assert_eq!(&data[label_off..label_off + b"relocated\0".len()], b"relocated\0");
+        assert!(
+            code.windows(8)
+                .any(|w| u64::from_le_bytes(w.try_into().unwrap()) == data_base + 8),
+            "expected relocated global address 0x{:x} in emitted code",
+            data_base + 8
+        );
     }
 
     #[test]
