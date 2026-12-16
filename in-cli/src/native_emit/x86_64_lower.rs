@@ -8333,11 +8333,7 @@ mod ieee_bit_cast_tests {
                 }),
                 Stmt::Expr(Expr::Call {
                     callee: Box::new(Expr::Ident("cpuid".into())),
-                    args: vec![
-                        Expr::IntLit(1),
-                        Expr::IntLit(0),
-                        Expr::Ident("addr".into()),
-                    ],
+                    args: vec![Expr::IntLit(1), Expr::IntLit(0), Expr::Ident("addr".into())],
                 }),
                 Stmt::Expr(Expr::Call {
                     callee: Box::new(Expr::Ident("rdrand64".into())),
@@ -8403,7 +8399,8 @@ mod ieee_bit_cast_tests {
     }
 
     #[test]
-    fn freestanding_cpuid_and_byte_rep_string_work_in_32bit_and_64bit_only_intrinsics_reject_32bit() {
+    fn freestanding_cpuid_and_byte_rep_string_work_in_32bit_and_64bit_only_intrinsics_reject_32bit()
+    {
         let _restore = Restore(x86_64::is_32bit());
         x86_64::set_32bit(true);
         let ok_module = UnifiedModule::new(vec![Decl::Function {
@@ -8442,22 +8439,20 @@ mod ieee_bit_cast_tests {
                 "missing 32-bit opcode sequence {expected:02X?}"
             );
         }
-        for (name, args) in [("rdrand64", vec![Expr::Ident("addr".into())])] {
-            let bad_module = UnifiedModule::new(vec![Decl::Function {
-                name: "bad32".into(),
-                params: vec![("addr".into(), Typ::Int)],
-                ret: Typ::Int,
-                type_params: vec![],
-                body: vec![Stmt::Return(Some(Expr::Call {
-                    callee: Box::new(Expr::Ident(name.into())),
-                    args,
-                }))],
-            }]);
-            let err = match lower_native_module(&bad_module, "bad32") {
-                Err(err) => err,
-                Ok(_) => panic!("{name} must reject 32-bit mode"),
-            };
-            assert!(err.contains("requires 64-bit mode"), "{name}: {err}");
-        }
+        let bad_module = UnifiedModule::new(vec![Decl::Function {
+            name: "bad32".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![Stmt::Return(Some(Expr::Call {
+                callee: Box::new(Expr::Ident("rdrand64".into())),
+                args: vec![Expr::Ident("addr".into())],
+            }))],
+        }]);
+        let err = match lower_native_module(&bad_module, "bad32") {
+            Err(err) => err,
+            Ok(_) => panic!("rdrand64 must reject 32-bit mode"),
+        };
+        assert!(err.contains("requires 64-bit mode"), "rdrand64: {err}");
     }
 }

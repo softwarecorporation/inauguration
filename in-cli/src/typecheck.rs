@@ -4923,9 +4923,9 @@ fn builtin_return_type(name: &str) -> Typ {
         "len" | "str-len" | "array-len" | "array_len" | "vector-capacity" | "bool-to-int"
         | "to-int" | "str-to-int" | "str-index-of" | "str-table-get-int" | "inb" | "inw"
         | "inl" | "load8" | "load16" | "load32" | "load64" | "read-cr2" | "read-cr3"
-        | "cr3-read" | "rdmsr" | "rdrand64" | "invoke" | "invoke1" | "invoke2" | "invoke-native"
-        | "invoke-native1" | "invoke-native2" | "invoke_native" | "invoke_native1"
-        | "invoke_native2" => Typ::Int,
+        | "cr3-read" | "rdmsr" | "rdrand64" | "invoke" | "invoke1" | "invoke2"
+        | "invoke-native" | "invoke-native1" | "invoke-native2" | "invoke_native"
+        | "invoke_native1" | "invoke_native2" => Typ::Int,
         "str-eq" | "str-contains" | "str-starts-with" | "str-is-int" | "str-table-has"
         | "int-to-bool" => Typ::Bool,
         "str-concat" | "str-trim" | "str-slice" | "to-string" => Typ::String,

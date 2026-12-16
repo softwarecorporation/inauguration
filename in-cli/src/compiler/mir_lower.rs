@@ -841,12 +841,19 @@ mod tests {
         )
         .unwrap();
         let data_base = 0x310000u64;
-        let (_, code, _, data) =
-            lower_boot_image_with_data_base(&module, "main", Some("x86_64-unknown-none"), data_base)
-                .unwrap();
+        let (_, code, _, data) = lower_boot_image_with_data_base(
+            &module,
+            "main",
+            Some("x86_64-unknown-none"),
+            data_base,
+        )
+        .unwrap();
         let label_ptr = u64::from_le_bytes(data[0..8].try_into().unwrap());
         let label_off = usize::try_from(label_ptr.checked_sub(data_base).unwrap()).unwrap();
-        assert_eq!(&data[label_off..label_off + b"relocated\0".len()], b"relocated\0");
+        assert_eq!(
+            &data[label_off..label_off + b"relocated\0".len()],
+            b"relocated\0"
+        );
         assert!(
             code.windows(8)
                 .any(|w| u64::from_le_bytes(w.try_into().unwrap()) == data_base + 8),
