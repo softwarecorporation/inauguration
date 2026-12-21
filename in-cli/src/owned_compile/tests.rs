@@ -983,6 +983,237 @@ fn linux_native_executables_execute_bodies_and_error_paths() {
     }
 }
 
+/// Programs a Linux native build refused before String results reached the
+/// result channel and the string and print routines were embedded.
+const LINUX_REFUSED_FIXTURES: [&str; 15] = [
+    "classes/class-basic.in",
+    "classes/class-extends.in",
+    "classes/class-interface-dispatch.in",
+    "classes/class-method-override.in",
+    "classes/interface-basic.in",
+    "control-flow/match-string.in",
+    "errors/throw-caught.in",
+    "errors/throw-from-function.in",
+    "errors/throw.in",
+    "errors/try-catch.in",
+    "functions/string-return.in",
+    "runtime/print.in",
+    "runtime/string-ops.in",
+    "types/string-aliases.in",
+    "types/string-concat.in",
+];
+
+fn linux_fixture(fixture: &str) -> OwnedCompileRequest {
+    // The cross-target route emits the same executable on every host.
+    let out = temp_path("linux-refused-fixture");
+    let mut request = default_request(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../conformance")
+            .join(fixture),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out),
+    );
+    request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+    request
+}
+
+#[test]
+fn linux_executables_build_the_previously_refused_fixtures() {
+    for fixture in LINUX_REFUSED_FIXTURES {
+        let request = linux_fixture(fixture);
+        let report = compile_owned(&request);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{fixture}: {report:?}"
+        );
+        let out = request.out.unwrap();
+        assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF", "{fixture}");
+        fs::remove_file(out).unwrap();
+
+        // The result channel takes the entry's String result as well.
+        let source = fs::read_to_string(&request.path).unwrap();
+        let module = in_lang_parse::parse_in_source(&source).unwrap();
+        let module = super::native::native_entry_module(&module, "main");
+        let executable =
+            crate::native_emit::elf::lower_x86_executable_with_result_channel(&module, "main");
+        let executable = executable.expect("{fixture}: result channel executable");
+        assert_eq!(&executable[..4], b"\x7fELF", "{fixture}");
+    }
+}
+
+#[test]
+fn linux_runtime_routines_serve_only_what_the_jit_serves() {
+    let out = temp_path("linux-runtime-selection");
+    for (source, error) in [
+        // A wrapper with no embedded routine is refused by name.
+        (
+            "fn main()->Int{let text=read-file(\"x\");return str-len(text);}",
+            "native ELF unresolved runtime import `read-file`",
+        ),
+        // The runtime's own names are not wrapper calls. The JIT refuses them
+        // as imports, so an executable does too.
+        (
+            "fn main()->Int{__inrt_print(\"x\");return 0;}",
+            "unresolved runtime import `__inrt_print`",
+        ),
+        (
+            "fn main()->Int{__inrt_print_int(1);return 0;}",
+            "unresolved runtime import `__inrt_print_int`",
+        ),
+        (
+            "fn main()->Int{if __inrt_str_eq(\"a\",\"a\"){return 0;}return 1;}",
+            "unresolved runtime import `__inrt_str_eq`",
+        ),
+        (
+            "fn main()->Int{if __inrt_str_contains(\"ab\",\"a\"){return 0;}return 1;}",
+            "unresolved runtime import `__inrt_str_contains`",
+        ),
+        // A call with another contract never reaches a routine.
+        (
+            "fn main()->Int{print(42);return 0;}",
+            "expected String, got Int",
+        ),
+        (
+            "fn main()->Int{print-int(\"42\");return 0;}",
+            "expected Int, got String",
+        ),
+        ("fn main()->Int{print();return 0;}", "expects 1 args, got 0"),
+        (
+            "fn main()->Int{if str_eq(\"a\"){return 0;}return 1;}",
+            "expects 2 args, got 1",
+        ),
+        (
+            "fn print(value:Int)->Void;\nfn main()->Int{print(42);return 0;}",
+            "incompatible native runtime declaration `print`",
+        ),
+        (
+            "fn print(value:String)->Int;\nfn main()->Int{return print(\"x\");}",
+            "incompatible native runtime declaration `print`",
+        ),
+        (
+            "fn str_eq(left:Int,right:Int)->Bool;\nfn main()->Int{if str_eq(1,1){return 0;}return 1;}",
+            "incompatible string equality declaration",
+        ),
+    ] {
+        let path = temp_path("linux-runtime-refusal.in");
+        fs::write(&path, source).unwrap();
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let report = compile_owned(&request);
+        assert!(!report.success, "{source}: {report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains(error)),
+            "{source}: expected {error:?}, got {report:?}"
+        );
+        assert!(!out.exists(), "{source} wrote an artifact");
+    }
+    // A body of the program's own keeps its meaning, as it does in the JIT.
+    for (source, status) in [
+        (
+            "fn print(value:Int)->Int{return value+1;}\nfn main()->Int{return print(20);}",
+            21,
+        ),
+        (
+            "fn print(value:String)->Void{__inrt_print_int(str-len(value));}\nfn main()->Int{print(\"abc\");return 0;}",
+            -1,
+        ),
+    ] {
+        let path = temp_path("linux-runtime-body.in");
+        fs::write(&path, source).unwrap();
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let report = compile_owned(&request);
+        if status < 0 {
+            // The body itself calls a name the runtime does not serve.
+            assert!(!report.success, "{source}: {report:?}");
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("__inrt_print_int")),
+                "{source}: {report:?}"
+            );
+            continue;
+        }
+        assert!(report.success, "{source}: {report:?}");
+        assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF", "{source}");
+        fs::remove_file(&out).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_native_executables_print_and_concat_like_the_jit() {
+    for (source, stdout, status) in [
+        (
+            include_str!("../../../conformance/runtime/print.in"),
+            "value:42-70-9223372036854775808",
+            0,
+        ),
+        (
+            "fn main()->Int{print(\"Lλ\");print(\"\");print(\"雪\0tail\");print_int(0);print(\"|\");print-int(-1234567890);print(\"|\");print_int(9223372036854775807);print(\"R🦀\");return 37;}",
+            "Lλ雪\0tail0|-1234567890|9223372036854775807R🦀",
+            37,
+        ),
+        (
+            "fn main()->Int{print-int(-9223372036854775807-1);return 0;}",
+            "-9223372036854775808",
+            0,
+        ),
+        (
+            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name, depth - 1);}return \"hello \"+name;}\nfn main()->Int{let r=greet(\"world\",1);print(r);if r==\"hello world\"{return 0;}return 1;}",
+            "hello world",
+            0,
+        ),
+        (
+            "fn main()->Int{print(str-concat(\"a\",\"λ\"));print(str_concat(\"b\",\"\"));return 0;}",
+            "aλb",
+            0,
+        ),
+    ] {
+        let path = temp_path("linux-native-print.in");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            for target_triple in [None, Some("x86_64-unknown-linux-gnu")] {
+                let out = temp_path("linux-native-print");
+                let mut request = default_request(
+                    path.clone(),
+                    CompileTarget::Native,
+                    Some("main"),
+                    Some(out.clone()),
+                );
+                request.profile = profile;
+                request.target_triple = target_triple.map(str::to_owned);
+                let report = compile_owned(&request);
+                assert!(
+                    report.success && report.degradations.is_empty(),
+                    "{source} {profile:?} {target_triple:?}: {report:?}"
+                );
+                let output = std::process::Command::new(&out).output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "{profile:?}: {output:?}"
+                );
+                assert_eq!(
+                    output.stdout,
+                    stdout.as_bytes(),
+                    "{profile:?} {target_triple:?}"
+                );
+                assert!(output.stderr.is_empty(), "{output:?}");
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn base_report_populates_fields_correctly() {
     let request = default_request(
@@ -3416,7 +3647,6 @@ fn cross_target_exit_stubs_reject_observable_entry_bodies() {
     )
     .unwrap();
     for target in [
-        "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "armv7-unknown-linux-gnueabihf",
         "x86_64-pc-windows-msvc",
@@ -3430,19 +3660,26 @@ fn cross_target_exit_stubs_reject_observable_entry_bodies() {
         );
         request.target_triple = Some(target.into());
         let result = super::native::compile_native(&module, "App", &request);
-        let expected = if target == "x86_64-unknown-linux-gnu" {
-            // This backend lowers bodies now, but cannot link JIT-only print wrappers.
-            "native ELF unresolved runtime import `print`"
-        } else {
-            "pure scalar exit entry"
-        };
         assert!(
-            matches!(result, Err(ref error) if error.contains(expected)),
+            matches!(result, Err(ref error) if error.contains("pure scalar exit entry")),
             "{target}: {:?}",
             result.err()
         );
         assert!(!out.exists(), "{target} wrote an incomplete artifact");
     }
+    // The Linux x86-64 backend lowers the body and embeds the print routine.
+    let out = temp_path("side-effect-native");
+    let mut request = default_request(
+        PathBuf::from("effects.in"),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    );
+    request.target_triple = Some("x86_64-unknown-linux-gnu".into());
+    let result = super::native::compile_native(&module, "App", &request);
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF");
+    fs::remove_file(out).unwrap();
 }
 
 #[test]
