@@ -130,6 +130,7 @@ pub fn bootstrap_jit_native() {
     register_path_funcs(&mut c);
     register_vec_funcs(&mut c);
     register_misc_funcs(&mut c);
+    register_clap_funcs(&mut c);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
@@ -334,6 +335,60 @@ fn register_misc_funcs<S: std::hash::BuildHasher>(
         "in_int_to_string".to_string(),
         NativePtr(crate::native_stdlib::in_int_to_string as *const u8),
     );
+}
+
+/// The JIT host functions behind the compiler's clap derive expansion.
+fn register_clap_funcs<S: std::hash::BuildHasher>(
+    c: &mut std::collections::HashMap<String, NativePtr, S>,
+) {
+    for (name, pointer) in [
+        (
+            "in_clap_exit",
+            crate::native_stdlib::in_clap_exit as *const u8,
+        ),
+        (
+            "in_clap_matches",
+            crate::native_stdlib::in_clap_matches as *const u8,
+        ),
+        (
+            "in_clap_value",
+            crate::native_stdlib::in_clap_value as *const u8,
+        ),
+        (
+            "in_clap_value_at",
+            crate::native_stdlib::in_clap_value_at as *const u8,
+        ),
+        (
+            "in_clap_values_into",
+            crate::native_stdlib::in_clap_values_into as *const u8,
+        ),
+        (
+            "in_clap_present",
+            crate::native_stdlib::in_clap_present as *const u8,
+        ),
+        (
+            "in_clap_count",
+            crate::native_stdlib::in_clap_count as *const u8,
+        ),
+        (
+            "in_clap_flag",
+            crate::native_stdlib::in_clap_flag as *const u8,
+        ),
+        (
+            "in_clap_enum_index",
+            crate::native_stdlib::in_clap_enum_index as *const u8,
+        ),
+        (
+            "in_clap_subcommand",
+            crate::native_stdlib::in_clap_subcommand as *const u8,
+        ),
+        (
+            "in_clap_sub_matches",
+            crate::native_stdlib::in_clap_sub_matches as *const u8,
+        ),
+    ] {
+        c.insert(name.to_string(), NativePtr(pointer));
+    }
 }
 
 fn dlsym_exact(name: &str) -> Option<*const u8> {

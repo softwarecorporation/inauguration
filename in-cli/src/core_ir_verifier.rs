@@ -466,6 +466,7 @@ enum IntrinsicRet {
     IntVector,
     FloatVector,
     BoolVector,
+    StringVector,
 }
 
 /// Every intrinsic the codegen resolves without a module-level declaration.
@@ -549,6 +550,17 @@ const INTRINSICS: &[(&str, IntrinsicRet)] = &[
     ("str-len", IntrinsicRet::Int),
     ("str-concat", IntrinsicRet::String),
     ("str-eq", IntrinsicRet::Bool),
+    ("clap-exit", IntrinsicRet::Void),
+    ("clap-matches", IntrinsicRet::Int),
+    ("clap-count", IntrinsicRet::Int),
+    ("clap-enum-index", IntrinsicRet::Int),
+    ("clap-subcommand", IntrinsicRet::Int),
+    ("clap-sub-matches", IntrinsicRet::Int),
+    ("clap-value", IntrinsicRet::String),
+    ("clap-value-at", IntrinsicRet::String),
+    ("clap-values", IntrinsicRet::StringVector),
+    ("clap-present", IntrinsicRet::Bool),
+    ("clap-flag", IntrinsicRet::Bool),
     ("str-contains", IntrinsicRet::Bool),
     ("str-starts-with", IntrinsicRet::Bool),
     ("str-ends-with", IntrinsicRet::Bool),
@@ -643,6 +655,8 @@ pub(crate) fn intrinsic_return_type(name: &str) -> Option<&'static Typ> {
         std::sync::LazyLock::new(|| Typ::Vector(Box::new(Typ::Float)));
     static BOOL_VECTOR_RET: std::sync::LazyLock<Typ> =
         std::sync::LazyLock::new(|| Typ::Vector(Box::new(Typ::Bool)));
+    static STRING_VECTOR_RET: std::sync::LazyLock<Typ> =
+        std::sync::LazyLock::new(|| Typ::Vector(Box::new(Typ::String)));
     Some(match intrinsic_ret(name)? {
         IntrinsicRet::Void => &VOID_RET,
         IntrinsicRet::Int => &INT_RET,
@@ -652,6 +666,7 @@ pub(crate) fn intrinsic_return_type(name: &str) -> Option<&'static Typ> {
         IntrinsicRet::IntVector => &INT_VECTOR_RET,
         IntrinsicRet::FloatVector => &FLOAT_VECTOR_RET,
         IntrinsicRet::BoolVector => &BOOL_VECTOR_RET,
+        IntrinsicRet::StringVector => &STRING_VECTOR_RET,
     })
 }
 
@@ -705,6 +720,14 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
             return Some(&[Typ::String, Typ::Int]);
         }
         "__inrt_array_len" => return Some(&[Typ::Int]),
+        "clap-exit" => return Some(&[Typ::Int]),
+        "clap-matches" => return Some(&[Typ::String]),
+        "clap-subcommand" | "clap-sub-matches" => return Some(&[Typ::Int]),
+        "clap-value-at" => return Some(&[Typ::Int, Typ::String, Typ::Int]),
+        "clap-values" => return Some(&[Typ::Int, Typ::String]),
+        "clap-value" | "clap-count" | "clap-enum-index" | "clap-present" | "clap-flag" => {
+            return Some(&[Typ::Int, Typ::String]);
+        }
         crate::inrt::INRT_VECTOR_CLONE => return Some(&[Typ::Int, Typ::Int, Typ::Int]),
         crate::inrt::INRT_VECTOR_EXTEND => return Some(&[Typ::Int, Typ::Int, Typ::Int, Typ::Int]),
         _ => {}

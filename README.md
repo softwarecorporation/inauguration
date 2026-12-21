@@ -77,6 +77,20 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 | Compiler daemon | Unix socket server, eval/build path |
 | Self-hosting (native) | in progress |
 
+## Procedural macros the compiler expands
+
+Inauguration expands the procedural macros below itself. It never runs a macro's own code and never calls rustc. The list lives in one place in the code, `OWNED_MACROS` in `in-cli/src/compiler/rust_front/derive_macros.rs`, and a test keeps this section in step with it.
+
+| Macro | What it supports |
+|---|---|
+| `clap::Parser` | a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`. |
+| `clap::Subcommand` | an enum whose variants are unit variants or struct variants with the fields `clap::Parser` accepts. `#[command]` accepts `name`, `about`, `visible_alias`, `visible_aliases` and `subcommand`. |
+| `clap::ValueEnum` | an enum of unit variants. A value is the variant's name in kebab case. |
+
+For what they support, the clap derives reproduce clap's outcome: which value, flag or subcommand each argument produces, the defaults, a short option joined to its value, `--` ending the options, and a usage error that stops the program with exit code 2. Help and usage text follow clap's layout and the wording of the attributes, without aiming for byte-for-byte agreement.
+
+Any other derive, and any attribute or field type outside the table, is refused where the item is defined with a message such as: derive `clap::Parser` on `Cli`: `short` on field `path` is not supported. It is never expanded as something else.
+
 ## Performance
 
 Measured on macOS ARM64 (M3), `in` v0.7.1.

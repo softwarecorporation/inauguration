@@ -17,6 +17,7 @@ use syn::parse::Parser;
 
 mod callable_bounds;
 mod collections;
+mod derive_macros;
 mod enums;
 mod function_access;
 mod imports;
@@ -941,6 +942,7 @@ fn lower_file_items_at_visited(
                 };
                 retain_generic_scope(&mut declaration, declared_type_parameters(&s.generics));
                 decls.push(declaration);
+                derive_macros::expand_struct(s, &file.items, base_dir, &mut decls);
             }
             syn::Item::Fn(f) => {
                 let mut function = f.clone();
@@ -1015,6 +1017,7 @@ fn lower_file_items_at_visited(
                 } else if let Some(decl) = lower_enum(e) {
                     decls.push(decl);
                 }
+                derive_macros::expand_enum(e, &file.items, base_dir, &mut decls);
             }
             syn::Item::Use(u) => uses.push(u.clone()),
             syn::Item::Const(c) => {

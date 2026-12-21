@@ -1624,6 +1624,53 @@ pub(crate) fn lower_stdlib_call(
             )?;
             return Ok(true);
         }
+        // A vector value is three words: data, length and capacity. The host
+        // fills a record on the stack, as a vector literal is built.
+        "clap-values" if args.len() == 2 => {
+            let temp = ctx.acquire_call_arg_slots(fn_name, 5)?;
+            let header = ctx.call_arg_temps[temp];
+            let first = ctx.call_arg_temps[temp + 3];
+            let second = ctx.call_arg_temps[temp + 4];
+            for (index, arg) in args.iter().enumerate() {
+                lower_expr_into(emitter, ctx, arg, 0, functions, pending_calls, fn_name)?;
+                emitter.emit_u32(aarch64::str64(
+                    0,
+                    REG_SP,
+                    ctx.call_arg_temps[temp + 3 + index],
+                ));
+            }
+            for offset in [header, header + 8, header + 16] {
+                emitter.emit_u32(aarch64::str64(aarch64::REG_XZR, REG_SP, offset));
+            }
+            emitter.emit_u32(aarch64::add_imm64(0, REG_SP, header as u16));
+            emitter.emit_u32(aarch64::ldr64(1, REG_SP, first));
+            emitter.emit_u32(aarch64::ldr64(2, REG_SP, second));
+            emit_stdlib_wrapper_register_call(emitter, ctx, "in_clap_values_into", 0)?;
+            for (index, offset) in [header, header + 8, header + 16].into_iter().enumerate() {
+                emitter.emit_u32(aarch64::ldr64(rd + index as u8, REG_SP, offset));
+            }
+            ctx.release_call_arg_temps();
+            return Ok(true);
+        }
+        target
+            if !matches!(target, "clap-values")
+                && crate::native_emit::stdlib_wrappers::wrapper(target)
+                    .is_some_and(|wrapper| wrapper.starts_with("in_clap_")) =>
+        {
+            let wrapper = format!("in_{}", target.replace('-', "_"));
+            emit_stdlib_wrapper_call(
+                emitter,
+                ctx,
+                &wrapper,
+                target,
+                args,
+                rd,
+                functions,
+                pending_calls,
+                fn_name,
+            )?;
+            return Ok(true);
+        }
         "str-eq" if args.len() == 2 => {
             emit_stdlib_wrapper_call(
                 emitter,

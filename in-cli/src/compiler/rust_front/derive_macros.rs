@@ -1,0 +1,1418 @@
+//! Owned expansion of the procedural macros listed in [`OWNED_MACROS`].
+//!
+//! Right after the compiler expands `macro_rules!` items, and before any
+//! lowering, it expands each derive in that list itself: it emits the
+//! declarations the real derive emits, with bodies written against operations
+//! the engine implements. It never runs a macro's own code and never calls
+//! rustc. Any other derive is left on the item as before. Anything an owned
+//! derive does not model is refused where the item is defined, and is never
+//! expanded as something else.
+use super::*;
+use crate::clap_runtime::{Arg, Command, Kind};
+use crate::core_ir::type_proofs::ResolutionFailure;
+use std::collections::HashMap;
+
+/// A procedural macro this compiler expands itself, and what it supports.
+pub(crate) struct OwnedMacro {
+    /// The macro's name with the crate that declares it.
+    pub(crate) path: &'static str,
+    /// What the expansion supports. Anything else is refused. The README
+    /// names it, and a test keeps the two in step.
+    #[allow(dead_code)]
+    pub(crate) supports: &'static str,
+}
+
+/// Every procedural macro this compiler expands. A derive or a macro that is
+/// not listed here is not expanded.
+pub(crate) const OWNED_MACROS: &[OwnedMacro] = &[
+    OwnedMacro {
+        path: "clap::Parser",
+        supports: "a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`.",
+    },
+    OwnedMacro {
+        path: "clap::Subcommand",
+        supports: "an enum whose variants are unit variants or struct variants with the fields `clap::Parser` accepts. `#[command]` accepts `name`, `about`, `visible_alias`, `visible_aliases` and `subcommand`.",
+    },
+    OwnedMacro {
+        path: "clap::ValueEnum",
+        supports: "an enum of unit variants. A value is the variant's name in kebab case.",
+    },
+];
+
+/// The owned derives an item carries.
+fn owned(attrs: &[syn::Attribute]) -> Vec<&'static OwnedMacro> {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("derive"))
+        .filter_map(|attr| {
+            attr.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+            )
+            .ok()
+        })
+        .flatten()
+        .filter_map(|path| {
+            let mut segments = path.segments.iter();
+            let last = segments.next_back()?;
+            let owners: Vec<&syn::PathSegment> = segments.collect();
+            let owned = OWNED_MACROS
+                .iter()
+                .find(|owned| owned.path.ends_with(&format!("::{}", last.ident)))?;
+            let owned_by_clap = owners
+                .iter()
+                .all(|segment| segment.ident == "clap" && segment.arguments.is_none());
+            owned_by_clap.then_some(owned)
+        })
+        .collect()
+}
+
+/// Expand `clap::Parser` on a struct. Other derives on it are left alone.
+pub(super) fn expand_struct(
+    item: &syn::ItemStruct,
+    items: &[syn::Item],
+    base_dir: &Path,
+    decls: &mut Vec<Decl>,
+) {
+    if !owned(&item.attrs)
+        .iter()
+        .any(|macro_| macro_.path == "clap::Parser")
+        || type_aliases::attrs_presence(&item.attrs) != type_aliases::Presence::Active
+    {
+        return;
+    }
+    let enums = enum_items(items);
+    let library = library_enums(base_dir);
+    let consts = string_consts(items);
+    let expansion = Expansion {
+        enums: &enums,
+        consts: &consts,
+        library: &library,
+        base_dir,
+    };
+    let name = item.ident.to_string();
+    let body = match expansion.command(item) {
+        Ok(command) => {
+            let spec = serde_json::to_string(&command).expect("a command description serializes");
+            let mut body = start(&spec);
+            match expansion.structure(item, "__matches", &mut body) {
+                Ok(value) => {
+                    body.push(Stmt::Return(Some(value)));
+                    body
+                }
+                Err(message) => refusal_body(&message),
+            }
+        }
+        Err(message) => refusal_body(&message),
+    };
+    decls.push(Decl::Function {
+        name: format!("{name}::parse"),
+        params: vec![],
+        ret: Typ::Named(name),
+        body,
+        type_params: vec![],
+    });
+}
+
+/// Expand `clap::Subcommand` on an enum. Other derives on it are left alone.
+pub(super) fn expand_enum(
+    item: &syn::ItemEnum,
+    items: &[syn::Item],
+    base_dir: &Path,
+    decls: &mut Vec<Decl>,
+) {
+    if !owned(&item.attrs)
+        .iter()
+        .any(|macro_| macro_.path == "clap::Subcommand")
+        || type_aliases::attrs_presence(&item.attrs) != type_aliases::Presence::Active
+    {
+        return;
+    }
+    let enums = enum_items(items);
+    let library = library_enums(base_dir);
+    let consts = string_consts(items);
+    let expansion = Expansion {
+        enums: &enums,
+        consts: &consts,
+        library: &library,
+        base_dir,
+    };
+    let name = item.ident.to_string();
+    let mut body = Vec::new();
+    if let Err(message) = expansion.subcommand_body(item, "#parent", &mut body) {
+        body = refusal_body(&message);
+    }
+    decls.push(Decl::Function {
+        name: format!("{name}::__in_clap_from"),
+        params: vec![("#parent".into(), Typ::Int)],
+        ret: Typ::Named(name),
+        body,
+        type_params: vec![],
+    });
+}
+
+/// The body of a derived function that must not be called: a use fails with
+/// the message that names the item and what was not supported.
+fn refusal_body(message: &str) -> Vec<Stmt> {
+    vec![Stmt::Expr(Expr::Ident(
+        ResolutionFailure::Unsupported(message.to_string()).symbol(),
+    ))]
+}
+
+/// Read the process arguments against a command description. Help and a
+/// usage error were printed by then; the program stops as clap stops it:
+/// with exit code 0 after help or version, and 2 after a usage error.
+fn start(spec: &str) -> Vec<Stmt> {
+    let matches = "__matches";
+    vec![
+        Stmt::Let(
+            matches.into(),
+            Some(Typ::Int),
+            call("clap-matches", vec![Expr::StringLit(spec.to_string())]),
+        ),
+        Stmt::If {
+            cond: Expr::Binary {
+                op: "<".into(),
+                lhs: Box::new(Expr::Ident(matches.into())),
+                rhs: Box::new(Expr::IntLit(0)),
+            },
+            then_body: vec![Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident("clap-exit".into())),
+                args: vec![Expr::Conditional {
+                    cond: Box::new(equals(Expr::Ident(matches.into()), -1)),
+                    then_expr: Box::new(Expr::IntLit(0)),
+                    else_expr: Box::new(Expr::IntLit(2)),
+                }],
+            })],
+            else_body: Vec::new(),
+        },
+    ]
+}
+
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::Ident(name.into())),
+        args,
+    }
+}
+
+fn equals(lhs: Expr, rhs: i64) -> Expr {
+    Expr::Binary {
+        op: "==".into(),
+        lhs: Box::new(lhs),
+        rhs: Box::new(Expr::IntLit(rhs)),
+    }
+}
+
+fn enum_items(items: &[syn::Item]) -> HashMap<String, &syn::ItemEnum> {
+    let mut enums = HashMap::new();
+    collect_enums(items, &mut enums);
+    enums
+}
+
+/// The enums a file declares, including those inside its inline modules.
+fn collect_enums<'a>(items: &'a [syn::Item], enums: &mut HashMap<String, &'a syn::ItemEnum>) {
+    for item in items {
+        match item {
+            syn::Item::Enum(item) => {
+                enums.entry(item.ident.to_string()).or_insert(item);
+            }
+            syn::Item::Mod(module) => {
+                if let Some((_, items)) = &module.content {
+                    collect_enums(items, enums);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The string constants a file declares, by name.
+fn string_consts(items: &[syn::Item]) -> HashMap<String, String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Const(item) => Some((item.ident.to_string(), literal(&item.expr))),
+            _ => None,
+        })
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
+        .collect()
+}
+
+/// The variants an enum offers as values: every active variant that is not
+/// skipped with `#[value(skip)]`, with its discriminant and its value name.
+fn value_variants(item: &syn::ItemEnum) -> Result<Vec<(usize, String)>, String> {
+    let mut values = Vec::new();
+    for (position, variant) in variants(item)? {
+        let skipped = keys(&variant.attrs, "value").is_ok_and(|keys| {
+            keys.iter()
+                .any(|(key, value)| key == "skip" && value.is_none())
+        });
+        if skipped {
+            continue;
+        }
+        if !matches!(variant.fields, syn::Fields::Unit) {
+            return Err(Expansion::refuse(
+                "clap::ValueEnum",
+                &item.ident.to_string(),
+                "every variant that is not skipped must be a unit variant",
+            ));
+        }
+        values.push((position, kebab(&variant.ident.to_string())));
+    }
+    Ok(values)
+}
+
+/// The enums of the package's library that derive `ValueEnum`, each with the
+/// variants it offers as values. A command line may name them by value without
+/// declaring them in its own file.
+fn library_enums(base_dir: &Path) -> HashMap<String, Vec<(usize, String)>> {
+    let mut enums = HashMap::new();
+    let Some(directory) = crate::cargo_linker::find_crate_dir(base_dir) else {
+        return enums;
+    };
+    let Ok(source) = std::fs::read_to_string(directory.join("src").join("lib.rs")) else {
+        return enums;
+    };
+    let Ok(mut file) = syn::parse_file(&source) else {
+        return enums;
+    };
+    let source_directory = directory.join("src");
+    if load_source_modules(
+        &mut file.items,
+        &source_directory,
+        &source_directory,
+        &mut HashSet::new(),
+        0,
+    )
+    .is_err()
+    {
+        return enums;
+    }
+    let mut declared = HashMap::new();
+    collect_enums(&file.items, &mut declared);
+    for (name, item) in declared {
+        if owned(&item.attrs)
+            .iter()
+            .any(|macro_| macro_.path == "clap::ValueEnum")
+            && let Ok(values) = value_variants(item)
+        {
+            enums.insert(name, values);
+        }
+    }
+    enums
+}
+
+/// What a field holds.
+#[derive(Clone)]
+enum Shape {
+    Flag,
+    Text,
+    Integer,
+    Optional(Box<Shape>),
+    Multiple(Box<Shape>),
+    /// A type named by a path, which `value_enum` or `#[command(subcommand)]`
+    /// turns into an enum of this file.
+    Named(String),
+}
+
+impl Shape {
+    fn of(ty: &syn::Type) -> Result<Self, String> {
+        let syn::Type::Path(path) = ty else {
+            return Err(format!("`{}`", type_name(ty)));
+        };
+        let Some(segment) = (path.qself.is_none()
+            && path.path.leading_colon.is_none()
+            && path.path.segments.len() == 1)
+            .then(|| &path.path.segments[0])
+        else {
+            return Err(format!("`{}`", type_name(ty)));
+        };
+        let single = |shape: fn(Box<Shape>) -> Shape| -> Result<Shape, String> {
+            let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+                return Err(format!("`{}`", type_name(ty)));
+            };
+            if arguments.args.len() != 1 {
+                return Err(format!("`{}`", type_name(ty)));
+            }
+            let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
+                return Err(format!("`{}`", type_name(ty)));
+            };
+            Ok(shape(Box::new(Shape::of(inner)?)))
+        };
+        match segment.ident.to_string().as_str() {
+            "bool" => Ok(Shape::Flag),
+            "String" => Ok(Shape::Text),
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => {
+                Ok(Shape::Integer)
+            }
+            "Option" => single(Shape::Optional),
+            "Vec" => single(Shape::Multiple),
+            other => Ok(Shape::Named(other.to_string())),
+        }
+    }
+}
+
+fn type_name(ty: &syn::Type) -> String {
+    ty.to_token_stream().to_string()
+}
+
+fn field_name(field: &syn::Field) -> String {
+    field
+        .ident
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string)
+}
+
+/// The keys of helper attributes such as `#[arg(long, default_value = ".")]`.
+fn keys(
+    attrs: &[syn::Attribute],
+    helper: &str,
+) -> Result<Vec<(String, Option<syn::Expr>)>, String> {
+    let mut keys = Vec::new();
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident(helper)) {
+        let list = attr
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map_err(|error| format!("`{helper}` is not understood: {error}"))?;
+        for meta in list {
+            let last = |path: &syn::Path| {
+                path.segments
+                    .last()
+                    .map_or_else(String::new, |segment| segment.ident.to_string())
+            };
+            match meta {
+                syn::Meta::Path(path) => keys.push((last(&path), None)),
+                syn::Meta::NameValue(value) => keys.push((last(&value.path), Some(value.value))),
+                syn::Meta::List(list) => {
+                    return Err(format!("`{}` is not supported", last(&list.path)));
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// A string, boolean or integer literal as text.
+fn literal(expression: &syn::Expr) -> Option<String> {
+    let syn::Expr::Lit(syn::ExprLit { lit, .. }) = expression else {
+        return None;
+    };
+    match lit {
+        syn::Lit::Str(text) => Some(text.value()),
+        syn::Lit::Bool(value) => Some(value.value.to_string()),
+        syn::Lit::Int(value) => Some(value.base10_digits().to_string()),
+        _ => None,
+    }
+}
+
+/// A literal, or the name of the variant a path such as `Profile::Lean` names.
+fn value_text(expression: &syn::Expr) -> Option<String> {
+    literal(expression).or_else(|| {
+        let syn::Expr::Path(path) = expression else {
+            return None;
+        };
+        path.path
+            .segments
+            .last()
+            .filter(|segment| segment.arguments.is_none())
+            .map(|segment| kebab(&segment.ident.to_string()))
+    })
+}
+
+/// Kebab case, as clap names subcommands and values.
+fn kebab(name: &str) -> String {
+    let letters: Vec<char> = name.chars().collect();
+    let mut text = String::with_capacity(name.len() + 4);
+    let mut uppercase: Option<bool> = None;
+    for (index, letter) in letters.iter().enumerate() {
+        let cased = if letter.is_lowercase() {
+            Some(false)
+        } else if letter.is_uppercase() {
+            Some(true)
+        } else {
+            uppercase
+        };
+        let boundary = match letters.get(index + 1) {
+            Some(next) => {
+                cased == Some(false) && next.is_uppercase()
+                    || uppercase == Some(true) && letter.is_uppercase() && next.is_lowercase()
+            }
+            None => false,
+        };
+        if boundary || (index > 0 && !letters[index - 1].is_alphanumeric()) {
+            text.push('-');
+        }
+        text.extend(letter.to_lowercase());
+        uppercase = cased;
+    }
+    text
+}
+
+/// The name of the package whose source is being compiled, as clap names a
+/// command when `#[command(name = "..")]` is absent.
+fn package_name(base_dir: &Path) -> Option<String> {
+    let directory = crate::cargo_linker::find_crate_dir(base_dir)?;
+    crate::cargo_linker::crate_package_name(&directory)
+}
+
+/// The version of the package whose source is being compiled.
+fn package_version(base_dir: &Path) -> Option<String> {
+    let directory = crate::cargo_linker::find_crate_dir(base_dir)?;
+    let manifest = std::fs::read_to_string(directory.join("Cargo.toml")).ok()?;
+    manifest
+        .lines()
+        .take_while(|line| !line.starts_with("[dependencies]") && !line.starts_with("[lib]"))
+        .find_map(|line| {
+            Some(
+                line.trim()
+                    .strip_prefix("version")?
+                    .trim()
+                    .strip_prefix('=')?
+                    .trim()
+                    .trim_matches('"'),
+            )
+        })
+        .map(str::to_string)
+}
+
+/// Whether a field carries `#[command(subcommand)]`.
+fn subcommand_field(field: &syn::Field) -> bool {
+    keys(&field.attrs, "command").is_ok_and(|keys| {
+        keys.iter()
+            .any(|(key, value)| key == "subcommand" && value.is_none())
+    })
+}
+
+/// Whether a type is `Option<T>`, and `T` if it is.
+fn option_inner(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    if arguments.args.len() != 1 {
+        return None;
+    }
+    match arguments.args.first() {
+        Some(syn::GenericArgument::Type(inner)) => Some(inner),
+        _ => None,
+    }
+}
+
+/// The name a path type ends with.
+fn path_type_name(ty: &syn::Type) -> Option<String> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    (segment.arguments.is_none() && path.qself.is_none()).then(|| segment.ident.to_string())
+}
+
+/// The active variants of an enum, each with its discriminant.
+fn variants(item: &syn::ItemEnum) -> Result<Vec<(usize, &syn::Variant)>, String> {
+    let mut active = Vec::new();
+    for variant in &item.variants {
+        match type_aliases::attrs_presence(&variant.attrs) {
+            type_aliases::Presence::Active => {}
+            type_aliases::Presence::Conditional => {
+                return Err(Expansion::refuse(
+                    "clap::Subcommand",
+                    &item.ident.to_string(),
+                    "a variant that depends on cfg predicates is not supported",
+                ));
+            }
+            type_aliases::Presence::Inactive => continue,
+        }
+        if variant.discriminant.is_some() {
+            return Err(Expansion::refuse(
+                "clap::Subcommand",
+                &item.ident.to_string(),
+                "a variant with an explicit discriminant is not supported",
+            ));
+        }
+        active.push((active.len(), variant));
+    }
+    Ok(active)
+}
+
+/// The value of a variant of an enum: the enum's storage with the variant's
+/// discriminant, its own fields set and every other field left at zero.
+fn variant_value(
+    item: &syn::ItemEnum,
+    index: usize,
+    fields: &[(&str, Expr)],
+    enums: &HashMap<String, &syn::ItemEnum>,
+) -> Result<Expr, String> {
+    let mut values = vec![("__discriminant".to_string(), Expr::IntLit(index as i64))];
+    for (position, variant) in variants(item)? {
+        for (field, typ) in variant_fields(variant) {
+            let active = if position == index {
+                fields
+                    .iter()
+                    .find_map(|(name, value)| (*name == field).then(|| value.clone()))
+            } else {
+                None
+            };
+            values.push((
+                format!("{}_{}", variant.ident, field),
+                match active {
+                    Some(value) => value,
+                    None => zero(&typ, enums)?,
+                },
+            ));
+        }
+    }
+    Ok(Expr::StructInit {
+        name: item.ident.to_string(),
+        fields: values,
+    })
+}
+
+/// The named fields of a variant with their lowered types.
+fn variant_fields(variant: &syn::Variant) -> Vec<(String, Typ)> {
+    let syn::Fields::Named(fields) = &variant.fields else {
+        return Vec::new();
+    };
+    fields
+        .named
+        .iter()
+        .map(|field| (field_name(field), map_type(&field.ty)))
+        .collect()
+}
+
+/// A field of an inactive variant keeps a zero value of its type.
+fn zero(typ: &Typ, enums: &HashMap<String, &syn::ItemEnum>) -> Result<Expr, String> {
+    let unknown = || format!("a field of type `{typ:?}` has no zero value");
+    Ok(match typ {
+        Typ::Bool => Expr::BoolLit(false),
+        Typ::String => Expr::StringLit(String::new()),
+        Typ::Int => Expr::IntLit(0),
+        Typ::Vector(_) => Expr::Block {
+            body: Vec::new(),
+            result: Some(Box::new(Expr::ArrayLit(Vec::new()))),
+        },
+        Typ::Named(name) => {
+            if let Some(kind) = crate::core_ir::rust_integer_type_name(name) {
+                rust_integer_literal(0, kind)
+            } else if let Some(payload) = crate::core_ir::rust_options::payload(name) {
+                Expr::StructInit {
+                    name: name.clone(),
+                    fields: vec![
+                        ("tag".to_string(), Expr::BoolLit(false)),
+                        ("value".to_string(), zero(&payload, enums)?),
+                    ],
+                }
+            } else if let Some(item) = enums.get(name) {
+                variant_value(item, 0, &[], enums)?
+            } else {
+                return Err(unknown());
+            }
+        }
+        _ => return Err(unknown()),
+    })
+}
+
+struct Expansion<'a> {
+    enums: &'a HashMap<String, &'a syn::ItemEnum>,
+    consts: &'a HashMap<String, String>,
+    library: &'a HashMap<String, Vec<(usize, String)>>,
+    base_dir: &'a Path,
+}
+
+impl Expansion<'_> {
+    /// The message that refuses an item and says why.
+    fn refuse(macro_: &str, item: &str, reason: impl std::fmt::Display) -> String {
+        format!("derive `{macro_}` on `{item}`: {reason}")
+    }
+
+    /// clap's description of a `Parser` struct.
+    fn command(&self, item: &syn::ItemStruct) -> Result<Command, String> {
+        let name = item.ident.to_string();
+        let unsupported = |reason: String| Self::refuse("clap::Parser", &name, reason);
+        let mut description = Command {
+            name: package_name(self.base_dir).unwrap_or_else(|| kebab(&name)),
+            version: None,
+            about: None,
+            aliases: Vec::new(),
+            args: Vec::new(),
+            subcommands: Vec::new(),
+            subcommand_required: false,
+        };
+        if !item.generics.params.is_empty() {
+            return Err(unsupported("generic structs are not supported".into()));
+        }
+        for (key, value) in keys(&item.attrs, "command").map_err(&unsupported)? {
+            match (key.as_str(), value) {
+                ("name", Some(value)) => {
+                    description.name = literal(&value)
+                        .ok_or_else(|| unsupported("`name` must be a string literal".into()))?
+                }
+                ("about", Some(value)) => {
+                    description.about =
+                        Some(literal(&value).ok_or_else(|| {
+                            unsupported("`about` must be a string literal".into())
+                        })?);
+                }
+                ("version", Some(value)) => {
+                    description.version = Some(self.version(&value, &name)?);
+                }
+                (key, _) => {
+                    return Err(unsupported(format!("`{key}` is not supported")));
+                }
+            }
+        }
+        let syn::Fields::Named(fields) = &item.fields else {
+            return Err(unsupported("the struct must have named fields".into()));
+        };
+        let mut positional = 0;
+        for field in &fields.named {
+            if subcommand_field(field) {
+                if !description.subcommands.is_empty() {
+                    return Err(unsupported("only one field may carry `subcommand`".into()));
+                }
+                description.subcommands = self.subcommands(field)?;
+                description.subcommand_required = option_inner(&field.ty).is_none();
+                continue;
+            }
+            description
+                .args
+                .push(self.argument(field, "clap::Parser", &name, &mut positional)?);
+        }
+        Ok(description)
+    }
+
+    fn version(&self, value: &syn::Expr, item: &str) -> Result<String, String> {
+        if let Some(text) = literal(value) {
+            return Ok(text);
+        }
+        let syn::Expr::Macro(syn::ExprMacro { mac, .. }) = value else {
+            return Err(Self::refuse(
+                "clap::Parser",
+                item,
+                "`version` must be a string literal or `env!(\"CARGO_PKG_VERSION\")`",
+            ));
+        };
+        let variable = syn::parse2::<syn::LitStr>(mac.tokens.clone())
+            .ok()
+            .map(|text| text.value());
+        if mac.path.is_ident("env") && variable.as_deref() == Some("CARGO_PKG_VERSION") {
+            return package_version(self.base_dir).ok_or_else(|| {
+                Self::refuse(
+                    "clap::Parser",
+                    item,
+                    "`env!(\"CARGO_PKG_VERSION\")` needs the package's Cargo.toml",
+                )
+            });
+        }
+        Err(Self::refuse(
+            "clap::Parser",
+            item,
+            "`version` must be a string literal or `env!(\"CARGO_PKG_VERSION\")`",
+        ))
+    }
+
+    /// The subcommands that a `#[command(subcommand)]` field of type `E` or
+    /// `Option<E>` adds, one for each variant of `E`.
+    fn subcommands(&self, field: &syn::Field) -> Result<Vec<Command>, String> {
+        let ty = option_inner(&field.ty).unwrap_or(&field.ty);
+        let name = path_type_name(ty).ok_or_else(|| {
+            Self::refuse(
+                "clap::Subcommand",
+                &field_name(field),
+                "the field must name an enum",
+            )
+        })?;
+        let item = self.enums.get(&name).copied().ok_or_else(|| {
+            Self::refuse(
+                "clap::Subcommand",
+                &name,
+                "the enum must be declared in the same file",
+            )
+        })?;
+        if !owned(&item.attrs)
+            .iter()
+            .any(|macro_| macro_.path == "clap::Subcommand")
+        {
+            return Err(Self::refuse(
+                "clap::Subcommand",
+                &name,
+                "the enum needs `#[derive(Subcommand)]`",
+            ));
+        }
+        item.variants
+            .iter()
+            .map(|variant| self.variant_command(item, variant))
+            .collect()
+    }
+
+    /// clap's description of one variant of a `Subcommand` enum.
+    fn variant_command(
+        &self,
+        item: &syn::ItemEnum,
+        variant: &syn::Variant,
+    ) -> Result<Command, String> {
+        let name = format!("{}::{}", item.ident, variant.ident);
+        let unsupported = |reason: String| Self::refuse("clap::Subcommand", &name, reason);
+        let mut description = Command {
+            name: kebab(&variant.ident.to_string()),
+            version: None,
+            about: None,
+            aliases: Vec::new(),
+            args: Vec::new(),
+            subcommands: Vec::new(),
+            subcommand_required: false,
+        };
+        for (key, value) in keys(&variant.attrs, "command").map_err(&unsupported)? {
+            match (key.as_str(), value) {
+                ("name", Some(value)) => {
+                    description.name = literal(&value)
+                        .ok_or_else(|| unsupported("`name` must be a string literal".into()))?
+                }
+                ("about", Some(value)) => {
+                    description.about =
+                        Some(literal(&value).ok_or_else(|| {
+                            unsupported("`about` must be a string literal".into())
+                        })?);
+                }
+                ("visible_alias", Some(value)) => {
+                    description.aliases.push(literal(&value).ok_or_else(|| {
+                        unsupported("`visible_alias` must be a string literal".into())
+                    })?);
+                }
+                ("visible_aliases", Some(syn::Expr::Array(list))) => {
+                    for value in &list.elems {
+                        description.aliases.push(literal(value).ok_or_else(|| {
+                            unsupported("`visible_aliases` must list string literals".into())
+                        })?);
+                    }
+                }
+                (key, _) => {
+                    return Err(unsupported(format!("`{key}` is not supported")));
+                }
+            }
+        }
+        match &variant.fields {
+            syn::Fields::Unit => {}
+            syn::Fields::Named(fields) => {
+                let mut positional = 0;
+                for field in &fields.named {
+                    if subcommand_field(field) {
+                        if !description.subcommands.is_empty() {
+                            return Err(unsupported(
+                                "only one field may carry `subcommand`".into(),
+                            ));
+                        }
+                        description.subcommands = self.subcommands(field)?;
+                        description.subcommand_required = option_inner(&field.ty).is_none();
+                        continue;
+                    }
+                    description.args.push(self.argument(
+                        field,
+                        "clap::Subcommand",
+                        &name,
+                        &mut positional,
+                    )?);
+                }
+            }
+            syn::Fields::Unnamed(_) => {
+                return Err(unsupported("tuple variants are not supported".into()));
+            }
+        }
+        Ok(description)
+    }
+
+    /// clap's description of one field.
+    fn argument(
+        &self,
+        field: &syn::Field,
+        macro_: &str,
+        owner: &str,
+        positional: &mut usize,
+    ) -> Result<Arg, String> {
+        let label = format!("field `{}`", field_name(field));
+        let unsupported = |reason: String| Self::refuse(macro_, owner, reason);
+        let shape = Shape::of(&field.ty)
+            .map_err(|reason| unsupported(format!("{label} has an unsupported type {reason}")))?;
+        let mut description = Arg {
+            id: field_name(field),
+            long: None,
+            short: None,
+            value_name: None,
+            default: None,
+            help: None,
+            kind: Kind::Value,
+            positional: None,
+            required: true,
+            variants: Vec::new(),
+        };
+        let mut value_enum = false;
+        for (key, value) in keys(&field.attrs, "arg").map_err(&unsupported)? {
+            let text = |what: &str| match &value {
+                Some(value) => literal(value)
+                    .ok_or_else(|| unsupported(format!("`{key}` must be a {what} literal"))),
+                None => Err(unsupported(format!("`{key}` needs a value"))),
+            };
+            match (key.as_str(), &value) {
+                ("long", None) => description.long = Some(kebab(&description.id)),
+                ("long", _) => description.long = Some(text("string")?),
+                ("short", None) => {
+                    description.short = Some(
+                        description
+                            .id
+                            .chars()
+                            .next()
+                            .map(|letter| letter.to_string())
+                            .ok_or_else(|| {
+                                unsupported(format!("{label} needs a name for `short`"))
+                            })?,
+                    )
+                }
+                ("short", Some(value)) => {
+                    let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Char(letter),
+                        ..
+                    }) = value
+                    else {
+                        return Err(unsupported("`short` must be a character literal".into()));
+                    };
+                    description.short = Some(letter.value().to_string());
+                }
+                ("default_value", Some(value)) => {
+                    description.default = Some(
+                        literal(value)
+                            .or_else(|| {
+                                let syn::Expr::Path(path) = value else {
+                                    return None;
+                                };
+                                path.path
+                                    .segments
+                                    .last()
+                                    .filter(|segment| segment.arguments.is_none())
+                                    .and_then(|segment| {
+                                        self.consts.get(&segment.ident.to_string()).cloned()
+                                    })
+                            })
+                            .ok_or_else(|| {
+                                unsupported(
+                                    "`default_value` must be a string literal or a string constant"
+                                        .into(),
+                                )
+                            })?,
+                    );
+                }
+                ("default_value_t", Some(value)) => {
+                    let text = value_text(value).ok_or_else(|| {
+                        unsupported("`default_value_t` must be a literal or a variant".into())
+                    })?;
+                    if matches!(shape, Shape::Flag) && text != "true" && text != "false" {
+                        return Err(unsupported(format!(
+                            "`default_value_t` of a `bool` {label} must be `true` or `false`"
+                        )));
+                    }
+                    description.default = Some(text);
+                }
+                ("help", _) => description.help = Some(text("string")?),
+                ("value_name", _) => description.value_name = Some(text("string")?),
+                ("value_enum", None) => value_enum = true,
+                ("action", Some(value)) => {
+                    let syn::Expr::Path(path) = value else {
+                        return Err(unsupported(
+                            "`action` must be `clap::ArgAction::SetTrue`".into(),
+                        ));
+                    };
+                    let spelled = path
+                        .path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.ident.to_string())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let accepted = matches!(
+                        spelled.as_str(),
+                        "clap::ArgAction::SetTrue" | "ArgAction::SetTrue" | "SetTrue"
+                    );
+                    if !accepted || !matches!(shape, Shape::Flag) {
+                        return Err(unsupported(
+                            "`action` must be `clap::ArgAction::SetTrue` on a `bool` field".into(),
+                        ));
+                    }
+                }
+                (key, _) => {
+                    return Err(unsupported(format!("`{key}` on {label} is not supported")));
+                }
+            }
+        }
+        let inner = match &shape {
+            Shape::Optional(inner) | Shape::Multiple(inner) => Some(inner.as_ref()),
+            _ => None,
+        };
+        description.kind = match (&shape, inner) {
+            (Shape::Flag, _) => {
+                if description.long.is_none() && description.short.is_none() {
+                    return Err(unsupported(format!(
+                        "a `bool` {label} needs `long` or `short`"
+                    )));
+                }
+                Kind::Flag
+            }
+            (Shape::Optional(_), _) => Kind::Optional,
+            (Shape::Multiple(_), _) => Kind::Multiple,
+            _ => Kind::Value,
+        };
+        description.required =
+            matches!(description.kind, Kind::Value) && description.default.is_none();
+        let leaf = inner.unwrap_or(&shape);
+        if let Shape::Named(name) = leaf {
+            // clap reads a type as an enum of values when it derives
+            // `ValueEnum`, whether or not the field says `value_enum`.
+            let values = self.enum_values(name).map_err(|reason| {
+                unsupported(format!(
+                    "{label} of type `{name}` needs `value_enum`: {reason}"
+                ))
+            })?;
+            description.variants = values.into_iter().map(|(_, value)| value).collect();
+            description.kind = if matches!(shape, Shape::Optional(_)) {
+                Kind::Optional
+            } else {
+                Kind::Enum
+            };
+        } else if value_enum {
+            return Err(unsupported(format!(
+                "`value_enum` on {label} needs an enum type"
+            )));
+        }
+        if description.long.is_none() && description.short.is_none() {
+            description.positional = Some(*positional);
+            *positional += 1;
+        }
+        description
+            .value_name
+            .get_or_insert_with(|| description.id.to_uppercase());
+        Ok(description)
+    }
+
+    /// The variants an enum offers as values, by discriminant and name.
+    fn enum_values(&self, name: &str) -> Result<Vec<(usize, String)>, String> {
+        match self.enums.get(name).copied() {
+            Some(item)
+                if owned(&item.attrs)
+                    .iter()
+                    .any(|macro_| macro_.path == "clap::ValueEnum") =>
+            {
+                value_variants(item)
+            }
+            _ => self.library.get(name).cloned().ok_or_else(|| {
+                format!("`{name}` must derive `ValueEnum` in this file or in the package's library")
+            }),
+        }
+    }
+
+    /// The values of named fields read from the matches `own` describes.
+    /// Statements a field needs are appended to `body`.
+    fn fields(
+        &self,
+        fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
+        owner: &str,
+        own: &str,
+        body: &mut Vec<Stmt>,
+    ) -> Result<Vec<(String, Expr)>, String> {
+        let mut values = Vec::new();
+        let mut positional = 0;
+        for field in fields {
+            if subcommand_field(field) {
+                values.push((field_name(field), self.subcommand_value(field, own, body)?));
+                continue;
+            }
+            let description = self.argument(field, "clap::Parser", owner, &mut positional)?;
+            values.push((
+                field_name(field),
+                self.field_value(field, &description, own, body)?,
+            ));
+        }
+        Ok(values)
+    }
+
+    /// Build a `Parser` struct from the matches of its command.
+    fn structure(
+        &self,
+        item: &syn::ItemStruct,
+        own: &str,
+        body: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        let syn::Fields::Named(fields) = &item.fields else {
+            return Err(Self::refuse(
+                "clap::Parser",
+                &item.ident.to_string(),
+                "the struct must have named fields",
+            ));
+        };
+        let values = self.fields(&fields.named, &item.ident.to_string(), own, body)?;
+        Ok(Expr::StructInit {
+            name: item.ident.to_string(),
+            fields: values,
+        })
+    }
+
+    /// The value of a `#[command(subcommand)]` field.
+    fn subcommand_value(
+        &self,
+        field: &syn::Field,
+        own: &str,
+        body: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        let label = format!("field `{}`", field_name(field));
+        let ty = option_inner(&field.ty).unwrap_or(&field.ty);
+        let name = path_type_name(ty).ok_or_else(|| {
+            Self::refuse("clap::Subcommand", &label, "the field must name an enum")
+        })?;
+        let from = call(
+            &format!("{name}::__in_clap_from"),
+            vec![Expr::Ident(own.into())],
+        );
+        if option_inner(&field.ty).is_none() {
+            return Ok(from);
+        }
+        let local = format!("__clap_{}", body.len());
+        body.push(Stmt::Let(
+            local.clone(),
+            Some(map_type(&field.ty)),
+            Expr::Conditional {
+                cond: Box::new(Expr::Binary {
+                    op: "<".into(),
+                    lhs: Box::new(call("clap-subcommand", vec![Expr::Ident(own.into())])),
+                    rhs: Box::new(Expr::IntLit(0)),
+                }),
+                then_expr: Box::new(option(None)),
+                else_expr: Box::new(option(Some(from))),
+            },
+        ));
+        Ok(Expr::Ident(local))
+    }
+
+    /// The value of one field read from the matches `own` describes.
+    fn field_value(
+        &self,
+        field: &syn::Field,
+        description: &Arg,
+        own: &str,
+        body: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        let label = format!("field `{}`", field_name(field));
+        let id = || Expr::StringLit(description.id.clone());
+        let text = || call("clap-value", vec![Expr::Ident(own.into()), id()]);
+        let present = || call("clap-present", vec![Expr::Ident(own.into()), id()]);
+        let shape = Shape::of(&field.ty).map_err(|reason| {
+            Self::refuse("clap::Parser", &label, format!("unsupported type {reason}"))
+        })?;
+        let leaf = match &shape {
+            Shape::Optional(inner) | Shape::Multiple(inner) => inner.as_ref(),
+            shape => shape,
+        };
+        // The value of the field's type without `Option` or `Vec`.
+        let leaf_value = |_enum_name: &str, body: &mut Vec<Stmt>| -> Result<Expr, String> {
+            match leaf {
+                Shape::Text => Ok(text()),
+                Shape::Integer => Ok(call("str-to-int", vec![text()])),
+                Shape::Named(name) => {
+                    let positions: Vec<usize> = self
+                        .enum_values(name)?
+                        .into_iter()
+                        .map(|(position, _)| position)
+                        .collect();
+                    let kind = format!("__clap_{}", body.len());
+                    body.push(Stmt::Let(
+                        kind.clone(),
+                        Some(Typ::Int),
+                        call("clap-enum-index", vec![Expr::Ident(own.into()), id()]),
+                    ));
+                    Ok(self.enum_value(name, &kind, &positions))
+                }
+                _ => Err(Self::refuse(
+                    "clap::Parser",
+                    &label,
+                    "this type cannot be read from the arguments",
+                )),
+            }
+        };
+        match description.kind {
+            Kind::Flag => Ok(call("clap-flag", vec![Expr::Ident(own.into()), id()])),
+            Kind::Enum => leaf_value(&description.id, body),
+            Kind::Value => leaf_value(&description.id, body),
+            Kind::Optional => {
+                let inner = leaf_value(&description.id, body)?;
+                let local = format!("__clap_{}", body.len());
+                body.push(Stmt::Let(
+                    local.clone(),
+                    Some(map_type(&field.ty)),
+                    Expr::Conditional {
+                        cond: Box::new(present()),
+                        then_expr: Box::new(option(Some(inner))),
+                        else_expr: Box::new(option(None)),
+                    },
+                ));
+                Ok(Expr::Ident(local))
+            }
+            Kind::Multiple => {
+                let Shape::Text = leaf else {
+                    return Err(Self::refuse(
+                        "clap::Parser",
+                        &label,
+                        "only `Vec<String>` can be read several times",
+                    ));
+                };
+                Ok(call("clap-values", vec![Expr::Ident(own.into()), id()]))
+            }
+        }
+    }
+
+    /// A value of a `ValueEnum` enum, chosen by the index of its value among
+    /// `positions`, the discriminants of the variants it offers.
+    fn enum_value(&self, enum_name: &str, kind: &str, positions: &[usize]) -> Expr {
+        let item = self.enums.get(enum_name).copied();
+        let mut value = unreachable();
+        for (index, position) in positions.iter().enumerate().rev() {
+            let variant = match item {
+                Some(item) => match variant_value(item, *position, &[], self.enums) {
+                    Ok(variant) => variant,
+                    Err(_) => break,
+                },
+                // An enum of another file offers unit variants only.
+                None => Expr::StructInit {
+                    name: enum_name.to_string(),
+                    fields: vec![("__discriminant".into(), Expr::IntLit(*position as i64))],
+                },
+            };
+            value = Expr::Conditional {
+                cond: Box::new(equals(Expr::Ident(kind.into()), index as i64)),
+                then_expr: Box::new(variant),
+                else_expr: Box::new(value),
+            };
+        }
+        value
+    }
+
+    /// The body of `E::__in_clap_from`: the value of the variant that the
+    /// subcommand matched, read from that subcommand's matches.
+    fn subcommand_body(
+        &self,
+        item: &syn::ItemEnum,
+        parent: &str,
+        body: &mut Vec<Stmt>,
+    ) -> Result<(), String> {
+        let index = "__clap_index";
+        let own = "__clap_own";
+        body.push(Stmt::Let(
+            index.into(),
+            Some(Typ::Int),
+            call("clap-subcommand", vec![Expr::Ident(parent.into())]),
+        ));
+        body.push(Stmt::Let(
+            own.into(),
+            Some(Typ::Int),
+            call("clap-sub-matches", vec![Expr::Ident(parent.into())]),
+        ));
+        for (position, variant) in variants(item)? {
+            let mut then = Vec::new();
+            let fields = match &variant.fields {
+                syn::Fields::Named(fields) => {
+                    self.fields(&fields.named, &item.ident.to_string(), own, &mut then)?
+                }
+                syn::Fields::Unnamed(_) => {
+                    return Err(Expansion::refuse(
+                        "clap::Subcommand",
+                        &format!("{}::{}", item.ident, variant.ident),
+                        "tuple variants are not supported",
+                    ));
+                }
+                syn::Fields::Unit => Vec::new(),
+            };
+            let slots: Vec<(&str, Expr)> = fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.clone()))
+                .collect();
+            let value = variant_value(item, position, &slots, self.enums)?;
+            then.push(Stmt::Return(Some(value)));
+            body.push(Stmt::If {
+                cond: equals(Expr::Ident(index.into()), position as i64),
+                then_body: then,
+                else_body: Vec::new(),
+            });
+        }
+        body.push(Stmt::Expr(unreachable()));
+        Ok(())
+    }
+}
+
+/// A statement the program cannot reach: the host has already stopped the
+/// program on every path that would get here.
+fn unreachable() -> Expr {
+    call(crate::core_ir::COMPILER_UNREACHABLE, Vec::new())
+}
+
+/// A `Some` or `None` value of the destination's `Option` type.
+fn option(value: Option<Expr>) -> Expr {
+    let (callee, args) = match value {
+        Some(value) => (crate::core_ir::rust_options::SOME, vec![value]),
+        None => (crate::core_ir::rust_options::NONE, Vec::new()),
+    };
+    Expr::Block {
+        body: Vec::new(),
+        result: Some(Box::new(call(callee, args))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn functions(module: &UnifiedModule) -> Vec<(String, String)> {
+        module
+            .decls
+            .iter()
+            .filter_map(|decl| match decl {
+                Decl::Function { name, body, .. } => Some((name.clone(), format!("{body:?}"))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_compilers_own_command_line_is_expanded() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
+        let module = crate::compiler::rust_front::parse_rust_artifact_source_with_dir(
+            &source,
+            "in-cli",
+            &root.join("src"),
+        )
+        .unwrap()
+        .semantic;
+        let functions = functions(&module);
+        for name in [
+            "Cli::parse",
+            "Commands::__in_clap_from",
+            "PackageCommands::__in_clap_from",
+            "PackCommands::__in_clap_from",
+            "PluginAction::__in_clap_from",
+            "DaemonAction::__in_clap_from",
+        ] {
+            assert!(
+                functions.iter().any(|(found, _)| found == name),
+                "{name} was not produced"
+            );
+        }
+        let generated: Vec<_> = functions
+            .iter()
+            .filter(|(name, _)| name.ends_with("::parse") || name.ends_with("::__in_clap_from"))
+            .collect();
+        assert_eq!(generated.len(), 6);
+        for (name, body) in generated {
+            assert!(
+                !body.contains("unsupported:derive `"),
+                "{name} was refused: {body}"
+            );
+        }
+        let parse = functions
+            .iter()
+            .find(|(name, _)| name == "Cli::parse")
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(parse.contains("clap-matches"), "{parse}");
+        assert!(parse.contains("Commands::__in_clap_from"), "{parse}");
+        assert!(parse.contains("\\\"version\\\":\\\"0.9.322\\\""), "{parse}");
+    }
+
+    #[test]
+    fn an_unsupported_attribute_is_refused_where_the_item_is_defined() {
+        for (source, expected) in [
+            (
+                "#[derive(Parser)] struct Cli { #[arg(flatten)] common: Common } struct Common; fn main() {}",
+                "derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported",
+            ),
+            (
+                "#[derive(Parser)] struct Cli { #[arg(long)] count: std::sync::Arc<i64> } fn main() {}",
+                "derive `clap::Parser` on `Cli`: field `count` has an unsupported type",
+            ),
+            (
+                "#[derive(Parser)] #[command(propagate_version)] struct Cli { #[arg(long)] path: String } fn main() {}",
+                "derive `clap::Parser` on `Cli`: `propagate_version` is not supported",
+            ),
+            (
+                "#[derive(Subcommand)] enum Action { Run(String) } #[derive(Parser)] struct Cli { #[command(subcommand)] action: Action } fn main() {}",
+                "derive `clap::Subcommand` on `Action::Run`: tuple variants are not supported",
+            ),
+            (
+                "#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } enum Mode { Fast } fn main() {}",
+                "derive `clap::Parser` on `Cli`: field `mode` of type `Mode` needs `value_enum`",
+            ),
+        ] {
+            let module =
+                crate::compiler::rust_front::parse_rust_artifact_source(source, "refused").unwrap();
+            let functions = functions(&module.semantic);
+            let refusal = functions
+                .iter()
+                .find(|(_, body)| body.contains("unsupported:derive `"))
+                .map(|(_, body)| body)
+                .unwrap_or_else(|| panic!("{source} was not refused: {functions:?}"));
+            assert!(refusal.contains(expected), "{source}: {refusal}");
+            // Nothing came out of the derive but the refusal.
+            for (name, body) in functions
+                .iter()
+                .filter(|(name, _)| name.ends_with("::parse") || name.ends_with("::__in_clap_from"))
+            {
+                assert!(body.contains("unsupported:derive `"), "{name}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_derive_the_compiler_does_not_own_is_left_alone() {
+        let module = crate::compiler::rust_front::parse_rust_artifact_source(
+            "#[derive(Serialize, Clone, Debug)] struct Row { value: i64 } #[derive(Parser)] struct Other; fn main() {}",
+            "unowned",
+        )
+        .unwrap();
+        let names: Vec<String> = functions(&module.semantic)
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.contains(':'))
+            .collect();
+        assert_eq!(names, vec!["Other::parse".to_string()]);
+    }
+
+    #[test]
+    fn the_package_library_offers_its_value_enums() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let enums = library_enums(&root);
+        assert_eq!(
+            enums.get("ParserCli"),
+            Some(&vec![
+                (0, "auto".to_string()),
+                (1, "in".to_string()),
+                (2, "icore".to_string())
+            ]),
+            "{:?}",
+            enums.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_readme_names_every_owned_macro_with_what_it_supports() {
+        let readme =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap();
+        for owned in OWNED_MACROS {
+            assert!(
+                readme.contains(&format!("`{}`", owned.path)),
+                "{}",
+                owned.path
+            );
+            assert!(readme.contains(owned.supports), "{}", owned.path);
+        }
+    }
+}

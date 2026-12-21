@@ -165,6 +165,85 @@ fn rust_source_trait_bounds_require_exact_owned_implementations() {
 }
 
 #[test]
+fn clap_derives_parse_arguments_like_clap() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("clap-derives.rs");
+    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run,List}"#;
+    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
+    let compile = |source: &str, arguments: &[&str]| {
+        fs::write(&path, source).unwrap();
+        let mut argv = vec!["sample".to_string()];
+        argv.extend(arguments.iter().map(|argument| argument.to_string()));
+        crate::clap_runtime::set_process_arguments(Some(argv));
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        crate::clap_runtime::set_process_arguments(None);
+        report
+    };
+    let source = format!("{definitions}{check}");
+    for (arguments, expected) in [
+        (
+            &["--path", "a.in", "--verbose", "--out", "b.out", "run"][..],
+            27,
+        ),
+        (&["--path=a.in", "--out=b.out", "list"][..], 41),
+        (&["-pa.in", "run"][..], 17),
+        (&["run"][..], 16),
+    ] {
+        let report = compile(&source, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
+    // `--` ends the options: what follows is positional, flags included.
+    let tail = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
+    let report = compile(tail, &["--", "--verbose", "-p"]);
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // Ending the process can only be observed from outside it, so a child
+    // process of this test runs the two programs that stop.
+    if std::env::var_os("IN_CLAP_DERIVE_CHILD").is_none() {
+        for (case, expected) in [("usage", 2), ("help", 0)] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "owned_compile::tests::clap_derives_parse_arguments_like_clap",
+                    "--nocapture",
+                ])
+                .env("IN_CLAP_DERIVE_CHILD", case)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(expected), "{case}");
+        }
+        fs::remove_file(&path).unwrap();
+        return;
+    }
+    let case = std::env::var("IN_CLAP_DERIVE_CHILD").unwrap();
+    let report = match case.as_str() {
+        // A usage error stops the program with exit code 2, as clap does.
+        "usage" => compile(&source, &["--other", "x"]),
+        "help" => compile(&source, &["--help"]),
+        _ => unreachable!(),
+    };
+    panic!("the program did not stop: {report:?}");
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
