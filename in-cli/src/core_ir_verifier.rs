@@ -231,6 +231,10 @@ const INTRINSICS: &[(&str, IntrinsicRet)] = &[
     ("rdmsr", IntrinsicRet::Int),
     ("wrmsr", IntrinsicRet::Void),
     ("wrmsr64", IntrinsicRet::Void),
+    ("cpuid", IntrinsicRet::Void),
+    ("rdrand64", IntrinsicRet::Int),
+    ("mem-fill8", IntrinsicRet::Void),
+    ("mem-copy8", IntrinsicRet::Void),
     ("mem-fill64", IntrinsicRet::Void),
     ("mem-copy64", IntrinsicRet::Void),
     ("invoke", IntrinsicRet::Int),
@@ -447,9 +451,11 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
         "inb" | "inw" | "inl" => &[Typ::Int],
         "outb" | "outw" | "outl" => &[Typ::Int, Typ::Int],
         "read-cr3" | "cr3-read" => &[],
-        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "rdmsr" => &[Typ::Int],
+        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "rdmsr" | "rdrand64" => &[Typ::Int],
         "wrmsr64" => &[Typ::Int, Typ::Int],
-        "wrmsr" | "mem-fill64" | "mem-copy64" => &[Typ::Int, Typ::Int, Typ::Int],
+        "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => {
+            &[Typ::Int, Typ::Int, Typ::Int]
+        }
         "str-concat" | "str-eq" | "str-contains" | "str-starts-with" | "str-ends-with"
         | "str-index-of" | "path-join" | "write-file" | "env-set" | "str-table-has" => {
             &[Typ::String, Typ::String]
@@ -2625,10 +2631,10 @@ mod tests {
             let arity = match name {
                 "hlt" | "cli" | "sti" | "pause" | "read-cr2" | "read-cr3" | "cr3-read" => 0,
                 "inb" | "inw" | "inl" | "load8" | "load16" | "load32" | "load64" | "lidt"
-                | "lgdt" | "ltr" | "invlpg" | "write-cr3" | "cr3-write" | "rdmsr" => 1,
+                | "lgdt" | "ltr" | "invlpg" | "write-cr3" | "cr3-write" | "rdmsr" | "rdrand64" => 1,
                 "outb" | "outw" | "outl" | "store8" | "store16" | "store32" | "store64"
                 | "wrmsr64" => 2,
-                "wrmsr" | "mem-fill64" | "mem-copy64" => 3,
+                "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => 3,
                 _ => panic!("give `{name}` an expected arity in this test"),
             };
             let args = vec!["p"; arity].join(", ");
