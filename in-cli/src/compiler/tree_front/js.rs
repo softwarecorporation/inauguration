@@ -1734,6 +1734,10 @@ fn js_branch(
     if branch.kind() == "else_clause" {
         branch = last_named(branch).unwrap_or(branch);
     }
+    // `if (condition);` and `while (condition);` have an empty branch.
+    if branch.kind() == "empty_statement" {
+        return Vec::new();
+    }
     if branch.kind() == "statement_block" {
         js_block(src, branch, shape)
     } else {

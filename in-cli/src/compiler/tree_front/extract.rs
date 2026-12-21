@@ -1799,6 +1799,11 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
     ) {
         let mut items = Vec::new();
         let mut w = expr.walk();
+        // An element left out between commas, as in `[1,,3]`, would move every
+        // later element to another index.
+        if is_javascript(shape) && has_elided_element(expr) {
+            return None;
+        }
         for ch in expr.named_children(&mut w) {
             if ch.is_extra() {
                 continue;
@@ -1859,6 +1864,23 @@ fn ast_member_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> 
         base: Box::new(ast_expr(src, base, shape)?),
         name,
     })
+}
+
+/// Whether an array literal leaves an element out between two commas, as in
+/// `[1,,3]`. A comma right after `[` or after another comma leaves one out.
+fn has_elided_element(array: Node<'_>) -> bool {
+    let mut cursor = array.walk();
+    let mut previous = "";
+    for child in array.children(&mut cursor) {
+        if child.is_extra() {
+            continue;
+        }
+        if child.kind() == "," && matches!(previous, "[" | ",") {
+            return true;
+        }
+        previous = child.kind();
+    }
+    false
 }
 
 fn ast_new_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
@@ -2021,6 +2043,19 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
             })?
     };
     let mut args = Vec::new();
+    if is_javascript(shape) {
+        // A tagged template passes the template and its substitutions, which
+        // the front does not lower. The call would be made without them.
+        let arguments = call.child_by_field_name("arguments")?;
+        if arguments.kind() != "arguments" {
+            return None;
+        }
+        args.extend(ast_args(src, arguments, shape)?);
+        return Some(Expr::Call {
+            callee: Box::new(callee),
+            args,
+        });
+    }
     if shape.arg_container_kinds.is_empty() {
         let mut w = call.walk();
         for ch in call.named_children(&mut w) {
@@ -4621,6 +4656,45 @@ class Counter {
                 .any(|stmt| refused(stmt).is_some()),
             "{:?}",
             main_body(&module)
+        );
+    }
+
+    #[test]
+    fn js_array_with_an_element_left_out_and_a_tagged_template_are_refused() {
+        // `[1,,3]` would move the 3 to index 1, and ``tag`text``` would call
+        // `tag` without the template.
+        for source in [
+            "function main() { const a = [1, , 3]; return a[2]; }",
+            "function main() { tag`text`; return 0; }",
+        ] {
+            let body = js_main_body(source);
+            assert!(
+                body.iter().any(|stmt| refused(stmt).is_some()),
+                "{source}: {body:?}"
+            );
+        }
+        // A comma at the end leaves no element out.
+        let body = js_main_body("function main() { const a = [1, 2,]; return a[1]; }");
+        assert!(!body.iter().any(|stmt| refused(stmt).is_some()), "{body:?}");
+    }
+
+    #[test]
+    fn js_empty_branches_are_not_refused() {
+        for source in [
+            "function main() { if (true); return 5; }",
+            "function main() { while (false); return 5; }",
+            "function main() { if (true) { return 1; } else; return 5; }",
+        ] {
+            let body = js_main_body(source);
+            assert!(
+                !body.iter().any(|stmt| refused(stmt).is_some()),
+                "{source}: {body:?}"
+            );
+        }
+        let body = js_main_body("function main() { if (true); return 5; }");
+        assert!(
+            matches!(&body[0], Stmt::If { then_body, .. } if then_body.is_empty()),
+            "{body:?}"
         );
     }
 
