@@ -2,7 +2,7 @@
 //! Falls back to dlsym when function not in module map.
 //!
 //! # Security
-//! Only safe I/O functions are pre-registered (exit, puts, putchar, printf).
+//! Dynamic lookups are restricted. The optional Inuit ABI requires trusted pointers.
 //! `system` is deliberately excluded to prevent shell injection through JIT code.
 
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use std::sync::{OnceLock, RwLock};
 
 #[derive(Clone, Copy)]
 struct NativePtr(*const u8);
-// SAFETY: NativePtr wraps a dlsym'd function pointer that is read-only
+// SAFETY: NativePtr wraps a function pointer that is read-only
 // after initialization. Multiple threads can read it concurrently.
 unsafe impl Send for NativePtr {}
 // SAFETY: Same as Send — the pointer is immutable after cache insertion.
@@ -105,11 +105,7 @@ pub fn resolve_native_fn(name: &str) -> Option<*const u8> {
     ptr
 }
 
-/// Pre-register critical libc symbols on init.
-///
-/// # Security
-/// Only safe I/O functions are included. `system` is deliberately excluded
-/// to prevent JIT-compiled code from executing arbitrary shell commands.
+/// Pre-register selected libc symbols and linked runtime functions on init.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 pub fn bootstrap_jit_native() {
     // Only safe I/O and memory functions.
@@ -130,7 +126,40 @@ pub fn bootstrap_jit_native() {
     register_path_funcs(&mut c);
     register_vec_funcs(&mut c);
     register_misc_funcs(&mut c);
+    #[cfg(feature = "inuit")]
+    for &(_, symbol, pointer, _) in INUIT {
+        c.insert(symbol.to_owned(), NativePtr(pointer));
+    }
 }
+
+#[cfg(feature = "inuit")]
+unsafe extern "C" {
+    fn inuit_render(request: *const (), report: *mut ()) -> u32;
+    fn inuit_export_scene(request: *const (), export: *mut ()) -> u32;
+    fn inuit_paint(request: *const (), painted: *mut u32) -> u32;
+    fn inuit_edit(request: *const (), report: *mut ()) -> u32;
+    fn inuit_render_cached(request: *const (), report: *mut (), cache: *mut ()) -> u32;
+}
+
+// Surface name, C symbol, linked address and number of pointer arguments.
+#[cfg(feature = "inuit")]
+pub(super) const INUIT: &[(&str, &str, *const u8, usize)] = &[
+    ("inuit-render", "inuit_render", inuit_render as *const u8, 2),
+    (
+        "inuit-export-scene",
+        "inuit_export_scene",
+        inuit_export_scene as *const u8,
+        2,
+    ),
+    ("inuit-paint", "inuit_paint", inuit_paint as *const u8, 2),
+    ("inuit-edit", "inuit_edit", inuit_edit as *const u8, 2),
+    (
+        "inuit-render-cached",
+        "inuit_render_cached",
+        inuit_render_cached as *const u8,
+        3,
+    ),
+];
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 fn register_env_funcs<S: std::hash::BuildHasher>(
