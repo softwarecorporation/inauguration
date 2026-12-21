@@ -1332,6 +1332,9 @@ fn ast_assignment(
     if expr.kind() == "augmented_assignment" {
         return Some(super::python::augmented_assignment(src, expr));
     }
+    if is_javascript(shape) {
+        return Some(js_assignment(src, expr, shape));
+    }
     let left = expr
         .child_by_field_name("left")
         .or_else(|| expr.named_child(0))?;
@@ -1366,6 +1369,109 @@ fn ast_assignment(
     } else {
         Some(Stmt::Assign(name, value))
     }
+}
+
+/// Whether a shape reads JavaScript or TypeScript, the grammars that write
+/// `x += 1` as an `augmented_assignment_expression`.
+fn is_javascript(shape: AstShape) -> bool {
+    shape
+        .assignment_kinds
+        .contains(&"augmented_assignment_expression")
+}
+
+/// An assignment statement of JavaScript or TypeScript. The target is a
+/// local, a field of a name such as `this` or a variable, or an element of a
+/// name. Any other assignment stays as a refusal: a dropped assignment changes
+/// what the program computes and leaves no trace.
+fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
+    let (Some(left), Some(right)) = (
+        expr.child_by_field_name("left"),
+        expr.child_by_field_name("right"),
+    ) else {
+        return unsupported_body_stmt();
+    };
+    let (compound, value) = match expr.kind() {
+        "assignment_expression" => (false, ast_expr(src, right, shape)),
+        "augmented_assignment_expression" => {
+            (true, js_compound_value(src, expr, left, right, shape))
+        }
+        _ => (false, None),
+    };
+    let Some(value) = value else {
+        return unsupported_body_stmt();
+    };
+    match left.kind() {
+        "identifier" => Stmt::Assign(node_txt(src, left).trim().to_string(), value),
+        "member_expression" => match js_field_target(src, left, shape) {
+            Some((base, name)) => Stmt::FieldAssign { base, name, value },
+            None => unsupported_body_stmt(),
+        },
+        // A compound assignment reads the element again after it evaluates
+        // the right side, so its index must be a name or a literal.
+        "subscript_expression" => match js_index_target(src, left, compound, shape) {
+            Some((base, index)) => Stmt::IndexAssign { base, index, value },
+            None => unsupported_body_stmt(),
+        },
+        _ => unsupported_body_stmt(),
+    }
+}
+
+/// The value a compound assignment stores: `x op= y` stores `x op y`.
+/// `&&=`, `||=` and `??=` are refused, because JavaScript skips `y` when `x`
+/// alone decides the result.
+fn js_compound_value(
+    src: &[u8],
+    expr: Node<'_>,
+    left: Node<'_>,
+    right: Node<'_>,
+    shape: AstShape,
+) -> Option<Expr> {
+    let operator = expr.child_by_field_name("operator")?;
+    let operator = node_txt(src, operator).trim();
+    let binary = operator.strip_suffix('=')?;
+    if matches!(binary, "&&" | "||" | "??") {
+        return None;
+    }
+    Some(Expr::Binary {
+        op: binary.to_string(),
+        lhs: Box::new(ast_expr(src, left, shape)?),
+        rhs: Box::new(ast_expr(src, right, shape)?),
+    })
+}
+
+/// The object and field of an assignment to `name.field`. The object must be
+/// a plain name, such as `this` or a variable: any other object would be
+/// evaluated a second time by a compound assignment.
+fn js_field_target(src: &[u8], target: Node<'_>, shape: AstShape) -> Option<(Expr, String)> {
+    let object = target.child_by_field_name("object")?;
+    if !matches!(object.kind(), "identifier" | "this" | "this_expression") {
+        return None;
+    }
+    let property = target.child_by_field_name("property")?;
+    if property.kind() != "property_identifier" {
+        return None;
+    }
+    let base = ast_expr(src, object, shape)?;
+    Some((base, node_txt(src, property).trim().to_string()))
+}
+
+/// The array and index of an assignment to `name[index]`. The array must be a
+/// plain name, for the reason a field's object must be one.
+fn js_index_target(
+    src: &[u8],
+    target: Node<'_>,
+    compound: bool,
+    shape: AstShape,
+) -> Option<(Expr, Expr)> {
+    let object = target.child_by_field_name("object")?;
+    if object.kind() != "identifier" {
+        return None;
+    }
+    let index = target.child_by_field_name("index")?;
+    if compound && !matches!(index.kind(), "identifier" | "number") {
+        return None;
+    }
+    Some((ast_expr(src, object, shape)?, ast_expr(src, index, shape)?))
 }
 
 fn ast_if(src: &[u8], stmt: Node<'_>, shape: AstShape, locals: &HashSet<String>) -> Option<Stmt> {
@@ -4235,6 +4341,159 @@ function main() {}
                 if matches!(callee.as_ref(), Expr::Field { base, name, ..} if name == "inc" && matches!(base.as_ref(), Expr::Ident(id) if id == "c"))
                     && args.is_empty()
         ));
+    }
+
+    fn js_main_body(src: &str) -> Vec<Stmt> {
+        parse_lang(
+            try_lang_for(ParserId::JavaScript).unwrap(),
+            src,
+            extract_js_with_classes,
+        )
+        .map(|module| main_body(&module).to_vec())
+        .expect("ok")
+    }
+
+    fn is_refusal(stmt: &Stmt) -> bool {
+        matches!(stmt, Stmt::Expr(Expr::Call { callee, args })
+            if args.is_empty()
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::UNSUPPORTED_DEFINED_BODY))
+    }
+
+    #[test]
+    fn js_compound_assignment_keeps_its_operator() {
+        for (statement, operator) in [
+            ("n += 2", "+"),
+            ("n -= 2", "-"),
+            ("n *= 2", "*"),
+            ("n <<= 1", "<<"),
+        ] {
+            let body = js_main_body(&format!(
+                "function main() {{ let n = 5; {statement}; return n; }}"
+            ));
+            assert!(
+                matches!(
+                    &body[1],
+                    Stmt::Assign(name, Expr::Binary { op, lhs, rhs })
+                        if name == "n"
+                            && op == operator
+                            && matches!(lhs.as_ref(), Expr::Ident(read) if read == "n")
+                            && matches!(rhs.as_ref(), Expr::IntLit(_))
+                ),
+                "{statement}: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_logical_compound_assignment_is_refused() {
+        for statement in ["a ||= 5", "a &&= 5", "a ??= 5"] {
+            let body = js_main_body(&format!(
+                "function main() {{ let a = 0; {statement}; return a; }}"
+            ));
+            assert!(is_refusal(&body[1]), "{statement}: {body:?}");
+        }
+    }
+
+    #[test]
+    fn js_assignment_to_a_field_is_a_field_assignment() {
+        let src = r#"
+class Counter {
+    constructor(start) {
+        this.value = start;
+    }
+    inc() {
+        this.value = this.value + 1;
+        return this.value;
+    }
+    bump() {
+        this.value += 1;
+    }
+}
+"#;
+        let grammars: [(Language, fn(&[u8], Node<'_>) -> Result<Vec<Decl>, String>); 2] = [
+            (
+                try_lang_for(ParserId::JavaScript).unwrap(),
+                extract_js_with_classes,
+            ),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                extract_ts_with_classes,
+            ),
+        ];
+        for (language, extract) in grammars {
+            let module = parse_lang(language, src, extract).expect("ok");
+            let methods = module
+                .decls
+                .iter()
+                .find_map(|decl| match decl {
+                    Decl::Class { name, methods, .. } if name == "Counter" => Some(methods),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("class: {:?}", module.decls));
+            for method in ["inc", "bump"] {
+                let body = methods
+                    .iter()
+                    .find_map(|candidate| match candidate {
+                        Decl::Function { name, body, .. } if name == method => Some(body),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{method}: {methods:?}"));
+                // After the front rewrites the receiver, `this` is `self`.
+                let reads_the_field = |expr: &Expr| {
+                    matches!(expr, Expr::Field { base, name } if name == "value"
+                        && matches!(&**base, Expr::Ident(object) if object == "self"))
+                };
+                assert!(
+                    matches!(
+                        &body[0],
+                        Stmt::FieldAssign { base, name, value: Expr::Binary { op, lhs, .. } }
+                            if name == "value"
+                                && op == "+"
+                                && matches!(base, Expr::Ident(object) if object == "self")
+                                && reads_the_field(lhs)
+                    ),
+                    "{method}: {body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn js_assignment_to_an_element_is_an_index_assignment() {
+        let body =
+            js_main_body("function main() { const a = [1, 2]; a[0] = 9; a[i] += 1; return a[0]; }");
+        let stores: Vec<_> = body
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::IndexAssign { base, index, value } => Some((base, index, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores.len(), 2, "{body:?}");
+        assert!(matches!(
+            stores[0],
+            (Expr::Ident(base), Expr::IntLit(0), Expr::IntLit(9)) if base == "a"
+        ));
+        assert!(matches!(
+            stores[1],
+            (Expr::Ident(base), Expr::Ident(index), Expr::Binary { op, lhs, .. })
+                if base == "a" && index == "i" && op == "+"
+                    && matches!(lhs.as_ref(), Expr::Index { base, .. } if matches!(base.as_ref(), Expr::Ident(name) if name == "a"))
+        ));
+        // A compound assignment would read a computed index a second time.
+        let body =
+            js_main_body("function main() { const a = [1]; a[a.length] += 1; return a[0]; }");
+        assert!(is_refusal(&body[1]), "{body:?}");
+    }
+
+    #[test]
+    fn js_assignment_the_front_cannot_lower_is_refused_not_dropped() {
+        let body = js_main_body("function main() { make().x = 1; [a, b] = pair; return 0; }");
+        assert_eq!(
+            body.iter().filter(|stmt| is_refusal(stmt)).count(),
+            2,
+            "{body:?}"
+        );
     }
 
     #[test]

@@ -643,6 +643,10 @@ fn lower_module_impl(
             }
         } else if call.target.starts_with("@str_") {
             str_refs.push((call.site, call.target[5..].to_string()));
+        } else if call.target.starts_with("@rt_") {
+            // A routine the executable embeds, reached only through the JIT's
+            // wrapper selection and never through a name the module declares.
+            extern_calls.push((call.target.clone(), call.site));
         } else if let Some(&target_offset) = function_offsets.get(&call.target) {
             let rel_offset = target_offset as i32 - call.site as i32 - 5; // call is 5 bytes
             emitter.patch_u32(call.site + 1, rel_offset as u32);
@@ -731,9 +735,8 @@ fn lower_module_impl(
     // Build externs list: calls to functions not defined in this module
     let mut externs: Vec<String> = Vec::new();
     for call in &all_pending_calls {
-        if !call.target.starts_with("@addr_")
-            && !call.target.starts_with("@str_")
-            && !function_offsets.contains_key(&call.target)
+        if (call.target.starts_with("@rt_")
+            || (!call.target.starts_with('@') && !function_offsets.contains_key(&call.target)))
             && !externs.contains(&call.target)
         {
             externs.push(call.target.clone());
@@ -2911,10 +2914,10 @@ fn lower_binary_expr(
         && [lhs, rhs].into_iter().all(|value| {
             scalar_expr_type(value, ctx).is_some_and(|typ| typ.canonical() == Typ::String)
         });
-    // shortcut: allocating String concat needs the hosted ABI; add a target runtime before freestanding support.
+    // shortcut: allocating String concat needs a runtime that allocates; add a target runtime before freestanding support.
     if string_concat
         && (x86_64::is_32bit()
-            || ctx.runtime != RuntimeAbi::Jit
+            || !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
             || ctx.string_layout != X86StringLayout::Instring
             || ctx.is_interrupt)
     {
@@ -2969,18 +2972,29 @@ fn lower_binary_expr(
     }
 
     if string_concat {
-        let wrapper =
-            jit_stdlib_wrapper("str-concat").ok_or("missing String concat runtime alias")?;
-        let ptr = crate::native_emit::native_link::resolve_native_fn(wrapper)
-            .or_else(|| {
-                // Public low-level JIT lowering may run before a JitRuntime is constructed.
-                crate::native_emit::native_link::bootstrap_jit_native();
-                crate::native_emit::native_link::resolve_native_fn(wrapper)
-            })
-            .ok_or("x86_64-lower: String concat runtime wrapper unavailable")?;
         emitter.emit_insns(&x86_64::mov_rr(RDI, RDX));
         emitter.emit_insns(&x86_64::mov_rr(RSI, RAX));
-        emit_aligned_host_call(emitter, ptr);
+        if ctx.runtime == RuntimeAbi::Linux {
+            // A static executable calls the concat routine it embeds, as the
+            // JIT calls its wrapper: whichever functions the module declares.
+            let site = emitter.len() as u32;
+            emitter.emit_insns(&x86_64::call_rel32(0));
+            pending_calls.push(PendingCall {
+                site,
+                target: "@rt_in_str_concat".to_string(),
+            });
+        } else {
+            let wrapper =
+                jit_stdlib_wrapper("str-concat").ok_or("missing String concat runtime alias")?;
+            let ptr = crate::native_emit::native_link::resolve_native_fn(wrapper)
+                .or_else(|| {
+                    // Public low-level JIT lowering may run before a JitRuntime is constructed.
+                    crate::native_emit::native_link::bootstrap_jit_native();
+                    crate::native_emit::native_link::resolve_native_fn(wrapper)
+                })
+                .ok_or("x86_64-lower: String concat runtime wrapper unavailable")?;
+            emit_aligned_host_call(emitter, ptr);
+        }
         if target_reg != RAX {
             emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
         }
@@ -3196,6 +3210,32 @@ fn lower_builtin_call(
         .is_some_and(|function| !function.body.is_empty())
     {
         return Ok(false);
+    }
+    if ctx.runtime == RuntimeAbi::Linux && matches!(target_name, "str-eq" | "str_eq") {
+        // The JIT wrapper `in_str_eq` compares the two payloads, as `==` does.
+        crate::native_emit::stdlib_wrappers::validate_intrinsic_call(
+            "str-eq",
+            ctx.functions
+                .get(target_name)
+                .map(|function| (function.params.as_slice(), &function.ret)),
+            args.iter().map(|argument| scalar_expr_type(argument, ctx)),
+        )
+        .map_err(|error| {
+            format!(
+                "x86_64-lower: incompatible string equality {}",
+                error.category()
+            )
+        })?;
+        lower_binary_expr(
+            emitter,
+            ctx,
+            target_reg,
+            "==",
+            &args[0],
+            &args[1],
+            pending_calls,
+        )?;
+        return Ok(true);
     }
     if target_name == crate::inrt::INRT_STR_CONCAT {
         if x86_64::is_32bit()
@@ -4603,6 +4643,50 @@ fn lower_call_expr(
             })?;
             lower_call_args(emitter, ctx, args, &target_name, pending_calls)?;
             emit_aligned_host_call(emitter, ptr);
+            emit_stack_cleanup(emitter, args.len());
+            if target_reg != RAX {
+                emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+            }
+            return Ok(());
+        }
+    }
+
+    if ctx.runtime == RuntimeAbi::Linux {
+        // A static executable has no host wrappers. Where the JIT would call
+        // one, call the runtime routine the executable embeds for it.
+        let base = target_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&target_name)
+            .replace('_', "-");
+        if ctx
+            .functions
+            .get(&target_name)
+            .is_none_or(|function| function.body.is_empty())
+            && let Some(wrapper) =
+                jit_stdlib_wrapper(&target_name).or_else(|| jit_stdlib_wrapper(&base))
+            && let Some(builtin) = crate::native_emit::elf::linux_runtime_builtin(wrapper)
+        {
+            crate::native_emit::stdlib_wrappers::validate_scalar_call(
+                wrapper,
+                ctx.functions
+                    .get(&target_name)
+                    .map(|declared| (declared.params.as_slice(), &declared.ret)),
+                args.iter().map(|arg| scalar_expr_type(arg, ctx)),
+            )
+            .map_err(|error| {
+                format!(
+                    "x86_64-lower: incompatible native runtime {} `{target_name}`",
+                    error.category()
+                )
+            })?;
+            lower_call_args(emitter, ctx, args, &target_name, pending_calls)?;
+            let site = emitter.len() as u32;
+            emitter.emit_insns(&x86_64::call_rel32(0));
+            pending_calls.push(PendingCall {
+                site,
+                target: builtin.to_string(),
+            });
             emit_stack_cleanup(emitter, args.len());
             if target_reg != RAX {
                 emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
@@ -6509,7 +6593,7 @@ fn main()->Int {return 42;}
         for (layout, runtime) in [
             (X86StringLayout::Cstring, RuntimeAbi::Jit),
             (X86StringLayout::Instring, RuntimeAbi::Freestanding),
-            (X86StringLayout::Instring, RuntimeAbi::Linux),
+            (X86StringLayout::Instring, RuntimeAbi::Sci),
         ] {
             assert!(
                 lower_module_impl(&module, "concat", 0, 0, layout, runtime, false)
@@ -6540,6 +6624,34 @@ fn main()->Int {return 42;}
             .unwrap()
             .contains("hosted 64-bit Instring")
         );
+    }
+
+    #[test]
+    fn string_concat_on_linux_calls_the_embedded_runtime() {
+        for source in [
+            "fn concat(left:String,right:String)->String{return left+right;}\nfn main()->Int{return 42;}",
+            // The JIT calls its wrapper for `+` whatever the module declares.
+            "fn __inrt_str_concat(left:String,right:String)->String{return \"shadowed\";}\nfn concat(left:String,right:String)->String{return left+right;}\nfn main()->Int{return 42;}",
+        ] {
+            let module = crate::in_lang_parse::parse_in_source(source).unwrap();
+            let result = lower_module_impl(
+                &module,
+                "concat",
+                0,
+                0,
+                X86StringLayout::Instring,
+                RuntimeAbi::Linux,
+                false,
+            )
+            .unwrap();
+            // The executable links the call to the routine it embeds.
+            assert_eq!(result.externs, ["@rt_in_str_concat"], "{source}");
+            let [(symbol, site)] = &result.extern_calls[..] else {
+                panic!("{source}: {:?}", result.extern_calls);
+            };
+            assert_eq!(symbol, "@rt_in_str_concat", "{source}");
+            assert_eq!(result.code[*site as usize], 0xe8, "{source}");
+        }
     }
 
     #[test]

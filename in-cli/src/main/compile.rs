@@ -689,21 +689,24 @@ pub(crate) fn cmd_execute(
     if result_channel {
         use inauguration::owned_compile::EvalValue;
         use std::io::Write;
-        let (tag, value) = match report.eval_result.as_ref() {
-            Some(EvalValue::Int(value)) => (1u8, *value),
-            Some(EvalValue::Bool(value)) => (2u8, i64::from(*value)),
-            Some(EvalValue::Void) => (3u8, 0),
-            Some(EvalValue::Float(value)) => (4u8, value.to_bits() as i64),
+        // A String record carries its byte length in the payload, then its bytes.
+        let (tag, value, text) = match report.eval_result.as_ref() {
+            Some(EvalValue::Int(value)) => (1u8, *value, ""),
+            Some(EvalValue::Bool(value)) => (2u8, i64::from(*value), ""),
+            Some(EvalValue::Void) => (3u8, 0, ""),
+            Some(EvalValue::Float(value)) => (4u8, value.to_bits() as i64, ""),
+            Some(EvalValue::Str(value)) => (5u8, value.len() as i64, value.as_str()),
             _ => {
                 return Err(InError::Message(
-                    "result channel requires an Int, Bool, Void or Float result".into(),
+                    "result channel requires an Int, Bool, Void, Float or String result".into(),
                 ));
             }
         };
-        let mut record = [0u8; 13];
-        record[..4].copy_from_slice(b"INR1");
-        record[4] = tag;
-        record[5..].copy_from_slice(&value.to_le_bytes());
+        let mut record = Vec::with_capacity(13 + text.len());
+        record.extend_from_slice(b"INR1");
+        record.push(tag);
+        record.extend_from_slice(&value.to_le_bytes());
+        record.extend_from_slice(text.as_bytes());
         let mut fd = fs::OpenOptions::new()
             .write(true)
             .open("/dev/fd/3")
