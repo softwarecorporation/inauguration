@@ -40,8 +40,13 @@ pub enum InuitCommand {
     },
 }
 
-/// The `inuit` program: the one `named`, when that file exists, or else the
-/// first file called `inuit` in the directories of `paths`.
+/// The `inuit` program: the one `named`, when that is a path to a file that
+/// can be run, or else the first file called `inuit` in the directories of
+/// `paths` that can be run.
+///
+/// A name without a directory in it is not taken as the named program: it
+/// would be checked beside the current directory and run from the path, which
+/// may hold a different file. It is looked up on the path instead.
 ///
 /// The caller reads `INUIT_BIN` and `PATH` and passes them in, so the lookup
 /// itself changes nothing and the tests of this file do not touch the
@@ -50,13 +55,36 @@ fn inuit_program(
     named: Option<std::ffi::OsString>,
     paths: Option<std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
-    if let Some(named) = named {
+    if let Some(named) = named.filter(|named| {
+        let named = std::path::Path::new(named);
+        named.is_absolute() || named.components().count() > 1
+    }) {
         let named = std::path::PathBuf::from(named);
-        return named.is_file().then_some(named);
+        if runnable(&named) {
+            return Some(named);
+        }
     }
     std::env::split_paths(&paths?)
         .map(|dir| dir.join("inuit"))
-        .find(|program| program.is_file())
+        .find(|program| runnable(program))
+}
+
+/// True when a file can be run: it is a file, and on a Unix system one of its
+/// permission bits for executing is set.
+fn runnable(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(not(unix))]
+    return true;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return metadata.permissions().mode() & 0o111 != 0;
+    }
 }
 
 /// The error for a machine that has no `inuit` program.
@@ -116,23 +144,69 @@ pub(crate) fn cmd_inuit(command: InuitCommand) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_named_program_is_taken_only_when_it_exists() {
-        let missing = std::env::temp_dir().join("inuit-that-is-not-here");
-        assert_eq!(inuit_program(Some(missing.into_os_string()), None), None);
+    fn empty_program(folder: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let program = folder.join(name);
+        std::fs::write(&program, b"").unwrap();
+        // SAFETY: the test runs alone in its process for this variable.
+        unsafe { std::env::set_var("INUIT_TEST_MODE", "1") };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("INUIT_TEST_MODE") };
+        program
     }
 
     #[test]
-    fn the_first_inuit_on_the_path_is_taken() {
-        let folder = std::env::temp_dir().join(format!("inuit-lookup-{}", std::process::id()));
+    fn a_named_program_is_taken_only_when_it_can_be_run() {
+        let missing = std::env::temp_dir().join("inuit-that-is-not-here");
+        assert_eq!(
+            inuit_program(Some(missing.clone().into_os_string()), None),
+            None
+        );
+        // A path that exists but cannot be run is not taken either.
+        let folder = std::env::temp_dir().join(format!("inuit-named-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let program = folder.join("inuit");
-        std::fs::write(&program, b"").unwrap();
-        let paths = std::env::join_paths([&folder]).unwrap();
-        let found = inuit_program(None, Some(paths));
+        let dormant = folder.join("inuit");
+        std::fs::write(&dormant, b"").unwrap();
+        let found = inuit_program(Some(dormant.into_os_string()), None);
         std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(found, Some(program));
+        assert_eq!(
+            found, None,
+            "a file without a permission to run is not taken"
+        );
+        assert!(missing.components().count() > 1);
+    }
+
+    #[test]
+    fn a_bare_name_is_looked_up_on_the_path() {
+        let folder = std::env::temp_dir().join(format!("inuit-bare-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = empty_program(&folder, "inuit");
+        let paths = std::env::join_paths([&folder]).unwrap();
+        let found = inuit_program(Some("inuit".into()), Some(paths.clone()));
+        let direct = inuit_program(None, Some(paths));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found, direct);
+        assert_eq!(direct, Some(program));
         assert_eq!(inuit_program(None, None), None);
+    }
+
+    #[test]
+    fn the_first_program_that_can_be_run_is_taken() {
+        let first = std::env::temp_dir().join(format!("inuit-first-{}", std::process::id()));
+        let second = std::env::temp_dir().join(format!("inuit-second-{}", std::process::id()));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("inuit"), b"").unwrap();
+        let runnable = empty_program(&second, "inuit");
+        let paths = std::env::join_paths([&first, &second]).unwrap();
+        let found = inuit_program(None, Some(paths));
+        std::fs::remove_dir_all(&first).unwrap();
+        std::fs::remove_dir_all(&second).unwrap();
+        assert_eq!(found, Some(runnable));
     }
 
     #[test]
