@@ -156,18 +156,177 @@ fn result_channel_captures_executed_native_and_jit_values() {
     assert!(!output.status.success());
     assert!(std::fs::read(&frame).unwrap().is_empty());
     std::fs::remove_file(&native).unwrap();
-    std::fs::write(&source, "fn main()->String{return \"hello\";}").unwrap();
-    let unsupported = Command::new(in_bin)
-        .arg("build")
-        .arg("--path")
-        .arg(&source)
-        .arg("--out")
-        .arg(&native)
-        .arg("--result-channel")
-        .output()
-        .unwrap();
-    assert!(!unsupported.status.success());
-    assert!(!native.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Run a command with descriptor 3 captured to `frame`, as the backend
+/// differential does.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn with_result_channel(command: &Command, frame: &std::path::Path) -> std::process::Output {
+    let mut shell = Command::new("sh");
+    shell.args(["-c", "exec \"$@\" 3>\"$FRAME\"", "sh"]);
+    shell.arg(command.get_program());
+    shell.args(command.get_args());
+    for (key, value) in command.get_envs() {
+        if let Some(value) = value {
+            shell.env(key, value);
+        }
+    }
+    shell.env("FRAME", frame).output().unwrap()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn string_record(text: &str) -> Vec<u8> {
+    let mut record = b"INR1".to_vec();
+    record.push(5);
+    record.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    record.extend_from_slice(text.as_bytes());
+    record
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn result_channel_captures_string_results() {
+    let root = std::env::temp_dir().join(format!("in-result-string-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("main.in");
+    let native = root.join("native");
+    let frame = root.join("result");
+    let in_bin = env!("CARGO_BIN_EXE_in");
+    for (program, text) in [
+        ("fn main()->String{return \"hello\";}", "hello"),
+        ("fn main()->String{return \"\";}", ""),
+        ("fn main()->String{return \"λ雪\0!\";}", "λ雪\0!"),
+        (
+            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name,depth-1);}return \"hello \"+name;}\nfn main()->String{return greet(\"world\",1);}",
+            "hello world",
+        ),
+        (
+            "class Dog{name:String}\nfn main()->String{let d=Dog{name:\"Rex\"};if d.name==\"Rex\"{return \"woof\";}return \"?\";}",
+            "woof",
+        ),
+    ] {
+        std::fs::write(&source, program).unwrap();
+        let build = Command::new(in_bin)
+            .args(["build", "--path"])
+            .arg(&source)
+            .arg("--out")
+            .arg(&native)
+            .arg("--result-channel")
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{program}: {build:?}");
+        let captures = |command: &Command| {
+            std::fs::remove_file(&frame).ok();
+            let output = with_result_channel(command, &frame);
+            assert!(output.status.success(), "{program}: {output:?}");
+            assert_eq!(
+                std::fs::read(&frame).unwrap(),
+                string_record(text),
+                "{program}"
+            );
+        };
+        let mut execute = Command::new(in_bin);
+        execute
+            .args(["execute"])
+            .arg(&source)
+            .arg("--result-channel");
+        captures(&execute);
+        captures(&Command::new(&native));
+        // Without the channel the entry is still accepted and exits 0.
+        let plain_build = Command::new(in_bin)
+            .args(["build", "--path"])
+            .arg(&source)
+            .arg("--out")
+            .arg(&native)
+            .output()
+            .unwrap();
+        assert!(plain_build.status.success(), "{program}: {plain_build:?}");
+        assert_eq!(
+            Command::new(&native).output().unwrap().status.code(),
+            Some(0)
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn backend_differential_agrees_on_previously_refused_fixtures() {
+    let root = std::env::temp_dir().join(format!("in-refused-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let native = root.join("native");
+    let frames = [root.join("jit.frame"), root.join("native.frame")];
+    let in_bin = env!("CARGO_BIN_EXE_in");
+    let conformance = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance");
+    // Refused by a native build before String results reached the result
+    // channel and the string and print routines were embedded.
+    for fixture in [
+        "classes/class-basic.in",
+        "classes/class-extends.in",
+        "classes/class-interface-dispatch.in",
+        "classes/class-method-override.in",
+        "classes/interface-basic.in",
+        "control-flow/match-string.in",
+        "errors/throw-caught.in",
+        "errors/throw-from-function.in",
+        "errors/throw.in",
+        "errors/try-catch.in",
+        "functions/string-return.in",
+        "runtime/print.in",
+        "runtime/string-ops.in",
+        "types/string-aliases.in",
+        "types/string-concat.in",
+    ] {
+        let source = conformance.join(fixture);
+        let build = Command::new(in_bin)
+            .args(["build", "--path"])
+            .arg(&source)
+            .arg("--out")
+            .arg(&native)
+            .arg("--result-channel")
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{fixture}: {build:?}");
+        let mut execute = Command::new(in_bin);
+        execute
+            .args(["execute"])
+            .arg(&source)
+            .arg("--result-channel");
+        let run = Command::new(&native);
+        let outputs = [
+            with_result_channel(&execute, &frames[0]),
+            with_result_channel(&run, &frames[1]),
+        ];
+        let records = [
+            std::fs::read(&frames[0]).unwrap(),
+            std::fs::read(&frames[1]).unwrap(),
+        ];
+        assert!(!records[0].is_empty(), "{fixture}: {:?}", outputs[0]);
+        assert_eq!(records[0], records[1], "{fixture}");
+        assert_eq!(outputs[0].stdout, outputs[1].stdout, "{fixture}");
+        // The process status is the entry's value for Int and Bool, and 0
+        // for every other type. The JIT command reports a nonzero program
+        // status as its own failure.
+        let status = match records[1][4] {
+            1 | 2 => i64::from_le_bytes(records[1][5..13].try_into().unwrap()) & 255,
+            _ => 0,
+        };
+        assert_eq!(outputs[1].status.code(), Some(status as i32), "{fixture}");
+        assert_eq!(
+            outputs[0].status.success(),
+            status == 0,
+            "{fixture}: {:?}",
+            outputs[0]
+        );
+        if status != 0 {
+            let stderr = String::from_utf8_lossy(&outputs[0].stderr);
+            assert!(
+                stderr.contains(&format!("program exited with status {status}")),
+                "{fixture}: {stderr}"
+            );
+        }
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
