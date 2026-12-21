@@ -1267,6 +1267,125 @@ fn jit_preserves_nested_binary_operands() {
 
 #[test]
 #[cfg(target_arch = "aarch64")]
+fn memory_operations_read_and_write_the_address_without_a_call() {
+    let module = crate::in_lang_parse::parse_in_source(
+        r#"
+fn main(p: Int) -> Int {
+  store64(p, 0x0102030405060708);
+  store32(p + 8, 0x0A0B0C0D);
+  store16(p + 12, 0x1122);
+  store8(p + 14, 0x7F);
+  let a: Int = load64(p);
+  let b: Int = load32(p + 8);
+  let c: Int = load16(p + 12);
+  let d: Int = load8(p + 14);
+  let e: Int = load8(p + 13);
+  return a + b + c + d + e * 256;
+}
+"#,
+    )
+    .expect("parse");
+    let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    assert!(
+        lowered.external_refs.is_empty(),
+        "{:?}",
+        lowered.external_refs
+    );
+    assert!(
+        lowered.degradations.is_empty(),
+        "{:?}",
+        lowered.degradations
+    );
+    let offsets = lowered
+        .function_offsets
+        .iter()
+        .map(|(name, offset)| (name.clone(), *offset, 0))
+        .collect::<Vec<_>>();
+    let mut rt = crate::jit_runtime::JitRuntime::new();
+    rt.load(&lowered.code, &offsets, &lowered.relocations)
+        .expect("jit load");
+    let expected = 0x0102_0304_0506_0708_i64 + 0x0A0B_0C0D + 0x1122 + 0x7F + 0x11 * 256;
+    // The address is a block of memory the caller lends, as a C caller passes it.
+    let mut memory = [0u8; 64];
+    let address = memory.as_mut_ptr() as i64;
+    assert_eq!(
+        unsafe { rt.invoke("main", &[address]).expect("invoke") },
+        expected
+    );
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn a_call_to_a_function_the_module_does_not_define_keeps_its_arguments() {
+    // Inuit's entry for the guest stores a byte it has just read:
+    // `store8(out + at, load8(from))`. The first argument was evaluated into a
+    // register, and the call that gave the second overwrote it.
+    use crate::core_ir::{Decl, Expr, Stmt, UnifiedModule};
+    crate::native_emit::native_link::bootstrap_jit_native();
+    let call = |args: Vec<Expr>| Expr::Call {
+        callee: Box::new(Expr::Ident("memcpy".into())),
+        args,
+    };
+    let ident = |name: &str| Expr::Ident(name.into());
+    let plus = |left: Expr, right: Expr| Expr::Binary {
+        op: "+".into(),
+        lhs: Box::new(left),
+        rhs: Box::new(right),
+    };
+    let minus = |left: Expr, right: Expr| Expr::Binary {
+        op: "-".into(),
+        lhs: Box::new(left),
+        rhs: Box::new(right),
+    };
+    // memcpy(dst, src, 8 + memcpy(dst + 16, src, 1) - (dst + 16))
+    let probe = call(vec![
+        plus(ident("dst"), Expr::IntLit(16)),
+        ident("src"),
+        Expr::IntLit(1),
+    ]);
+    let body = vec![Stmt::Return(Some(call(vec![
+        ident("dst"),
+        ident("src"),
+        plus(
+            Expr::IntLit(8),
+            minus(probe, plus(ident("dst"), Expr::IntLit(16))),
+        ),
+    ])))];
+    let module = UnifiedModule::new(vec![Decl::Function {
+        name: "main".into(),
+        params: vec![("dst".into(), Typ::Int), ("src".into(), Typ::Int)],
+        ret: Typ::Int,
+        body,
+        type_params: vec![],
+    }]);
+    let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    assert!(
+        lowered.degradations.is_empty(),
+        "{:?}",
+        lowered.degradations
+    );
+    let offsets = vec![(
+        "main".to_string(),
+        *lowered.function_offsets.get("main").unwrap(),
+        0,
+    )];
+    let mut rt = crate::jit_runtime::JitRuntime::new();
+    rt.load(&lowered.code, &offsets, &lowered.relocations)
+        .expect("jit load");
+    let source = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut target = [0u8; 32];
+    let (dst, src) = (target.as_mut_ptr() as i64, source.as_ptr() as i64);
+    unsafe { rt.invoke("main", &[dst, src]).expect("invoke") };
+    assert_eq!(
+        &target[16..17],
+        &source[0..1],
+        "the call inside the argument"
+    );
+    assert_eq!(&target[0..8], &source, "the eight bytes copied to `dst`");
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
 fn jit_shares_writable_globals_across_functions() {
     let cases = [
         (

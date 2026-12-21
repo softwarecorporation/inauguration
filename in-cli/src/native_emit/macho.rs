@@ -49,6 +49,9 @@ pub struct MachOImage {
     pub exports: Vec<ExportSymbol>,
     /// External symbol references: (instruction_offset_in_code, symbol_name)
     pub external_refs: Vec<(u32, String)>,
+    /// Calls to functions of the same image: (instruction_offset_in_code,
+    /// function name).
+    pub internal_refs: Vec<(u32, String)>,
 }
 
 pub fn write_image(
@@ -537,8 +540,25 @@ pub fn write_relocatable_object(image: &MachOImage) -> Vec<u8> {
     let nlist_off = strtab_off + strtab.len() as u32;
     let file_size = nlist_off + num_syms * NLIST64_SIZE;
 
-    // Relocation entries
-    let reloc_data: Vec<(u32, u32)> = image
+    // Each call to a function of the object is a relocation to that function,
+    // with no distance of its own. A linker then keeps the call on its function
+    // when it moves or removes code.
+    let mut code = code.clone();
+    let internal: Vec<(u32, u32)> = image
+        .internal_refs
+        .iter()
+        .filter_map(|(site, name)| {
+            let insn =
+                u32::from_le_bytes(code[*site as usize..*site as usize + 4].try_into().ok()?);
+            code[*site as usize..*site as usize + 4]
+                .copy_from_slice(&(insn & 0xfc00_0000).to_le_bytes());
+            exports_sorted
+                .iter()
+                .position(|export| &export.name == name)
+                .map(|index| (*site, index as u32))
+        })
+        .collect();
+    let mut reloc_data: Vec<(u32, u32)> = image
         .external_refs
         .iter()
         .map(|(site, name)| {
@@ -549,7 +569,9 @@ pub fn write_relocatable_object(image: &MachOImage) -> Vec<u8> {
                     .unwrap_or(0) as u32;
             (*site, undef_idx)
         })
+        .chain(internal)
         .collect();
+    reloc_data.sort_unstable_by_key(|(site, _)| *site);
     let reloc_off = file_size;
     let reloc_count = reloc_data.len() as u32;
 
@@ -635,7 +657,7 @@ pub fn write_relocatable_object(image: &MachOImage) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // nlocrel
 
     // Code
-    out.extend_from_slice(code);
+    out.extend_from_slice(&code);
     let pad = text_vmsize as usize - code.len();
     if pad > 0 {
         out.extend_from_slice(&vec![0u8; pad]);
@@ -688,6 +710,7 @@ mod tests {
                 offset: 0,
             }],
             external_refs: Vec::new(),
+            internal_refs: Vec::new(),
         }
     }
 
@@ -698,11 +721,45 @@ mod tests {
             entry_offset: Some(0),
             exports: Vec::new(),
             external_refs: Vec::new(),
+            internal_refs: Vec::new(),
         };
         let mut out = Vec::new();
         write_image(&image, MachOLinkage::Executable, "", &mut out);
         assert_eq!(&out[0..4], &MH_MAGIC_64.to_le_bytes());
         assert_eq!(out.len(), (PAGE_SIZE * 3) as usize);
+    }
+
+    #[test]
+    fn an_object_keeps_a_call_to_its_own_function_as_a_relocation() {
+        // A call that holds a distance of its own, then a return.
+        let call = 0x9400_0002u32.to_le_bytes();
+        let image = MachOImage {
+            code: [call.as_slice(), &[0xD6, 0x5F, 0x03, 0xC0]].concat(),
+            entry_offset: Some(0),
+            exports: vec![ExportSymbol {
+                name: "callee".into(),
+                offset: 0,
+            }],
+            external_refs: Vec::new(),
+            internal_refs: vec![(0, "callee".into())],
+        };
+        let object = write_relocatable_object(&image);
+        // The call has no distance of its own any more.
+        assert!(
+            object
+                .windows(4)
+                .any(|window| window == 0x9400_0000u32.to_le_bytes())
+        );
+        // The last relocation entry names the function called.
+        let info = u32::from_le_bytes(object[object.len() - 4..].try_into().unwrap());
+        assert_eq!(
+            info,
+            (1 << 24) | (2 << 25) | (1 << 27) | (ARM64_RELOC_BRANCH26 << 28)
+        );
+        assert_eq!(
+            &object[object.len() - 8..object.len() - 4],
+            &0u32.to_le_bytes()
+        );
     }
 
     #[test]

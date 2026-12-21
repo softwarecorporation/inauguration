@@ -2805,6 +2805,165 @@ fn main()->Int{#print(argument());#print_int(7);#print("\n");return print("ignor
 
     #[test]
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn f32_operations_give_the_bits_rust_gives() {
+        use crate::emit_profile::EmitProfile;
+        let source = r#"
+fn main(bits: Int, op: Int) -> Int {
+    let value: f32 = f32_from_bits(bits);
+    let half: f32 = 0.5;
+    if op == 0 { return value.floor().to_bits(); }
+    if op == 1 { return value.ceil().to_bits(); }
+    if op == 2 { return value.round().to_bits(); }
+    if op == 3 { return value.trunc().to_bits(); }
+    if op == 4 { return value.abs().to_bits(); }
+    if op == 5 { return value.min(half).to_bits(); }
+    if op == 6 { return value.max(half).to_bits(); }
+    if op == 7 { return (value + half).to_bits(); }
+    if op == 8 { return (value - half).to_bits(); }
+    if op == 9 { return (value * half).to_bits(); }
+    if op == 10 { return (value / half).to_bits(); }
+    if op == 11 { return (value + 16777216.0).to_bits(); }
+    if op == 12 { return value.to_int(); }
+    if op == 13 { return value.to_u32(); }
+    if op == 14 { return f32_from_bits(value.to_bits()).to_bits(); }
+    if op == 15 { if value < half { return 1; } return 0; }
+    if op == 16 { if value == half { return 1; } return 0; }
+    // Operations nested in each other, with temporaries of their own.
+    if op == 17 { return value.min(half).max(0.25).to_bits(); }
+    if op == 18 { return ((value + half) / (value - half) * 0.5).to_bits(); }
+    if op == 19 { return value.abs().min(value).to_bits(); }
+    if op == 20 { return value.floor().max(-2.0).to_bits(); }
+    if op == 21 { return value.trunc().min(value.ceil()).to_bits(); }
+    if op == 22 { return step(value, half).to_bits(); }
+    if op == 23 { return step(value, value).to_bits(); }
+    if op == 24 { return step(value, step(half, value)).to_bits(); }
+    // A product of an operation with itself inside a larger expression, as
+    // Inuit's painter writes it, and choices with literal branches.
+    if op == 25 { return (100.0 + value.max(0.0) * value.max(0.0)).to_bits(); }
+    if op == 26 { return (value.max(0.0) * value.max(0.0) + value.abs() * value.abs()).to_bits(); }
+    if op == 27 { return (value + (if value < half { value } else { 0.0 }) * value).to_bits(); }
+    if op == 28 { return (value * (if value < half { 0.5 } else { 1.5 })).to_bits(); }
+    return -1;
+}
+
+fn step(a: f32, b: f32) -> f32 {
+    return (a + b / a) * 0.5;
+}
+"#;
+        // Every kind of float, and then numbers at random.
+        let mut patterns: Vec<u32> = vec![
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x8000_0001,
+            0x0000_ffff,
+            0x007f_ffff,
+            0x0080_0000,
+            0x0080_0001,
+            0x3f80_0000,
+            0xbf80_0000,
+            0x3f00_0000,
+            0x3eaa_aaab,
+            0x4b00_0000,
+            0x4aff_ffff,
+            0x4b7f_ffff,
+            0x4b80_0000,
+            0x7f7f_ffff,
+            0xff7f_ffff,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7fc0_0000,
+            0xffc0_0000,
+            0x7f80_0001,
+            0x7fa0_0000,
+            0x3f80_0001,
+            0x3380_0000,
+            0x4f00_0000,
+            0xcf00_0000,
+            0x3f7f_ffff,
+            0xbf7f_ffff,
+            0x4900_0000,
+            0x5f00_0000,
+            0x2f00_0000,
+        ];
+        let mut state = 0x8bad_f00du32;
+        for _ in 0..3000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            patterns.push(state);
+        }
+        let expected = |value: f32, op: i64| -> i64 {
+            let result: u32 = match op {
+                0 => value.floor().to_bits(),
+                1 => value.ceil().to_bits(),
+                2 => value.round().to_bits(),
+                3 => value.trunc().to_bits(),
+                4 => value.abs().to_bits(),
+                5 => value.min(0.5).to_bits(),
+                6 => value.max(0.5).to_bits(),
+                7 => (value + 0.5).to_bits(),
+                8 => (value - 0.5).to_bits(),
+                9 => (value * 0.5).to_bits(),
+                10 => (value / 0.5).to_bits(),
+                11 => (value + 16777216.0).to_bits(),
+                12 => return value as i64,
+                13 => return value as u32 as i64,
+                14 => value.to_bits(),
+                15 => return i64::from(value < 0.5),
+                16 => return i64::from(value == 0.5),
+                // The smaller then the larger, not a clamp: a float that is
+                // not a number gives the larger here.
+                #[allow(clippy::manual_clamp)]
+                17 => value.min(0.5).max(0.25).to_bits(),
+                18 => ((value + 0.5) / (value - 0.5) * 0.5).to_bits(),
+                19 => value.abs().min(value).to_bits(),
+                20 => value.floor().max(-2.0).to_bits(),
+                21 => value.trunc().min(value.ceil()).to_bits(),
+                22 => ((value + 0.5 / value) * 0.5).to_bits(),
+                23 => ((value + value / value) * 0.5).to_bits(),
+                24 => {
+                    let inner = (0.5 + value / 0.5) * 0.5;
+                    ((value + inner / value) * 0.5).to_bits()
+                }
+                25 => (100.0 + value.max(0.0) * value.max(0.0)).to_bits(),
+                26 => (value.max(0.0) * value.max(0.0) + value.abs() * value.abs()).to_bits(),
+                27 => {
+                    let branch = if value < 0.5 { value } else { 0.0 };
+                    (value + branch * value).to_bits()
+                }
+                28 => (value * if value < 0.5 { 0.5f32 } else { 1.5 }).to_bits(),
+                _ => unreachable!(),
+            };
+            result as i64
+        };
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            let mut module = crate::in_lang_parse::parse_in_source(source).unwrap();
+            crate::core_ir::float32::lower_module(&mut module).unwrap();
+            // One runtime for the whole profile: each call is only an invocation.
+            let runtime = runtime_for_module(&module, profile);
+            for pattern in &patterns {
+                let value = f32::from_bits(*pattern);
+                for op in 0..29i64 {
+                    let actual =
+                        unsafe { runtime.invoke("main", &[i64::from(*pattern), op]) }.unwrap();
+                    // Of two floats that are not numbers, the smaller and the
+                    // larger is either: Rust leaves the choice to the processor.
+                    if (op == 19 || op == 21) && value.is_nan() {
+                        assert!(f32::from_bits(actual as u32).is_nan());
+                        continue;
+                    }
+                    assert_eq!(
+                        actual,
+                        expected(value, op),
+                        "{profile:?}: op {op} of {:08x} ({value})",
+                        pattern
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn floating_width_casts_execute_rounding_without_folding() {
         use crate::core_ir::{Decl, Expr, Stmt};
         for target in ["f32", "f64"] {

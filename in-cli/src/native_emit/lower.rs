@@ -399,6 +399,12 @@ pub struct LoweredModule {
     /// External symbol names referenced by the code (for native linking).
     /// Each entry is (instruction_offset, symbol_name).
     pub external_refs: Vec<(u32, String)>,
+    /// Calls from one function of the module to another, as the instruction
+    /// offset and the name of the function called. The code holds each call
+    /// as a distance already. An object also keeps it as a relocation, so
+    /// that a linker which moves or removes code keeps the call on its
+    /// function.
+    pub internal_refs: Vec<(u32, String)>,
     /// Code the lowerer could not compile. Each entry corresponds to a trap
     /// body in `code`, so an empty list means nothing was substituted.
     pub degradations: Vec<LoweringDegradation>,
@@ -767,6 +773,7 @@ pub fn lower_module_with_jobs(
     emitter.bytes.resize(ENTRY_STUB_SIZE as usize, 0);
     let mut function_offsets = HashMap::new();
     let mut external_refs = Vec::new();
+    let mut internal_refs = Vec::new();
     let mut pending_inrt_calls = Vec::new();
     let mut pending_strings = Vec::new();
     let mut names: Vec<String> = functions.keys().cloned().collect();
@@ -926,6 +933,7 @@ pub fn lower_module_with_jobs(
             .get(&buf.name)
             .ok_or_else(|| format!("native-lower: missing function offset for `{}`", buf.name))?;
         for call in &buf.pending_calls {
+            let to_function = function_offsets.contains_key(&call.target);
             let target_offset = function_offsets.get(&call.target).copied();
             let target_offset = match target_offset {
                 Some(o) => o,
@@ -948,6 +956,9 @@ pub fn lower_module_with_jobs(
                 global_site,
                 function_reference_insn(global_site, target_offset, call.kind)?,
             );
+            if to_function {
+                internal_refs.push((global_site, call.target.clone()));
+            }
         }
     }
 
@@ -1050,6 +1061,7 @@ pub fn lower_module_with_jobs(
         entry_offset,
         exports,
         function_offsets,
+        internal_refs,
         relocations: Vec::new(), // Code-relative references use PC-relative instructions.
         data,
         data_relocations,

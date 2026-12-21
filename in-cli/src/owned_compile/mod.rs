@@ -611,6 +611,20 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     } else {
         crate::target::integer_semantics(request.target_triple.as_deref())
     };
+    // `f32` takes its exact meaning in ordinary Core IR before any other
+    // step reads the types, so that each of them sees the `Float` it expects.
+    // The `.in` and JSON fronts give values the type. The Rust front gives the
+    // floats of Rust their exact meaning in Core IR of its own.
+    if let parser_registry::ResolvedBuildParser::CoreIr(
+        parser_registry::ParserId::In | parser_registry::ParserId::Icore,
+    ) = resolved
+        && let Err(error) = crate::core_ir::float32::lower_module(&mut module)
+    {
+        report.reason_code = Some("frontend-parse-failed".into());
+        report.reason = Some(error.clone());
+        report.error = Some(error);
+        return finalize_report(report, started, &cwd, &frontend_hash);
+    }
     // Desugaring and optimization must evaluate constants in the same target word.
     crate::lower_core::desugar_module_with_semantics(&mut module, integer_semantics);
     if let parser_registry::ResolvedBuildParser::CoreIr(parser_id) = resolved

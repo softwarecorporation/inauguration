@@ -3,6 +3,7 @@
 use super::lower_expr::{lower_expr_into, native_expr_type};
 use super::lower_stdlib;
 use super::lower_stmt::lower_struct_expr_into_slots;
+use super::lower_util::pick_scratch;
 use super::{
     FunctionInfo, LocalSlot, LowerCtx, PendingCall, PendingInrtCall, TL_EXTERNAL_REFS,
     TL_NATIVE_MODE, base_struct_name, find_field_offset, is_native_scalar_type, native_link_name,
@@ -202,6 +203,18 @@ pub(crate) fn lower_call(
             fn_name,
         );
     }
+    if lower_memory_call(
+        emitter,
+        ctx,
+        target,
+        args,
+        rd,
+        functions,
+        pending_calls,
+        fn_name,
+    )? {
+        return Ok(());
+    }
     // ponytail: try stdlib intrinsic lowering before external ref fallback
     if lower_stdlib::lower_stdlib_call(
         emitter,
@@ -216,21 +229,26 @@ pub(crate) fn lower_call(
         return Ok(());
     }
     if !functions.contains_key(target) {
-        // Load args into registers
-        for (i, arg) in args.iter().enumerate() {
-            if i > 7 {
-                break;
-            }
-            lower_expr_into(
-                emitter,
-                ctx,
-                arg,
-                i as u8,
-                functions,
-                pending_calls,
-                fn_name,
-            )?;
+        // Each argument is saved before the next one is evaluated, since that
+        // may be a call that overwrites the registers of an earlier argument.
+        let count = args.len().min(8);
+        let base = ctx.acquire_call_arg_slots(fn_name, count.max(8))?;
+        for (index, arg) in args.iter().take(count).enumerate() {
+            lower_expr_into(emitter, ctx, arg, 0, functions, pending_calls, fn_name)?;
+            emitter.emit_u32(aarch64::str64(
+                0,
+                aarch64::REG_SP,
+                ctx.call_arg_temps[base + index],
+            ));
         }
+        for index in 0..count {
+            emitter.emit_u32(aarch64::ldr64(
+                index as u8,
+                aarch64::REG_SP,
+                ctx.call_arg_temps[base + index],
+            ));
+        }
+        ctx.release_call_arg_temps();
         let is_native = TL_NATIVE_MODE.with(|m| *m.borrow());
         if is_native {
             // Native mode: emit BL 0 + record external symbol reference
@@ -1507,4 +1525,96 @@ pub(crate) fn lower_struct_call_arg(
             Ok(reg + 1)
         }
     }
+}
+
+/// The memory operations of `.in`: a load of 1, 2, 4 or 8 bytes, without a
+/// sign, and a store of the same widths. They read and write the address they
+/// are given, as on x86_64, so a library that uses them needs nothing else
+/// to link. A function of the module that has such a name is the one called.
+fn lower_memory_call(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    target: &str,
+    args: &[Expr],
+    rd: u8,
+    functions: &HashMap<String, FunctionInfo>,
+    pending_calls: &mut Vec<PendingCall>,
+    fn_name: &str,
+) -> Result<bool, String> {
+    if functions
+        .get(target)
+        .is_some_and(|function| !function.body.is_empty())
+    {
+        return Ok(false);
+    }
+    type Memory = fn(u8, u8, u32) -> u32;
+    let load: Option<Memory> = match target {
+        "load8" => Some(aarch64::ldrb),
+        "load16" => Some(aarch64::ldrh),
+        "load32" => Some(aarch64::ldr32),
+        "load64" => Some(aarch64::ldr64),
+        _ => None,
+    };
+    if let Some(load) = load {
+        if args.len() != 1 {
+            return Err(format!(
+                "native-lower: `{target}` requires 1 argument in `{fn_name}`"
+            ));
+        }
+        lower_expr_into(
+            emitter,
+            ctx,
+            &args[0],
+            rd,
+            functions,
+            pending_calls,
+            fn_name,
+        )?;
+        emitter.emit_u32(load(rd, rd, 0));
+        return Ok(true);
+    }
+    let store: Option<Memory> = match target {
+        "store8" => Some(aarch64::strb),
+        "store16" => Some(aarch64::strh),
+        "store32" => Some(aarch64::str32),
+        "store64" => Some(aarch64::str64),
+        _ => None,
+    };
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    if args.len() != 2 {
+        return Err(format!(
+            "native-lower: `{target}` requires 2 arguments in `{fn_name}`"
+        ));
+    }
+    // The address waits in a local while the value is evaluated.
+    let temp = ctx.acquire_binop_temp(fn_name)?;
+    lower_expr_into(
+        emitter,
+        ctx,
+        &args[0],
+        rd,
+        functions,
+        pending_calls,
+        fn_name,
+    )?;
+    emitter.emit_u32(aarch64::str64(rd, aarch64::REG_SP, temp));
+    lower_expr_into(
+        emitter,
+        ctx,
+        &args[1],
+        rd,
+        functions,
+        pending_calls,
+        fn_name,
+    )?;
+    let address = pick_scratch(&[rd]);
+    emitter.emit_u32(aarch64::ldr64(address, aarch64::REG_SP, temp));
+    emitter.emit_u32(store(rd, address, 0));
+    ctx.release_binop_temp();
+    if rd != 0 {
+        emitter.emit_insns(&aarch64::load_i64(rd, 0));
+    }
+    Ok(true)
 }

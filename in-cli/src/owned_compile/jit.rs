@@ -307,6 +307,7 @@ pub(super) fn compile_jit_with_execution_state(
                 global_relocs: result.global_relocs,
                 entry_offset: Some(result.entry_offset),
                 exports: vec![],
+                internal_refs: Vec::new(),
                 function_offsets: result.exports.into_iter().collect(),
                 relocations: result
                     .relocations

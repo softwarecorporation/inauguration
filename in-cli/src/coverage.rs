@@ -171,6 +171,15 @@ pub fn coverage_for_path(
         parser_registry::ResolvedBuildParser::Swift => None,
     };
 
+    // `f32` takes its exact meaning in ordinary Core IR before any other step
+    // reads the types, as in a build.
+    if let parser_registry::ResolvedBuildParser::CoreIr(
+        parser_registry::ParserId::In | parser_registry::ParserId::Icore,
+    ) = resolved
+        && let Err(error) = crate::core_ir::float32::lower_module(&mut module)
+    {
+        return CoverageReport::rejected(path, "coverage-parse-failed", error);
+    }
     let functions_in_source = count_functions(&module);
     crate::lower_core::desugar_module(&mut module);
     if let parser_registry::ResolvedBuildParser::CoreIr(parser_id) = resolved

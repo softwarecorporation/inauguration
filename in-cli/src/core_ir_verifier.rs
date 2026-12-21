@@ -643,6 +643,17 @@ pub(crate) fn intrinsic_return_type(name: &str) -> Option<&'static Typ> {
         std::sync::LazyLock::new(|| Typ::Vector(Box::new(Typ::Float)));
     static BOOL_VECTOR_RET: std::sync::LazyLock<Typ> =
         std::sync::LazyLock::new(|| Typ::Vector(Box::new(Typ::Bool)));
+    // A call to an operation of `f32` gives the type until the shared lowering
+    // has written it in basic Core IR.
+    static F32_RET: std::sync::LazyLock<Typ> =
+        std::sync::LazyLock::new(crate::core_ir::float32::typ);
+    if let Some(typ) = crate::core_ir::float32::call_result(name) {
+        return Some(if crate::core_ir::float32::is_f32(&typ) {
+            &F32_RET
+        } else {
+            &INT_RET
+        });
+    }
     Some(match intrinsic_ret(name)? {
         IntrinsicRet::Void => &VOID_RET,
         IntrinsicRet::Int => &INT_RET,

@@ -337,6 +337,7 @@ fn emit_aarch64_macho_archive(
         entry_offset: None,
         exports: lowered.exports,
         external_refs: lowered.external_refs,
+        internal_refs: lowered.internal_refs,
     };
     let mut bytes = Vec::new();
     write_image(&image, MachOLinkage::StaticLib, request.entry, &mut bytes);
