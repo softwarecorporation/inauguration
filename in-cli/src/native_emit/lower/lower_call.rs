@@ -241,6 +241,13 @@ pub(crate) fn lower_call(
                 .and_then(|function| function.float_params.get(index).copied())
                 .unwrap_or(0)
         };
+        // The convention of C passes eight arguments in registers. A ninth
+        // would go on the stack, which this lowering does not write.
+        if args.len() > 8 && (is_native || declared.is_some()) {
+            return Err(format!(
+                "native-lower: a call to `{target}` with more than eight arguments is not supported in `{fn_name}`"
+            ));
+        }
         // Each argument is saved before the next one is evaluated, since that
         // may be a call that overwrites the registers of an earlier argument.
         let count = args.len().min(8);
@@ -253,20 +260,34 @@ pub(crate) fn lower_call(
                 ctx.call_arg_temps[base + index],
             ));
         }
+        // The floats go first: changing them borrows x2 and x3, which may
+        // hold an argument of integers already.
         let mut register = 0usize;
         let mut next_float = 0usize;
-        for index in 0..count {
-            let slot = ctx.call_arg_temps[base + index];
-            if is_native && width(index) != 0 {
-                emitter.emit_u32(aarch64::ldr64(16, aarch64::REG_SP, slot));
-                emitter.emit_u32(aarch64::fmov_from_gp(next_float as u8, 16));
-                if width(index) == 32 {
-                    emitter.emit_u32(aarch64::fcvt_s_d(next_float as u8, next_float as u8));
+        for float_first in [true, false] {
+            for index in 0..count {
+                let slot = ctx.call_arg_temps[base + index];
+                let is_float = is_native && width(index) != 0;
+                if is_float != float_first {
+                    continue;
                 }
-                next_float += 1;
-            } else {
-                emitter.emit_u32(aarch64::ldr64(register as u8, aarch64::REG_SP, slot));
-                register += 1;
+                if is_float {
+                    if next_float >= 8 {
+                        return Err(format!(
+                            "native-lower: a call to `{target}` with more than eight float arguments is not supported in `{fn_name}`"
+                        ));
+                    }
+                    emitter.emit_u32(aarch64::ldr64(16, aarch64::REG_SP, slot));
+                    if width(index) == 32 {
+                        carrier_to_f32_register(emitter, 16, next_float as u8);
+                    } else {
+                        emitter.emit_u32(aarch64::fmov_from_gp(next_float as u8, 16));
+                    }
+                    next_float += 1;
+                } else {
+                    emitter.emit_u32(aarch64::ldr64(register as u8, aarch64::REG_SP, slot));
+                    register += 1;
+                }
             }
         }
         ctx.release_call_arg_temps();
@@ -300,9 +321,10 @@ pub(crate) fn lower_call(
         // A float result comes back in a register of floats, as the carrier.
         if let Some(bits) = declared.and_then(|function| function.float_result) {
             if bits == 32 {
-                emitter.emit_u32(aarch64::fcvt_d_s(0, 0));
+                f32_register_to_carrier(emitter, 0, 0);
+            } else {
+                emitter.emit_u32(aarch64::fmov_to_gp(0, 0));
             }
-            emitter.emit_u32(aarch64::fmov_to_gp(0, 0));
         }
         if rd != 0 {
             emitter.emit_u32(aarch64::mov_reg64(rd, 0));
@@ -413,15 +435,18 @@ pub(crate) fn lower_call(
             .get(next_float)
             .is_some_and(|(at, _)| *at == word);
         if is_float {
+            if next_float >= 8 {
+                return Err(format!(
+                    "native-lower: a call to `{target}` with more than eight float arguments is not supported in `{fn_name}`"
+                ));
+            }
             let bits = float_words[next_float].1;
             next_float += 1;
             emitter.emit_u32(aarch64::ldr64(16, aarch64::REG_SP, slot));
-            emitter.emit_u32(aarch64::fmov_from_gp((next_float - 1) as u8, 16));
             if bits == 32 {
-                emitter.emit_u32(aarch64::fcvt_s_d(
-                    (next_float - 1) as u8,
-                    (next_float - 1) as u8,
-                ));
+                carrier_to_f32_register(emitter, 16, (next_float - 1) as u8);
+            } else {
+                emitter.emit_u32(aarch64::fmov_from_gp((next_float - 1) as u8, 16));
             }
         } else if register < 8 {
             emitter.emit_u32(aarch64::ldr64(register as u8, aarch64::REG_SP, slot));
@@ -455,10 +480,10 @@ pub(crate) fn lower_call(
     // A float result comes back in a register of floats, as the carrier.
     if let Some(bits) = target_info.float_result.filter(|_| c_abi) {
         if bits == 32 {
-            // The low 32 bits of the register hold the float.
-            emitter.emit_u32(aarch64::fcvt_d_s(0, 0));
+            f32_register_to_carrier(emitter, 0, 0);
+        } else {
+            emitter.emit_u32(aarch64::fmov_to_gp(0, 0));
         }
-        emitter.emit_u32(aarch64::fmov_to_gp(0, 0));
     }
     pending_calls.push(PendingCall {
         site: call_site,
@@ -1596,6 +1621,22 @@ pub(crate) fn lower_struct_call_arg(
             Ok(reg + 1)
         }
     }
+}
+
+/// Puts the carrier in `rd` into the register of floats `fp` as a 32-bit
+/// float. A float that is not a number changes by whole numbers and keeps
+/// every bit. The registers x2 and x3 are borrowed and given back.
+fn carrier_to_f32_register(emitter: &mut CodeEmitter, rd: u8, fp: u8) {
+    super::lower_expr::emit_f32_bit_conversion(emitter, rd, true);
+    emitter.emit_u32(aarch64::fmov_s_from_gp(fp, rd));
+}
+
+/// Makes the 32-bit float in the register of floats `fp` the carrier in `rd`,
+/// with every bit of a float that is not a number. The registers x2 and x3
+/// are borrowed and given back.
+fn f32_register_to_carrier(emitter: &mut CodeEmitter, fp: u8, rd: u8) {
+    emitter.emit_u32(aarch64::fmov_s_to_gp(rd, fp));
+    super::lower_expr::emit_f32_bit_conversion(emitter, rd, false);
 }
 
 /// The memory operations of `.in`: a load of 1, 2, 4 or 8 bytes, without a

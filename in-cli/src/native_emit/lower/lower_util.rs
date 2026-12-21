@@ -145,11 +145,13 @@ pub(crate) fn lower_comparison_result(
 /// Ends a function. A float result goes to the register of floats that the
 /// convention of C returns it in.
 pub(crate) fn emit_function_end(emitter: &mut CodeEmitter, ctx: &super::LowerCtx<'_>) {
-    if ctx.float_result.is_some() {
+    if ctx.float_result == Some(64) {
         emitter.emit_u32(aarch64::fmov_from_gp(0, 0));
-        if ctx.float_result == Some(32) {
-            emitter.emit_u32(aarch64::fcvt_s_d(0, 0));
-        }
+    } else if ctx.float_result.is_some() {
+        // The carrier in x0 gives its 32 bits by whole numbers, and a float that
+        // is not a number keeps every bit.
+        super::lower_expr::emit_f32_bit_conversion(emitter, 0, true);
+        emitter.emit_u32(aarch64::fmov_s_from_gp(0, 0));
     }
     emit_epilogue(emitter, ctx.prologue_stack_reserve);
 }

@@ -176,7 +176,9 @@ pub fn coverage_for_path(
     if let parser_registry::ResolvedBuildParser::CoreIr(
         parser_registry::ParserId::In | parser_registry::ParserId::Icore,
     ) = resolved
-        && let Err(error) = crate::core_ir::float32::lower_module(&mut module).map(|_| ())
+        && let Err(error) =
+            crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64"))
+                .map(|_| ())
     {
         return CoverageReport::rejected(path, "coverage-parse-failed", error);
     }

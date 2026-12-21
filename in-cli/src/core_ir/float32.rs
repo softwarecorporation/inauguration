@@ -213,8 +213,11 @@ pub(crate) fn lent_signatures() -> FloatSignatures {
         .unwrap_or_default()
 }
 
-pub(crate) fn lower_module(module: &mut UnifiedModule) -> Result<FloatSignatures, String> {
-    let pass = Pass::new(&module.decls);
+pub(crate) fn lower_module(
+    module: &mut UnifiedModule,
+    quiet_nan: bool,
+) -> Result<FloatSignatures, String> {
+    let pass = Pass::new(&module.decls, quiet_nan);
     let mut signatures = FloatSignatures::default();
     for decl in &mut module.decls {
         match decl {
@@ -291,7 +294,7 @@ enum Whole {
 /// Writes a call to an operation in basic Core IR. The receiver is `args[0]`.
 /// `id` tells the expansion's temporaries apart from those of an operation
 /// nested in it, since a local is known by its name in the whole function.
-fn expand(name: &str, mut args: Vec<Expr>, id: u32) -> Expr {
+fn expand(name: &str, mut args: Vec<Expr>, id: u32, quiet_nan: bool) -> Expr {
     let mut receiver = || take(&mut args[0]);
     match name {
         "#float32-to-bits" => unary(BITS, receiver()),
@@ -301,10 +304,10 @@ fn expand(name: &str, mut args: Vec<Expr>, id: u32) -> Expr {
             unary(BITS, receiver()),
             Expr::IntLit(0x7fff_ffff),
         )),
-        "#float32-floor" => whole_number(Whole::Floor, receiver(), id),
-        "#float32-ceil" => whole_number(Whole::Ceil, receiver(), id),
-        "#float32-round" => whole_number(Whole::Round, receiver(), id),
-        "#float32-trunc" => whole_number(Whole::Trunc, receiver(), id),
+        "#float32-floor" => whole_number(Whole::Floor, receiver(), id, quiet_nan),
+        "#float32-ceil" => whole_number(Whole::Ceil, receiver(), id, quiet_nan),
+        "#float32-round" => whole_number(Whole::Round, receiver(), id, quiet_nan),
+        "#float32-trunc" => whole_number(Whole::Trunc, receiver(), id, quiet_nan),
         "#float32-min" => smaller_or_larger(true, receiver(), take(&mut args[1]), id),
         "#float32-max" => smaller_or_larger(false, receiver(), take(&mut args[1]), id),
         "#float32-to-int" => saturating(receiver(), "i64"),
@@ -397,10 +400,9 @@ fn ordered(min: bool, left: Expr, right: Expr, tie: (Expr, Expr)) -> Expr {
 /// The local `WHOLE` is the truncation of the float. For a floor it is one too high when
 /// the float is below zero and not whole. A float that is not a number, has no
 /// end, or is already as large as [`WHOLE_LIMIT`] is its own answer, because no
-/// float of that size has a fraction. A processor quiets a signaling NaN, and
-/// adding it to itself does the same. The ceiling is the negation of the floor
+/// float of that size has a fraction. The ceiling is the negation of the floor
 /// of the negation, which keeps the sign of a zero result.
-fn whole_number(kind: Whole, original: Expr, id: u32) -> Expr {
+fn whole_number(kind: Whole, original: Expr, id: u32, quiet_nan: bool) -> Expr {
     let value_name = temp(VALUE, id);
     let whole_name = temp(WHOLE, id);
     let (value, whole) = (value_name.as_str(), whole_name.as_str());
@@ -422,11 +424,19 @@ fn whole_number(kind: Whole, original: Expr, id: u32) -> Expr {
         )],
         result,
     );
-    let unchanged = conditional(
-        binary("!=", ident(value), ident(value)),
-        step("+", ident(value), ident(value)),
-        ident(value),
-    );
+    // A float that is not a number is its own answer. On AArch64 Rust's
+    // rounding leaves it quiet, as the instruction of the processor does, and
+    // adding it to itself does the same. On x86_64 Rust returns it with the
+    // bits it came with.
+    let unchanged = if quiet_nan {
+        conditional(
+            binary("!=", ident(value), ident(value)),
+            step("+", ident(value), ident(value)),
+            ident(value),
+        )
+    } else {
+        ident(value)
+    };
     let result = conditional(limited(value), result, unchanged);
     block(
         vec![Stmt::Let(value.to_string(), Some(typ()), original)],
@@ -664,10 +674,13 @@ struct Pass {
     globals: HashMap<String, Typ>,
     /// Tells the temporaries of one expansion from those of the next.
     expansions: std::cell::Cell<u32>,
+    /// Whether a rounding leaves a float that is not a number quiet, as on
+    /// AArch64, or with the bits it came with, as on x86_64.
+    quiet_nan: bool,
 }
 
 impl Pass {
-    fn new(decls: &[Decl]) -> Self {
+    fn new(decls: &[Decl], quiet_nan: bool) -> Self {
         let mut signatures = HashMap::new();
         let mut fields = HashMap::new();
         let mut globals = HashMap::new();
@@ -713,6 +726,7 @@ impl Pass {
             fields,
             globals,
             expansions: std::cell::Cell::new(0),
+            quiet_nan,
         }
     }
 
@@ -920,7 +934,7 @@ impl Pass {
                     let own = matches!(call_result(name), Some(result) if is_f32(&result));
                     let expected = if own { Some(typ()) } else { expected.cloned() };
                     let id = self.next_expansion();
-                    *expr = expand(name, operands, id);
+                    *expr = expand(name, operands, id, self.quiet_nan);
                     return self.lower(expr, expected.as_ref(), env, ret);
                 }
                 if let Some((params, returns)) = name.and_then(|name| self.signatures.get(name)) {
@@ -973,22 +987,35 @@ impl Pass {
                 else_expr,
             } => {
                 self.expr(cond, None, env, ret)?;
-                let mut left = self.expr(then_expr, expected, env, ret)?;
-                let mut right = self.expr(else_expr, expected, env, ret)?;
-                // A branch that is a literal takes the width of the other
-                // branch, as a literal operand takes the width of the other
-                // operand. Without this a choice such as `if c { x } else { 0.0 }`
-                // is read in 64 bits wherever nothing around names the type,
-                // and the step around it would not be rounded.
-                if let (true, Some(Typ::Float)) = (is_narrow(&left), &right) {
-                    if literal_branch(else_expr) {
-                        right = self.expr(else_expr, Some(&typ()), env, ret)?;
+                // A branch that is a literal is lowered after the other branch
+                // and takes its width, as a literal operand takes the width of
+                // the other operand. Lowered first it would be read in 64
+                // bits wherever nothing around names the type, and a literal
+                // that keeps its digits would lose them.
+                let (left, right) = match (literal_branch(then_expr), literal_branch(else_expr)) {
+                    (false, true) => {
+                        let left = self.expr(then_expr, expected, env, ret)?;
+                        let width = if is_narrow(&left) {
+                            Some(typ())
+                        } else {
+                            expected.cloned()
+                        };
+                        (left, self.expr(else_expr, width.as_ref(), env, ret)?)
                     }
-                } else if let (Some(Typ::Float), true) = (&left, is_narrow(&right)) {
-                    if literal_branch(then_expr) {
-                        left = self.expr(then_expr, Some(&typ()), env, ret)?;
+                    (true, false) => {
+                        let right = self.expr(else_expr, expected, env, ret)?;
+                        let width = if is_narrow(&right) {
+                            Some(typ())
+                        } else {
+                            expected.cloned()
+                        };
+                        (self.expr(then_expr, width.as_ref(), env, ret)?, right)
                     }
-                }
+                    _ => (
+                        self.expr(then_expr, expected, env, ret)?,
+                        self.expr(else_expr, expected, env, ret)?,
+                    ),
+                };
                 Ok(joined(left, right))
             }
             Expr::MatchValue { scrutinee, arms } => {
@@ -1258,9 +1285,12 @@ mod tests {
     use super::*;
     use crate::core_ir::Decl;
 
+    /// The rule of the machine the tests run on.
+    const QUIET: bool = cfg!(target_arch = "aarch64");
+
     fn lowered(source: &str) -> UnifiedModule {
         let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-        lower_module(&mut module).unwrap();
+        lower_module(&mut module, QUIET).unwrap();
         module
     }
 
@@ -1378,7 +1408,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            lower_module(&mut module)
+            lower_module(&mut module, QUIET)
                 .unwrap_err()
                 .contains("out of range")
         );
@@ -1386,7 +1416,7 @@ mod tests {
             "fn main() -> Float { let big: Float = 1e39; return big; }",
         )
         .unwrap();
-        assert!(lower_module(&mut module).is_ok());
+        assert!(lower_module(&mut module, QUIET).is_ok());
     }
 
     #[test]
@@ -1458,17 +1488,63 @@ mod tests {
         assert_eq!(narrow.0, f64::from(1.1_f32));
     }
 
+    /// The choice that the right side of the first `let` of `main` holds,
+    /// inside its rounding when there is one.
+    fn choice_of(module: &UnifiedModule) -> &Expr {
+        let Expr::Unary { expr: sum, .. } = value(module, 0) else {
+            panic!("{:?}", value(module, 0));
+        };
+        let Expr::Binary { rhs, .. } = sum.as_ref() else {
+            panic!("{sum:?}");
+        };
+        match rhs.as_ref() {
+            Expr::Unary { expr, .. } => expr.as_ref(),
+            choice => choice,
+        }
+    }
+
+    #[test]
+    fn a_literal_branch_takes_the_width_of_the_other_branch() {
+        // 1.0000000596046447753906250000001 is 1.0000001 in 32 bits. Read in
+        // 64 bits and rounded again it gives 1.0.
+        let module = lowered(
+            "fn main(y: f32, c: Bool) -> f32 { let sum: f32 = y + (if c { 1.0000000596046447753906250000001 } else { y }); return sum; }",
+        );
+        let Expr::Conditional { then_expr, .. } = choice_of(&module) else {
+            panic!();
+        };
+        let first = then_expr.clone();
+        let module = lowered(
+            "fn main(y: f32, c: Bool) -> f32 { let sum: f32 = y + (if c { y } else { 1.0000000596046447753906250000001 }); return sum; }",
+        );
+        let Expr::Conditional { else_expr, .. } = choice_of(&module) else {
+            panic!();
+        };
+        let second = else_expr.clone();
+        // Each literal is read in 32 bits, where it is not exact.
+        for literal in [&first, &second] {
+            // The `.in` front writes a branch in parentheses as a block with
+            // no statement.
+            let literal = branch(literal);
+            assert!(is_operation(ROUND, literal), "{literal:?}");
+            assert!(
+                matches!(inner(literal), Expr::FloatLit(value) if value.0 == f64::from(1.000_000_1_f32)),
+                "{literal:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_module_without_the_type_is_left_alone_and_lowering_repeats() {
         let source = "fn main(a: Float) -> Float { let sum = a + 1.0; return sum; }";
         let mut plain = crate::in_lang_parse::parse_in_source(source).unwrap();
         let before = plain.clone();
-        lower_module(&mut plain).unwrap();
+        lower_module(&mut plain, QUIET).unwrap();
         assert_eq!(plain.decls, before.decls);
 
         let mut once = lowered("fn main(a: f32) -> f32 { return a + 1.0; }");
         let first = once.clone();
-        lower_module(&mut once).unwrap();
+        lower_module(&mut once, QUIET).unwrap();
         assert_eq!(once.decls, first.decls);
     }
 

@@ -2937,7 +2937,8 @@ fn step(a: f32, b: f32) -> f32 {
         };
         for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
             let mut module = crate::in_lang_parse::parse_in_source(source).unwrap();
-            crate::core_ir::float32::lower_module(&mut module).unwrap();
+            crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64"))
+                .unwrap();
             // One runtime for the whole profile: each call is only an invocation.
             let runtime = runtime_for_module(&module, profile);
             for pattern in &patterns {

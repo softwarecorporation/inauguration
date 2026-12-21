@@ -800,6 +800,27 @@ pub fn lower_module_with_jobs(
     if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
         names.retain(|name| !functions[name].body.is_empty());
     }
+    // The convention of C has eight registers of floats for arguments. A
+    // ninth would reach a register that a caller in C does not use, so such a
+    // function stops the lowering here, before its body would be skipped.
+    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        let too_many: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                functions[*name]
+                    .float_params
+                    .iter()
+                    .filter(|width| **width != 0)
+                    .count()
+                    > 8
+            })
+            .collect();
+        if let Some(name) = too_many.first() {
+            return Err(format!(
+                "native-lower: `{name}` has more than eight float parameters, which the convention of C passes in registers"
+            ));
+        }
+    }
 
     // Lower each function. Failures are skipped; callers get return-0 stubs.
     // ponytail: graceful degradation for self-hosting — skip stdlib functions
@@ -1222,14 +1243,15 @@ fn lower_function(
     }
     // A float parameter arrives in a register of floats and is stored as the carrier.
     for (register, offset, bits) in &ctx.float_params {
-        let source = if *bits == 32 {
-            // The low 32 bits of the register hold the float.
-            emitter.emit_u32(aarch64::fcvt_d_s(16, *register as u8));
-            16
+        if *bits == 32 {
+            // The low 32 bits of the register hold the float. It becomes the
+            // carrier by whole numbers, and keeps every bit when it is not a
+            // number.
+            emitter.emit_u32(aarch64::fmov_s_to_gp(16, *register as u8));
+            lower_expr::emit_f32_bit_conversion(emitter, 16, false);
         } else {
-            *register as u8
-        };
-        emitter.emit_u32(aarch64::fmov_to_gp(16, source));
+            emitter.emit_u32(aarch64::fmov_to_gp(16, *register as u8));
+        }
         emitter.emit_u32(aarch64::str64(16, aarch64::REG_SP, *offset));
     }
     // Load incoming stack words before dereferencing any receiver pointer.
