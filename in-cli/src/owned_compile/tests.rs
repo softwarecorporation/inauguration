@@ -1167,7 +1167,7 @@ fn linux_native_executables_print_and_concat_like_the_jit() {
             0,
         ),
         (
-            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name,depth-1);}return \"hello \"+name;}\nfn main()->Int{let r=greet(\"world\",1);print(r);if r==\"hello world\"{return 0;}return 1;}",
+            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name, depth - 1);}return \"hello \"+name;}\nfn main()->Int{let r=greet(\"world\",1);print(r);if r==\"hello world\"{return 0;}return 1;}",
             "hello world",
             0,
         ),

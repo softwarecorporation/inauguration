@@ -198,7 +198,7 @@ fn result_channel_captures_string_results() {
         ("fn main()->String{return \"\";}", ""),
         ("fn main()->String{return \"λ雪\0!\";}", "λ雪\0!"),
         (
-            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name,depth-1);}return \"hello \"+name;}\nfn main()->String{return greet(\"world\",1);}",
+            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name, depth - 1);}return \"hello \"+name;}\nfn main()->String{return greet(\"world\",1);}",
             "hello world",
         ),
         (
