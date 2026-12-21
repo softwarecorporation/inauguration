@@ -1,0 +1,20 @@
+// =============================================================================
+// inuit.in — Inuit's C interface for programs written in `.in`
+//
+// Inuit draws screens that are described in `.inui` files. It is a project of
+// its own, softwarecorporation/inuit, and its core is one function with a C
+// interface, `inuit_render`. These declarations let a program call it.
+//
+// Import:  import "shared/inuit/inuit.in"
+// Provides: inuit-render
+// README.md beside this file describes the two structures the call takes.
+// =============================================================================
+package inuit
+
+// Draws a screen and fills a pixel buffer.
+//
+// `request` points to the structure that holds the View IR, the values it is
+// bound with, the font, the working memory and the pixels. `report` points to
+// a structure the call fills. Returns 0 when the screen was drawn, and another
+// code when it was not.
+extern c fn inuit-render(request: Int, report: Int) -> Int;
