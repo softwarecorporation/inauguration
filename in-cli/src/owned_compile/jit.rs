@@ -18,6 +18,7 @@ enum EntryResultKind {
     Bool,
     Float,
     String,
+    Void,
     None,
 }
 
@@ -279,6 +280,7 @@ pub(super) fn compile_jit_with_execution_state(
                     crate::core_ir::Typ::Bool => EntryResultKind::Bool,
                     crate::core_ir::Typ::Float => EntryResultKind::Float,
                     crate::core_ir::Typ::String => EntryResultKind::String,
+                    crate::core_ir::Typ::Void => EntryResultKind::Void,
                     _ => EntryResultKind::None,
                 })
             }
@@ -417,9 +419,14 @@ pub(super) fn compile_jit_with_execution_state(
                 // The decoded string is the value; the pointer is not an exit status.
                 (Some(0), Some(EvalValue::Str(string)))
             }
+            EntryResultKind::Void
+                if matches!(request.emit, Some(super::OwnedEmit::ResultChannel)) =>
+            {
+                (Some(0), Some(EvalValue::Void))
+            }
+            EntryResultKind::Void => (Some(0), None),
             EntryResultKind::None => {
-                // The entry returns something an exit status cannot carry (Void,
-                // an aggregate). Run it for its effects, report no result.
+                // Unsupported result shapes remain distinct from Void.
                 (Some(0), None)
             }
         }
@@ -473,13 +480,6 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
     if !params.is_empty() || !scalar(ret) {
         return false;
     }
-    let internal_type = |typ: &Typ| {
-        scalar(typ)
-            || matches!(typ.canonical(), Typ::Array(item)
-            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float))
-            || matches!(typ.canonical(), Typ::Vector(item)
-            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String))
-    };
     let reachable = super::native::native_entry_module(module, entry);
     if !crate::typecheck::TypeChecker::new()
         .typed_proof_functions(&reachable.decls)
@@ -517,19 +517,32 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         typ: &Typ,
         structs: &std::collections::HashMap<&str, &[(String, Typ)]>,
         active: &mut std::collections::HashSet<String>,
+        indirect: &mut std::collections::HashSet<String>,
     ) -> Option<usize> {
         if let Some(Typ::Named(referent)) = crate::core_ir::rust_references::aggregate_referent(typ)
         {
-            if active.contains(&referent) {
+            if indirect.contains(&referent) {
                 return Some(1);
             }
-            layout_words(&Typ::Named(referent), structs, active)?;
+            if indirect.len() >= 40 {
+                return None;
+            }
+            indirect.insert(referent.clone());
+            // Validate the pointee, but start a new by-value layout path.
+            // A Box can close a storage cycle; an inline field never can.
+            layout_words(
+                &Typ::Named(referent.clone()),
+                structs,
+                &mut std::collections::HashSet::new(),
+                indirect,
+            )?;
+            indirect.remove(&referent);
             return Some(1);
         }
         match typ.canonical() {
             Typ::Int | Typ::Bool | Typ::Float | Typ::String => Some(1),
             Typ::Vector(item) => {
-                layout_words(&item, structs, active)?;
+                layout_words(&item, structs, active, indirect)?;
                 Some(3)
             }
             Typ::Named(name) => {
@@ -538,7 +551,7 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                     return None;
                 }
                 let words = fields.iter().try_fold(0usize, |total, (_, field)| {
-                    total.checked_add(layout_words(field, structs, active)?)
+                    total.checked_add(layout_words(field, structs, active, indirect)?)
                 });
                 active.remove(&name);
                 words
@@ -550,6 +563,15 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         .iter()
         .map(|(name, fields)| ((*name).to_string(), fields.to_vec()))
         .collect::<std::collections::HashMap<_, _>>();
+    let internal_type = |typ: &Typ| {
+        scalar(typ)
+            || matches!(typ.canonical(), Typ::Array(item)
+            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float)
+                || matches!(item.canonical(), Typ::Named(name)
+                    if crate::native_emit::struct_layout::flat_record_fields(&return_structs, &name).is_ok()))
+            || matches!(typ.canonical(), Typ::Vector(item)
+            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String))
+    };
     let supported_return = |ret: &Typ| {
         if internal_type(ret) {
             return true;
@@ -557,7 +579,14 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         let Typ::Named(name) = ret.canonical() else {
             return false;
         };
-        if layout_words(ret, &structs, &mut std::collections::HashSet::new()).is_none() {
+        if layout_words(
+            ret,
+            &structs,
+            &mut std::collections::HashSet::new(),
+            &mut std::collections::HashSet::new(),
+        )
+        .is_none()
+        {
             return false;
         }
         let layout = if cfg!(target_arch = "x86_64") {
@@ -593,8 +622,13 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
             if params.iter().any(|(_, typ)| {
                 !internal_type(typ)
                     && (!matches!(typ.canonical(), Typ::Named(_))
-                        || layout_words(typ, &structs, &mut std::collections::HashSet::new())
-                            .is_none())
+                        || layout_words(
+                            typ,
+                            &structs,
+                            &mut std::collections::HashSet::new(),
+                            &mut std::collections::HashSet::new(),
+                        )
+                        .is_none())
             }) {
                 return false;
             }
@@ -623,7 +657,12 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                 return false;
             }
             let words = params.iter().try_fold(0usize, |total, (name, typ)| {
-                let layout = layout_words(typ, &structs, &mut std::collections::HashSet::new())?;
+                let layout = layout_words(
+                    typ,
+                    &structs,
+                    &mut std::collections::HashSet::new(),
+                    &mut std::collections::HashSet::new(),
+                )?;
                 let words = if (name == "self" && matches!(typ.canonical(), Typ::Named(_)))
                     || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
                 {
