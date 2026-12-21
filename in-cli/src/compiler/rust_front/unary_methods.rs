@@ -363,8 +363,8 @@ pub(super) fn collect(file: &syn::File) -> UnaryMethodBindings {
         };
         let target = format!(
             "{}::{}::neg",
-            compact_rust_tokens(&implementation.self_ty),
-            compact_rust_tokens(trait_path)
+            compact_rust_tokens(implementation.self_ty.to_token_stream()),
+            compact_rust_tokens(trait_path.to_token_stream())
         );
         let methods: Vec<_> = implementation
             .items

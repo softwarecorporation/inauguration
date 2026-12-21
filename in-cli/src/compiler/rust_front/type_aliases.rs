@@ -1,6 +1,7 @@
 //! Source-owned primitive alias proofs. Nominal layout/alias lowering stays with the frontend.
 use super::{imports, rust_integer_path};
 use crate::core_ir::{Typ, type_proofs::ResolutionFailure};
+use quote::ToTokens;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -669,7 +670,9 @@ fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64
             Presence::Active => {}
         }
         if let Some((_, value)) = &variant.discriminant {
-            tag = crate::core_ir::parse_int_literal(&super::compact_rust_tokens(value))?;
+            tag = crate::core_ir::parse_int_literal(&super::compact_rust_tokens(
+                value.to_token_stream(),
+            ))?;
         }
         if variant.ident == member.ident {
             identity.push(name);

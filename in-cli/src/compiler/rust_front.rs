@@ -2098,9 +2098,10 @@ fn ambiguous_primitive_root(path: &syn::Path) -> bool {
         })
 }
 
-fn compact_rust_tokens(value: &impl ToTokens) -> String {
-    value
-        .to_token_stream()
+// Takes a token stream instead of `impl ToTokens`: a generic `impl Trait` parameter
+// leaves `compact_rust_tokens` unresolved when the compiler builds itself (#718).
+fn compact_rust_tokens(tokens: proc_macro2::TokenStream) -> String {
+    tokens
         .to_string()
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -2216,9 +2217,12 @@ fn resolve_impl_type(
 }
 
 fn impl_method_symbol(implementation: &syn::ItemImpl, method: &syn::Ident) -> String {
-    let owner = compact_rust_tokens(&implementation.self_ty);
+    let owner = compact_rust_tokens(implementation.self_ty.to_token_stream());
     if let Some((_, path, _)) = &implementation.trait_ {
-        format!("{owner}::{}::{method}", compact_rust_tokens(path))
+        format!(
+            "{owner}::{}::{method}",
+            compact_rust_tokens(path.to_token_stream())
+        )
     } else {
         format!("{owner}::{method}")
     }
@@ -2228,7 +2232,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
     let _type_parameters = type_aliases::generic_scope(&i.generics);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&i.generics), true);
     // Retain generic arguments so distinct impl receivers retain distinct identities.
-    let self_type = compact_rust_tokens(&i.self_ty);
+    let self_type = compact_rust_tokens(i.self_ty.to_token_stream());
     let mut decls = Vec::new();
     for item in &i.items {
         if let syn::ImplItem::Fn(method) = item {
@@ -2706,7 +2710,7 @@ fn generic_argument_type(
             if !builtin && !owned {
                 return Err(Unsupported(format!(
                     "explicit type argument `{}` is not owned by source",
-                    compact_rust_tokens(typ)
+                    compact_rust_tokens(typ.to_token_stream())
                 )));
             }
             Ok(mapped)
@@ -2796,7 +2800,7 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
         return Some(
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                 "shadowed primitive root in `{}` requires namespace resolution",
-                compact_rust_tokens(path)
+                compact_rust_tokens(path.to_token_stream())
             ))
             .symbol(),
         );
@@ -2833,7 +2837,7 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
         return Some(
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                 "absolute path `{}` does not resolve a primitive owner",
-                compact_rust_tokens(path)
+                compact_rust_tokens(path.to_token_stream())
             ))
             .symbol(),
         );
@@ -2858,7 +2862,7 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
         return Some(
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                 "unresolved primitive associated value `{}`",
-                compact_rust_tokens(path)
+                compact_rust_tokens(path.to_token_stream())
             ))
             .symbol(),
         );
@@ -2949,7 +2953,7 @@ fn scoped_vector_path(
 }
 
 fn rust_float_path(path: &syn::Path) -> Option<crate::core_ir::rust_floats::Kind> {
-    let spelling = compact_rust_tokens(path);
+    let spelling = compact_rust_tokens(path.to_token_stream());
     let qualified = spelling.strip_prefix("::").unwrap_or(&spelling);
     let name = match spelling.as_str() {
         "f32" | "f64" => spelling.as_str(),
@@ -3023,7 +3027,7 @@ fn map_type(ty: &syn::Type) -> Typ {
         {
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                 "absolute path `{}` does not resolve a primitive owner",
-                compact_rust_tokens(&tp.path)
+                compact_rust_tokens(tp.path.to_token_stream())
             ))
             .typ()
         }
@@ -3032,7 +3036,7 @@ fn map_type(ty: &syn::Type) -> Typ {
         {
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                 "shadowed primitive root in `{}` requires namespace resolution",
-                compact_rust_tokens(&tp.path)
+                compact_rust_tokens(tp.path.to_token_stream())
             ))
             .typ()
         }
@@ -4568,10 +4572,10 @@ fn lower_expr_with_types_inner(
                 owner.segments.last_mut().unwrap().arguments = syn::PathArguments::None;
                 return Expr::Unary {
                     op: crate::core_ir::rust_generics::arguments(&types),
-                    expr: Box::new(Expr::Ident(compact_rust_tokens(&owner))),
+                    expr: Box::new(Expr::Ident(compact_rust_tokens(owner.to_token_stream()))),
                 };
             }
-            let path = compact_rust_tokens(&scoped_path);
+            let path = compact_rust_tokens(scoped_path.to_token_stream());
             Expr::Ident(if let Some(receiver) = &p.qself {
                 // Match the receiver/trait identity used for impl declarations, including UFCS.
                 if call_target
@@ -4579,7 +4583,10 @@ fn lower_expr_with_types_inner(
                 {
                     resolved.unwrap_or_else(|proof| proof.symbol())
                 } else {
-                    format!("{}::{path}", compact_rust_tokens(&receiver.ty))
+                    format!(
+                        "{}::{path}",
+                        compact_rust_tokens(receiver.ty.to_token_stream())
+                    )
                 }
             } else {
                 if call_target && let Some(resolved) = type_aliases::resolve_trait_static(&p.path) {

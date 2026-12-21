@@ -115,7 +115,7 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
                 .iter()
                 .map(|field| {
                     (
-                        compact_rust_tokens(&field.member),
+                        compact_rust_tokens(field.member.to_token_stream()),
                         self::pattern(&field.pat),
                     )
                 })
@@ -145,10 +145,9 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
             (pattern.rest.is_some() || pattern.fields.len() == fields.named.len())
                 && pattern.fields.iter().all(|field| {
                     fields.named.iter().any(|declared| {
-                        declared
-                            .ident
-                            .as_ref()
-                            .is_some_and(|name| *name == compact_rust_tokens(&field.member))
+                        declared.ident.as_ref().is_some_and(|name| {
+                            *name == compact_rust_tokens(field.member.to_token_stream())
+                        })
                     })
                 })
         }
@@ -238,7 +237,7 @@ pub(super) fn record_value(
     let mut body = Vec::new();
     let mut bindings = HashMap::new();
     for (index, field) in value.fields.iter().enumerate() {
-        let name = compact_rust_tokens(&field.member);
+        let name = compact_rust_tokens(field.member.to_token_stream());
         let temporary = format!("#enum-field-{index}");
         if bindings.insert(name, temporary.clone()).is_some() {
             return Some(failure());
