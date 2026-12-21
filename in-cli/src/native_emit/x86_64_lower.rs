@@ -8402,10 +8402,12 @@ mod ieee_bit_cast_tests {
     fn underscore_spelled_control_register_intrinsics_lower_as_intrinsics() {
         let _restore = Restore(x86_64::is_32bit());
         x86_64::set_32bit(false);
-        let call = |name: &str, args: Vec<Expr>| Stmt::Expr(Expr::Call {
-            callee: Box::new(Expr::Ident(name.into())),
-            args,
-        });
+        let call = |name: &str, args: Vec<Expr>| {
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(name.into())),
+                args,
+            })
+        };
         let module = UnifiedModule::new(vec![Decl::Function {
             name: "probe".into(),
             params: vec![("addr".into(), Typ::Int)],
