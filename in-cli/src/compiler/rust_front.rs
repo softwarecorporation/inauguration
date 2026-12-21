@@ -4779,7 +4779,7 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
-            let callee = lower_expr_in_position(&c.func, local_types, true, false);
+            let mut callee = lower_expr_in_position(&c.func, local_types, true, false);
             if !fallible_result
                 && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
             {
@@ -4790,6 +4790,13 @@ fn lower_expr_with_types_inner(
                 .iter()
                 .map(|a| lower_expr_with_types(a, local_types))
                 .collect();
+            // A standard library function the engine owns is called through
+            // its wrapper, never lowered from the library's source.
+            if let Expr::Ident(name) = &callee
+                && let Some(public) = crate::native_emit::stdlib_wrappers::canonical_surface(name)
+            {
+                callee = Expr::Ident(public.into());
+            }
             if let Expr::Ident(name) = &callee {
                 let short = name.rsplit("::").next().unwrap_or(name);
                 if short == "exit"

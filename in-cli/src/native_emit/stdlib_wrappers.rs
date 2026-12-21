@@ -74,6 +74,16 @@ pub(crate) fn wrapper(name: &str) -> Option<&'static str> {
         .find_map(|(surface, wrapper)| (*surface == name).then_some(*wrapper))
 }
 
+/// The surface name a source call should carry for a spelling such as
+/// `std::env::var`, which names the same wrapper as `env-get`. Lowering and
+/// verification know the wrapper under the shorter name.
+pub(crate) fn canonical_surface(name: &str) -> Option<&'static str> {
+    let wrapper = WRAPPERS.iter().find(|(surface, _)| *surface == name)?.1;
+    WRAPPERS.iter().find_map(|(surface, candidate)| {
+        (*candidate == wrapper && !surface.contains("::")).then_some(*surface)
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AbiMismatch {
     Declaration,

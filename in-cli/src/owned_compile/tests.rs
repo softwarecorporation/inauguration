@@ -247,6 +247,40 @@ fn clap_derives_parse_arguments_like_clap() {
 }
 
 #[test]
+fn standard_library_functions_with_a_wrapper_use_it_instead_of_source() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("stdlib-wrappers.rs");
+    let source =
+        r#"fn main()->i64{let directory=std::env::temp_dir();if directory.len()>0{42}else{7}}"#;
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // A call keeps the surface name of its wrapper instead of being lowered
+    // from the library's source.
+    let parsed = crate::compiler::rust_front::parse_rust_source(
+        r#"fn main()->i64{let path=std::env::current_dir().unwrap();path.len() as i64}"#,
+    )
+    .unwrap();
+    assert!(
+        format!("{:?}", parsed.decls).contains("env-current-dir"),
+        "{:?}",
+        parsed.decls
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
