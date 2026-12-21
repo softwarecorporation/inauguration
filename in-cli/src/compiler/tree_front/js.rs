@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, TEMPLATE_SUBSTITUTION, ast_body, ast_expr, ast_stmt, collect_kinds, find_return_expr,
-    first_named, last_named, node_txt, normalize_entry, refused_expr, unsupported_body_stmt,
+    AstShape, TEMPLATE_SUBSTITUTION, ast_expr, ast_stmt, collect_kinds, find_return_expr,
+    first_named, last_named, node_txt, normalize_entry, refused_expr, refused_stmt,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use crate::core_opt::map_stmt_exprs_mut;
@@ -234,7 +234,7 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
             let marker = format!("a statement at the top level Inauguration cannot follow: {kind}");
             for decl in exported.iter_mut().chain(decls.iter_mut()) {
                 if let Decl::Function { body, .. } = decl {
-                    body.insert(0, refused_body_stmt(&marker));
+                    body.insert(0, refused_stmt(&marker));
                 }
             }
         }
@@ -245,7 +245,7 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
             let name = name.trim_start_matches("exports.");
             let defined_again = definitions.get(name) > Some(&1) || bound.get(name) > Some(&1);
             if defined_again {
-                body.insert(0, refused_body_stmt("a second definition of the same name"));
+                body.insert(0, refused_stmt("a second definition of the same name"));
             }
         }
         decls.extend(exported);
@@ -698,7 +698,7 @@ fn refused_export(property: &str, reason: &str) -> Decl {
         name: format!("exports.{property}"),
         params: vec![],
         ret: Typ::Void,
-        body: vec![refused_body_stmt(reason)],
+        body: vec![refused_stmt(reason)],
         type_params: vec![],
     }
 }
@@ -774,7 +774,7 @@ fn declared_name(src: &[u8], name: Node<'_>, strict: bool) -> String {
 fn js_function(src: &[u8], name: String, fun: Node<'_>, strict: bool) -> Decl {
     let (mut body, params) = js_typed_body(src, fun, js_formal_params(src, fun), strict);
     if strict && let Some(kind) = unsupported_syntax(src, fun) {
-        body.insert(0, refused_body_stmt(&kind));
+        body.insert(0, refused_stmt(&kind));
     }
     let ret = js_return_type(&body, &params);
     Decl::Function {
@@ -798,7 +798,7 @@ fn js_typed_body(
 ) -> (Vec<Stmt>, Vec<(String, Typ)>) {
     let mut body = fun
         .child_by_field_name("body")
-        .map(|body| js_body(src, body, strict))
+        .map(|body| js_body(src, body))
         .unwrap_or_default();
     // A package function has its strings inferred where every binding has
     // its own scope (`package_js`), so a substitution stays wrapped here.
@@ -1288,24 +1288,12 @@ const PACKAGE_BINARY_OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "&&", "||",
 ];
 const PACKAGE_UNARY_OPERATORS: &[&str] = &["-", "!"];
-/// A package body is lowered with strict arguments, so an argument that cannot
-/// be lowered refuses the call instead of disappearing from it.
+/// Every JavaScript body is lowered with strict arguments, so an argument
+/// that cannot be lowered refuses the call instead of disappearing from it.
 const PACKAGE_AST: AstShape = AstShape {
     strict_args: true,
     ..JS_AST
 };
-
-/// A statement the front would otherwise drop, or syntax outside the package
-/// subset. The callee carries the syntax node's name.
-fn refused_body_stmt(kind: &str) -> Stmt {
-    Stmt::Expr(Expr::Call {
-        callee: Box::new(Expr::Ident(format!(
-            "{}{kind}",
-            crate::core_ir::UNSUPPORTED_SYNTAX
-        ))),
-        args: vec![],
-    })
-}
 
 /// The first syntax in a package function that Inauguration does not compile.
 fn unsupported_syntax(src: &[u8], fun: Node<'_>) -> Option<String> {
@@ -1602,18 +1590,14 @@ fn js_return_type(body: &[Stmt], params: &[(String, Typ)]) -> Typ {
         .unwrap_or_else(|| Typ::Named("Any".into()))
 }
 
-pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
+pub(super) fn js_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     // `x => expr` has an expression for a body and returns its value.
     if body.kind() != "statement_block" {
-        return ast_expr(src, body, if strict { PACKAGE_AST } else { JS_AST })
+        return ast_expr(src, body, PACKAGE_AST)
             .map(|expr| vec![Stmt::Return(Some(expr))])
-            .unwrap_or_else(|| vec![unsupported_body_stmt()]);
+            .unwrap_or_else(|| vec![refused_stmt(body.kind())]);
     }
-    let mut statements = if strict {
-        js_block(src, body)
-    } else {
-        ast_body(src, body, JS_AST)
-    };
+    let mut statements = js_block(src, body, PACKAGE_AST);
     let constructor = body.parent().is_some_and(|parent| {
         parent.kind() == "method_definition"
             && parent
@@ -1632,10 +1616,10 @@ pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
     statements
 }
 
-/// The statements of one block of a package function. A comment between
+/// The statements of one block of a JavaScript function. A comment between
 /// statements is skipped. Every other statement is lowered on its own, so a
 /// statement the front would drop stays as a refusal.
-fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
+fn js_block(src: &[u8], block: Node<'_>, shape: AstShape) -> Vec<Stmt> {
     let mut locals = HashSet::new();
     let mut cursor = block.walk();
     let mut statements = Vec::new();
@@ -1643,19 +1627,34 @@ fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
         if matches!(child.kind(), "comment" | "empty_statement") {
             continue;
         }
-        statements.push(js_statement(src, child, &mut locals));
+        statements.push(js_statement(src, child, &mut locals, shape));
     }
     statements
 }
 
-fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -> Stmt {
+fn js_statement(
+    src: &[u8],
+    statement: Node<'_>,
+    locals: &mut HashSet<String>,
+    shape: AstShape,
+) -> Stmt {
     // `if` and `while` are lowered here: the shared lowering would also read a
     // block nested in the body of an `if` as its `else`.
     match statement.kind() {
         "if_statement" => {
-            let condition = js_condition(src, statement);
-            let then_body = js_branch(src, statement.child_by_field_name("consequence"), locals);
-            let else_body = js_branch(src, statement.child_by_field_name("alternative"), locals);
+            let condition = js_condition(src, statement, shape);
+            let then_body = js_branch(
+                src,
+                statement.child_by_field_name("consequence"),
+                locals,
+                shape,
+            );
+            let else_body = js_branch(
+                src,
+                statement.child_by_field_name("alternative"),
+                locals,
+                shape,
+            );
             Stmt::If {
                 cond: condition,
                 then_body,
@@ -1664,33 +1663,85 @@ fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -
         }
         "while_statement" => Stmt::Loop {
             kind: crate::core_ir::LoopKind::While,
-            cond: Some(js_condition(src, statement)),
-            body: js_branch(src, statement.child_by_field_name("body"), locals),
+            cond: Some(js_condition(src, statement, shape)),
+            body: js_branch(src, statement.child_by_field_name("body"), locals, shape),
         },
-        _ => ast_stmt(src, statement, PACKAGE_AST, locals)
-            .unwrap_or_else(|| refused_body_stmt(statement.kind())),
+        // A bare block keeps its statements, each lowered on its own.
+        "statement_block" => Stmt::Expr(Expr::Block {
+            body: js_block(src, statement, shape),
+            result: None,
+        }),
+        // Two declarators would lower as one. The other, and what its
+        // initializer does, would be lost.
+        "lexical_declaration" | "variable_declaration" if declarators(statement) > 1 => {
+            refused_stmt(statement.kind())
+        }
+        _ => match ast_stmt(src, statement, shape, locals) {
+            // `return value` must not become `return` when the front cannot
+            // lower the value.
+            Some(Stmt::Return(None)) if returns_a_value(statement) => {
+                refused_stmt("return_statement")
+            }
+            Some(stmt) if is_unnamed_refusal(&stmt) => refused_stmt(statement.kind()),
+            Some(stmt) => stmt,
+            None => refused_stmt(statement.kind()),
+        },
     }
 }
 
-fn js_condition(src: &[u8], statement: Node<'_>) -> Expr {
+/// Whether a `return` statement has a value. A comment is not one.
+fn returns_a_value(statement: Node<'_>) -> bool {
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .any(|child| !child.is_extra())
+}
+
+/// How many variables a declaration declares.
+fn declarators(statement: Node<'_>) -> usize {
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "variable_declarator")
+        .count()
+}
+
+/// Whether a statement is the refusal the shared lowering writes, which names
+/// no statement.
+fn is_unnamed_refusal(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Expr(Expr::Call { callee, args })
+        if args.is_empty()
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::UNSUPPORTED_DEFINED_BODY))
+}
+
+fn js_condition(src: &[u8], statement: Node<'_>, shape: AstShape) -> Expr {
     statement
         .child_by_field_name("condition")
-        .and_then(|condition| ast_expr(src, condition, PACKAGE_AST))
+        .and_then(|condition| ast_expr(src, condition, shape))
         .unwrap_or_else(|| refused_expr("a condition"))
 }
 
 /// The statements of one branch of an `if` or of a `while` body.
-fn js_branch(src: &[u8], branch: Option<Node<'_>>, locals: &mut HashSet<String>) -> Vec<Stmt> {
+fn js_branch(
+    src: &[u8],
+    branch: Option<Node<'_>>,
+    locals: &mut HashSet<String>,
+    shape: AstShape,
+) -> Vec<Stmt> {
     let Some(mut branch) = branch else {
         return Vec::new();
     };
     if branch.kind() == "else_clause" {
         branch = last_named(branch).unwrap_or(branch);
     }
+    // `if (condition);` and `while (condition);` have an empty branch.
+    if branch.kind() == "empty_statement" {
+        return Vec::new();
+    }
     if branch.kind() == "statement_block" {
-        js_block(src, branch)
+        js_block(src, branch, shape)
     } else {
-        vec![js_statement(src, branch, locals)]
+        vec![js_statement(src, branch, locals, shape)]
     }
 }
 
