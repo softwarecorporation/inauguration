@@ -69,13 +69,16 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 |---------|--------|
 | `.in` / `.icore` | parse, typecheck, native/JIT |
 | Rust (simple functions, structs, methods) | parse, native binary (as+ld) |
-| Rust (closures, generics, traits, async, unsafe) | parse only / skipped |
+| Rust (closures, traits, async, unsafe) | parse only / skipped |
+| Rust generic functions and `impl Trait` parameters | specialize when argument types are known; a trait bound is checked where the body uses it |
 | 37 other languages (Swift, Go, Zig, etc.) | Tree-sitter parse → Core IR |
 | Native AArch64 backend | JIT + Mach-O binary |
 | Native x86_64 backend | JIT + freestanding boot image |
 | MIR layer | offset-deferred assembly |
 | Compiler daemon | Unix socket server, eval/build path |
 | Self-hosting (native) | in progress |
+
+A generic function or `impl Trait` parameter specializes when a call's argument types are known. A trait bound is checked where the function body uses it: each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. A bound that the body never uses is accepted without a check, which is a deliberate difference from rustc.
 
 ## Performance
 
