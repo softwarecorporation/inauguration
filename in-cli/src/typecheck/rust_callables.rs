@@ -551,6 +551,7 @@ pub(super) fn finish(
             .unwrap_or_else(|| checker.expr_type(expr, facts, env))
     });
     let mut callable_result = false;
+    let mut unowned_result = false;
     if cast_result.is_none()
         && let Expr::Call { callee, args } = expr
     {
@@ -571,12 +572,30 @@ pub(super) fn finish(
                     "incompatible Rust callable argument count".into(),
                 ));
             }
+            // A call through a function value is owned only with a Word64
+            // Int signature. Outside that domain it is refused below as
+            // unsupported. Its arguments and result are then source types
+            // with no runtime counterpart, so they are not compared with the
+            // runtime types of the call: a difference there is not a fault in
+            // the program. A fault an argument's own type carries still is.
+            let unowned = local && (!word64 || !supported(&callable, lower));
             for (index, expected) in callable.parameters.iter().enumerate() {
                 let argument = inputs
                     .arguments
                     .and_then(|values| values.get(index))
                     .and_then(Option::as_ref);
                 if !local && !encoded(expected) && !argument.is_some_and(encoded) {
+                    continue;
+                }
+                if unowned
+                    && let Some(actual) = argument
+                    && let Some(carried) = type_proofs::failure_in_type(actual)
+                {
+                    // A fault the argument's own type carries is still a fault.
+                    failure = type_proofs::prefer_failure(failure, Some(carried));
+                    continue;
+                }
+                if unowned {
                     continue;
                 }
                 failure = type_proofs::prefer_failure(
@@ -601,7 +620,8 @@ pub(super) fn finish(
             if local || encoded(&callable.result) {
                 actual = Some(callable.result.clone());
             }
-            if local && (!word64 || !supported(&callable, lower)) {
+            unowned_result = unowned;
+            if unowned {
                 failure = type_proofs::prefer_failure(
                     failure,
                     Some(unsupported(
@@ -625,7 +645,9 @@ pub(super) fn finish(
     }
     if let Some(expected) = expected {
         // Only callable source edges are new validation obligations here.
-        if callable_result || encoded(expected) || actual.as_ref().is_some_and(encoded) {
+        if !unowned_result
+            && (callable_result || encoded(expected) || actual.as_ref().is_some_and(encoded))
+        {
             failure = type_proofs::prefer_failure(
                 failure,
                 match &actual {
