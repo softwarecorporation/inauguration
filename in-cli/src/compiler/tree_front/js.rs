@@ -1,6 +1,6 @@
 use super::extract::{
     AstShape, TEMPLATE_SUBSTITUTION, ast_body, ast_expr, ast_stmt, collect_kinds, find_return_expr,
-    first_named, node_txt, normalize_entry, refused_expr, unsupported_body_stmt,
+    first_named, last_named, node_txt, normalize_entry, refused_expr, unsupported_body_stmt,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use crate::core_opt::map_stmt_exprs_mut;
@@ -52,12 +52,13 @@ pub(super) fn extract_js_package(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>
 fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
 
-    let mut statements = root.walk();
-    for statement in root.named_children(&mut statements) {
+    // `exports.f = …` and `module.exports.f = …` publish a function.
+    let mut exported = Vec::new();
+    for statement in root.named_children(&mut root.walk()) {
         if statement.kind() == "expression_statement"
             && let Some(decl) = js_exported_function(src, statement, strict)
         {
-            decls.push(decl);
+            exported.push(decl);
         }
     }
 
@@ -69,24 +70,44 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
         }
     }
 
+    // A package offers only what the top level declares. A function declared
+    // inside another function is not visible from elsewhere, so it is not collected.
     let mut func_nodes = Vec::new();
-    collect_kinds(
-        root,
-        &["function_declaration", "generator_function_declaration"],
-        &mut func_nodes,
-    );
+    let mut var_nodes = Vec::new();
+    if strict {
+        for statement in root.named_children(&mut root.walk()) {
+            let declaration = match statement.kind() {
+                "export_statement" => statement.child_by_field_name("declaration"),
+                _ => Some(statement),
+            };
+            let Some(declaration) = declaration else {
+                continue;
+            };
+            match declaration.kind() {
+                "function_declaration" | "generator_function_declaration" => {
+                    func_nodes.push(declaration)
+                }
+                "lexical_declaration" | "variable_declaration" => var_nodes.push(declaration),
+                _ => {}
+            }
+        }
+    } else {
+        collect_kinds(
+            root,
+            &["function_declaration", "generator_function_declaration"],
+            &mut func_nodes,
+        );
+        collect_kinds(
+            root,
+            &["lexical_declaration", "variable_declaration"],
+            &mut var_nodes,
+        );
+    }
     for f in func_nodes {
         if let Some(d) = js_function_decl(src, f, strict) {
             decls.push(d);
         }
     }
-
-    let mut var_nodes = Vec::new();
-    collect_kinds(
-        root,
-        &["lexical_declaration", "variable_declaration"],
-        &mut var_nodes,
-    );
     for v in var_nodes {
         let mut vdec_nodes = Vec::new();
         collect_kinds(v, &["variable_declarator"], &mut vdec_nodes);
@@ -97,8 +118,49 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
         }
     }
 
+    if strict {
+        // JavaScript lets a later definition replace an earlier one of the same
+        // name. Refuse the name instead of guessing which definition runs.
+        let mut definitions: HashMap<String, usize> = HashMap::new();
+        for decl in exported
+            .iter()
+            .chain(decls.iter())
+            .filter_map(function_name)
+        {
+            *definitions
+                .entry(decl.trim_start_matches("exports.").to_string())
+                .or_default() += 1;
+        }
+        for decl in exported.iter_mut().chain(decls.iter_mut()) {
+            let Decl::Function { name, body, .. } = decl else {
+                continue;
+            };
+            if definitions.get(name.trim_start_matches("exports.")) > Some(&1) {
+                body.insert(0, refused_body_stmt("a second definition of the same name"));
+            }
+        }
+        decls.extend(exported);
+    } else {
+        // A file run on its own keeps a declared function over an export of
+        // the same name, as it did before exports were read.
+        for decl in exported {
+            if function_name(&decl)
+                .is_none_or(|name| !decls.iter().any(|decl| function_name(decl) == Some(name)))
+            {
+                decls.push(decl);
+            }
+        }
+    }
+
     rewrite_constructor_calls(&mut decls);
     Ok(decls)
+}
+
+fn function_name(decl: &Decl) -> Option<&str> {
+    match decl {
+        Decl::Function { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 fn js_class_decl<'a>(src: &[u8], class_node: Node<'a>) -> Option<Decl> {
@@ -197,9 +259,13 @@ fn js_exported_function(src: &[u8], statement: Node<'_>, strict: bool) -> Option
     if !publishes {
         return None;
     }
-    let name = node_txt(src, target.child_by_field_name("property")?)
-        .trim()
-        .to_string();
+    // A package function published only here has no name of its own: `h` in
+    // `exports.h = …` is a property, so another function cannot call `h()`.
+    let name = format!(
+        "{}{}",
+        if strict { "exports." } else { "" },
+        node_txt(src, target.child_by_field_name("property")?).trim()
+    );
     let value = assignment.child_by_field_name("right")?;
     if !matches!(value.kind(), "arrow_function" | "function_expression") {
         return None;
@@ -794,7 +860,51 @@ fn unsupported_syntax(src: &[u8], fun: Node<'_>) -> Option<String> {
     {
         return Some("an async or generator function".to_string());
     }
-    unsupported_node(src, fun.child_by_field_name("body")?)
+    let body = fun.child_by_field_name("body")?;
+    // JavaScript throws when a `const` is assigned. Inauguration would assign.
+    let mut constants = Vec::new();
+    let mut assigned = Vec::new();
+    let mut nodes = Vec::new();
+    named_nodes(body, &mut nodes);
+    for node in nodes {
+        match node.kind() {
+            "lexical_declaration"
+                if node
+                    .child_by_field_name("kind")
+                    .is_some_and(|kind| node_txt(src, kind) == "const") =>
+            {
+                let mut declarators = Vec::new();
+                collect_kinds(node, &["variable_declarator"], &mut declarators);
+                constants.extend(declarators.iter().filter_map(|declarator| {
+                    declarator
+                        .child_by_field_name("name")
+                        .map(|name| node_txt(src, name).to_string())
+                }));
+            }
+            "assignment_expression" => {
+                if let Some(left) = node.child_by_field_name("left")
+                    && left.kind() == "identifier"
+                {
+                    assigned.push(node_txt(src, left).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = assigned.iter().find(|name| constants.contains(name)) {
+        return Some(format!("an assignment to the constant `{name}`"));
+    }
+    unsupported_node(src, body)
+}
+
+fn named_nodes<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
+    if node.is_named() {
+        out.push(node);
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        named_nodes(child, out);
+    }
 }
 
 fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
@@ -805,9 +915,26 @@ fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
         "unary_expression" => node
             .child_by_field_name("operator")
             .is_some_and(|operator| !PACKAGE_UNARY_OPERATORS.contains(&node_txt(src, operator))),
-        "string" => node
-            .named_children(&mut node.walk())
-            .any(|part| part.kind() != "string_fragment"),
+        // The front keeps a string literal as written between its outer quotes
+        // and reads no escape, so both would change the value.
+        "string" => {
+            let text = node_txt(src, node);
+            let inner = text.get(1..text.len().saturating_sub(1)).unwrap_or("");
+            node.named_children(&mut node.walk())
+                .any(|part| part.kind() != "string_fragment")
+                || inner.starts_with(['"', '\''])
+                || inner.ends_with(['"', '\''])
+        }
+        // An assignment is a statement. Inside an expression the shared
+        // lowering would keep only its left side.
+        "assignment_expression" => node
+            .parent()
+            .is_none_or(|parent| parent.kind() != "expression_statement"),
+        // A comment between the statements of a block is skipped. Deeper inside
+        // a statement the shared lowering would read it as the statement's expression.
+        "comment" => node
+            .parent()
+            .is_none_or(|parent| parent.kind() != "statement_block"),
         // Two declarators would lower as one; the other would be lost.
         "lexical_declaration" | "variable_declaration" => {
             node.named_children(&mut node.walk())
@@ -856,20 +983,7 @@ pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
             .unwrap_or_else(|| vec![unsupported_body_stmt()]);
     }
     let mut statements = if strict {
-        // A package keeps a statement the front would drop as a refusal.
-        let mut locals = HashSet::new();
-        let mut cursor = body.walk();
-        let mut statements = Vec::new();
-        for child in body.named_children(&mut cursor) {
-            if matches!(child.kind(), "comment" | "empty_statement") {
-                continue;
-            }
-            statements.push(
-                ast_stmt(src, child, JS_AST, &mut locals)
-                    .unwrap_or_else(|| refused_body_stmt("statement")),
-            );
-        }
-        statements
+        js_block(src, body)
     } else {
         ast_body(src, body, JS_AST)
     };
@@ -889,6 +1003,68 @@ pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
         statements.push(Stmt::Return(None));
     }
     statements
+}
+
+/// The statements of one block of a package function. A comment between
+/// statements is skipped. Every other statement is lowered on its own, so a
+/// statement the front would drop stays as a refusal.
+fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
+    let mut locals = HashSet::new();
+    let mut cursor = block.walk();
+    let mut statements = Vec::new();
+    for child in block.named_children(&mut cursor) {
+        if matches!(child.kind(), "comment" | "empty_statement") {
+            continue;
+        }
+        statements.push(js_statement(src, child, &mut locals));
+    }
+    statements
+}
+
+fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -> Stmt {
+    // `if` and `while` are lowered here: the shared lowering would also read a
+    // block nested in the body of an `if` as its `else`.
+    match statement.kind() {
+        "if_statement" => {
+            let condition = js_condition(src, statement);
+            let then_body = js_branch(src, statement.child_by_field_name("consequence"), locals);
+            let else_body = js_branch(src, statement.child_by_field_name("alternative"), locals);
+            Stmt::If {
+                cond: condition,
+                then_body,
+                else_body,
+            }
+        }
+        "while_statement" => Stmt::Loop {
+            kind: crate::core_ir::LoopKind::While,
+            cond: Some(js_condition(src, statement)),
+            body: js_branch(src, statement.child_by_field_name("body"), locals),
+        },
+        _ => ast_stmt(src, statement, JS_AST, locals)
+            .unwrap_or_else(|| refused_body_stmt(statement.kind())),
+    }
+}
+
+fn js_condition(src: &[u8], statement: Node<'_>) -> Expr {
+    statement
+        .child_by_field_name("condition")
+        .and_then(|condition| ast_expr(src, condition, JS_AST))
+        .unwrap_or_else(|| refused_expr("a condition"))
+}
+
+/// The statements of one branch of an `if` or of a `while` body.
+fn js_branch(src: &[u8], branch: Option<Node<'_>>, locals: &mut HashSet<String>) -> Vec<Stmt> {
+    let Some(mut branch) = branch else {
+        return Vec::new();
+    };
+    if branch.kind() == "else_clause" {
+        branch = last_named(branch).unwrap_or(branch);
+    }
+    if branch.kind() == "statement_block" {
+        js_block(src, branch)
+    } else {
+        vec![js_statement(src, branch, locals)]
+    }
 }
 
 #[cfg(test)]

@@ -62,28 +62,26 @@ pub fn package_import_bindings_for_semantic_import(
     manifest: &PackageManifest,
     lock: Option<&PackageLock>,
 ) -> Vec<InExternBinding> {
-    let resolved =
-        crate::package_manifest::resolve_semantic_imports(&[import.to_string()], Some(manifest))
-            .into_iter()
-            .next()
-            .unwrap_or(crate::package_manifest::PackageSemanticImport {
-                import: import.to_string(),
-                dependency: None,
-                status: "unresolved".to_string(),
-                reason: "package-manifest-missing".to_string(),
-            });
-    if resolved.status != "resolved" {
+    let Some((dependency_key, dependency)) = resolved_dependency(import, manifest) else {
         return Vec::new();
+    };
+    bindings_for_dependency(package_root, &dependency_key, dependency, lock)
+}
+
+/// The dependency a semantic import resolves to in `manifest`.
+fn resolved_dependency<'a>(
+    import: &str,
+    manifest: &'a PackageManifest,
+) -> Option<(String, &'a PackageDependency)> {
+    let resolved =
+        crate::package_manifest::resolve_semantic_imports(&[import.to_string()], Some(manifest));
+    let resolved = resolved.into_iter().next()?;
+    if resolved.status != "resolved" {
+        return None;
     }
-    let dependency_key = match resolved.dependency.as_ref() {
-        Some(key) => key,
-        None => return Vec::new(),
-    };
-    let dependency = match manifest.dependencies.get(dependency_key) {
-        Some(dep) => dep,
-        None => return Vec::new(),
-    };
-    bindings_for_dependency(package_root, dependency_key, dependency, lock)
+    let dependency_key = resolved.dependency?;
+    let dependency = manifest.dependencies.get(&dependency_key)?;
+    Some((dependency_key, dependency))
 }
 
 /// The declarations a resolved semantic import adds to an `.in` module whose
@@ -99,18 +97,7 @@ pub fn package_import_decls_for_semantic_import(
     lock: Option<&PackageLock>,
     caller_decls: &[Decl],
 ) -> Result<Vec<Decl>, String> {
-    let resolved =
-        crate::package_manifest::resolve_semantic_imports(&[import.to_string()], Some(manifest));
-    let Some(resolved) = resolved.into_iter().next() else {
-        return Ok(Vec::new());
-    };
-    if resolved.status != "resolved" {
-        return Ok(Vec::new());
-    }
-    let Some(dependency_key) = resolved.dependency else {
-        return Ok(Vec::new());
-    };
-    let Some(dependency) = manifest.dependencies.get(&dependency_key) else {
+    let Some((dependency_key, dependency)) = resolved_dependency(import, manifest) else {
         return Ok(Vec::new());
     };
     let Some(install_path) =

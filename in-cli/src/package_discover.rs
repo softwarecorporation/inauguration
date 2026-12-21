@@ -77,12 +77,22 @@ fn discover_npm_package(
     install_path: &Path,
     package_ref: &PackageRef,
 ) -> Result<Vec<PackageExportBinding>, String> {
-    if !install_path.join("package.json").is_file() {
+    if !install_path.join("package.json").is_file() && !install_path.join("index.js").is_file() {
         return Ok(vec![fallback_binding(package_ref)]);
     }
     // Inauguration lowers the entry file itself, so no program is invoked.
-    let functions = crate::package_js::npm_package_functions(install_path, &package_ref.name, &[])
-        .unwrap_or_default();
+    // A package whose entry cannot be read offers nothing, and the install says so.
+    let functions =
+        match crate::package_js::npm_package_functions(install_path, &package_ref.name, &[]) {
+            Ok(functions) => functions,
+            Err(error) => {
+                eprintln!(
+                    "in: warning: npm package `{}` offers no function: {error}",
+                    package_ref.name
+                );
+                Vec::new()
+            }
+        };
     Ok(functions
         .iter()
         .filter_map(|decl| {

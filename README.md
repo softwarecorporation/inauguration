@@ -35,19 +35,25 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
   JavaScript as `<package>_<function>`. Inauguration lowers the package entry
   file (`main` in `package.json`, else `index.js`) with its own JavaScript
   front and compiles those functions into the same program. It starts no Node
-  process and embeds no JavaScript engine.
-- **Which JavaScript runs**: a function of that entry file whose parameters and
-  return value are `Int`, `Float`, `Bool` or `String` (or that returns
-  nothing), with types Inauguration infers from how the function uses them.
-  Its body may use number, boolean and string literals without escapes,
-  parameters, local variables, assignments, `+`, `-` and `*` on numbers, `%`
-  on integers, `/` on `Float` values, comparisons, `&&`, `||`, `!`, unary `-`,
-  `if`/`else`, `while`, `return`, string concatenation with `+` and template
-  literals, and calls to other functions of the same file that also compile.
-  Everything else does not run, including classes, objects, arrays, closures,
-  variables defined outside functions, `require` or imports of other files,
-  `for` loops, `try`/`catch`, `switch`, compound assignments such as `+=`,
-  integer division, and any other call, such as `console.log` or a method.
+  process and embeds no JavaScript engine. A package that ships an
+  `inauguration.adapter.json` keeps the adapter its author declared.
+- **Which JavaScript runs**: a function declared at the top level of that
+  entry file whose parameters and return value are `Int`, `Float`, `Bool` or
+  `String` (or that returns nothing), with types Inauguration infers from how
+  the function uses them. Its body may use number, boolean and string literals
+  without escapes, parameters, local variables, assignments as separate
+  statements, `+`, `-` and `*` on numbers, `%` on integers and `/` on `Float`
+  values, each only by a literal other than zero, comparisons of two values
+  of one type, order comparisons of numbers, `&&` and `||` on booleans, `!`,
+  unary `-`, `if`/`else`, `while`, `return`, string concatenation with `+` and
+  template literals, and calls to other declared functions of the same file
+  that also compile. Everything else does not run, including classes,
+  objects, arrays, closures, variables defined outside functions, `require`
+  or imports of other files, `for` loops, `try`/`catch`, `switch`, compound
+  assignments such as `+=`, an assignment inside an expression, division of
+  two integers, division by a value that may be zero, a function declared
+  inside another function, a name defined more than once, and any other
+  call, such as `console.log` or a method.
   A function that cannot be compiled is not offered: a program that calls it
   does not compile. `in execute` stops before anything runs and `in build`
   writes no artifact, and the error names the function and, when a parameter's

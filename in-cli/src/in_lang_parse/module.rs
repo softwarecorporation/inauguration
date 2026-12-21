@@ -24,6 +24,18 @@ struct ParsedInModule {
     module: UnifiedModule,
     pending_globals: HashSet<String>,
     empty_brace_fns: HashSet<String>,
+    /// Names this file received from the packages its `use` lines import.
+    package_decls: HashSet<String>,
+}
+
+fn declaration_name(decl: &Decl) -> Option<&str> {
+    match decl {
+        Decl::Function { name, .. }
+        | Decl::Struct { name, .. }
+        | Decl::Class { name, .. }
+        | Decl::Global { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 fn parse_module_from_blocks<'a>(
@@ -187,6 +199,7 @@ fn parse_module_from_blocks<'a>(
         module: UnifiedModule::new(decls),
         pending_globals,
         empty_brace_fns,
+        package_decls: HashSet::new(),
     })
 }
 
@@ -223,12 +236,14 @@ fn parse_in_module_from_items(
         mut module,
         pending_globals,
         empty_brace_fns,
+        ..
     } = parse_module_from_blocks(
         items.iter().filter(|(_, text)| is_core_decl_item(text)),
         counts,
     )?;
     module.identity = identity;
     let mut std_decls = Vec::new();
+    let mut package_decls = HashSet::new();
     for import in surface.imports {
         std_decls.extend(
             in_standard_import_bindings(&import)
@@ -244,16 +259,21 @@ fn parse_in_module_from_items(
             crate::package_lock::load_package_lock(&lock_root.lock_path).ok()
         });
         for import in &surface.semantic_imports {
-            std_decls.extend(
-                crate::package_extern::package_import_decls_for_semantic_import(
-                    import,
-                    &root.root,
-                    &manifest,
-                    lock.as_ref(),
-                    &module.decls,
-                )
-                .map_err(|error| format!(".in: use {import}: {error}"))?,
+            let decls = crate::package_extern::package_import_decls_for_semantic_import(
+                import,
+                &root.root,
+                &manifest,
+                lock.as_ref(),
+                &module.decls,
+            )
+            .map_err(|error| format!(".in: use {import}: {error}"))?;
+            package_decls.extend(
+                decls
+                    .iter()
+                    .filter_map(declaration_name)
+                    .map(str::to_string),
             );
+            std_decls.extend(decls);
         }
     }
     for binding in &surface.semantic_bindings {
@@ -270,6 +290,7 @@ fn parse_in_module_from_items(
     Ok(ParsedInModule {
         module,
         pending_globals,
+        package_decls,
         empty_brace_fns,
     })
 }
@@ -280,6 +301,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
         mut module,
         mut pending_globals,
         empty_brace_fns,
+        ..
     } = parsed;
     if module
         .decls
@@ -573,22 +595,32 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
         .pop()
         .ok_or_else(|| format!("{}: missing root module", path.display()))?;
     let identity = root.module.identity.clone();
+    // A package function that more than one file imports is added once.
+    let mut package_decls = root.package_decls.clone();
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
-    for parsed in files
-        .into_iter()
-        .map(|(_, parsed)| parsed)
-        .chain(std::iter::once(root))
-    {
-        decls.extend(parsed.module.decls);
+    for parsed in files.into_iter().map(|(_, parsed)| parsed) {
+        for decl in parsed.module.decls {
+            let imported = declaration_name(&decl)
+                .filter(|name| parsed.package_decls.contains(*name))
+                .is_some_and(|name| !package_decls.insert(name.to_string()));
+            if imported {
+                continue;
+            }
+            decls.push(decl);
+        }
         pending_globals.extend(parsed.pending_globals);
         empty_brace_fns.extend(parsed.empty_brace_fns);
     }
+    decls.extend(root.module.decls);
+    pending_globals.extend(root.pending_globals);
+    empty_brace_fns.extend(root.empty_brace_fns);
     Ok(ParsedInModule {
         module: UnifiedModule::with_identity(decls, identity),
         pending_globals,
         empty_brace_fns,
+        package_decls,
     })
 }
 

@@ -12947,3 +12947,33 @@ fn a_call_to_an_npm_function_that_cannot_be_compiled_stops_before_execution() {
         );
     }
 }
+
+#[test]
+fn a_package_imported_by_two_files_is_compiled_once() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project("exports.greet = name => `hello ${name}`;\n");
+    fs::write(
+            root.join("helper.in"),
+            "package npm-project;\nmodule npm-project.helper;\nuse npm:demo;\n\nfn helper() -> String { return demo_greet(\"Lin\"); }\n",
+        )
+        .unwrap();
+    fs::write(
+            &source,
+            "package npm-project;\nmodule npm-project.main;\nimport \"./helper.in\";\nuse npm:demo;\n\nfn main() -> String { return helper() + demo_greet(\"Ada\"); }\n",
+        )
+        .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_dir_all(&root).unwrap();
+    assert!(report.success, "{report:?}");
+    assert_eq!(
+        report.eval_result,
+        Some(EvalValue::Str("hello Linhello Ada".to_string()))
+    );
+}

@@ -25,12 +25,7 @@ pub fn npm_package_functions(
     package: &str,
     caller_decls: &[Decl],
 ) -> Result<Vec<Decl>, String> {
-    let entry = entry_path(install_path)?;
-    let entry_name = entry
-        .strip_prefix(install_path)
-        .unwrap_or(&entry)
-        .display()
-        .to_string();
+    let (entry, entry_name) = entry_path(install_path)?;
     let module = crate::compiler::tree_front::parse_javascript_package(&entry)
         .map_err(|error| format!("entry `{entry_name}`: {error}"))?;
     let functions: Vec<Decl> = module
@@ -38,9 +33,13 @@ pub fn npm_package_functions(
         .into_iter()
         .filter(|decl| matches!(decl, Decl::Function { .. }))
         .collect();
-    let entry_functions: HashSet<String> = functions
+    // `exports.f = …` binds a property, not a name. Only a function that the
+    // entry declares with `function`, `const`, `let` or `var` can be called by
+    // another function of the package.
+    let declared: HashSet<String> = functions
         .iter()
-        .filter_map(|decl| function_name(decl).map(str::to_string))
+        .filter_map(|decl| function_name(decl).filter(|name| !name.starts_with("exports.")))
+        .map(str::to_string)
         .collect();
     let prefix = crate::package_discover::sanitize_symbol_component(package);
 
@@ -55,7 +54,7 @@ pub fn npm_package_functions(
         let mut resolved = 0;
         for decl in pending {
             let name = function_name(&decl).unwrap_or_default().to_string();
-            match compile_function(&decl, &entry_functions, &signatures) {
+            match compile_function(&decl, &declared, &refused, &signatures) {
                 Ok(done) => {
                     refused.remove(&name);
                     signatures.insert(name, done.signature);
@@ -79,7 +78,7 @@ pub fn npm_package_functions(
         .iter()
         .filter_map(|decl| {
             let name = function_name(decl)?;
-            Some((name.to_string(), format!("{prefix}_{name}")))
+            Some((name.to_string(), format!("{prefix}_{}", binding(name))))
         })
         .collect();
     map_decl_exprs_mut(&mut compiled, &mut |expr| {
@@ -103,7 +102,7 @@ pub fn npm_package_functions(
 
     let refused: HashMap<String, String> = refused
         .into_iter()
-        .map(|(name, reason)| (format!("{prefix}_{name}"), reason))
+        .map(|(name, reason)| (format!("{prefix}_{}", binding(&name)), reason))
         .collect();
     for decl in caller_decls.iter().chain(compiled.iter()) {
         let Decl::Function {
@@ -137,9 +136,16 @@ pub fn npm_package_functions(
     Ok(compiled)
 }
 
-/// The file a CommonJS package loads first: `main`, else `index.js`.
-fn entry_path(install_path: &Path) -> Result<PathBuf, String> {
-    let main = std::fs::read_to_string(install_path.join("package.json"))
+/// The file a CommonJS package loads first: `main`, else `index.js`. The
+/// entry must be a file inside the package.
+fn entry_path(install_path: &Path) -> Result<(PathBuf, String), String> {
+    let root = install_path.canonicalize().map_err(|error| {
+        format!(
+            "cannot read the package directory {}: {error}",
+            install_path.display()
+        )
+    })?;
+    let main = std::fs::read_to_string(root.join("package.json"))
         .ok()
         .and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
         .and_then(|manifest| {
@@ -149,13 +155,25 @@ fn entry_path(install_path: &Path) -> Result<PathBuf, String> {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "index.js".to_string());
-    let entry = install_path.join(&main);
-    entry.is_file().then_some(entry).ok_or_else(|| {
-        format!(
-            "the package has no entry `{main}` in {}",
-            install_path.display()
-        )
-    })
+    let entry = root
+        .join(&main)
+        .canonicalize()
+        .ok()
+        .filter(|entry| entry.starts_with(&root) && entry.is_file())
+        .ok_or_else(|| {
+            format!(
+                "the package has no entry `{main}` inside {}",
+                install_path.display()
+            )
+        })?;
+    Ok((entry, main))
+}
+
+/// The name a function of a package entry is offered under. A function that
+/// only `exports.f = …` publishes is offered as `f`, but `f` is not a name that
+/// another function of the package can call.
+fn binding(name: &str) -> &str {
+    name.strip_prefix("exports.").unwrap_or(name)
 }
 
 fn function_name(decl: &Decl) -> Option<&str> {
@@ -175,7 +193,8 @@ struct CompiledFunction {
 /// refused, and so is a call to anything this package did not compile.
 fn compile_function(
     decl: &Decl,
-    entry_functions: &HashSet<String>,
+    declared: &HashSet<String>,
+    refused: &HashMap<String, String>,
     signatures: &HashMap<String, Signature>,
 ) -> Result<CompiledFunction, String> {
     let Decl::Function {
@@ -190,12 +209,15 @@ fn compile_function(
     if let Some(marker) = first_marker(body) {
         return Err(
             match marker.strip_prefix(crate::core_ir::UNSUPPORTED_SYNTAX) {
+                Some(kind) if kind.starts_with("a second definition") => {
+                    "it is defined more than once, and Inauguration cannot tell which definition applies".to_string()
+                }
                 Some(kind) => format!("it uses {kind}, which Inauguration does not compile"),
                 None => format!("it uses JavaScript Inauguration does not compile (`{marker}`)"),
             },
         );
     }
-    if let Some(reason) = unresolvable_call(body, entry_functions, signatures) {
+    if let Some(reason) = unresolvable_call(body, declared, refused, signatures) {
         return Err(reason);
     }
     if let Some(name) = unbound_name(body, params, signatures) {
@@ -256,6 +278,21 @@ fn compile_function(
         };
         typed_params.push((param.clone(), typ.clone()));
     }
+    // Every expression must keep its meaning once compiled. Reading a type
+    // only where one was needed let an unchecked expression through.
+    if let Some(expr) = untyped_expression(body, &locals, signatures) {
+        return Err(format!(
+            "it computes {}, which Inauguration cannot match in JavaScript",
+            describe(&expr)
+        ));
+    }
+    // JavaScript yields Infinity or NaN for a zero divisor. Inauguration stops
+    // the program there, so the divisor must be a literal that cannot be zero.
+    if let Some(op) = division_by_variable(body) {
+        return Err(format!(
+            "it uses `{op}` with a divisor that may be zero, where JavaScript yields Infinity or NaN"
+        ));
+    }
     let ret = return_type(body, &locals, signatures)?;
 
     let structs = HashSet::<&str>::new();
@@ -275,16 +312,125 @@ fn compile_function(
         typed_params.iter().map(|(_, typ)| typ.clone()).collect(),
         ret.clone(),
     );
-    Ok(CompiledFunction {
-        decl: Decl::Function {
-            name: name.clone(),
-            params: typed_params,
-            ret,
-            body: body.clone(),
-            type_params: vec![],
-        },
-        signature,
+    let mut decl = Decl::Function {
+        name: name.clone(),
+        params: typed_params,
+        ret,
+        body: body.clone(),
+        type_params: vec![],
+    };
+    // Both operands have one type, so strict equality is the ordinary comparison.
+    // Not every backend lowers `===` on integers.
+    map_decl_exprs_mut(std::slice::from_mut(&mut decl), &mut |expr| {
+        let Expr::Binary { op, .. } = expr else {
+            return;
+        };
+        if op == "===" {
+            *op = "==".to_string();
+        } else if op == "!==" {
+            *op = "!=".to_string();
+        }
+    });
+    Ok(CompiledFunction { decl, signature })
+}
+
+/// The first expression in a body that has no type Inauguration can reproduce.
+fn untyped_expression(
+    body: &[Stmt],
+    env: &HashMap<String, Typ>,
+    signatures: &HashMap<String, Signature>,
+) -> Option<Expr> {
+    let mut statements = Vec::new();
+    collect_stmts(body, &mut statements);
+    statements.iter().find_map(|stmt| match stmt {
+        Stmt::Let(_, _, value)
+        | Stmt::Assign(_, value)
+        | Stmt::Return(Some(value))
+        | Stmt::Expr(value)
+        | Stmt::Throw(value) => untyped_expr(value, env, signatures),
+        Stmt::If { cond, .. } => untyped_expr(cond, env, signatures),
+        Stmt::Loop {
+            cond: Some(cond), ..
+        } => untyped_expr(cond, env, signatures),
+        Stmt::FieldAssign { base, value, .. } => {
+            untyped_expr(base, env, signatures).or_else(|| untyped_expr(value, env, signatures))
+        }
+        Stmt::IndexAssign {
+            base, index, value, ..
+        } => untyped_expr(base, env, signatures)
+            .or_else(|| untyped_expr(index, env, signatures))
+            .or_else(|| untyped_expr(value, env, signatures)),
+        _ => None,
     })
+}
+
+/// The innermost expression without a type. A call is checked through its
+/// arguments: its callee is a name that has already been resolved.
+fn untyped_expr(
+    expr: &Expr,
+    env: &HashMap<String, Typ>,
+    signatures: &HashMap<String, Signature>,
+) -> Option<Expr> {
+    if let Expr::Call { args, .. } = expr {
+        return args
+            .iter()
+            .find_map(|arg| untyped_expr(arg, env, signatures));
+    }
+    let mut found = None;
+    crate::core_ir::for_each_expr_child(expr, &mut |child| {
+        if found.is_none() {
+            found = untyped_expr(child, env, signatures);
+        }
+    });
+    found.or_else(|| {
+        type_of(expr, env, signatures)
+            .is_none()
+            .then(|| expr.clone())
+    })
+}
+
+/// A short name for an expression, for an error message.
+fn describe(expr: &Expr) -> String {
+    match expr {
+        Expr::IntLit(value) => value.to_string(),
+        Expr::FloatLit(value) => value.0.to_string(),
+        Expr::BoolLit(value) => value.to_string(),
+        Expr::StringLit(_) => "a string".to_string(),
+        Expr::Ident(name) => format!("`{name}`"),
+        Expr::Unary { op, expr } => {
+            format!("`{op}` applied to {}", describe(expr))
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            format!("`{op}` on {} and {}", describe(lhs), describe(rhs))
+        }
+        Expr::Call { .. } => "a call".to_string(),
+        _ => "an expression".to_string(),
+    }
+}
+
+/// `/` or `%` whose divisor is not a non-zero literal.
+fn division_by_variable(body: &[Stmt]) -> Option<&'static str> {
+    let mut found = None;
+    for stmt in body {
+        let mut scanned = stmt.clone();
+        map_stmt_exprs_mut(&mut scanned, &mut |expr| {
+            let Expr::Binary { op, rhs, .. } = expr else {
+                return;
+            };
+            let literal = match rhs.as_ref() {
+                Expr::IntLit(value) => *value != 0,
+                Expr::FloatLit(value) => value.0 != 0.0,
+                _ => false,
+            };
+            if found.is_none() && !literal && matches!(op.as_str(), "/" | "%") {
+                found = Some(if op == "/" { "/" } else { "%" });
+            }
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    found
 }
 
 /// The first compiler marker in a body. The JavaScript front writes one for
@@ -308,7 +454,8 @@ fn first_marker(body: &[Stmt]) -> Option<String> {
 /// The first call in `body` that does not reach a function this package compiled.
 fn unresolvable_call(
     body: &[Stmt],
-    entry_functions: &HashSet<String>,
+    declared: &HashSet<String>,
+    refused: &HashMap<String, String>,
     signatures: &HashMap<String, Signature>,
 ) -> Option<String> {
     let mut reason = None;
@@ -329,10 +476,15 @@ fn unresolvable_call(
                 return;
             };
             let Some((param_types, _)) = signatures.get(name.as_str()) else {
-                reason = Some(if entry_functions.contains(name.as_str()) {
-                    format!("it calls `{name}`, which Inauguration cannot compile")
-                } else {
-                    format!("it calls `{name}`, which is not defined in this package")
+                // A function that was refused keeps its own reason in the caller's.
+                reason = Some(match refused.get(name.as_str()) {
+                    Some(why) => {
+                        format!("it calls `{name}`, which Inauguration cannot compile: {why}")
+                    }
+                    None if declared.contains(name.as_str()) => {
+                        format!("it calls `{name}`, which Inauguration cannot compile")
+                    }
+                    None => format!("it calls `{name}`, which is not defined in this package"),
                 });
                 return;
             };
@@ -530,6 +682,11 @@ fn operand_requires(op: &str, other: &Typ) -> Option<Typ> {
         "+" | "-" | "*" | "<" | ">" | "<=" | ">=" if *other == Typ::Float => Some(Typ::Float),
         "+" | "-" | "*" | "<" | ">" | "<=" | ">=" if integer => Some(Typ::Int),
         "&&" | "||" if *other == Typ::Bool => Some(Typ::Bool),
+        // A comparison for equality fixes no type beyond the other operand's.
+        "==" | "!=" | "===" | "!==" if *other == Typ::Bool => Some(Typ::Bool),
+        "==" | "!=" | "===" | "!==" if *other == Typ::String => Some(Typ::String),
+        "==" | "!=" | "===" | "!==" if *other == Typ::Float => Some(Typ::Float),
+        "==" | "!=" | "===" | "!==" if integer => Some(Typ::Int),
         _ => None,
     }
 }
@@ -547,7 +704,8 @@ fn type_of(
         Expr::StringLit(_) => Some(Typ::String),
         Expr::Ident(name) => env.get(name).cloned(),
         Expr::Unary { op, expr } => match op.as_str() {
-            "!" => Some(Typ::Bool),
+            "!" => type_of(expr, env, signatures)
+                .and_then(|typ| (typ == Typ::Bool).then_some(Typ::Bool)),
             "-" => type_of(expr, env, signatures).and_then(numeric_type),
             _ => None,
         },
@@ -593,7 +751,10 @@ fn binary_type(op: &str, lhs: Option<Typ>, rhs: Option<Typ>) -> Option<Typ> {
         "%" if integer(&lhs) && integer(&rhs) => Some(Typ::Int),
         // Strings compare for order only through the methods of a JS runtime.
         "<" | ">" | "<=" | ">=" => (number(&lhs) && number(&rhs)).then_some(Typ::Bool),
-        "==" | "!=" | "===" | "!==" | "&&" | "||" => Some(Typ::Bool),
+        // Loose and strict equality agree only on two values of one type, and
+        // `&&` and `||` return an operand, so both must be booleans.
+        "==" | "!=" | "===" | "!==" => (lhs == rhs).then_some(Typ::Bool),
+        "&&" | "||" => (lhs == Typ::Bool && rhs == Typ::Bool).then_some(Typ::Bool),
         _ => None,
     }
 }
@@ -634,7 +795,7 @@ fn return_type(
     if returned.iter().any(Option::is_none) {
         return Err("it returns a value on some paths and none on others".to_string());
     }
-    if !matches!(body.last(), Some(Stmt::Return(Some(_)))) {
+    if !always_returns(body) {
         return Err("it can finish without returning a value".to_string());
     }
     let mut types = Vec::new();
@@ -657,6 +818,20 @@ fn return_type(
                 .join(" and ")
         )),
     }
+}
+
+/// Whether a body returns on every path. An `if` with an `else` where both
+/// branches return counts. A loop does not: it may run zero times.
+fn always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Return(_) => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => !else_body.is_empty() && always_returns(then_body) && always_returns(else_body),
+        _ => false,
+    })
 }
 
 fn collect_returns<'a>(stmts: &'a [Stmt], returned: &mut Vec<Option<&'a Expr>>) {
@@ -865,6 +1040,8 @@ mod tests {
                      exports.reset = n => { total = 1; return n * 2; };\n\
                      exports.step = (n, stride) => { let a = 1, b = 2; return n + a; };\n\
                      exports.blocked = n => { { let q = 1; } return n * 2; };\n\
+                     function turn(n) { for (;;) { n = n + 1; } }\n\
+                     exports.follow = n => turn(n);\n\
                      function inc(n) { return n + 1; }\n";
         let decls = compile(entry, &[calling("demo_inc", Expr::IntLit(1))]).expect("compile");
         assert_eq!(
@@ -896,9 +1073,15 @@ mod tests {
                 "demo_blocked",
                 "it uses statement_block, which Inauguration does not compile",
             ),
+            // `exports.spin` is a property, so `spin` is no name another function can call.
             (
                 "demo_wrap",
-                "it calls `spin`, which Inauguration cannot compile",
+                "it calls `spin`, which is not defined in this package",
+            ),
+            // The caller's error keeps the reason its callee was refused.
+            (
+                "demo_follow",
+                "it calls `turn`, which Inauguration cannot compile: it uses for_statement",
             ),
         ] {
             let error = compile(entry, &[calling(callee, Expr::IntLit(1))])
@@ -924,6 +1107,147 @@ mod tests {
             signatures(&decls),
             vec![("demo_one".to_string(), Vec::new(), Typ::Int)]
         );
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn syntax_that_would_lower_with_another_meaning_is_refused() {
+        for (entry, callee, reason) in [
+            // Integer division would drop the fraction that JavaScript keeps.
+            (
+                "function f() { if (1 / 2 > 0) { return 1; } return 0; }\n",
+                "demo_f",
+                "`/` on 1 and 2",
+            ),
+            // A zero divisor yields Infinity or NaN in JavaScript. Inauguration stops.
+            (
+                "function g(n) { if (5 % n == 0) { return \"yes\"; } return \"no\"; }\n",
+                "demo_g",
+                "a divisor that may be zero",
+            ),
+            // An assignment inside an expression would lower to its left side.
+            (
+                "function f() { let x = 1; return (x = 7); }\n",
+                "demo_f",
+                "it uses assignment_expression",
+            ),
+            // Assigning a constant throws in JavaScript.
+            (
+                "function f() { const x = 1; x = 2; return x; }\n",
+                "demo_f",
+                "an assignment to the constant `x`",
+            ),
+            // The comment would be read as the returned expression.
+            (
+                "function f(b) { if (b) { return /* note */ 7; } return 0; }\n",
+                "demo_f",
+                "it uses comment",
+            ),
+            // A later definition replaces an earlier one of the same name.
+            (
+                "exports.f = () => 1; exports.f = x => x;\n",
+                "demo_f",
+                "it is defined more than once",
+            ),
+            // `exports.h` is a property, not a name another function can call.
+            (
+                "exports.h = () => 9; exports.f = () => h();\n",
+                "demo_f",
+                "it calls `h`, which is not defined in this package",
+            ),
+            // A function declared inside another one is not visible from elsewhere.
+            (
+                "function outer() { function h() { return 9; } } function f() { return h(); }\n",
+                "demo_f",
+                "it calls `h`, which is not defined in this package",
+            ),
+            // Both quote characters would be stripped and the value would become Ada.
+            ("exports.f = () => \"'Ada'\";\n", "demo_f", "it uses string"),
+        ] {
+            let error = compile(entry, &[calling(callee, Expr::IntLit(1))])
+                .expect_err("a call to it must fail");
+            assert!(
+                error.contains(&format!("`main` calls `{callee}`")),
+                "{entry}: {error}"
+            );
+            assert!(error.contains(reason), "{entry}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_nested_if_is_not_read_as_an_else() {
+        let decls = compile(
+            "function f(b) { if (b) { if (true) { return 7; } } return 0; }\n",
+            &[],
+        )
+        .expect("compile");
+        let [Decl::Function { body, .. }] = decls.as_slice() else {
+            panic!("one function: {decls:?}");
+        };
+        let [
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            },
+            Stmt::Return(_),
+        ] = body.as_slice()
+        else {
+            panic!("{body:?}");
+        };
+        assert!(else_body.is_empty(), "{body:?}");
+        let [Stmt::If { else_body, .. }] = then_body.as_slice() else {
+            panic!("{body:?}");
+        };
+        assert!(else_body.is_empty(), "{body:?}");
+    }
+
+    #[test]
+    fn equality_and_returns_on_every_branch_keep_their_meaning() {
+        let decls = compile(
+            "function isZero(n) { return n === 0; }\n\
+             function sign(n) { if (n > 0) { return 1; } else { return -1; } }\n\
+             function same(a, b) { return a === b; }\n",
+            &[],
+        )
+        .expect("compile");
+        let found = signatures(&decls);
+        for expected in [
+            ("demo_isZero".to_string(), vec![Typ::Int], Typ::Bool),
+            ("demo_sign".to_string(), vec![Typ::Int], Typ::Int),
+        ] {
+            assert!(found.contains(&expected), "{expected:?} in {found:?}");
+        }
+        assert_eq!(found.len(), 2, "{found:?}");
+        // Not every backend lowers `===`. Two values of one type compare the same way with `==`.
+        let Some(Decl::Function { body, .. }) = decls.first() else {
+            panic!("{decls:?}");
+        };
+        let [Stmt::Return(Some(Expr::Binary { op, .. }))] = body.as_slice() else {
+            panic!("{body:?}");
+        };
+        assert_eq!(op, "==");
+        // Equality alone does not say which type two parameters share.
+        let error = compile(
+            "function same(a, b) { return a === b; }\n",
+            &[calling("demo_same", Expr::IntLit(1))],
+        )
+        .expect_err("a call to it must fail");
+        assert!(
+            error.contains("the type of parameter `a` cannot be inferred"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_entry_must_stay_inside_the_package() {
+        let temp = scratch();
+        std::fs::write(temp.join("package.json"), r#"{"main":"../outside.js"}"#)
+            .expect("package.json");
+        std::fs::write(temp.join("../outside.js"), "exports.f = () => 1;\n").expect("outside");
+        let error = npm_package_functions(&temp, "demo", &[]).expect_err("outside the package");
+        assert!(error.contains("has no entry `../outside.js`"), "{error}");
+        let _ = std::fs::remove_file(temp.join("../outside.js"));
         let _ = std::fs::remove_dir_all(&temp);
     }
 }
