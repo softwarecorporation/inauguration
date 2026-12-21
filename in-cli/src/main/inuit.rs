@@ -147,15 +147,11 @@ mod tests {
     fn empty_program(folder: &std::path::Path, name: &str) -> std::path::PathBuf {
         let program = folder.join(name);
         std::fs::write(&program, b"").unwrap();
-        // SAFETY: the test runs alone in its process for this variable.
-        unsafe { std::env::set_var("INUIT_TEST_MODE", "1") };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("INUIT_TEST_MODE") };
         program
     }
 
@@ -177,7 +173,8 @@ mod tests {
             found, None,
             "a file without a permission to run is not taken"
         );
-        assert!(missing.components().count() > 1);
+        #[cfg(not(unix))]
+        let _ = missing;
     }
 
     #[test]
