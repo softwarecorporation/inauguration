@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+use crate::core_ir::Decl;
 use crate::in_lang_parse::InExternBinding;
+use crate::in_lang_parse::surface::binding_decl;
 use crate::package_install::{INSTALLED_PACKAGE_METADATA, InstalledPackageMetadata};
 use crate::package_lock::PackageLock;
 use crate::package_manifest::{
@@ -60,28 +62,99 @@ pub fn package_import_bindings_for_semantic_import(
     manifest: &PackageManifest,
     lock: Option<&PackageLock>,
 ) -> Vec<InExternBinding> {
-    let resolved =
-        crate::package_manifest::resolve_semantic_imports(&[import.to_string()], Some(manifest))
-            .into_iter()
-            .next()
-            .unwrap_or(crate::package_manifest::PackageSemanticImport {
-                import: import.to_string(),
-                dependency: None,
-                status: "unresolved".to_string(),
-                reason: "package-manifest-missing".to_string(),
-            });
-    if resolved.status != "resolved" {
+    let Some((dependency_key, dependency)) = resolved_dependency(import, manifest) else {
         return Vec::new();
+    };
+    bindings_for_dependency(package_root, &dependency_key, dependency, lock)
+}
+
+/// The dependency a semantic import resolves to in `manifest`.
+fn resolved_dependency<'a>(
+    import: &str,
+    manifest: &'a PackageManifest,
+) -> Option<(String, &'a PackageDependency)> {
+    let resolved =
+        crate::package_manifest::resolve_semantic_imports(&[import.to_string()], Some(manifest));
+    let resolved = resolved.into_iter().next()?;
+    if resolved.status != "resolved" {
+        return None;
     }
-    let dependency_key = match resolved.dependency.as_ref() {
-        Some(key) => key,
-        None => return Vec::new(),
+    let dependency_key = resolved.dependency?;
+    let dependency = manifest.dependencies.get(&dependency_key)?;
+    Some((dependency_key, dependency))
+}
+
+/// What a semantic import resolves to: the directory of a package that
+/// Inauguration compiles itself, or else the import as written. Two files that
+/// import the same package name under different manifests get different
+/// identities and cannot share a declaration.
+pub fn package_identity(
+    import: &str,
+    package_root: &Path,
+    manifest: &PackageManifest,
+    lock: Option<&PackageLock>,
+) -> Option<String> {
+    let (dependency_key, dependency) = resolved_dependency(import, manifest)?;
+    let install_path =
+        resolve_dependency_install_path(package_root, &dependency_key, dependency, lock)?;
+    let compiled = crate::package_ref::package_ref_for_dependency(&dependency_key, dependency)
+        .is_some_and(|package_ref| {
+            package_ref.ecosystem == "npm"
+                && !install_path
+                    .join(crate::package_discover::PACKAGE_ADAPTER_FILE)
+                    .is_file()
+        });
+    if compiled {
+        install_path
+            .canonicalize()
+            .ok()
+            .map(|path| path.display().to_string())
+            .or_else(|| Some(install_path.display().to_string()))
+    } else {
+        Some(import.to_string())
+    }
+}
+
+/// The declarations a resolved semantic import adds to an `.in` module whose
+/// own declarations are `caller_decls`.
+///
+/// An npm package without an adapter is compiled by Inauguration itself (see
+/// [`crate::package_js`]). Any other dependency contributes declarations
+/// without bodies, as before.
+pub fn package_import_decls_for_semantic_import(
+    import: &str,
+    package_root: &Path,
+    manifest: &PackageManifest,
+    lock: Option<&PackageLock>,
+    caller_decls: &[Decl],
+) -> Result<Vec<Decl>, String> {
+    let Some((dependency_key, dependency)) = resolved_dependency(import, manifest) else {
+        return Ok(Vec::new());
     };
-    let dependency = match manifest.dependencies.get(dependency_key) {
-        Some(dep) => dep,
-        None => return Vec::new(),
+    let Some(install_path) =
+        resolve_dependency_install_path(package_root, &dependency_key, dependency, lock)
+    else {
+        return Ok(Vec::new());
     };
-    bindings_for_dependency(package_root, dependency_key, dependency, lock)
+    let package_ref = crate::package_ref::package_ref_for_dependency(&dependency_key, dependency);
+    if let Some(package_ref) = package_ref
+        && package_ref.ecosystem == "npm"
+        && !install_path
+            .join(crate::package_discover::PACKAGE_ADAPTER_FILE)
+            .is_file()
+    {
+        return crate::package_js::npm_package_functions(
+            &install_path,
+            &package_ref.name,
+            caller_decls,
+        );
+    }
+    Ok(
+        bindings_for_install_path(&install_path, &dependency_key, dependency)
+            .into_iter()
+            .map(|binding| binding_decl(&binding))
+            .collect(),
+    )
 }
 
 pub fn package_import_bindings_for_source(source_path: &Path) -> Vec<InExternBinding> {
@@ -123,11 +196,19 @@ fn bindings_for_dependency(
     dependency: &PackageDependency,
     lock: Option<&PackageLock>,
 ) -> Vec<InExternBinding> {
-    let install_path =
-        match resolve_dependency_install_path(package_root, dependency_key, dependency, lock) {
-            Some(path) => path,
-            None => return Vec::new(),
-        };
+    let Some(install_path) =
+        resolve_dependency_install_path(package_root, dependency_key, dependency, lock)
+    else {
+        return Vec::new();
+    };
+    bindings_for_install_path(&install_path, dependency_key, dependency)
+}
+
+fn bindings_for_install_path(
+    install_path: &Path,
+    dependency_key: &str,
+    dependency: &PackageDependency,
+) -> Vec<InExternBinding> {
     let metadata_path = install_path.join(INSTALLED_PACKAGE_METADATA);
     let metadata = match fs::read_to_string(&metadata_path)
         .ok()
@@ -161,12 +242,20 @@ fn bindings_for_dependency(
     metadata
         .bindings
         .iter()
-        .map(|binding| InExternBinding {
-            language: extern_language_for_ecosystem(&metadata.ecosystem).to_string(),
-            name: binding.symbol.clone(),
-            params: vec![],
-            required_capabilities: vec!["package.invoke".into()],
-            ret: crate::package_runtime::binding_return_type(binding),
+        .map(|binding| {
+            // Only an adapter that runs a program needs a capability to invoke it.
+            let required_capabilities = if binding.invoke.is_some() {
+                vec!["package.invoke".to_string()]
+            } else {
+                Vec::new()
+            };
+            InExternBinding {
+                language: extern_language_for_ecosystem(&metadata.ecosystem).to_string(),
+                name: binding.symbol.clone(),
+                params: vec![],
+                required_capabilities,
+                ret: crate::package_runtime::binding_return_type(binding),
+            }
         })
         .collect()
 }

@@ -12905,3 +12905,217 @@ fn test_finalize_report() {
         Some("forbidden external tool invocation(s): rustc")
     );
 }
+
+/// A project with one local npm package and no adapter, laid out as
+/// `in add npm:demo` with a `path:` version leaves it.
+fn npm_project(entry: &str) -> (PathBuf, PathBuf) {
+    let root = temp_path("npm-project");
+    let package = root.join("vendor/demo");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        root.join("inauguration.package"),
+        "name: npm-project\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"1.0.0\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
+    fs::write(package.join("index.js"), entry).unwrap();
+    let source = root.join("main.in");
+    (root, source)
+}
+
+fn write_npm_project_main(source: &std::path::Path, body: &str) {
+    fs::write(
+        source,
+        format!("package npm-project;\nmodule npm-project.main;\nuse npm:demo;\n{body}"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn npm_function_runs_in_the_jit_with_the_program_that_calls_it() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project("exports.greet = name => `hello ${name}`;\n");
+    for name in ["Ada", "Lin"] {
+        write_npm_project_main(
+            &source,
+            &format!("fn main() -> String {{ return demo_greet(\"{name}\"); }}\n"),
+        );
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(report.success, "{name}: {report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Str(format!("hello {name}")))
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_call_to_an_npm_function_that_cannot_be_compiled_stops_before_execution() {
+    let (root, source) =
+        npm_project("exports.greet = name => `hello ${name}`;\nexports.id = n => n;\n");
+    write_npm_project_main(&source, "fn main() -> Int { return demo_id(1); }\n");
+
+    // The same check guards `in execute` and `in build`: a native build fails
+    // before it writes an artifact, whether it builds a program or a library.
+    let mut library = default_request(
+        source.clone(),
+        CompileTarget::Native,
+        None,
+        Some(temp_path("npm-project-library")),
+    );
+    library.linkage = NativeLinkage::StaticLib;
+    let mut requests = vec![library];
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        requests.push(default_request(
+            source.clone(),
+            target,
+            Some("main"),
+            Some(temp_path("npm-project-program")),
+        ));
+    }
+    let reports = requests.iter().map(compile_owned).collect::<Vec<_>>();
+    fs::remove_dir_all(&root).unwrap();
+    for (request, report) in requests.iter().zip(&reports) {
+        let label = format!("{:?} {:?}", request.target, request.linkage);
+        assert!(
+            !report.success && !report.execution_started,
+            "{label}: {report:?}"
+        );
+        assert_eq!(report.artifact_path, None, "{label}: {report:?}");
+        assert!(
+            !request.out.as_ref().expect("an output path").exists(),
+            "{label}: {report:?}"
+        );
+        assert!(
+            report.error.as_deref().is_some_and(|error| {
+                error.contains("`main` calls `demo_id`")
+                    && error.contains("the type of parameter `n` cannot be inferred")
+            }),
+            "{label}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn a_package_imported_by_two_files_is_compiled_once() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project("exports.greet = name => `hello ${name}`;\n");
+    fs::write(
+            root.join("helper.in"),
+            "package npm-project;\nmodule npm-project.helper;\nuse npm:demo;\n\nfn helper() -> String { return demo_greet(\"Lin\"); }\n",
+        )
+        .unwrap();
+    fs::write(
+            &source,
+            "package npm-project;\nmodule npm-project.main;\nimport \"./helper.in\";\nuse npm:demo;\n\nfn main() -> String { return helper() + demo_greet(\"Ada\"); }\n",
+        )
+        .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_dir_all(&root).unwrap();
+    assert!(report.success, "{report:?}");
+    assert_eq!(
+        report.eval_result,
+        Some(EvalValue::Str("hello Linhello Ada".to_string()))
+    );
+}
+
+#[test]
+fn npm_numbers_are_javascript_numbers() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project(
+        "exports.half = () => 1 / 2;\nexports.big = () => 4611686018427387904 + 4611686018427387904;\nexports.local = b => { let y = 0; if (b) { let x = 1; y = x; } return y; }\n",
+    );
+    // Integer division would give 0, a 64-bit sum would wrap, and the branch
+    // declares a local of its own.
+    for (body, expected) in [
+        ("fn main() -> Float { return demo_half(); }", 0.5),
+        (
+            "fn main() -> Float { return demo_big(); }",
+            9223372036854775808.0,
+        ),
+        ("fn main() -> Float { return demo_local(true); }", 1.0),
+        ("fn main() -> Float { return demo_local(false); }", 0.0),
+    ] {
+        write_npm_project_main(&source, &format!("{body}\n"));
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(report.success, "{body}: {report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Float(expected)),
+            "{body}"
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn two_packages_may_not_offer_the_same_name() {
+    // The same import name means two different packages here: each file
+    // resolves `npm:demo` against the manifest nearest to it.
+    let (root, source) = npm_project("exports.f = () => 1;\n");
+    let sub = root.join("sub");
+    let other = sub.join("vendor/demo");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        sub.join("inauguration.package"),
+        "name: sub-project\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        other.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"1.0.0\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
+    fs::write(other.join("index.js"), "exports.f = () => 2;\n").unwrap();
+    fs::write(
+        sub.join("helper.in"),
+        "package npm-project;\nmodule npm-project.helper;\nuse npm:demo;\n\nfn helper() -> Float { return demo_f(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        &source,
+        "package npm-project;\nmodule npm-project.main;\nimport \"./sub/helper.in\";\nuse npm:demo;\n\nfn main() -> Float { return helper() + demo_f(); }\n",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_dir_all(&root).unwrap();
+    assert!(!report.success && !report.execution_started, "{report:?}");
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("`demo_f` is offered by two packages")),
+        "{report:?}"
+    );
+}
