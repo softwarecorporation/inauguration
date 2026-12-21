@@ -133,6 +133,20 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 
 A generic function or `impl Trait` parameter specializes when a call's argument types are known. A trait bound is checked where the function body uses it: each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. A bound that the body never uses is accepted without a check, which is a deliberate difference from rustc.
 
+## Procedural macros the compiler expands
+
+Inauguration expands the procedural macros below itself. It never runs a macro's own code and never calls rustc. The list lives in one place in the code, `OWNED_MACROS` in `in-cli/src/compiler/rust_front/derive_macros.rs`, and a test keeps this section in step with it.
+
+| Macro | What it supports |
+|---|---|
+| `clap::Parser` | a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, `f32` and `f64`, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`. |
+| `clap::Subcommand` | an enum whose variants are unit variants or struct variants with the fields `clap::Parser` accepts. `#[command]` accepts `name`, `about`, `visible_alias`, `visible_aliases` and `subcommand`. |
+| `clap::ValueEnum` | an enum of unit variants. A value is the variant's name in kebab case. |
+
+For what they support, the clap derives reproduce clap's outcome: which value, flag or subcommand each argument produces, the defaults, a short option joined to its value, `--` ending the options, and a usage error, including a repeated option, an option given without its value, a value outside an enumerated option, or text that is not the option's float or integer, that stops the program with exit code 2. Help is printed to the standard output, for the command that was asked. Help and usage text follow clap's layout and the wording of the attributes, without aiming for byte-for-byte agreement.
+
+A derive that is not in the table is left on the item and is not expanded. An attribute or a field type that these three macros do not support is refused where the item is defined, with a message such as: derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported. It is never expanded as something else.
+
 ## Performance
 
 Measured on macOS ARM64 (M3), `in` v0.7.1.

@@ -225,6 +225,213 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
 }
 
 #[test]
+fn clap_derives_parse_arguments_like_clap() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("clap-derives.rs");
+    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}if cli.width==100.5f32{score+=128;}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
+    let compile = |source: &str, arguments: &[&str]| {
+        fs::write(&path, source).unwrap();
+        let mut argv = vec!["sample".to_string()];
+        argv.extend(arguments.iter().map(|argument| argument.to_string()));
+        crate::clap_runtime::set_process_arguments(Some(argv));
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        crate::clap_runtime::set_process_arguments(None);
+        report
+    };
+    let source = format!("{definitions}{check}");
+    for (arguments, expected) in [
+        (
+            &["--path", "a.in", "--verbose", "--out", "b.out", "run"][..],
+            27,
+        ),
+        (&["--path=a.in", "--out=b.out", "list"][..], 41),
+        (&["-pa.in", "run"][..], 17),
+        (&["run"][..], 16),
+        (&["--path", "a.in", "--mode=slow", "run"][..], 81),
+        (&["--path", "a.in", "--width=100.5", "run"][..], 145),
+    ] {
+        let report = compile(&source, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
+    // An integer option is read as its type, with its default when it was
+    // not given.
+    let integers = r#"#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
+    for (arguments, expected) in [(&["run"][..], 3), (&["--count=7", "run"][..], 256)] {
+        let report = compile(integers, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
+    // `--` ends the options: what follows is positional, flags included. The
+    // `Vec<String>` positional needs the AArch64 backend's vector runtime.
+    if cfg!(target_arch = "aarch64") {
+        let tail = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
+        let report = compile(tail, &["--", "--verbose", "-p"]);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    }
+    // Ending the process can only be observed from outside it, so a child
+    // process of this test runs the programs that stop. As in clap, a usage
+    // error goes to the error output and help to the standard output.
+    if std::env::var_os("IN_CLAP_DERIVE_CHILD").is_none() {
+        // Each case: its name, its exit code, the text it prints and whether
+        // that text goes to the standard output.
+        let cases = [
+            ("usage", 2, "Usage: sample", false),
+            (
+                "value",
+                2,
+                "error: invalid value 'bogus' for '--mode <MODE>'",
+                false,
+            ),
+            (
+                "float",
+                2,
+                "error: invalid value 'abc' for '--width <WIDTH>': invalid float literal",
+                false,
+            ),
+            ("help", 0, "Usage: sample", true),
+            ("subcommand-help", 0, "Usage: list", true),
+            (
+                "repeat",
+                2,
+                "error: the argument '--path <PATH>' cannot be used multiple times",
+                false,
+            ),
+            (
+                "integer",
+                2,
+                "error: invalid value 'abc' for '--count <COUNT>': invalid digit found in string",
+                false,
+            ),
+            (
+                "missing",
+                2,
+                "a value is required for '--out <OUT>' but none was supplied",
+                false,
+            ),
+        ];
+        for (case, expected, text, on_stdout) in cases {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "owned_compile::tests::clap_derives_parse_arguments_like_clap",
+                    "--nocapture",
+                ])
+                .env("IN_CLAP_DERIVE_CHILD", case)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{case}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                (stdout.contains(text), stderr.contains(text)),
+                (on_stdout, !on_stdout),
+                "{case}: {stdout}{stderr}"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+        return;
+    }
+    let case = std::env::var("IN_CLAP_DERIVE_CHILD").unwrap();
+    let report = match case.as_str() {
+        // A usage error, a value outside an enumerated option, text that is
+        // not a float or an integer, a repeated option and an option without
+        // its value stop the program with exit code 2, as they do in clap.
+        // Help asked for in a subcommand prints that subcommand's help.
+        "usage" => compile(&source, &["--other", "x"]),
+        "value" => compile(&source, &["--mode=bogus", "run"]),
+        "float" => compile(&source, &["--width=abc", "run"]),
+        "help" => compile(&source, &["--help"]),
+        "subcommand-help" => compile(&source, &["list", "--help"]),
+        "repeat" => compile(&source, &["--path", "a.in", "--path", "b.in", "run"]),
+        "integer" => compile(integers, &["--count=abc", "run"]),
+        "missing" => compile(&source, &["--path", "a.in", "--out"]),
+        _ => unreachable!(),
+    };
+    panic!("the program did not stop: {report:?}");
+}
+
+#[test]
+fn standard_library_functions_with_a_wrapper_use_it_instead_of_source() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("stdlib-wrappers.rs");
+    let source =
+        r#"fn main()->i64{let directory=std::env::temp_dir();if directory.len()>0{42}else{7}}"#;
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // A call to the library's function by its full path keeps the surface
+    // name of its wrapper instead of being lowered from the library's source.
+    let parsed = crate::compiler::rust_front::parse_rust_source(
+        r#"fn main()->i64{let path=std::env::current_dir().unwrap();path.len() as i64}"#,
+    )
+    .unwrap();
+    assert!(
+        format!("{:?}", parsed.decls).contains("env-current-dir"),
+        "{:?}",
+        parsed.decls
+    );
+    // The wrapper is used only for the library's function. A program's own
+    // function of that name, bare or under a path of its own, is called.
+    for source in [
+        r#"fn current_dir()->i64{42}fn main()->i64{current_dir()}"#,
+        r#"mod util{pub fn current_dir()->i64{42}}fn main()->i64{util::current_dir()}"#,
+        r#"mod std{pub mod env{pub fn current_dir()->i64{42}}}fn main()->i64{std::env::current_dir()}"#,
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn a_path_as_a_result_payload_needs_no_library_source() {
     if !super::jit::host_supports_jit() {
         return;
