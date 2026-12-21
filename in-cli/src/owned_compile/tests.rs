@@ -12977,3 +12977,39 @@ fn a_package_imported_by_two_files_is_compiled_once() {
         Some(EvalValue::Str("hello Linhello Ada".to_string()))
     );
 }
+
+#[test]
+fn npm_numbers_are_javascript_numbers() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project(
+        "exports.half = () => 1 / 2;\nexports.big = () => 4611686018427387904 + 4611686018427387904;\nexports.local = b => { let y = 0; if (b) { let x = 1; y = x; } return y; }\n",
+    );
+    // Integer division would give 0, a 64-bit sum would wrap, and the branch
+    // declares a local of its own.
+    for (body, expected) in [
+        ("fn main() -> Float { return demo_half(); }", 0.5),
+        (
+            "fn main() -> Float { return demo_big(); }",
+            9223372036854775808.0,
+        ),
+        ("fn main() -> Float { return demo_local(true); }", 1.0),
+        ("fn main() -> Float { return demo_local(false); }", 0.0),
+    ] {
+        write_npm_project_main(&source, &format!("{body}\n"));
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(report.success, "{body}: {report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Float(expected)),
+            "{body}"
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

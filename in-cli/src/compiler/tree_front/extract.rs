@@ -1096,7 +1096,13 @@ fn template_string_expr(src: &[u8], template: Node<'_>, shape: AstShape) -> Expr
     let mut cursor = template.walk();
     for part in template.named_children(&mut cursor) {
         match part.kind() {
-            "string_fragment" => text.push_str(node_txt(src, part)),
+            // A raw line break in a template is a line feed in JavaScript,
+            // whichever line terminator the source file uses.
+            "string_fragment" => text.push_str(
+                &node_txt(src, part)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+            ),
             "escape_sequence" => match template_escape(node_txt(src, part)) {
                 Some(escaped) => text.push_str(&escaped),
                 None => {

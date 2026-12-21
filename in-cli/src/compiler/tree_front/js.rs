@@ -54,11 +54,50 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
 
     // `exports.f = …` and `module.exports.f = …` publish a function.
     let mut exported = Vec::new();
-    for statement in root.named_children(&mut root.walk()) {
-        if statement.kind() == "expression_statement"
-            && let Some(decl) = js_exported_function(src, statement, strict)
-        {
-            exported.push(decl);
+    if strict {
+        // A later assignment replaces an earlier one, so only the last
+        // assignment to a property decides what the package offers.
+        let mut last_assignment: HashMap<String, (usize, bool)> = HashMap::new();
+        for (index, statement) in root.named_children(&mut root.walk()).enumerate() {
+            if let Some(property) = exported_property(src, statement) {
+                let is_function = js_exported_function(src, statement, strict).is_some();
+                last_assignment.insert(property, (index, is_function));
+            }
+        }
+        for (index, statement) in root.named_children(&mut root.walk()).enumerate() {
+            let Some(property) = exported_property(src, statement) else {
+                continue;
+            };
+            let Some(decl) = js_exported_function(src, statement, strict) else {
+                continue;
+            };
+            if last_assignment
+                .get(&property)
+                .is_some_and(|(last, _)| *last == index)
+            {
+                exported.push(decl);
+            } else if last_assignment
+                .get(&property)
+                .is_some_and(|(_, function)| !function)
+            {
+                // A later value that is not a function replaced this function.
+                // Offer the name as refused, so a program that calls it learns why.
+                exported.push(Decl::Function {
+                    name: format!("exports.{property}"),
+                    params: vec![],
+                    ret: Typ::Void,
+                    body: vec![refused_body_stmt("a second definition of the same name")],
+                    type_params: vec![],
+                });
+            }
+        }
+    } else {
+        for statement in root.named_children(&mut root.walk()) {
+            if statement.kind() == "expression_statement"
+                && let Some(decl) = js_exported_function(src, statement, strict)
+            {
+                exported.push(decl);
+            }
         }
     }
 
@@ -110,7 +149,16 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
     }
     for v in var_nodes {
         let mut vdec_nodes = Vec::new();
-        collect_kinds(v, &["variable_declarator"], &mut vdec_nodes);
+        if strict {
+            // Only this declaration's own declarators: one nested in an
+            // initializer belongs to another scope.
+            vdec_nodes.extend(
+                v.named_children(&mut v.walk())
+                    .filter(|child| child.kind() == "variable_declarator"),
+            );
+        } else {
+            collect_kinds(v, &["variable_declarator"], &mut vdec_nodes);
+        }
         for vd in vdec_nodes {
             if let Some(d) = js_var_function(src, vd, strict) {
                 decls.push(d);
@@ -131,11 +179,26 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
                 .entry(decl.trim_start_matches("exports.").to_string())
                 .or_default() += 1;
         }
+        // A top-level assignment to a declared function replaces it as well.
+        let mut reassigned = Vec::new();
+        for statement in root.named_children(&mut root.walk()) {
+            let Some(assignment) = statement.named_child(0) else {
+                continue;
+            };
+            if assignment.kind() == "assignment_expression"
+                && let Some(left) = assignment.child_by_field_name("left")
+                && left.kind() == "identifier"
+            {
+                reassigned.push(node_txt(src, left).trim().to_string());
+            }
+        }
         for decl in exported.iter_mut().chain(decls.iter_mut()) {
             let Decl::Function { name, body, .. } = decl else {
                 continue;
             };
-            if definitions.get(name.trim_start_matches("exports.")) > Some(&1) {
+            let defined_again = definitions.get(name.trim_start_matches("exports.")) > Some(&1)
+                || reassigned.iter().any(|target| target == name);
+            if defined_again {
                 body.insert(0, refused_body_stmt("a second definition of the same name"));
             }
         }
@@ -242,6 +305,21 @@ fn js_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
 
 /// A CommonJS module publishes `f` with `exports.f = …` or `module.exports.f = …`.
 fn js_exported_function(src: &[u8], statement: Node<'_>, strict: bool) -> Option<Decl> {
+    let property = exported_property(src, statement)?;
+    let assignment = statement.named_child(0)?;
+    // A function published only here has no name of its own: `h` in
+    // `exports.h = …` is a property, so another function cannot call `h()`.
+    let name = format!("{}{property}", if strict { "exports." } else { "" });
+    let value = assignment.child_by_field_name("right")?;
+    if !matches!(value.kind(), "arrow_function" | "function_expression") {
+        return None;
+    }
+    Some(js_function(src, name, value, strict))
+}
+
+/// The property that a top-level `exports.f = …` or `module.exports.f = …`
+/// statement assigns to.
+fn exported_property(src: &[u8], statement: Node<'_>) -> Option<String> {
     let assignment = statement.named_child(0)?;
     if assignment.kind() != "assignment_expression" {
         return None;
@@ -259,18 +337,11 @@ fn js_exported_function(src: &[u8], statement: Node<'_>, strict: bool) -> Option
     if !publishes {
         return None;
     }
-    // A package function published only here has no name of its own: `h` in
-    // `exports.h = …` is a property, so another function cannot call `h()`.
-    let name = format!(
-        "{}{}",
-        if strict { "exports." } else { "" },
-        node_txt(src, target.child_by_field_name("property")?).trim()
-    );
-    let value = assignment.child_by_field_name("right")?;
-    if !matches!(value.kind(), "arrow_function" | "function_expression") {
-        return None;
-    }
-    Some(js_function(src, name, value, strict))
+    Some(
+        node_txt(src, target.child_by_field_name("property")?)
+            .trim()
+            .to_string(),
+    )
 }
 
 fn is_module_exports(src: &[u8], member: Node<'_>) -> bool {
@@ -313,10 +384,22 @@ fn js_var_function(src: &[u8], vd: Node<'_>, strict: bool) -> Option<Decl> {
     let name_n = vd.child_by_field_name("name")?;
     Some(js_function(
         src,
-        normalize_entry(node_txt(src, name_n).trim()),
+        declared_name(src, name_n, strict),
         value,
         strict,
     ))
+}
+
+/// The name a declaration binds. A file run on its own looks for a `main`
+/// entry under a few spellings; a package must keep each name exactly, or
+/// `Main` could be called as `main`.
+fn declared_name(src: &[u8], name: Node<'_>, strict: bool) -> String {
+    let name = node_txt(src, name).trim();
+    if strict {
+        name.to_string()
+    } else {
+        normalize_entry(name)
+    }
 }
 
 /// Lower a function value: a declaration, an arrow or a function expression.
@@ -789,7 +872,7 @@ fn js_function_decl(src: &[u8], declaration: Node<'_>, strict: bool) -> Option<D
     let name = declaration.child_by_field_name("name")?;
     Some(js_function(
         src,
-        normalize_entry(node_txt(src, name).trim()),
+        declared_name(src, name, strict),
         declaration,
         strict,
     ))
@@ -825,8 +908,10 @@ const PACKAGE_SYNTAX: &[&str] = &[
     "template_substitution",
     "escape_sequence",
 ];
+// `%` is missing: JavaScript takes the remainder of two doubles, and
+// Inauguration lowers `%` for integers only.
 const PACKAGE_BINARY_OPERATORS: &[&str] = &[
-    "+", "-", "*", "/", "%", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "&&", "||",
+    "+", "-", "*", "/", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "&&", "||",
 ];
 const PACKAGE_UNARY_OPERATORS: &[&str] = &["-", "!"];
 
@@ -862,59 +947,128 @@ fn unsupported_syntax(src: &[u8], fun: Node<'_>) -> Option<String> {
     }
     let body = fun.child_by_field_name("body")?;
     // JavaScript throws when a `const` is assigned. Inauguration would assign.
-    let mut constants = Vec::new();
-    let mut assigned = Vec::new();
-    let mut nodes = Vec::new();
-    named_nodes(body, &mut nodes);
-    for node in nodes {
-        match node.kind() {
-            "lexical_declaration"
-                if node
-                    .child_by_field_name("kind")
-                    .is_some_and(|kind| node_txt(src, kind) == "const") =>
-            {
-                let mut declarators = Vec::new();
-                collect_kinds(node, &["variable_declarator"], &mut declarators);
-                constants.extend(declarators.iter().filter_map(|declarator| {
-                    declarator
-                        .child_by_field_name("name")
-                        .map(|name| node_txt(src, name).to_string())
-                }));
-            }
-            "assignment_expression" => {
-                if let Some(left) = node.child_by_field_name("left")
-                    && left.kind() == "identifier"
-                {
-                    assigned.push(node_txt(src, left).to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(name) = assigned.iter().find(|name| constants.contains(name)) {
-        return Some(format!("an assignment to the constant `{name}`"));
+    let mut scopes = Vec::new();
+    if let Some(reason) = assigned_constant(src, body, &mut scopes) {
+        return Some(reason);
     }
     unsupported_node(src, body)
 }
 
-fn named_nodes<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
-    if node.is_named() {
-        out.push(node);
+/// Whether Inauguration reads a number literal with the value JavaScript
+/// gives it. JavaScript reads every number as a double, so the literal must be
+/// a decimal, hexadecimal or binary integer that a double holds exactly, or a
+/// decimal fraction. Other notations are refused.
+fn exact_number(text: &str) -> bool {
+    let text = text.replace('_', "");
+    let radix = if text.starts_with("0x") || text.starts_with("0X") {
+        Some(16)
+    } else if text.starts_with("0b") || text.starts_with("0B") {
+        Some(2)
+    } else {
+        None
+    };
+    if let Some(radix) = radix {
+        let digits = &text[2..];
+        return !digits.is_empty()
+            && digits.chars().all(|digit| digit.is_digit(radix))
+            && i64::from_str_radix(digits, radix)
+                .is_ok_and(|value| (value as f64) as i64 == value);
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        named_nodes(child, out);
+    if !text
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | 'e' | 'E' | '+' | '-'))
+    {
+        return false;
     }
+    if text.contains(['.', 'e', 'E']) {
+        return text.parse::<f64>().is_ok();
+    }
+    // `010` is octal in JavaScript. Inauguration would read it as ten.
+    if text.len() > 1 && text.starts_with('0') {
+        return false;
+    }
+    text.parse::<i64>()
+        .is_ok_and(|value| (value as f64) as i64 == value)
+}
+
+/// An assignment to a constant, if the body has one. A constant belongs to
+/// the block that declares it, so the walk keeps one scope for each block.
+fn assigned_constant(
+    src: &[u8],
+    node: Node<'_>,
+    scopes: &mut Vec<HashSet<String>>,
+) -> Option<String> {
+    let block = node.kind() == "statement_block";
+    if block {
+        scopes.push(constants_of_block(src, node));
+    }
+    let mut assigned = None;
+    if node.kind() == "assignment_expression"
+        && let Some(left) = node.child_by_field_name("left")
+        && left.kind() == "identifier"
+        && scopes
+            .iter()
+            .any(|scope| scope.contains(node_txt(src, left)))
+    {
+        assigned = Some(node_txt(src, left).to_string());
+    }
+    if assigned.is_none() {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if let Some(name) = assigned_constant(src, child, scopes) {
+                assigned = Some(name);
+                break;
+            }
+        }
+    }
+    if block {
+        scopes.pop();
+    }
+    assigned.map(|name| format!("an assignment to the constant `{name}`"))
+}
+
+/// The names the statements directly inside a block declare `const`.
+fn constants_of_block(src: &[u8], block: Node<'_>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut cursor = block.walk();
+    for declaration in block
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "lexical_declaration")
+    {
+        let is_const = declaration
+            .child_by_field_name("kind")
+            .is_some_and(|kind| node_txt(src, kind) == "const");
+        if !is_const {
+            continue;
+        }
+        let mut declarators = declaration.walk();
+        for declarator in declaration
+            .named_children(&mut declarators)
+            .filter(|child| child.kind() == "variable_declarator")
+        {
+            if let Some(name) = declarator.child_by_field_name("name") {
+                names.insert(node_txt(src, name).to_string());
+            }
+        }
+    }
+    names
 }
 
 fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
     let refused = match node.kind() {
-        "binary_expression" => node
-            .child_by_field_name("operator")
-            .is_some_and(|operator| !PACKAGE_BINARY_OPERATORS.contains(&node_txt(src, operator))),
-        "unary_expression" => node
-            .child_by_field_name("operator")
-            .is_some_and(|operator| !PACKAGE_UNARY_OPERATORS.contains(&node_txt(src, operator))),
+        // The operator decides nothing on its own: the operands are visited next.
+        "binary_expression" => match node.child_by_field_name("operator") {
+            Some(operator) if !PACKAGE_BINARY_OPERATORS.contains(&node_txt(src, operator)) => {
+                return Some(format!("`{}`", node_txt(src, operator)));
+            }
+            _ => false,
+        },
+        "unary_expression" => match node.child_by_field_name("operator") {
+            Some(operator) if !PACKAGE_UNARY_OPERATORS.contains(&node_txt(src, operator)) => {
+                return Some(format!("`{}`", node_txt(src, operator)));
+            }
+            _ => false,
+        },
         // The front keeps a string literal as written between its outer quotes
         // and reads no escape, so both would change the value.
         "string" => {
@@ -925,6 +1079,10 @@ fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
                 || inner.starts_with(['"', '\''])
                 || inner.ends_with(['"', '\''])
         }
+        // Inauguration reads a number literal with its JavaScript value only
+        // when a double holds it exactly. `0o10`, `1n` and integers beyond
+        // 2^53 would be dropped or change value.
+        "number" => !exact_number(node_txt(src, node)),
         // An assignment is a statement. Inside an expression the shared
         // lowering would keep only its left side.
         "assignment_expression" => node
@@ -1096,6 +1254,23 @@ mod empty_definition_tests {
         };
         assert!(methods.iter().any(|decl| matches!(decl,Decl::Function{name,body,..} if name=="constructor" && body.is_empty())));
         assert!(methods.iter().any(|decl| matches!(decl,Decl::Function{name,body,..} if name=="empty" && matches!(body.as_slice(),[Stmt::Return(None)]))));
+    }
+
+    #[test]
+    fn a_raw_line_break_in_a_template_is_a_line_feed() {
+        let decls = parse("exports.lines = () => `a\r\nb\rc`;");
+        let function = decls
+            .iter()
+            .find(|decl| matches!(decl, Decl::Function { name, .. } if name == "lines"))
+            .expect("lines");
+        assert!(
+            matches!(
+                function,
+                Decl::Function { body, .. }
+                    if matches!(body.as_slice(), [Stmt::Return(Some(Expr::StringLit(text)))] if text == "a\nb\nc")
+            ),
+            "{function:?}"
+        );
     }
 
     #[test]

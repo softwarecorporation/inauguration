@@ -24,8 +24,9 @@ struct ParsedInModule {
     module: UnifiedModule,
     pending_globals: HashSet<String>,
     empty_brace_fns: HashSet<String>,
-    /// Names this file received from the packages its `use` lines import.
-    package_decls: HashSet<String>,
+    /// Each name this file received from a package its `use` lines import,
+    /// with the import that provided it.
+    package_decls: HashMap<String, String>,
 }
 
 fn declaration_name(decl: &Decl) -> Option<&str> {
@@ -199,7 +200,7 @@ fn parse_module_from_blocks<'a>(
         module: UnifiedModule::new(decls),
         pending_globals,
         empty_brace_fns,
-        package_decls: HashSet::new(),
+        package_decls: HashMap::new(),
     })
 }
 
@@ -243,7 +244,7 @@ fn parse_in_module_from_items(
     )?;
     module.identity = identity;
     let mut std_decls = Vec::new();
-    let mut package_decls = HashSet::new();
+    let mut package_decls: HashMap<String, String> = HashMap::new();
     for import in surface.imports {
         std_decls.extend(
             in_standard_import_bindings(&import)
@@ -267,11 +268,23 @@ fn parse_in_module_from_items(
                 &module.decls,
             )
             .map_err(|error| format!(".in: use {import}: {error}"))?;
+            // Merging files keeps one declaration per package name, so a
+            // declaration of this file must not share that name.
+            if let Some(name) = decls.iter().filter_map(declaration_name).find(|name| {
+                module
+                    .decls
+                    .iter()
+                    .any(|decl| declaration_name(decl) == Some(name))
+            }) {
+                return Err(format!(
+                    ".in: use {import}: duplicate top-level name: `{name}` is a package function and is declared here too"
+                ));
+            }
             package_decls.extend(
                 decls
                     .iter()
                     .filter_map(declaration_name)
-                    .map(str::to_string),
+                    .map(|name| (name.to_string(), import.clone())),
             );
             std_decls.extend(decls);
         }
@@ -595,18 +608,26 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
         .pop()
         .ok_or_else(|| format!("{}: missing root module", path.display()))?;
     let identity = root.module.identity.clone();
-    // A package function that more than one file imports is added once.
+    // A package that more than one file imports is compiled once. Two
+    // packages that offer the same name would replace each other silently.
     let mut package_decls = root.package_decls.clone();
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
     for parsed in files.into_iter().map(|(_, parsed)| parsed) {
         for decl in parsed.module.decls {
-            let imported = declaration_name(&decl)
-                .filter(|name| parsed.package_decls.contains(*name))
-                .is_some_and(|name| !package_decls.insert(name.to_string()));
-            if imported {
-                continue;
+            let name = declaration_name(&decl).unwrap_or("").to_string();
+            if let Some(import) = parsed.package_decls.get(&name) {
+                if let Some(previous) = package_decls.get(&name) {
+                    if previous == import {
+                        continue;
+                    }
+                    return Err(format!(
+                        "{}: `{name}` is offered by two packages, `{previous}` and `{import}`",
+                        path.display()
+                    ));
+                }
+                package_decls.insert(name.clone(), import.clone());
             }
             decls.push(decl);
         }

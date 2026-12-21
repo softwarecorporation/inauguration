@@ -26,13 +26,28 @@ pub fn npm_package_functions(
     caller_decls: &[Decl],
 ) -> Result<Vec<Decl>, String> {
     let (entry, entry_name) = entry_path(install_path)?;
-    let module = crate::compiler::tree_front::parse_javascript_package(&entry)
-        .map_err(|error| format!("entry `{entry_name}`: {error}"))?;
-    let functions: Vec<Decl> = module
+    let module =
+        crate::compiler::tree_front::parse_javascript_package(&entry).map_err(|error| {
+            if error.contains("extracted zero functions") {
+                format!("entry `{entry_name}` declares no function")
+            } else {
+                format!("entry `{entry_name}`: {error}")
+            }
+        })?;
+    let mut functions: Vec<Decl> = module
         .decls
         .into_iter()
         .filter(|decl| matches!(decl, Decl::Function { .. }))
         .collect();
+    // Every JavaScript number is a double. An integer literal the front kept
+    // is at most 2^53, which a double holds exactly, so it is the same number.
+    for decl in &mut functions {
+        map_decl_exprs_mut(std::slice::from_mut(decl), &mut |expr| {
+            if let Expr::IntLit(value) = expr {
+                *expr = Expr::FloatLit(crate::core_ir::FloatVal(*value as f64));
+            }
+        });
+    }
     // `exports.f = …` binds a property, not a name. Only a function that the
     // entry declares with `function`, `const`, `let` or `var` can be called by
     // another function of the package.
@@ -70,6 +85,14 @@ pub fn npm_package_functions(
         pending = waiting;
         if resolved == 0 {
             break;
+        }
+    }
+    // A function written before the function it calls was refused without that
+    // function's final reason. Read the reasons once more.
+    for decl in pending {
+        let name = function_name(&decl).unwrap_or_default().to_string();
+        if let Err(reason) = compile_function(&decl, &declared, &refused, &signatures) {
+            refused.insert(name, reason);
         }
     }
 
@@ -233,13 +256,15 @@ fn compile_function(
         .filter(|(_, typ)| *typ == Typ::String)
         .cloned()
         .collect();
-    // The local types of the last pass type the `return` expressions.
-    let mut locals;
     loop {
         let mut usage = Usage {
             constraints: HashMap::new(),
             signatures,
             mismatch: None,
+            check: false,
+            shadowed: None,
+            untyped: None,
+            returned: Vec::new(),
         };
         let mut env = decided.clone();
         inspect_stmts(body, &mut env, &mut usage);
@@ -263,7 +288,6 @@ fn compile_function(
                 Ok(_) => {}
             }
         }
-        locals = env;
         if newly_decided.is_empty() {
             break;
         }
@@ -278,9 +302,28 @@ fn compile_function(
         };
         typed_params.push((param.clone(), typ.clone()));
     }
-    // Every expression must keep its meaning once compiled. Reading a type
-    // only where one was needed let an unchecked expression through.
-    if let Some(expr) = untyped_expression(body, &locals, signatures) {
+    // Read every expression and every `return` once more, with the types in
+    // scope where each one appears.
+    let mut usage = Usage {
+        constraints: HashMap::new(),
+        signatures,
+        mismatch: None,
+        check: true,
+        shadowed: None,
+        untyped: None,
+        returned: Vec::new(),
+    };
+    let mut env = decided.clone();
+    inspect_stmts(body, &mut env, &mut usage);
+    if let Some(mismatch) = usage.mismatch {
+        return Err(mismatch);
+    }
+    if let Some(name) = usage.shadowed {
+        return Err(format!(
+            "it calls `{name}`, which is a variable in that function and not a function"
+        ));
+    }
+    if let Some(expr) = usage.untyped {
         return Err(format!(
             "it computes {}, which Inauguration cannot match in JavaScript",
             describe(&expr)
@@ -293,7 +336,7 @@ fn compile_function(
             "it uses `{op}` with a divisor that may be zero, where JavaScript yields Infinity or NaN"
         ));
     }
-    let ret = return_type(body, &locals, signatures)?;
+    let ret = return_type(&usage.returned, body)?;
 
     let structs = HashSet::<&str>::new();
     if !type_known(&structs, &ret)
@@ -332,36 +375,6 @@ fn compile_function(
         }
     });
     Ok(CompiledFunction { decl, signature })
-}
-
-/// The first expression in a body that has no type Inauguration can reproduce.
-fn untyped_expression(
-    body: &[Stmt],
-    env: &HashMap<String, Typ>,
-    signatures: &HashMap<String, Signature>,
-) -> Option<Expr> {
-    let mut statements = Vec::new();
-    collect_stmts(body, &mut statements);
-    statements.iter().find_map(|stmt| match stmt {
-        Stmt::Let(_, _, value)
-        | Stmt::Assign(_, value)
-        | Stmt::Return(Some(value))
-        | Stmt::Expr(value)
-        | Stmt::Throw(value) => untyped_expr(value, env, signatures),
-        Stmt::If { cond, .. } => untyped_expr(cond, env, signatures),
-        Stmt::Loop {
-            cond: Some(cond), ..
-        } => untyped_expr(cond, env, signatures),
-        Stmt::FieldAssign { base, value, .. } => {
-            untyped_expr(base, env, signatures).or_else(|| untyped_expr(value, env, signatures))
-        }
-        Stmt::IndexAssign {
-            base, index, value, ..
-        } => untyped_expr(base, env, signatures)
-            .or_else(|| untyped_expr(index, env, signatures))
-            .or_else(|| untyped_expr(value, env, signatures)),
-        _ => None,
-    })
 }
 
 /// The innermost expression without a type. A call is checked through its
@@ -579,13 +592,25 @@ struct Usage<'a> {
     signatures: &'a HashMap<String, Signature>,
     /// The first place the body passes one type where a call expects another.
     mismatch: Option<String>,
+    /// On the last pass, check every expression and read every `return` with
+    /// the types in scope where it appears.
+    check: bool,
+    /// A call whose name is a variable in scope.
+    shadowed: Option<String>,
+    untyped: Option<Expr>,
+    returned: Vec<Option<Typ>>,
 }
 
 /// Read every statement in order, so a local has the type of its initializer.
+/// A branch sees the locals of the statements around it, and its own locals
+/// stay inside it, as in JavaScript.
 fn inspect_stmts(stmts: &[Stmt], env: &mut HashMap<String, Typ>, usage: &mut Usage<'_>) {
     for stmt in stmts {
         let mut scanned = stmt.clone();
         map_stmt_exprs_mut(&mut scanned, &mut |expr| note(expr, env, usage));
+        if usage.check {
+            check_statement(stmt, env, usage);
+        }
         match stmt {
             Stmt::Let(name, annotation, init) => {
                 let typ = annotation
@@ -597,14 +622,106 @@ fn inspect_stmts(stmts: &[Stmt], env: &mut HashMap<String, Typ>, usage: &mut Usa
                     env.remove(name);
                 }
             }
-            Stmt::If { cond, .. }
-            | Stmt::Loop {
-                cond: Some(cond), ..
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
             } => {
                 require(cond, Typ::Bool, usage);
+                let mut then_env = env.clone();
+                inspect_stmts(then_body, &mut then_env, usage);
+                let mut else_env = env.clone();
+                inspect_stmts(else_body, &mut else_env, usage);
+            }
+            Stmt::Loop { cond, body, .. } => {
+                if let Some(cond) = cond {
+                    require(cond, Typ::Bool, usage);
+                }
+                let mut inner = env.clone();
+                inspect_stmts(body, &mut inner, usage);
             }
             _ => {}
         }
+    }
+}
+
+/// On the last pass: check every expression of a statement and read the type
+/// of its `return`, with the types in scope there.
+fn check_statement(stmt: &Stmt, env: &HashMap<String, Typ>, usage: &mut Usage<'_>) {
+    let expressions: Vec<&Expr> = match stmt {
+        Stmt::Return(value) => {
+            if value.is_none() {
+                usage.returned.push(None);
+            }
+            value.as_ref().into_iter().collect()
+        }
+        Stmt::Let(_, _, value)
+        | Stmt::Assign(_, value)
+        | Stmt::Expr(value)
+        | Stmt::Throw(value) => vec![value],
+        Stmt::If { cond, .. } => vec![cond],
+        Stmt::Loop {
+            cond: Some(cond), ..
+        } => vec![cond],
+        Stmt::FieldAssign { base, value, .. } => vec![base, value],
+        Stmt::IndexAssign {
+            base, index, value, ..
+        } => vec![base, index, value],
+        _ => Vec::new(),
+    };
+    for expr in expressions {
+        if usage.shadowed.is_none() {
+            usage.shadowed = shadowed_call(expr, env);
+        }
+        if usage.untyped.is_some() {
+            break;
+        }
+        usage.untyped = untyped_expr(expr, env, usage.signatures);
+    }
+    // A variable keeps one type here. JavaScript lets it change, and one
+    // Core IR type cannot hold both values.
+    if let Stmt::Assign(name, value) = stmt
+        && let (Some(declared), Some(actual)) =
+            (env.get(name), type_of(value, env, usage.signatures))
+        && declared != &actual
+        && usage.mismatch.is_none()
+    {
+        usage.mismatch = Some(format!(
+            "it stores {} in `{name}`, which holds {}",
+            type_name(&actual),
+            type_name(declared)
+        ));
+    }
+    if let Some(value) = value_of_return(stmt) {
+        usage.returned.push(type_of(value, env, usage.signatures));
+    }
+}
+
+/// A call whose name is a local variable or parameter in scope. JavaScript
+/// would call that value, not the function of the same name.
+fn shadowed_call(expr: &Expr, env: &HashMap<String, Typ>) -> Option<String> {
+    match expr {
+        Expr::Call { callee, args } => match callee.as_ref() {
+            Expr::Ident(name) if env.contains_key(name) => Some(name.clone()),
+            _ => args.iter().find_map(|arg| shadowed_call(arg, env)),
+        },
+        _ => {
+            let mut found = None;
+            crate::core_ir::for_each_expr_child(expr, &mut |child| {
+                if found.is_none() {
+                    found = shadowed_call(child, env);
+                }
+            });
+            found
+        }
+    }
+}
+
+fn value_of_return(stmt: &Stmt) -> Option<&Expr> {
+    match stmt {
+        Stmt::Return(Some(value)) => Some(value),
+        _ => None,
     }
 }
 
@@ -673,32 +790,28 @@ fn require(value: &Expr, typ: Typ, usage: &mut Usage<'_>) {
 /// number; arithmetic and order comparisons need numbers; `&&` and `||`
 /// need booleans.
 fn operand_requires(op: &str, other: &Typ) -> Option<Typ> {
-    let integer = matches!(other, Typ::Int | Typ::Bool);
     match op {
         "+" if *other == Typ::String => Some(Typ::String),
-        // JavaScript `/` is floating point and `%` on integers keeps the sign of the dividend.
-        "/" if *other == Typ::Float => Some(Typ::Float),
-        "%" if integer => Some(Typ::Int),
-        "+" | "-" | "*" | "<" | ">" | "<=" | ">=" if *other == Typ::Float => Some(Typ::Float),
-        "+" | "-" | "*" | "<" | ">" | "<=" | ">=" if integer => Some(Typ::Int),
+        "+" | "-" | "*" | "/" | "<" | ">" | "<=" | ">=" if *other == Typ::Float => Some(Typ::Float),
         "&&" | "||" if *other == Typ::Bool => Some(Typ::Bool),
         // A comparison for equality fixes no type beyond the other operand's.
-        "==" | "!=" | "===" | "!==" if *other == Typ::Bool => Some(Typ::Bool),
-        "==" | "!=" | "===" | "!==" if *other == Typ::String => Some(Typ::String),
-        "==" | "!=" | "===" | "!==" if *other == Typ::Float => Some(Typ::Float),
-        "==" | "!=" | "===" | "!==" if integer => Some(Typ::Int),
+        "==" | "!=" | "===" | "!==" => match other {
+            Typ::Bool | Typ::Float | Typ::String => Some(other.clone()),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-/// The type of an expression whose every operand already has one.
+/// The type of an expression whose every operand already has one. Every
+/// JavaScript number is a `Float`: an integer type could overflow or round
+/// where a double does not.
 fn type_of(
     expr: &Expr,
     env: &HashMap<String, Typ>,
     signatures: &HashMap<String, Signature>,
 ) -> Option<Typ> {
     match expr {
-        Expr::IntLit(_) => Some(Typ::Int),
         Expr::FloatLit(_) => Some(Typ::Float),
         Expr::BoolLit(_) => Some(Typ::Bool),
         Expr::StringLit(_) => Some(Typ::String),
@@ -706,7 +819,8 @@ fn type_of(
         Expr::Unary { op, expr } => match op.as_str() {
             "!" => type_of(expr, env, signatures)
                 .and_then(|typ| (typ == Typ::Bool).then_some(Typ::Bool)),
-            "-" => type_of(expr, env, signatures).and_then(numeric_type),
+            "-" => type_of(expr, env, signatures)
+                .and_then(|typ| (typ == Typ::Float).then_some(Typ::Float)),
             _ => None,
         },
         Expr::Binary { op, lhs, rhs } => binary_type(
@@ -725,32 +839,15 @@ fn type_of(
     }
 }
 
-fn numeric_type(typ: Typ) -> Option<Typ> {
-    match typ {
-        Typ::Int | Typ::Bool => Some(Typ::Int),
-        Typ::Float => Some(Typ::Float),
-        _ => None,
-    }
-}
-
 fn binary_type(op: &str, lhs: Option<Typ>, rhs: Option<Typ>) -> Option<Typ> {
     let (lhs, rhs) = (lhs?, rhs?);
-    let number = |typ: &Typ| matches!(typ, Typ::Int | Typ::Float | Typ::Bool);
-    let integer = |typ: &Typ| matches!(typ, Typ::Int | Typ::Bool);
     match op {
         "+" if lhs == Typ::String && rhs == Typ::String => Some(Typ::String),
-        "+" | "-" | "*" => (number(&lhs) && number(&rhs)).then(|| {
-            if lhs == Typ::Float || rhs == Typ::Float {
-                Typ::Float
-            } else {
-                Typ::Int
-            }
-        }),
-        // JavaScript division is floating point, and its remainder keeps the sign of the dividend.
-        "/" if lhs == Typ::Float && rhs == Typ::Float => Some(Typ::Float),
-        "%" if integer(&lhs) && integer(&rhs) => Some(Typ::Int),
-        // Strings compare for order only through the methods of a JS runtime.
-        "<" | ">" | "<=" | ">=" => (number(&lhs) && number(&rhs)).then_some(Typ::Bool),
+        "+" | "-" | "*" | "/" | "<" | ">" | "<=" | ">=" => (lhs == Typ::Float && rhs == Typ::Float)
+            .then_some(match op {
+                "<" | ">" | "<=" | ">=" => Typ::Bool,
+                _ => Typ::Float,
+            }),
         // Loose and strict equality agree only on two values of one type, and
         // `&&` and `||` return an operand, so both must be booleans.
         "==" | "!=" | "===" | "!==" => (lhs == rhs).then_some(Typ::Bool),
@@ -762,33 +859,24 @@ fn binary_type(op: &str, lhs: Option<Typ>, rhs: Option<Typ>) -> Option<Typ> {
 /// One type that satisfies every use, or the conflict between two of them.
 fn join(types: &[Typ]) -> Result<Option<Typ>, String> {
     let text = types.contains(&Typ::String);
-    let number = types
-        .iter()
-        .any(|typ| matches!(typ, Typ::Int | Typ::Float | Typ::Bool));
-    if text && number {
+    let number = types.contains(&Typ::Float);
+    let boolean = types.contains(&Typ::Bool);
+    if text && (number || boolean) {
         return Err("String and a number".to_string());
     }
-    if text {
-        return Ok(Some(Typ::String));
-    }
-    if types.contains(&Typ::Float) {
+    // A number used as a condition keeps its type; `if (0.5)` is as true in both languages.
+    if number {
         return Ok(Some(Typ::Float));
     }
-    if types.contains(&Typ::Int) {
-        return Ok(Some(Typ::Int));
+    if boolean {
+        return Ok(Some(Typ::Bool));
     }
-    Ok(number.then_some(Typ::Bool))
+    Ok(None)
 }
 
 /// The one type every `return` in the body yields. A body that can finish
 /// without returning, or that returns more than one type, is refused.
-fn return_type(
-    body: &[Stmt],
-    env: &HashMap<String, Typ>,
-    signatures: &HashMap<String, Signature>,
-) -> Result<Typ, String> {
-    let mut returned = Vec::new();
-    collect_returns(body, &mut returned);
+fn return_type(returned: &[Option<Typ>], body: &[Stmt]) -> Result<Typ, String> {
     if returned.iter().all(Option::is_none) {
         return Ok(Typ::Void);
     }
@@ -799,16 +887,13 @@ fn return_type(
         return Err("it can finish without returning a value".to_string());
     }
     let mut types = Vec::new();
-    for expr in returned.into_iter().flatten() {
-        let typ = type_of(expr, env, signatures)
-            .ok_or_else(|| "its return type cannot be inferred".to_string())?;
-        if !types.contains(&typ) {
-            types.push(typ);
+    for typ in returned.iter().flatten() {
+        if !types.contains(typ) {
+            types.push(typ.clone());
         }
     }
     match types.as_slice() {
         [typ] => Ok(typ.clone()),
-        [] => Err("its return type cannot be inferred".to_string()),
         _ => Err(format!(
             "it returns both {}",
             types
@@ -832,36 +917,6 @@ fn always_returns(stmts: &[Stmt]) -> bool {
         } => !else_body.is_empty() && always_returns(then_body) && always_returns(else_body),
         _ => false,
     })
-}
-
-fn collect_returns<'a>(stmts: &'a [Stmt], returned: &mut Vec<Option<&'a Expr>>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Return(value) => returned.push(value.as_ref()),
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_returns(then_body, returned);
-                collect_returns(else_body, returned);
-            }
-            Stmt::Loop { body, .. } => collect_returns(body, returned),
-            Stmt::Match { arms, .. } => {
-                for arm in arms {
-                    collect_returns(&arm.body, returned);
-                }
-            }
-            Stmt::Try { body, catches } => {
-                collect_returns(body, returned);
-                for catch in catches {
-                    collect_returns(&catch.body, returned);
-                }
-            }
-            Stmt::Expr(Expr::Block { body, .. }) => collect_returns(body, returned),
-            _ => {}
-        }
-    }
 }
 
 fn type_name(typ: &Typ) -> &'static str {
@@ -969,33 +1024,38 @@ mod tests {
              function ratio(n) { return n / 2.5; }\n\
              function halve(n) { return n / 2; }\n\
              function rest(n) { return n % 0.5; }\n\
+             function local(b) { let y = 0; if (b) { let x = 1; y = x; } return y; }\n\
              function twice(n) { return helper(n) + helper(n); }\n\
              function helper(n) { return n + 1; }\n",
             &[],
         )
         .expect("compile");
+        // Every JavaScript number is a double, so every number is a `Float`.
+        // `halve` divides by an integer literal and is exact for the same reason.
         let found = signatures(&decls);
-        for expected in [
-            ("demo_abs".to_string(), vec![Typ::Int], Typ::Int),
-            ("demo_flag".to_string(), vec![Typ::Bool], Typ::Bool),
-            ("demo_share".to_string(), vec![Typ::Float], Typ::Float),
-            ("demo_ratio".to_string(), vec![Typ::Float], Typ::Float),
-            ("demo_greeting".to_string(), vec![Typ::String], Typ::String),
-            ("demo_title".to_string(), vec![Typ::String], Typ::String),
-            ("demo_alias".to_string(), vec![Typ::String], Typ::String),
-            ("demo_helper".to_string(), vec![Typ::Int], Typ::Int),
-            ("demo_twice".to_string(), vec![Typ::Int], Typ::Int),
+        for (function, params, ret) in [
+            ("abs", Typ::Float, Typ::Float),
+            ("flag", Typ::Bool, Typ::Bool),
+            ("share", Typ::Float, Typ::Float),
+            ("ratio", Typ::Float, Typ::Float),
+            ("halve", Typ::Float, Typ::Float),
+            ("local", Typ::Bool, Typ::Float),
+            ("greeting", Typ::String, Typ::String),
+            ("title", Typ::String, Typ::String),
+            ("alias", Typ::String, Typ::String),
+            ("helper", Typ::Float, Typ::Float),
+            ("twice", Typ::Float, Typ::Float),
         ] {
+            let expected = (format!("demo_{function}"), vec![params], ret);
             assert!(found.contains(&expected), "{expected:?} in {found:?}");
         }
-        assert_eq!(found.len(), 9, "{found:?}");
-        // Integer division and a float remainder would not match JavaScript.
-        for refused in ["demo_halve", "demo_rest"] {
-            assert!(
-                !found.iter().any(|(name, _, _)| name == refused),
-                "{refused} in {found:?}"
-            );
-        }
+        assert_eq!(found.len(), 11, "{found:?}");
+        // Inauguration lowers `%` for integers only, and JavaScript takes the
+        // remainder of two doubles.
+        assert!(
+            !found.iter().any(|(name, _, _)| name == "demo_rest"),
+            "{found:?}"
+        );
     }
 
     #[test]
@@ -1040,13 +1100,15 @@ mod tests {
                      exports.reset = n => { total = 1; return n * 2; };\n\
                      exports.step = (n, stride) => { let a = 1, b = 2; return n + a; };\n\
                      exports.blocked = n => { { let q = 1; } return n * 2; };\n\
-                     function turn(n) { for (;;) { n = n + 1; } }\n\
                      exports.follow = n => turn(n);\n\
+                     function turn(n) { for (;;) { n = n + 1; } }\n\
+                     function uses() { return id(1); }\n\
+                     function id(x) { return x; }\n\
                      function inc(n) { return n + 1; }\n";
         let decls = compile(entry, &[calling("demo_inc", Expr::IntLit(1))]).expect("compile");
         assert_eq!(
             signatures(&decls),
-            vec![("demo_inc".to_string(), vec![Typ::Int], Typ::Int)]
+            vec![("demo_inc".to_string(), vec![Typ::Float], Typ::Float)]
         );
         for (callee, reason) in [
             (
@@ -1083,6 +1145,11 @@ mod tests {
                 "demo_follow",
                 "it calls `turn`, which Inauguration cannot compile: it uses for_statement",
             ),
+            // Also when the caller is written before the callee it calls.
+            (
+                "demo_uses",
+                "it calls `id`, which Inauguration cannot compile: the type of parameter `x` cannot be inferred",
+            ),
         ] {
             let error = compile(entry, &[calling(callee, Expr::IntLit(1))])
                 .expect_err("a call to it must fail");
@@ -1095,33 +1162,17 @@ mod tests {
     }
 
     #[test]
-    fn a_package_without_its_entry_is_an_error() {
-        let temp = scratch();
-        let error = npm_package_functions(&temp, "demo", &[]).expect_err("no entry");
-        assert!(error.contains("has no entry `index.js`"), "{error}");
-        // Without `main`, a package loads `index.js`.
-        std::fs::write(temp.join("index.js"), "exports.one = () => 1;\n").expect("entry");
-        std::fs::remove_file(temp.join("package.json")).expect("remove manifest");
-        let decls = npm_package_functions(&temp, "demo", &[]).expect("default entry");
-        assert_eq!(
-            signatures(&decls),
-            vec![("demo_one".to_string(), Vec::new(), Typ::Int)]
-        );
-        let _ = std::fs::remove_dir_all(&temp);
-    }
-
-    #[test]
     fn syntax_that_would_lower_with_another_meaning_is_refused() {
         for (entry, callee, reason) in [
-            // Integer division would drop the fraction that JavaScript keeps.
-            (
-                "function f() { if (1 / 2 > 0) { return 1; } return 0; }\n",
-                "demo_f",
-                "`/` on 1 and 2",
-            ),
-            // A zero divisor yields Infinity or NaN in JavaScript. Inauguration stops.
+            // Inauguration lowers `%` for integers only. JavaScript takes the remainder of two doubles.
             (
                 "function g(n) { if (5 % n == 0) { return \"yes\"; } return \"no\"; }\n",
+                "demo_g",
+                "it uses `%`",
+            ),
+            // Division by a value that may be zero: JavaScript yields Infinity, Inauguration stops.
+            (
+                "function g(n, m) { let scale = m * 2.0; return n / scale; }\n",
                 "demo_g",
                 "a divisor that may be zero",
             ),
@@ -1143,9 +1194,21 @@ mod tests {
                 "demo_f",
                 "it uses comment",
             ),
-            // A later definition replaces an earlier one of the same name.
+            // The later definition wins in JavaScript. Its parameter has no inferable type.
             (
                 "exports.f = () => 1; exports.f = x => x;\n",
+                "demo_f",
+                "the type of parameter `x` cannot be inferred",
+            ),
+            // A later assignment replaces the function with another value.
+            (
+                "exports.f = () => 1; exports.f = 42;\n",
+                "demo_f",
+                "it is defined more than once",
+            ),
+            // A top-level assignment replaces a declared function.
+            (
+                "const f = () => 1; f = () => 2;\n",
                 "demo_f",
                 "it is defined more than once",
             ),
@@ -1161,8 +1224,46 @@ mod tests {
                 "demo_f",
                 "it calls `h`, which is not defined in this package",
             ),
+            // A function declared inside an initializer belongs to that scope only.
+            (
+                "const outer = () => { const h = () => 9; }; function f() { return h(); }\n",
+                "demo_f",
+                "it calls `h`, which is not defined in this package",
+            ),
+            // A package keeps each name as written: `Main` is not `main`.
+            (
+                "function Main() { return 7; } function f() { return main(); }\n",
+                "demo_f",
+                "it calls `main`, which is not defined in this package",
+            ),
             // Both quote characters would be stripped and the value would become Ada.
             ("exports.f = () => \"'Ada'\";\n", "demo_f", "it uses string"),
+            // A double cannot hold this integer exactly; JavaScript reads 9007199254740992.
+            (
+                "function f() { return 9007199254740993; }\n",
+                "demo_f",
+                "it uses number",
+            ),
+            // Inauguration does not read octal. The argument would be dropped.
+            (
+                "function h(x) { return x + 1; } function f() { return h(0o10, 2); }\n",
+                "demo_f",
+                "it uses number",
+            ),
+            // `010` is eight in JavaScript. Inauguration would read ten.
+            ("function f() { return 010; }\n", "demo_f", "it uses number"),
+            // `h` is a local variable there. JavaScript would throw.
+            (
+                "function h() { return 1; } function f() { let h = 2; return h(); }\n",
+                "demo_f",
+                "it calls `h`, which is a variable in that function",
+            ),
+            // A variable that changes type cannot hold both values in Core IR.
+            (
+                "function f() { let x = 1; x = \"s\"; return x; }\n",
+                "demo_f",
+                "it stores String in `x`, which holds Float",
+            ),
         ] {
             let error = compile(entry, &[calling(callee, Expr::IntLit(1))])
                 .expect_err("a call to it must fail");
@@ -1172,6 +1273,32 @@ mod tests {
             );
             assert!(error.contains(reason), "{entry}: {error}");
         }
+    }
+
+    #[test]
+    fn a_constant_is_matched_by_scope_and_a_branch_keeps_its_own_locals() {
+        // The inner `y` is the constant. The outer `x` is assigned, which is allowed.
+        let decls = compile(
+            "function f(b) { let x = 0; if (b) { const y = 1; x = y; } return x; }\n",
+            &[],
+        )
+        .expect("compile");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_f".to_string(), vec![Typ::Bool], Typ::Float)]
+        );
+        // A function written after the one it calls still gets that function's reason.
+        let error = compile(
+            "function uses() { return id(1); } function id(x) { return x; }\n",
+            &[calling("demo_uses", Expr::IntLit(1))],
+        )
+        .expect_err("a call to it must fail");
+        assert!(
+            error.contains(
+                "it calls `id`, which Inauguration cannot compile: the type of parameter `x` cannot be inferred"
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1213,8 +1340,8 @@ mod tests {
         .expect("compile");
         let found = signatures(&decls);
         for expected in [
-            ("demo_isZero".to_string(), vec![Typ::Int], Typ::Bool),
-            ("demo_sign".to_string(), vec![Typ::Int], Typ::Int),
+            ("demo_isZero".to_string(), vec![Typ::Float], Typ::Bool),
+            ("demo_sign".to_string(), vec![Typ::Float], Typ::Float),
         ] {
             assert!(found.contains(&expected), "{expected:?} in {found:?}");
         }
@@ -1241,13 +1368,32 @@ mod tests {
 
     #[test]
     fn the_entry_must_stay_inside_the_package() {
-        let temp = scratch();
+        // The package and the file outside it both live under one directory
+        // that belongs to this test alone.
+        let root = scratch();
+        let temp = root.join("package");
+        std::fs::create_dir_all(&temp).expect("package dir");
         std::fs::write(temp.join("package.json"), r#"{"main":"../outside.js"}"#)
             .expect("package.json");
-        std::fs::write(temp.join("../outside.js"), "exports.f = () => 1;\n").expect("outside");
+        std::fs::write(root.join("outside.js"), "exports.f = () => 1;\n").expect("outside");
         let error = npm_package_functions(&temp, "demo", &[]).expect_err("outside the package");
         assert!(error.contains("has no entry `../outside.js`"), "{error}");
-        let _ = std::fs::remove_file(temp.join("../outside.js"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_package_without_its_entry_is_an_error() {
+        let temp = scratch();
+        let error = npm_package_functions(&temp, "demo", &[]).expect_err("no entry");
+        assert!(error.contains("has no entry `index.js`"), "{error}");
+        // Without `main`, a package loads `index.js`.
+        std::fs::write(temp.join("index.js"), "exports.one = () => 1;\n").expect("entry");
+        std::fs::remove_file(temp.join("package.json")).expect("remove manifest");
+        let decls = npm_package_functions(&temp, "demo", &[]).expect("default entry");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_one".to_string(), Vec::new(), Typ::Float)]
+        );
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

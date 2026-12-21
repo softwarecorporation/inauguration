@@ -58,20 +58,21 @@ A `.in` program imports an npm dependency with `use npm:<package>;` and calls it
 
 **Runs:** a function declared at the top level of the entry file, written as `function f() {}`, `const f = () => {}`, `const f = function() {}`, or published with `exports.f = () => {}` or `module.exports.f = () => {}`, when
 
-- every parameter and the return value is `Int`, `Float`, `Bool` or `String`, or the function returns nothing, and
-- the type of each one can be inferred from how the function uses it: a parameter concatenated with a string is a `String`, one used in arithmetic or compared with a number is a number, one used as a condition or with `!`, `&&` or `||` is a `Bool`, one compared for equality takes the type of the other value, and one passed to another function of the file takes that function's parameter type.
+- every parameter and the return value is `Float`, `Bool` or `String`, or the function returns nothing, and
+- the type of each one can be inferred from how the function uses it: a parameter concatenated with a string is a `String`, one used in arithmetic or compared with a number is a `Float`, one used as a condition or with `!`, `&&` or `||` is a `Bool`, one compared for equality takes the type of the other value, and one passed to another function of the file takes that function's parameter type.
 
-Such a function may use:
+Every JavaScript number is a double, so every number is a `Float` and a `.in` program passes numbers as `Float` values. Such a function may use:
 
-- number, boolean and string literals without escape sequences and without a quote character beside the delimiter;
-- parameters and local variables declared with `let`, `const` or `var`, one per statement, and assignments to them as statements of their own; assigning to a `const` is refused;
-- `+`, `-` and `*` on numbers; `%` on integers and `/` on `Float` values, each only when the divisor is a literal other than zero, because JavaScript yields `Infinity` or `NaN` for zero and Inauguration would stop the program;
+- number, boolean and string literals without escape sequences and without a quote character beside the delimiter; a number literal is a decimal fraction or a decimal, hexadecimal or binary integer that a double holds exactly, so `9007199254740993` and the octal `010` do not run;
+- parameters and local variables declared with `let`, `const` or `var`, one per statement, where each variable keeps one type; assignments to variables as statements of their own, never to a `const`;
+- `+`, `-`, `*` and `/` on numbers, with `/` only by a literal other than zero, because JavaScript yields `Infinity` or `NaN` for zero and Inauguration would stop the program;
 - `==`, `!=`, `===` and `!==` on two values of one type; `<`, `>`, `<=` and `>=` on numbers; `&&` and `||` on booleans; `!` on a boolean; and unary `-`;
 - `if`/`else`, `while` and `return`;
+- comments between the statements of a block;
 - string concatenation with `+` and template literals that substitute strings;
-- calls to other functions that the entry declares with `function`, `const`, `let` or `var` and that also compile. A function published only by `exports.f = …` is offered to the program as `f`, but `f` is not a name another function can call.
+- calls to other functions that the entry declares with `function`, `const`, `let` or `var` and that also compile, unless a variable of the same name is in scope there. A function published only by `exports.f = …` is offered to the program as `f` when the last assignment to that property is a function, but `f` is not a name another function can call.
 
-**Does not run:** everything else, including classes, objects, arrays, closures, variables defined outside functions, `require` or imports of other files, `for` loops, `try`/`catch`, `switch`, string literals with escape sequences, compound assignments such as `+=`, an assignment inside an expression, integer division, division by a value that may be zero, a function declared inside another function, a name defined more than once, and any other call, such as `console.log` or a method.
+**Does not run:** everything else, including classes, objects, arrays, closures, variables defined outside functions, `require` or imports of other files, `for` loops, `try`/`catch`, `switch`, string literals with escape sequences, compound assignments such as `+=`, `%`, an assignment inside an expression, division by a value that may be zero, a variable that changes type, a function declared inside another function, a name defined or assigned more than once, and any other call, such as `console.log` or a method.
 
 A function that cannot be compiled is not offered. A program that calls it does not compile: `in execute` stops before anything runs, `in build` writes no artifact, and the error names the function and, when a parameter's type cannot be inferred, the parameter. The same package still serves a program that calls only its compiled functions.
 
