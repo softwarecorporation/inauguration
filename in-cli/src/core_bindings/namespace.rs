@@ -1,7 +1,7 @@
 use super::*;
 
 /// Qualify a dependency before merging its declarations into another module.
-pub(crate) fn qualify_module_decls(decls: &mut [Decl], module: &str) {
+pub(crate) fn qualify_module_decls(decls: &mut Vec<Decl>, module: &str) {
     let module = module.trim_matches(':');
     if module.is_empty() {
         return;
@@ -20,86 +20,90 @@ pub(crate) fn qualify_module_decls(decls: &mut [Decl], module: &str) {
             _ => {}
         }
     }
-    for decl in decls {
-        let associated = matches!(decl, Decl::Function { .. } | Decl::Global { .. });
-        let mut scope = match decl {
-            Decl::Function { name, .. }
-            | Decl::Global { name, .. }
-            | Decl::Struct { name, .. }
-            | Decl::Class { name, .. }
-            | Decl::Interface { name, .. } => {
-                *name = qualified(name, module, root);
-                name.rsplit_once("::")
-                    .map(|(scope, _)| scope.to_string())
-                    .unwrap_or_else(|| module.into())
-            }
-            _ => continue,
-        };
-        // Flattened inherent and trait method symbols retain their owner's module.
-        if associated {
-            let mut owner = Some(scope.as_str());
-            let mut lexical = None;
-            while let Some(candidate) = owner {
-                if types.contains(candidate) {
-                    lexical = candidate
-                        .rsplit_once("::")
-                        .map(|(module, _)| module.to_string());
-                    break;
+    crate::core_ir::tuples::project_declarations(decls, |decls| {
+        for decl in decls {
+            let associated = matches!(decl, Decl::Function { .. } | Decl::Global { .. });
+            let mut scope = match decl {
+                Decl::Function { name, .. }
+                | Decl::Global { name, .. }
+                | Decl::Struct { name, .. }
+                | Decl::Class { name, .. }
+                | Decl::Interface { name, .. } => {
+                    *name = qualified(name, module, root);
+                    name.rsplit_once("::")
+                        .map(|(scope, _)| scope.to_string())
+                        .unwrap_or_else(|| module.into())
                 }
-                owner = candidate.rsplit_once("::").map(|(parent, _)| parent);
+                _ => continue,
+            };
+            // Flattened inherent and trait method symbols retain their owner's module.
+            if associated {
+                let mut owner = Some(scope.as_str());
+                let mut lexical = None;
+                while let Some(candidate) = owner {
+                    if types.contains(candidate) {
+                        lexical = candidate
+                            .rsplit_once("::")
+                            .map(|(module, _)| module.to_string());
+                        break;
+                    }
+                    owner = candidate.rsplit_once("::").map(|(parent, _)| parent);
+                }
+                if let Some(module) = lexical {
+                    scope = module;
+                }
             }
-            if let Some(module) = lexical {
-                scope = module;
-            }
-        }
-        let mut candidates = HashSet::new();
-        match decl {
-            Decl::Function { body, .. } => super::reserve_body(body, &mut candidates),
-            Decl::Global {
-                init: Some(value), ..
-            } => super::reserve_expr(value, &mut candidates),
-            Decl::Class { methods, .. } => {
-                for method in methods {
-                    if let Decl::Function { body, .. } = method {
-                        super::reserve_body(body, &mut candidates);
+            let mut candidates = HashSet::new();
+            match decl {
+                Decl::Function { body, .. } => super::reserve_body(body, &mut candidates),
+                Decl::Global {
+                    init: Some(value), ..
+                } => super::reserve_expr(value, &mut candidates),
+                Decl::Class { methods, .. } => {
+                    for method in methods {
+                        if let Decl::Function { body, .. } = method {
+                            super::reserve_body(body, &mut candidates);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        let references = references(&scope, root, &values, candidates);
-        let mut reserved = values.clone();
-        reserved.extend(references.keys().cloned());
-        match decl {
-            Decl::Function { params, body, .. } => {
-                super::normalize_function_with_references(params, body, &reserved, &references)
-            }
-            Decl::Global {
-                init: Some(value), ..
-            } => super::normalize_initializer_with_references(value, &reserved, &references),
-            Decl::Class { methods, .. } => {
-                for method in methods {
-                    if let Decl::Function { params, body, .. } = method {
-                        super::normalize_function_with_references(
-                            params,
-                            body,
-                            &reserved,
-                            &references,
-                        );
+            let references = references(&scope, root, &values, candidates);
+            let mut reserved = values.clone();
+            reserved.extend(references.keys().cloned());
+            match decl {
+                Decl::Function { params, body, .. } => {
+                    super::normalize_function_with_references(params, body, &reserved, &references)
+                }
+                Decl::Global {
+                    init: Some(value), ..
+                } => super::normalize_initializer_with_references(value, &reserved, &references),
+                Decl::Class { methods, .. } => {
+                    for method in methods {
+                        if let Decl::Function { params, body, .. } = method {
+                            super::normalize_function_with_references(
+                                params,
+                                body,
+                                &reserved,
+                                &references,
+                            );
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
+            let type_name = |name: &str| resolve(name, &scope, root, &types).map(Typ::Named);
+            let value_name = |name: &str| resolve(name, &scope, root, &values);
+            let names = NominalNames {
+                generic_type: None,
+                type_name: &type_name,
+                value_name: &value_name,
+                candidate_name: &value_name,
+                constructors: true,
+            };
+            declaration(decl, &names, &HashSet::new());
         }
-        let type_name = |name: &str| resolve(name, &scope, root, &types).map(Typ::Named);
-        let names = NominalNames {
-            generic_type: None,
-            type_name: &type_name,
-            value_name: &|_| None,
-            constructors: true,
-        };
-        declaration(decl, &names, &HashSet::new());
-    }
+    });
 }
 
 /// Apply the exact declaration name projection to retained receiver and target proofs.
@@ -148,7 +152,11 @@ pub(crate) fn qualify_module_artifact(
 }
 
 fn qualified(name: &str, module: &str, root: &str) -> String {
-    if crate::core_ir::tuples::fields(name).is_some() || name.starts_with(&format!("{root}::")) {
+    if crate::core_ir::tuples::fields(name).is_some()
+        || crate::core_ir::rust_options::payload(name).is_some()
+        || crate::core_ir::rust_boxes::payload(name).is_some()
+        || name.starts_with(&format!("{root}::"))
+    {
         name.into()
     } else {
         format!("{module}::{name}")
@@ -203,6 +211,7 @@ struct NominalNames<'a> {
     generic_type: Option<&'a dyn Fn(&str) -> Option<Typ>>,
     type_name: &'a dyn Fn(&str) -> Option<Typ>,
     value_name: &'a dyn Fn(&str) -> Option<String>,
+    candidate_name: &'a dyn Fn(&str) -> Option<String>,
     constructors: bool,
 }
 
@@ -213,10 +222,22 @@ pub(crate) fn rewrite_nominal_names(
     resolve_type: &impl Fn(&str) -> Option<String>,
     resolve_value: &impl Fn(&str) -> Option<String>,
 ) {
+    rewrite_nominal_names_with_candidates(decls, resolve_type, resolve_value, resolve_value);
+}
+
+/// Candidate symbols need qualification but do not form execution/proof edges
+/// until specialization selects one. Observers can distinguish those roles.
+pub(crate) fn rewrite_nominal_names_with_candidates(
+    decls: &mut [Decl],
+    resolve_type: &impl Fn(&str) -> Option<String>,
+    resolve_value: &impl Fn(&str) -> Option<String>,
+    resolve_candidate: &impl Fn(&str) -> Option<String>,
+) {
     let names = NominalNames {
         generic_type: None,
         type_name: &|name| resolve_type(name).map(Typ::Named),
         value_name: resolve_value,
+        candidate_name: resolve_candidate,
         constructors: true,
     };
     for decl in decls {
@@ -231,6 +252,7 @@ pub(crate) fn rewrite_named_types(decls: &mut [Decl], resolve_type: &impl Fn(&st
         generic_type: None,
         type_name: resolve_type,
         value_name: &|_| None,
+        candidate_name: &|_| None,
         constructors: true,
     };
     for decl in decls {
@@ -247,6 +269,7 @@ pub(crate) fn rewrite_type_annotations(
         generic_type: None,
         type_name: resolve_type,
         value_name: &|_| None,
+        candidate_name: &|_| None,
         constructors: false,
     };
     for decl in decls {
@@ -262,6 +285,7 @@ pub(crate) fn substitute_type_parameters(decl: &mut Decl, bindings: &HashMap<Str
         generic_type: Some(&generic_type),
         type_name: &|_| None,
         value_name: &|_| None,
+        candidate_name: &|_| None,
         constructors: true,
     };
     declaration(decl, &names, &HashSet::new());
@@ -321,7 +345,22 @@ fn typ(value: &mut Typ, names: &NominalNames<'_>, generics: &HashSet<String>) {
                 }
                 typ(&mut reference.referent, names, generics);
                 typ(&mut reference.runtime, names, generics);
-                *value = crate::core_ir::rust_references::typ(reference);
+                *value = crate::core_ir::rust_references::rebuild(name, reference);
+                return;
+            }
+            if let Some(mut payload) = crate::core_ir::rust_boxes::payload(name) {
+                typ(&mut payload, names, generics);
+                *value = crate::core_ir::rust_boxes::typ(payload);
+                return;
+            }
+            if let Some(mut payload) = crate::core_ir::rust_boxes::address_payload(name) {
+                typ(&mut payload, names, generics);
+                *value = crate::core_ir::rust_boxes::address(payload);
+                return;
+            }
+            if let Some(mut payload) = crate::core_ir::rust_options::payload(name) {
+                typ(&mut payload, names, generics);
+                *value = crate::core_ir::rust_options::typ(payload);
                 return;
             }
             if let Some(fields) = crate::core_ir::tuples::fields(name) {
@@ -389,7 +428,21 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
                 for argument in &mut arguments {
                     typ(argument, names, generics);
                 }
-                *op = crate::core_ir::rust_generics::arguments(&arguments);
+                *op = if crate::core_ir::rust_generics::is_inferred(op) {
+                    crate::core_ir::rust_generics::inferred_arguments(&arguments)
+                } else {
+                    crate::core_ir::rust_generics::arguments(&arguments)
+                };
+            }
+            if let Some(mut obligations) = crate::core_ir::rust_generics::decode_callable_bounds(op)
+            {
+                for obligation in &mut obligations {
+                    typ(&mut obligation.receiver, names, generics);
+                    obligation
+                        .signature
+                        .visit_types_mut(&mut |child| typ(child, names, generics));
+                }
+                *op = crate::core_ir::rust_generics::callable_bounds(&obligations);
             }
             if let Some(mut obligations) = crate::core_ir::rust_generics::decode_neg_bounds(op) {
                 for obligation in &mut obligations {
@@ -400,6 +453,23 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
                 }
                 *op = crate::core_ir::rust_generics::neg_bounds(&obligations);
             }
+            if let Some(mut obligations) = crate::core_ir::rust_generics::decode_trait_bounds(op) {
+                for obligation in &mut obligations {
+                    typ(&mut obligation.receiver, names, generics);
+                    for implementation in &mut obligation.implementations {
+                        typ(implementation, names, generics);
+                    }
+                    for method in &mut obligation.methods {
+                        trait_method(method, names, generics);
+                    }
+                }
+                *op = crate::core_ir::rust_generics::trait_bounds(&obligations);
+            }
+            if let Some(mut call) = crate::core_ir::rust_generics::decode_bound_method(op) {
+                typ(&mut call.receiver, names, generics);
+                trait_method(&mut call.method, names, generics);
+                *op = crate::core_ir::rust_generics::bound_method(&call);
+            }
             if let Some(mut proof) = crate::core_ir::rust_generics::decode_neg_implementation(op) {
                 typ(&mut proof.receiver, names, generics);
                 typ(&mut proof.output, names, generics);
@@ -407,7 +477,13 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
             }
         }
         Expr::Ident(name) => {
-            if let Some(target) = (names.value_name)(name) {
+            if let Some(mut payload) = crate::core_ir::rust_boxes::constructor_payload(name) {
+                typ(&mut payload, names, generics);
+                *name = crate::core_ir::rust_boxes::typed_constructor(payload);
+            } else if let Some(mut payload) = crate::core_ir::rust_boxes::allocation_payload(name) {
+                typ(&mut payload, names, generics);
+                *name = crate::core_ir::rust_boxes::allocation(payload);
+            } else if let Some(target) = (names.value_name)(name) {
                 *name = target;
             }
         }
@@ -437,6 +513,19 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
         _ => {}
     }
     crate::core_ir::for_each_expr_child_mut(value, &mut |value| expr(value, names, generics));
+}
+
+fn trait_method(
+    method: &mut crate::core_ir::rust_generics::TraitMethod,
+    names: &NominalNames<'_>,
+    generics: &HashSet<String>,
+) {
+    method.visit_types_mut(&mut |child| typ(child, names, generics));
+    for (_, target) in &mut method.targets {
+        if let Some(qualified) = (names.candidate_name)(target) {
+            *target = qualified;
+        }
+    }
 }
 fn statements(body: &mut [Stmt], names: &NominalNames<'_>, generics: &HashSet<String>) {
     for stmt in body {
@@ -528,10 +617,21 @@ fn declaration(decl: &mut Decl, names: &NominalNames<'_>, outer: &HashSet<String
         }
         Decl::Struct { name, fields, .. } => {
             let tuple = crate::core_ir::tuples::fields(name).is_some();
+            let projected_box = crate::core_ir::rust_boxes::payload(name).map(|mut payload| {
+                typ(&mut payload, names, &generics);
+                crate::core_ir::rust_boxes::typ(payload)
+            });
+            let option = crate::core_ir::rust_options::payload(name);
+            let projected_option = option.map(|mut payload| {
+                typ(&mut payload, names, &generics);
+                crate::core_ir::rust_options::typ(payload)
+            });
             for (_, value) in fields.iter_mut() {
                 typ(value, names, &generics);
             }
-            if tuple {
+            if let Some(Typ::Named(target)) = projected_option.or(projected_box) {
+                *name = target;
+            } else if tuple {
                 if let Typ::Named(target) = crate::core_ir::tuples::typ(
                     &fields
                         .iter()
@@ -825,7 +925,10 @@ mod tests {
             else {
                 panic!()
             };
-            assert_eq!(params[0].1, Typ::Named(owner.into()));
+            assert_eq!(
+                crate::core_ir::rust_references::aggregate_referent(&params[0].1),
+                Some(Typ::Named(owner.into()))
+            );
             let mut names = HashSet::new();
             super::super::reserve_body(body, &mut names);
             assert!(names.contains(helper));
@@ -841,12 +944,67 @@ mod tests {
     }
 
     #[test]
+    fn dependency_qualification_coalesces_structural_aliases_without_hiding_duplicates() {
+        for shape in ["(String, Row)", "(Option<i64>, Row)"] {
+            let qualified_shape = shape.replace("Row", "dep::Row");
+            let source = format!(
+                "struct Row {{ value:i64 }} fn first(x:{shape})->{shape}{{x}} fn second(x:{qualified_shape})->{qualified_shape}{{x}} fn main()->i64{{42}}"
+            );
+            let parsed = crate::compiler::rust_front::parse_rust_source(&source).unwrap();
+            let parsed =
+                crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+            for repeated in [false, true] {
+                let mut artifact =
+                    crate::boundary_ir::CompileArtifact::from_semantic(parsed.clone());
+                if repeated {
+                    let schema = artifact
+                        .semantic
+                        .decls
+                        .iter()
+                        .find(|decl| {
+                            matches!(decl, Decl::Struct { name, .. }
+                            if crate::core_ir::tuples::fields(name).is_some()
+                                || crate::core_ir::rust_options::payload(name).is_some())
+                        })
+                        .unwrap()
+                        .clone();
+                    artifact.semantic.decls.push(schema);
+                }
+                qualify_module_artifact(&mut artifact, "dep").unwrap();
+                let normalized = crate::typecheck::normalize_module(
+                    crate::parser_registry::ParserId::Rust,
+                    &artifact.semantic,
+                );
+                let report = crate::core_ir_verifier::verify_for_entry(&normalized, "dep::main");
+                assert_eq!(report.ok, !repeated, "{shape}: {report:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_qualification_preserves_function_items_inside_options() {
+        let source = "struct Shape{decoder:Option<fn(i64)->i64>}fn decode(x:i64)->i64{x+1}fn negate(x:i64)->i64{-x}const SHAPE:Shape=Shape{decoder:Some(decode)};fn main()->i64{match SHAPE.decoder{Some(f)=>f(41),_=>9}}";
+        let mut artifact =
+            crate::compiler::rust_front::parse_rust_artifact_source(source, "dep").unwrap();
+        qualify_module_artifact(&mut artifact, "dep").unwrap();
+        let normalized = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &artifact.semantic,
+        );
+        let report = crate::core_ir_verifier::verify_for_entry(&normalized, "dep::main");
+        assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
     fn prequalified_nested_trait_method_names_keep_owner_schema_and_helpers() {
         let source = "mod child {pub struct Thing {pub x:i64} pub trait Read {fn read(&self)->i64;} fn helper()->i64 {20} impl Read for Thing {fn read(&self)->i64 {helper()+self.x}}} fn main()->i64 {42}";
         let mut module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
         qualify_module_decls(&mut module.decls, "dep");
         let Decl::Function {params,body,..}=module.decls.iter().find(|decl|matches!(decl,Decl::Function {name,..} if name.contains("Thing::Read::read"))).unwrap() else {panic!()};
-        assert_eq!(params[0].1, Typ::Named("dep::child::Thing".into()));
+        assert_eq!(
+            crate::core_ir::rust_references::aggregate_referent(&params[0].1),
+            Some(Typ::Named("dep::child::Thing".into()))
+        );
         let mut names = HashSet::new();
         super::super::reserve_body(body, &mut names);
         assert!(names.contains("dep::child::helper"));
@@ -983,6 +1141,7 @@ mod tests {
                 generic_type: None,
                 type_name: &|name| (name == "Pair").then(|| Typ::Named("dep::Pair".into())),
                 value_name: &|_| None,
+                candidate_name: &|_| None,
                 constructors: true,
             },
             &HashSet::new(),
@@ -1186,8 +1345,14 @@ mod reference_metadata_namespace_tests {
         let Decl::Function { params, .. } = &decls[1] else {
             unreachable!()
         };
-        assert_eq!(params[0].1, Typ::Named("module::Row".into()));
-        assert_eq!(params[1].1, Typ::Named("&mutRow".into()));
+        assert_eq!(
+            rust_references::aggregate_referent(&params[0].1),
+            Some(Typ::Named("module::Row".into()))
+        );
+        assert_eq!(
+            rust_references::aggregate_referent(&params[1].1),
+            Some(Typ::Named("&mutRow".into()))
+        );
     }
 }
 

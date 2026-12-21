@@ -18,6 +18,7 @@ enum EntryResultKind {
     Bool,
     Float,
     String,
+    Void,
     None,
 }
 
@@ -115,7 +116,11 @@ pub(crate) fn resolve_module_dependencies_with_bindings(
         );
     }
 
-    let original_count = module.decls.len();
+    let caller_names: std::collections::HashSet<_> = module
+        .decls
+        .iter()
+        .map(dep_resolver::declaration_name)
+        .collect();
     let mut normalized = crate::typecheck::normalize_module(
         crate::parser_registry::ParserId::Rust,
         &resolved_module.module,
@@ -181,9 +186,15 @@ pub(crate) fn resolve_module_dependencies_with_bindings(
                 .unwrap_or_else(|| "invalid imported source".into())
         ));
     }
-    let imports = normalized.decls.split_off(original_count);
     let mut expanded = module.clone();
-    expanded.decls.extend(imports);
+    // Normalization removes inline constants and generic templates, and may
+    // append specializations. Declaration positions no longer identify owners.
+    expanded.decls.extend(
+        normalized
+            .decls
+            .into_iter()
+            .filter(|decl| !caller_names.contains(dep_resolver::declaration_name(decl))),
+    );
     let mut artifact = crate::boundary_ir::CompileArtifact::from_semantic(expanded);
     artifact.unary_methods = resolved_module.unary_methods;
     Ok(artifact)
@@ -269,6 +280,7 @@ pub(super) fn compile_jit_with_execution_state(
                     crate::core_ir::Typ::Bool => EntryResultKind::Bool,
                     crate::core_ir::Typ::Float => EntryResultKind::Float,
                     crate::core_ir::Typ::String => EntryResultKind::String,
+                    crate::core_ir::Typ::Void => EntryResultKind::Void,
                     _ => EntryResultKind::None,
                 })
             }
@@ -287,7 +299,7 @@ pub(super) fn compile_jit_with_execution_state(
     let lowered = if let Some(lowered) = scalar_mir {
         Ok(lowered)
     } else if cfg!(target_arch = "x86_64") {
-        x86_64_lower::lower_module(module, &resolved_entry).map(|result| {
+        x86_64_lower::lower_jit_module(module, &resolved_entry, compile_only).map(|result| {
             native_emit::lower::LoweredModule {
                 code: result.code,
                 data: result.data,
@@ -302,7 +314,7 @@ pub(super) fn compile_jit_with_execution_state(
                     .map(|o| (o, result.codegen_base))
                     .collect(),
                 external_refs: Vec::new(),
-                degradations: Vec::new(),
+                degradations: result.degradations,
                 error_slot_refs: Vec::new(),
             }
         })
@@ -407,9 +419,14 @@ pub(super) fn compile_jit_with_execution_state(
                 // The decoded string is the value; the pointer is not an exit status.
                 (Some(0), Some(EvalValue::Str(string)))
             }
+            EntryResultKind::Void
+                if matches!(request.emit, Some(super::OwnedEmit::ResultChannel)) =>
+            {
+                (Some(0), Some(EvalValue::Void))
+            }
+            EntryResultKind::Void => (Some(0), None),
             EntryResultKind::None => {
-                // The entry returns something an exit status cannot carry (Void,
-                // an aggregate). Run it for its effects, report no result.
+                // Unsupported result shapes remain distinct from Void.
                 (Some(0), None)
             }
         }
@@ -463,13 +480,6 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
     if !params.is_empty() || !scalar(ret) {
         return false;
     }
-    let internal_type = |typ: &Typ| {
-        scalar(typ)
-            || matches!(typ.canonical(), Typ::Array(item)
-            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float))
-            || matches!(typ.canonical(), Typ::Vector(item)
-            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String))
-    };
     let reachable = super::native::native_entry_module(module, entry);
     if !crate::typecheck::TypeChecker::new()
         .typed_proof_functions(&reachable.decls)
@@ -507,15 +517,32 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         typ: &Typ,
         structs: &std::collections::HashMap<&str, &[(String, Typ)]>,
         active: &mut std::collections::HashSet<String>,
+        indirect: &mut std::collections::HashSet<String>,
     ) -> Option<usize> {
+        if let Some(Typ::Named(referent)) = crate::core_ir::rust_references::aggregate_referent(typ)
+        {
+            if indirect.contains(&referent) {
+                return Some(1);
+            }
+            if indirect.len() >= 40 {
+                return None;
+            }
+            indirect.insert(referent.clone());
+            // Validate the pointee, but start a new by-value layout path.
+            // A Box can close a storage cycle; an inline field never can.
+            layout_words(
+                &Typ::Named(referent.clone()),
+                structs,
+                &mut std::collections::HashSet::new(),
+                indirect,
+            )?;
+            indirect.remove(&referent);
+            return Some(1);
+        }
         match typ.canonical() {
             Typ::Int | Typ::Bool | Typ::Float | Typ::String => Some(1),
-            Typ::Vector(item)
-                if matches!(
-                    item.canonical(),
-                    Typ::Int | Typ::Bool | Typ::Float | Typ::String
-                ) =>
-            {
+            Typ::Vector(item) => {
+                layout_words(&item, structs, active, indirect)?;
                 Some(3)
             }
             Typ::Named(name) => {
@@ -524,7 +551,7 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                     return None;
                 }
                 let words = fields.iter().try_fold(0usize, |total, (_, field)| {
-                    total.checked_add(layout_words(field, structs, active)?)
+                    total.checked_add(layout_words(field, structs, active, indirect)?)
                 });
                 active.remove(&name);
                 words
@@ -536,6 +563,15 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         .iter()
         .map(|(name, fields)| ((*name).to_string(), fields.to_vec()))
         .collect::<std::collections::HashMap<_, _>>();
+    let internal_type = |typ: &Typ| {
+        scalar(typ)
+            || matches!(typ.canonical(), Typ::Array(item)
+            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float)
+                || matches!(item.canonical(), Typ::Named(name)
+                    if crate::native_emit::struct_layout::flat_record_fields(&return_structs, &name).is_ok()))
+            || matches!(typ.canonical(), Typ::Vector(item)
+            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String))
+    };
     let supported_return = |ret: &Typ| {
         if internal_type(ret) {
             return true;
@@ -543,10 +579,20 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         let Typ::Named(name) = ret.canonical() else {
             return false;
         };
+        if layout_words(
+            ret,
+            &structs,
+            &mut std::collections::HashSet::new(),
+            &mut std::collections::HashSet::new(),
+        )
+        .is_none()
+        {
+            return false;
+        }
         let layout = if cfg!(target_arch = "x86_64") {
             crate::native_emit::struct_layout::x86_fields(&return_structs, &name)
         } else {
-            crate::native_emit::struct_layout::scalar_fields(&return_structs, &name)
+            crate::native_emit::struct_layout::arm_fields(&return_structs, &name)
         };
         layout.is_ok_and(|fields| {
             // ARM returns words in x0..x7; x86 stages words in a u16-offset frame.
@@ -556,9 +602,11 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                 8
             };
             fields.len() <= max_words
-                && fields
-                    .iter()
-                    .all(|(_, typ)| scalar(typ) && typ.canonical() != Typ::Void)
+                && fields.iter().all(|(_, typ)| {
+                    (scalar(typ) && typ.canonical() != Typ::Void)
+                        || (cfg!(target_arch = "x86_64")
+                            && matches!(typ.canonical(), Typ::Vector(_)))
+                })
         })
     };
     reachable.decls.iter().all(|decl| match decl {
@@ -568,6 +616,21 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
             }
             if params.iter().all(|(_, typ)| internal_type(typ)) {
                 return true;
+            }
+            // Aggregate fields may carry a known vector header. Standalone
+            // vectors of records still require their own element-transfer ABI.
+            if params.iter().any(|(_, typ)| {
+                !internal_type(typ)
+                    && (!matches!(typ.canonical(), Typ::Named(_))
+                        || layout_words(
+                            typ,
+                            &structs,
+                            &mut std::collections::HashSet::new(),
+                            &mut std::collections::HashSet::new(),
+                        )
+                        .is_none())
+            }) {
+                return false;
             }
             if cfg!(target_arch = "x86_64") {
                 // Each named argument is staged through the backend's scalar-field
@@ -584,7 +647,8 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                             .is_ok_and(|fields| {
                                 fields.len() <= usize::from(u16::MAX) / 8
                                     && fields.iter().all(|(_, field)| {
-                                        scalar(field) && field.canonical() != Typ::Void
+                                        (scalar(field) && field.canonical() != Typ::Void)
+                                            || matches!(field.canonical(), Typ::Vector(_))
                                     })
                             })
                     });
@@ -593,8 +657,15 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                 return false;
             }
             let words = params.iter().try_fold(0usize, |total, (name, typ)| {
-                let layout = layout_words(typ, &structs, &mut std::collections::HashSet::new())?;
-                let words = if name == "self" && matches!(typ.canonical(), Typ::Named(_)) {
+                let layout = layout_words(
+                    typ,
+                    &structs,
+                    &mut std::collections::HashSet::new(),
+                    &mut std::collections::HashSet::new(),
+                )?;
+                let words = if (name == "self" && matches!(typ.canonical(), Typ::Named(_)))
+                    || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
+                {
                     1
                 } else {
                     layout
@@ -652,7 +723,7 @@ mod tests {
         let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
         assert_eq!(
             rust_entry_can_execute(&module, "main", "main"),
-            cfg!(target_arch = "aarch64")
+            cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
         );
         for field in [
             Typ::Array(Box::new(Typ::Int)),
@@ -932,6 +1003,18 @@ mod imported_rust_validation_tests {
             "pub fn exported()->i64{{{id}::bad_local::answer()}}"
         ))
         .unwrap();
+        let constants = crate::compiler::rust_front::parse_rust_source(&format!(
+            "const A:i64=1;const B:i64=2;const C:i64=3;fn main()->i64{{{id}::complement::answer()}}"
+        ))
+        .unwrap();
+        let resolved =
+            resolve_module_dependencies(&constants, Some("main"), CompileTarget::Jit).unwrap();
+        assert_eq!(
+            &resolved.decls[..constants.decls.len()],
+            constants.decls.as_slice()
+        );
+        assert!(resolved.decls.iter().any(|decl| matches!(decl,
+            Decl::Function { name, .. } if name == &format!("{id}::complement::answer"))));
         assert!(
             resolve_module_dependencies(&library, None, super::super::CompileTarget::Jit)
                 .err()

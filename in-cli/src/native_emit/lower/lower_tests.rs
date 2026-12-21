@@ -25,6 +25,7 @@ fn temp_executable(name: &str) -> std::path::PathBuf {
 fn answer_module() -> UnifiedModule {
     UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "answer".into(),
             params: vec![],
@@ -32,6 +33,114 @@ fn answer_module() -> UnifiedModule {
             body: vec![Stmt::Return(Some(Expr::IntLit(42)))],
             type_params: vec![],
         }],
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_executables_are_ready_while_other_threads_fork() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::sync::{Arc, Barrier};
+
+    let mut module = answer_module();
+    // Keep the writer open long enough to overlap forks on both fast CI hosts
+    // and emulators, without adding a scheduling hook to the compiler.
+    module.decls.push(Decl::Global {
+        name: "payload".into(),
+        typ: Typ::String,
+        init: Some(Box::new(Expr::StringLit("x".repeat(4 * 1024 * 1024)))),
+        mutable: true,
+        constant_value: false,
+    });
+    let start = Arc::new(Barrier::new(3));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let start = start.clone();
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..128 {
+                    let mut command = Command::new("/bin/true");
+                    // SAFETY: nanosleep is async-signal-safe. Delay only the
+                    // unrelated child before exec closes inherited descriptors.
+                    unsafe {
+                        command.pre_exec(|| {
+                            libc::nanosleep(
+                                &libc::timespec {
+                                    tv_sec: 0,
+                                    tv_nsec: 10_000_000,
+                                },
+                                std::ptr::null_mut(),
+                            );
+                            Ok(())
+                        });
+                    }
+                    assert!(command.status().unwrap().success());
+                }
+            });
+        }
+        start.wait();
+        for _ in 0..32 {
+            let path = temp_executable("fork-race");
+            compile_native_executable_for_host(&module, "answer", &path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = Command::new(&path).status();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(status.unwrap().code(), Some(42));
+        }
+    });
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_native_string_concat_preserves_bytes_effects_and_catches() {
+    for (source, expected) in [
+        (
+            include_str!("../../../../conformance/errors/string-catch.in"),
+            2,
+        ),
+        (
+            "var trace:Int=0;fn left()->String{trace=trace*10+1;return \"λ\0\";}fn right()->String{trace=trace*10+2;return \"雪\";}fn main()->Int{let value=__inrt_str_concat(__inrt_str_concat(left(),right()),\"!\");if value==\"λ\0雪!\" && trace==12{return 42;}return 7;}",
+            42,
+        ),
+        (
+            "fn main()->Int{let a=__inrt_str_concat(\"\",\"abc\");let b=__inrt_str_concat(\"abc\",\"\");let c=__inrt_str_concat(\"\",\"\");if a==\"abc\" && b==\"abc\" && c==\"\"{return 42;}return 7;}",
+            42,
+        ),
+    ] {
+        let module = crate::in_lang_parse::parse_in_source(source).unwrap();
+        for profile in [
+            crate::emit_profile::EmitProfile::Default,
+            crate::emit_profile::EmitProfile::Lean,
+            crate::emit_profile::EmitProfile::Harden,
+        ] {
+            let _profile = crate::native_emit::antidecomp::ProfileGuard::new(profile);
+            let path = temp_executable("string-concat");
+            compile_native_executable_for_host(&module, "main", &path).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new(&path).status();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                status.unwrap().code(),
+                Some(expected),
+                "{profile:?}: {source}"
+            );
+        }
+    }
+    for source in [
+        "fn main()->Int{let value=__inrt_str_concat(\"a\");return 42;}",
+        "fn main()->Int{let value=__inrt_str_concat(\"a\",7);return 42;}",
+    ] {
+        let module = crate::in_lang_parse::parse_in_source(source).unwrap();
+        let path = temp_executable("bad-string-concat");
+        let error = compile_native_executable_for_host(&module, "main", &path).unwrap_err();
+        assert!(!path.exists());
+        assert!(
+            error.contains("incompatible string concat arguments"),
+            "{error}"
+        );
     }
 }
 
@@ -88,6 +197,7 @@ fn assert_exit_or_disasm(
 fn return_binary_module(op: &str, lhs: i64, rhs: i64) -> UnifiedModule {
     UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -165,6 +275,7 @@ fn lowers_answer_literal_module_to_bytes() {
 fn lowers_borrowed_path_parameter() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![("path".into(), Typ::Named("Path".into()))],
@@ -260,6 +371,7 @@ fn native_abi_manifest_carries_module_identity() {
 fn lowers_expression_statement_for_side_effects() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![
             Decl::Function {
                 name: "side".into(),
@@ -425,6 +537,7 @@ fn lowers_string_contains_to_native_wrapper_call() {
 fn lowers_bool_literals_as_scalar_values() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -441,6 +554,7 @@ fn lowers_bool_literals_as_scalar_values() {
 fn lowers_unary_scalar_expressions() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![
             Decl::Function {
                 name: "neg".into(),
@@ -558,6 +672,7 @@ fn main() -> Int {
 fn lowers_string_scalar_expressions() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![
             Decl::Function {
                 name: "same".into(),
@@ -865,6 +980,7 @@ fn main() -> Int {
 fn lowers_local_reassignment() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -885,6 +1001,7 @@ fn lowers_local_reassignment() {
 fn lowers_runtime_if_conditions() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![("flag".into(), Typ::Int)],
@@ -909,6 +1026,7 @@ fn lowers_runtime_if_conditions() {
 fn lowers_runtime_while_loop_conditions() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -944,6 +1062,7 @@ fn lowers_runtime_while_loop_conditions() {
 fn lowers_vec_iterator_contract() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![
             Decl::Function {
                 name: "values".into(),
@@ -993,6 +1112,7 @@ fn lowers_vec_iterator_contract() {
 fn jit_executes_vec_for() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![("values".into(), Typ::Named("Vec".into()))],
@@ -1373,6 +1493,7 @@ fn main() -> Result<i64, i64> {
 fn lowers_numeric_match_with_default_arm() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![("tag".into(), Typ::Int)],
@@ -1419,6 +1540,7 @@ fn answer_executable_exits_with_return_value() {
 fn scalar_subset_executable_exits_with_return_value() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![
             Decl::Function {
                 name: "side".into(),
@@ -1580,6 +1702,7 @@ fn main() -> Int {
 fn string_scalar_executable_exits_with_comparison_value() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![
             Decl::Function {
                 name: "same".into(),
@@ -1933,6 +2056,7 @@ fn main() -> i64 {
 fn rejects_array_literal_return_type_mismatch() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -1953,6 +2077,7 @@ fn rejects_array_literal_return_type_mismatch() {
 fn rejects_nested_array_params_with_stable_diagnostic() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![(
@@ -1974,6 +2099,7 @@ fn rejects_nested_array_params_with_stable_diagnostic() {
 fn rejects_aggregate_array_locals_with_stable_diagnostic() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![
             Decl::Struct {
                 name: "Point".into(),
@@ -2023,6 +2149,7 @@ fn code_contains_insns(code: &[u8], insns: &[u32]) -> bool {
 fn build_inrt_call_module(target: &str, args: Vec<Expr>, ret: Typ) -> UnifiedModule {
     UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2166,6 +2293,7 @@ fn rejects_inrt_call_with_wrong_arity() {
 fn lowers_inrt_call_with_ident_arg() {
     let m = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![("s".into(), Typ::String)],
@@ -2203,6 +2331,7 @@ fn all_inrt_builtins_can_be_called() {
 fn lowers_throw_expression() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2226,6 +2355,7 @@ fn lowers_throw_expression() {
 fn lowers_try_catch_body_executes() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2249,6 +2379,7 @@ fn lowers_try_catch_body_executes() {
 fn lowers_try_catch_with_throw_emits_handler_code() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2274,6 +2405,7 @@ fn lowers_try_catch_with_throw_emits_handler_code() {
 fn return_float_binary_module(op: &str, lhs: f64, rhs: f64) -> UnifiedModule {
     UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2292,6 +2424,7 @@ fn return_float_binary_module(op: &str, lhs: f64, rhs: f64) -> UnifiedModule {
 fn lowers_float_literal_as_bit_pattern() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2348,6 +2481,7 @@ fn lowers_float_div_instruction() {
 fn lowers_option_unwrap_or_none_to_default_inline() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2372,6 +2506,7 @@ fn lowers_option_unwrap_or_none_to_default_inline() {
 fn jit_executes_string_concat() {
     let module = UnifiedModule {
         identity: Default::default(),
+        regions: vec![],
         decls: vec![Decl::Function {
             name: "main".into(),
             params: vec![],
@@ -2858,6 +2993,7 @@ fn declared_identifier_spellings_resolve_exact_storage() {
         for parameter in [false, true] {
             let module = UnifiedModule {
                 identity: Default::default(),
+                regions: vec![],
                 decls: vec![Decl::Function {
                     name: "main".into(),
                     params: if parameter {

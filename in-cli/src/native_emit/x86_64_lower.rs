@@ -73,7 +73,7 @@ fn emit_failure_return(emitter: &mut CodeEmitter, ctx: &mut LowerCtx<'_>) -> Res
     Ok(())
 }
 
-fn patch_absolute_reference(
+pub(crate) fn patch_absolute_reference(
     code: &mut [u8],
     reference: AbsoluteReference,
     base: u64,
@@ -132,6 +132,8 @@ pub struct X86_64CompileResult {
     /// emitter turns these into import records; the loader patches the
     /// disp32 at `code + site + 1` to the provider's virtual address.
     pub extern_calls: Vec<(String, u32)>,
+    /// Explicit trap bodies retained for unsupported compile-only definitions.
+    pub degradations: Vec<super::lower::LoweringDegradation>,
 }
 
 impl X86_64CompileResult {
@@ -156,6 +158,14 @@ struct FunctionInfo {
     ret: Typ,
     body: Vec<Stmt>,
     may_throw: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeAbi {
+    Jit,
+    Linux,
+    Freestanding,
+    Sci,
 }
 
 struct LowerCtx<'a> {
@@ -185,8 +195,8 @@ struct LowerCtx<'a> {
     globals: HashMap<String, u64>,
     /// Sites in the emitted code that reference a global variable.
     pending_globals: Vec<PendingGlobal>,
-    /// JIT ABI: R15 supplies a writable error page and stdlib imports resolve in process.
-    runtime_error_slot: bool,
+    /// JIT and Linux startup supply R15; only JIT may embed process-local calls.
+    runtime: RuntimeAbi,
     /// Error handling: offset for error flag byte (Throw/Try)
     error_flag_offset: u32,
     /// Error handling: offset for error value (Throw/Try)
@@ -244,7 +254,7 @@ impl<'a> LowerCtx<'a> {
             fn_name: fn_name.to_string(),
             globals,
             pending_globals: Vec::new(),
-            runtime_error_slot: false,
+            runtime: RuntimeAbi::Freestanding,
             error_flag_offset: 0,
             error_value_offset: 0,
             ret_typ: Typ::Int,
@@ -261,11 +271,12 @@ impl<'a> LowerCtx<'a> {
             // Preserve known struct parameters as field-addressable locals.
             // Unknown named types retain the scalar fallback used by the
             // partial native ABI.
-            if let Typ::Named(struct_name) = typ.canonical()
+            if let Typ::Named(struct_name) = crate::core_ir::rust_references::dereferenced(typ)
                 && ctx.structs.contains_key(&struct_name)
             {
-                ctx.alloc_local(name, typ)
+                ctx.alloc_local(name, &Typ::Named(struct_name))
                     .expect("known struct parameter must allocate");
+                ctx.scalar_types.insert(name.clone(), typ.clone());
             } else {
                 let offset = ctx.alloc_slot();
                 ctx.locals.insert(name.clone(), StackSlot::Scalar(offset));
@@ -285,6 +296,13 @@ impl<'a> LowerCtx<'a> {
         record_array_fields(self.structs, typ)?;
         self.scalar_types.insert(name.to_string(), typ.clone());
         if self.locals.contains_key(name) {
+            return Ok(());
+        }
+        if let Some(referent) = crate::core_ir::rust_references::aggregate_referent(typ) {
+            self.alloc_local(name, &referent)?;
+            let pointer = self.alloc_slot();
+            self.receiver_pointers.insert(name.into(), pointer);
+            self.scalar_types.insert(name.into(), typ.clone());
             return Ok(());
         }
         match typ {
@@ -373,13 +391,22 @@ impl<'a> LowerCtx<'a> {
 
 /// Lower a Core IR module for the JIT ABI, whose invocation supplies R15.
 pub fn lower_module(module: &UnifiedModule, entry: &str) -> Result<X86_64CompileResult, String> {
+    lower_jit_module(module, entry, false)
+}
+
+pub(crate) fn lower_jit_module(
+    module: &UnifiedModule,
+    entry: &str,
+    compile_only: bool,
+) -> Result<X86_64CompileResult, String> {
     let result = lower_module_impl(
         module,
         entry,
         0x101100,
         0x200000,
         X86StringLayout::Instring,
-        true,
+        RuntimeAbi::Jit,
+        compile_only && !crate::config::env_config().strict_lowering,
     )?;
     result.require_resolved_imports()?;
     Ok(result)
@@ -421,7 +448,49 @@ pub fn lower_module_with_bases_layout(
     data_base: u64,
     layout: X86StringLayout,
 ) -> Result<X86_64CompileResult, String> {
-    lower_module_impl(module, entry, code_base, data_base, layout, false)
+    lower_module_impl(
+        module,
+        entry,
+        code_base,
+        data_base,
+        layout,
+        RuntimeAbi::Freestanding,
+        false,
+    )
+}
+
+pub(crate) fn lower_sci_module(
+    module: &UnifiedModule,
+    entry: &str,
+    code_base: u64,
+    data_base: u64,
+) -> Result<X86_64CompileResult, String> {
+    lower_module_impl(
+        module,
+        entry,
+        code_base,
+        data_base,
+        X86StringLayout::Cstring,
+        RuntimeAbi::Sci,
+        false,
+    )
+}
+
+/// Linux startup provides an error slot, but runtime calls must stay relocatable.
+pub(crate) fn lower_linux_module(
+    module: &UnifiedModule,
+    entry: &str,
+    code_base: u64,
+) -> Result<X86_64CompileResult, String> {
+    lower_module_impl(
+        module,
+        entry,
+        code_base,
+        0,
+        X86StringLayout::Instring,
+        RuntimeAbi::Linux,
+        false,
+    )
 }
 
 fn lower_module_impl(
@@ -430,7 +499,8 @@ fn lower_module_impl(
     code_base: u64,
     data_base: u64,
     layout: X86StringLayout,
-    runtime_error_slot: bool,
+    runtime: RuntimeAbi,
+    compile_only: bool,
 ) -> Result<X86_64CompileResult, String> {
     crate::core_ir_verifier::check_execution_contracts(module)?;
     let semantics = if x86_64::is_32bit() {
@@ -466,6 +536,8 @@ fn lower_module_impl(
     let mut all_pending_calls: Vec<PendingCall> = Vec::new();
     let mut all_pending_globals: Vec<PendingGlobal> = Vec::new();
     let mut extern_calls: Vec<(String, u32)> = Vec::new();
+    let mut degradations = Vec::new();
+    let mut call_edges: HashMap<String, Vec<String>> = HashMap::new();
 
     // Sort functions so the entry function is always first (so the trampoline
     // can jump to a known offset 0 in the compiled code section).
@@ -492,6 +564,7 @@ fn lower_module_impl(
         let offset = emitter.len();
         function_offsets.insert(name.clone(), offset);
         let is_interrupt = crate::core_ir::is_interrupt_fn(&func.name);
+        let calls_start = all_pending_calls.len();
         let pending = lower_function(
             &mut emitter,
             func,
@@ -501,10 +574,45 @@ fn lower_module_impl(
             &global_types,
             &mut all_pending_calls,
             is_interrupt,
-            runtime_error_slot,
+            runtime,
             layout,
-        )?;
-        all_pending_globals.extend(pending);
+            &module.noalias_params(),
+        );
+        match pending {
+            Ok(pending) => {
+                all_pending_globals.extend(pending);
+                call_edges.insert(
+                    name.clone(),
+                    all_pending_calls[calls_start..]
+                        .iter()
+                        .map(|call| call.target.clone())
+                        .collect(),
+                );
+            }
+            Err(reason) if compile_only && name != entry => {
+                // Discard the entire partial function, including its relocations.
+                // Compile-only reports retain a real trap, never a return-zero body.
+                emitter.bytes.truncate(offset as usize);
+                all_pending_calls.truncate(calls_start);
+                emitter.emit_insns(&[0x0f, 0x0b]);
+                degradations.push(super::lower::LoweringDegradation::skipped_function(
+                    name, &reason,
+                ));
+            }
+            Err(reason) => return Err(reason),
+        }
+    }
+    let mut reachable = std::collections::HashSet::new();
+    let mut queue = vec![entry.to_string()];
+    while let Some(name) = queue.pop() {
+        if reachable.insert(name.clone())
+            && let Some(calls) = call_edges.get(&name)
+        {
+            queue.extend(calls.iter().cloned());
+        }
+    }
+    for degradation in &mut degradations {
+        degradation.reachable = reachable.contains(&degradation.function);
     }
 
     // Resolve calls — collect string refs, resolve function addresses and calls
@@ -644,6 +752,7 @@ fn lower_module_impl(
         data_relocations,
         externs,
         extern_calls,
+        degradations,
     })
 }
 
@@ -1064,8 +1173,9 @@ fn lower_function(
     global_types: &HashMap<String, Typ>,
     pending_calls: &mut Vec<PendingCall>,
     is_interrupt: bool,
-    runtime_error_slot: bool,
+    runtime: RuntimeAbi,
     string_layout: X86StringLayout,
+    noalias: &[String],
 ) -> Result<Vec<PendingGlobal>, String> {
     super::lower::ensure_unit_sequence_layout(&func.ret)?;
     record_array_fields(structs, &func.ret)?;
@@ -1104,7 +1214,7 @@ fn lower_function(
     }
     ctx.string_layout = string_layout;
     ctx.is_interrupt = is_interrupt;
-    ctx.runtime_error_slot = runtime_error_slot;
+    ctx.runtime = runtime;
     ctx.ret_typ = func.ret.clone();
     // Pre-allocate locals for let bindings
     alloc_declared_locals(&mut ctx, &func.body)?;
@@ -1150,7 +1260,8 @@ fn lower_function(
     if !is_interrupt {
         for (i, (name, typ)) in func.params.iter().enumerate() {
             if let Some(StackSlot::Struct { fields }) = ctx.locals.get(name).cloned() {
-                let Typ::Named(struct_name) = typ.canonical() else {
+                let Typ::Named(struct_name) = crate::core_ir::rust_references::dereferenced(typ)
+                else {
                     unreachable!()
                 };
                 if x86_64::is_32bit()
@@ -1160,7 +1271,9 @@ fn lower_function(
                     return Err("x86_64-lower: struct parameter needs a supported scalar-field 64-bit layout".into());
                 }
                 let pointer_slot = ctx.alloc_slot();
-                if name == "self" {
+                if name == "self"
+                    || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
+                {
                     ctx.receiver_pointers.insert(name.clone(), pointer_slot);
                 }
                 if i < param_regs.len() {
@@ -1195,6 +1308,37 @@ fn lower_function(
                     emitter.emit_insns(&x86_64::str64(param_regs[i], *offset as u16));
                 }
             }
+        }
+    }
+
+    let slots: Vec<_> = noalias
+        .iter()
+        .filter_map(|name| {
+            if !func.params.iter().any(|(param, _)| param == name) {
+                return None;
+            }
+            ctx.receiver_pointers
+                .get(name)
+                .copied()
+                .or_else(|| match ctx.locals.get(name) {
+                    Some(StackSlot::Scalar(offset)) => Some(*offset),
+                    _ => None,
+                })
+        })
+        .collect();
+    for (index, left) in slots.iter().enumerate() {
+        for right in &slots[index + 1..] {
+            emitter.emit_insns(&x86_64::ldr64(RAX, *left as u16));
+            emitter.emit_insns(&x86_64::ldr64(RCX, *right as u16));
+            emitter.emit_insns(&x86_64::cmp_rmi8(RAX, 0));
+            let null = emitter.len();
+            emitter.emit_insns(&x86_64::jcc_near(0x04, 0));
+            emitter.emit_insns(&x86_64::cmp_rr(RAX, RCX));
+            let distinct = emitter.len();
+            emitter.emit_insns(&x86_64::jcc_near(0x05, 0));
+            emitter.emit_insns(&[0x0F, 0x0B]); // ud2
+            emitter.patch_u32(null + 2, emitter.len() - null - 6);
+            emitter.patch_u32(distinct + 2, emitter.len() - distinct - 6);
         }
     }
 
@@ -1370,7 +1514,9 @@ fn lower_stmt(
                     return Err("x86_64-lower: void return requires a unit value".into());
                 }
 
-                if let Typ::Named(name) = &ret_typ
+                if crate::core_ir::rust_references::aggregate_referent(&ctx.ret_typ).is_some() {
+                    lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
+                } else if let Typ::Named(name) = &ret_typ
                     && ctx.structs.contains_key(name)
                 {
                     if crate::native_emit::struct_layout::x86_fields(ctx.structs, name).is_err() {
@@ -1412,6 +1558,11 @@ fn lower_stmt(
             Ok(())
         }
         Stmt::Let(name, typ, expr) => {
+            if let Some(&pointer) = ctx.receiver_pointers.get(name) {
+                lower_record_address(emitter, ctx, expr, RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::str64(RAX, pointer as u16));
+                return Ok(());
+            }
             if let Expr::Ident(source) = expr
                 && let Some(slot @ StackSlot::InlineArray { .. }) = ctx.locals.get(source).cloned()
             {
@@ -1461,6 +1612,16 @@ fn lower_stmt(
             Ok(())
         }
         Stmt::Assign(name, expr) => {
+            if let Some(&pointer) = ctx.receiver_pointers.get(name)
+                && scalar_expr_type(expr, ctx)
+                    .as_ref()
+                    .and_then(crate::core_ir::rust_references::aggregate_referent)
+                    .is_some()
+            {
+                lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::str64(RAX, pointer as u16));
+                return Ok(());
+            }
             // Local bindings and parameters shadow globals.
             if !ctx.locals.contains_key(name)
                 && let Some(&offset) = ctx.globals.get(name)
@@ -1553,6 +1714,41 @@ fn lower_stmt(
         Stmt::FieldAssign {
             base, name, value, ..
         } => {
+            if let Some((pointer, offset)) = borrowed_field_place(ctx, base, name)? {
+                let typ = scalar_expr_type(
+                    &Expr::Field {
+                        base: Box::new(base.clone()),
+                        name: name.clone(),
+                    },
+                    ctx,
+                )
+                .ok_or("x86_64-lower: unknown borrowed field type")?;
+                if crate::core_ir::rust_references::aggregate_referent(&typ).is_none()
+                    && let Typ::Named(record) = typ.canonical()
+                {
+                    let schema =
+                        crate::native_emit::struct_layout::x86_fields(ctx.structs, &record)?;
+                    let fields: HashMap<_, _> = schema
+                        .iter()
+                        .rev()
+                        .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
+                        .collect();
+                    store_struct_value(emitter, ctx, value, &fields, pending_calls)?;
+                    lower_expr_into(emitter, ctx, pointer, RCX, pending_calls)?;
+                    for (index, (field, _)) in schema.iter().enumerate() {
+                        emitter.emit_insns(&x86_64::ldr64(RAX, fields[field] as u16));
+                        emitter.emit_insns(&x86_64::mov_m_r(RCX, offset + (index * 8) as i32, RAX));
+                    }
+                    return Ok(());
+                }
+                let rhs = ctx.alloc_slot();
+                lower_expr_into(emitter, ctx, value, RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::str64(RAX, rhs as u16));
+                lower_expr_into(emitter, ctx, pointer, RCX, pending_calls)?;
+                emitter.emit_insns(&x86_64::ldr64(RAX, rhs as u16));
+                emitter.emit_insns(&x86_64::mov_m_r(RCX, offset, RAX));
+                return Ok(());
+            }
             if let Expr::Index { base: array, index } = base {
                 let typ =
                     scalar_expr_type(array, ctx).ok_or("x86_64-lower: unknown record array")?;
@@ -2117,7 +2313,7 @@ fn lower_match(
                 emitter.emit_insns(&x86_64::jcc_near(5, 0));
                 Some(site)
             } else {
-                if scalar_expr_type(scrutinee, ctx) != Some(typ) {
+                if scalar_expr_type(scrutinee, ctx).map(|typ| typ.canonical()) != Some(typ) {
                     return Err(
                         "x86_64-lower: scalar pattern requires a compatible scrutinee".into(),
                     );
@@ -2156,7 +2352,8 @@ fn lower_match(
                 emitter.emit_insns(&x86_64::jcc_near(5, 0));
                 Some(site)
             } else {
-                if scalar_expr_type(scrutinee, ctx) != Some(Typ::String) {
+                if scalar_expr_type(scrutinee, ctx).map(|typ| typ.canonical()) != Some(Typ::String)
+                {
                     return Err("x86_64-lower: string pattern requires a String scrutinee".into());
                 }
                 None
@@ -2250,7 +2447,10 @@ fn store_local_error_type(
 }
 
 fn error_slot_offset(ctx: &LowerCtx<'_>, name: &str) -> Result<i32, String> {
-    if !ctx.runtime_error_slot || x86_64::is_32bit() || ctx.is_interrupt {
+    if matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+        || x86_64::is_32bit()
+        || ctx.is_interrupt
+    {
         return Err(format!(
             "x86_64-lower: `{}` uses throw/try/propagate without a runtime-provided writable error slot",
             ctx.fn_name
@@ -2559,7 +2759,7 @@ fn scalar_expr_type_with_bindings(
         Expr::Ident(name) => ctx
             .scalar_types
             .get(name)
-            .map(Typ::canonical)
+            .cloned()
             .or_else(|| ctx.functions.contains_key(name).then_some(Typ::Int)),
         Expr::Index { base, .. } => {
             match scalar_expr_type_with_bindings(base, ctx, bindings)?.canonical() {
@@ -2570,7 +2770,8 @@ fn scalar_expr_type_with_bindings(
         Expr::Field { base, name } => {
             let mut typ = scalar_expr_type_with_bindings(base, ctx, bindings)?;
             for field in name.split('.') {
-                let Typ::Named(struct_name) = typ else {
+                let Typ::Named(struct_name) = crate::core_ir::rust_references::dereferenced(&typ)
+                else {
                     return None;
                 };
                 typ = ctx
@@ -2579,7 +2780,7 @@ fn scalar_expr_type_with_bindings(
                     .iter()
                     .find(|(name, _)| name == field)?
                     .1
-                    .canonical();
+                    .clone();
             }
             Some(typ)
         }
@@ -2587,10 +2788,33 @@ fn scalar_expr_type_with_bindings(
             Expr::Ident(name) => ctx
                 .functions
                 .get(name)
-                .map(|f| f.ret.canonical())
+                .map(|f| f.ret.clone())
+                .or_else(|| {
+                    crate::core_ir::rust_boxes::allocation_payload(name)
+                        .map(crate::core_ir::rust_boxes::address)
+                })
                 .or_else(|| crate::core_ir_verifier::intrinsic_return_type(name).cloned()),
             _ => None,
         },
+        Expr::Unary { op, expr }
+            if matches!(
+                op.as_str(),
+                crate::core_ir::rust_boxes::DEREF
+                    | crate::core_ir::rust_boxes::SHARED
+                    | crate::core_ir::rust_boxes::MUTABLE
+            ) =>
+        {
+            crate::core_ir::rust_boxes::value_type(
+                op,
+                &scalar_expr_type_with_bindings(expr, ctx, bindings)?,
+            )
+        }
+        Expr::Unary { op, expr } if crate::core_ir::rust_references::value_kind(op).is_some() => {
+            crate::core_ir::rust_references::value_type(
+                op,
+                scalar_expr_type_with_bindings(expr, ctx, bindings)?,
+            )
+        }
         Expr::Unary { op, expr }
             if op == "-"
                 || op == "vector-clone"
@@ -2690,7 +2914,7 @@ fn lower_binary_expr(
     // shortcut: allocating String concat needs the hosted ABI; add a target runtime before freestanding support.
     if string_concat
         && (x86_64::is_32bit()
-            || !ctx.runtime_error_slot
+            || ctx.runtime != RuntimeAbi::Jit
             || ctx.string_layout != X86StringLayout::Instring
             || ctx.is_interrupt)
     {
@@ -2973,6 +3197,30 @@ fn lower_builtin_call(
     {
         return Ok(false);
     }
+    if target_name == crate::inrt::INRT_STR_CONCAT {
+        if x86_64::is_32bit()
+            || ctx.string_layout != X86StringLayout::Instring
+            || matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+            || ctx.is_interrupt
+        {
+            return Err(
+                "x86_64-lower: string concat requires a 64-bit hosted instring runtime".into(),
+            );
+        }
+        crate::native_emit::stdlib_wrappers::validate_intrinsic_call(
+            target_name,
+            ctx.functions
+                .get(target_name)
+                .map(|function| (function.params.as_slice(), &function.ret)),
+            args.iter().map(|argument| scalar_expr_type(argument, ctx)),
+        )
+        .map_err(|error| {
+            format!(
+                "x86_64-lower: incompatible string concat {}",
+                error.category()
+            )
+        })?;
+    }
     if matches!(
         target_name,
         "str-len" | "str_len" | "__inrt_str_len" | "array-len" | "array_len"
@@ -3043,7 +3291,15 @@ fn lower_builtin_call(
                 }
             }
             crate::core_atomic::check_order(op, args.last().unwrap())?;
-            let Expr::Ident(name) = &args[0] else {
+            let receiver = match &args[0] {
+                Expr::Unary { op, expr }
+                    if crate::core_ir::rust_references::value_kind(op).is_some() =>
+                {
+                    expr.as_ref()
+                }
+                value => value,
+            };
+            let Expr::Ident(name) = receiver else {
                 return Err("x86_64-lower: atomic receiver must be a static cell".into());
             };
             if ctx.locals.contains_key(name) || ctx.scalar_types.get(name) != Some(&kind.typ()) {
@@ -3091,6 +3347,46 @@ fn lower_builtin_call(
         }
     }
     match target_name {
+        crate::compiler::rust_front::integer_parse::STR_BYTE => {
+            if x86_64::is_32bit() || ctx.string_layout != X86StringLayout::Instring {
+                return Err(
+                    "x86_64-lower: owned string bytes require 64-bit instring layout".into(),
+                );
+            }
+            crate::native_emit::stdlib_wrappers::validate_intrinsic_call(
+                target_name,
+                ctx.functions
+                    .get(target_name)
+                    .map(|function| (function.params.as_slice(), &function.ret)),
+                args.iter().map(|arg| scalar_expr_type(arg, ctx)),
+            )
+            .map_err(|_| "x86_64-lower: string byte requires String and Int")?;
+            lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+            emitter.emit_insns(&x86_64::push_r(RAX));
+            lower_expr_into(emitter, ctx, &args[1], RCX, pending_calls)?;
+            emitter.emit_insns(&x86_64::pop_r(RAX));
+            emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
+            let null = emitter.len();
+            emitter.emit_insns(&x86_64::jcc_near(4, 0));
+            emitter.emit_insns(&x86_64::mov_r_m(RDX, RAX, 0));
+            emitter.emit_insns(&x86_64::cmp_rr(RCX, RDX));
+            let outside = emitter.len();
+            emitter.emit_insns(&x86_64::jcc_near(3, 0)); // unsigned >=
+            emitter.emit_insns(&x86_64::add_rr(RAX, RCX));
+            emitter.emit_insns(&x86_64::add_rmi8(RAX, 8));
+            emitter.emit_insns(&x86_64::movzx_m8(RAX, RAX));
+            let end = emitter.len();
+            emitter.emit_insns(&x86_64::jmp_rel32(0));
+            let failure = emitter.len();
+            emitter.emit_insns(&x86_64::load_i64(RAX, -1));
+            emitter.patch_u32(null + 2, (failure as i32 - null as i32 - 6) as u32);
+            emitter.patch_u32(outside + 2, (failure as i32 - outside as i32 - 6) as u32);
+            emitter.patch_u32(end + 1, (emitter.len() as i32 - end as i32 - 5) as u32);
+            if target_reg != RAX {
+                emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+            }
+            Ok(true)
+        }
         "str-len" | "str_len" | "__inrt_str_len" if args.len() == 1 => {
             if x86_64::is_32bit() {
                 return Err("x86_64-lower: string length requires 64-bit mode".into());
@@ -3109,7 +3405,7 @@ fn lower_builtin_call(
             if scalar_expr_type(&args[0], ctx).map(|typ| typ.canonical()) != Some(Typ::Int) {
                 return Err("x86_64-lower: vector allocation capacity must be an integer".into());
             }
-            if !ctx.runtime_error_slot || x86_64::is_32bit() || ctx.is_interrupt {
+            if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
                 return Err(
                     "x86_64-lower: vector allocation requires the 64-bit JIT runtime".into(),
                 );
@@ -3158,9 +3454,11 @@ fn lower_builtin_call(
             }
             let len = match &args[0] {
                 Expr::ArrayLit(items) => {
-                    for item in items {
-                        lower_expr_into(emitter, ctx, item, target_reg, pending_calls)?;
-                    }
+                    let record = scalar_expr_type(&args[0], ctx)
+                        .map(|typ| record_array_fields(ctx.structs, &typ))
+                        .transpose()?
+                        .flatten();
+                    materialize_array_literal(emitter, ctx, items, pending_calls, record.as_ref())?;
                     items.len() as i64
                 }
                 expr if matches!(
@@ -3427,17 +3725,22 @@ fn lower_builtin_call(
             }
             Ok(true)
         }
-        "read-cr3" => {
-            emitter.emit_width(&[0x0F, 0x20, 0xD8], &[0x48, 0x0F, 0x20, 0xD8]); // mov eax/rax, cr3
+        "read-cr3" | "cr3-read" => {
+            emitter.emit_width(&[0x0F, 0x20, 0xD8], &[0x0F, 0x20, 0xD8]); // mov eax/rax, cr3
             if target_reg != RAX {
                 emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
             }
             Ok(true)
         }
-        "write-cr3" => {
+        "write-cr3" | "cr3-write" => {
             if args.len() >= 1 {
-                lower_expr_into(emitter, ctx, &args[0], RDI, pending_calls)?;
-                emitter.emit_bytes(&[0x0F, 0x22, 0xC7]); // mov cr3, edi/rdi
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_bytes(&[0x0F, 0x22, 0xD8]); // mov cr3, eax/rax
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `{target_name}` requires 1 argument in `{}`",
+                    ctx.fn_name
+                ));
             }
             Ok(true)
         }
@@ -3460,6 +3763,210 @@ fn lower_builtin_call(
             } else {
                 return Err(format!(
                     "x86_64-lower: `lidt` requires 1 argument in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "lgdt" => {
+            if args.len() >= 1 {
+                lower_expr_into(emitter, ctx, &args[0], RDI, pending_calls)?;
+                emitter.emit_bytes(&[0x0F, 0x01, 0x17]); // lgdt [rdi]
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `lgdt` requires 1 argument in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "ltr" => {
+            if args.len() >= 1 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_bytes(&[0x0F, 0x00, 0xD8]); // ltr ax
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `ltr` requires 1 argument in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "rdmsr" => {
+            if args.len() >= 1 {
+                lower_expr_into(emitter, ctx, &args[0], RCX, pending_calls)?;
+                emitter.emit_bytes(&[0x0F, 0x32]); // rdmsr -> edx:eax
+                if !x86_64::is_32bit() {
+                    emitter.emit_bytes(&[0x48, 0xC1, 0xE2, 0x20]); // shl rdx, 32
+                    emitter.emit_bytes(&[0x48, 0x09, 0xD0]); // or rax, rdx
+                }
+                if target_reg != RAX {
+                    emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+                }
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `rdmsr` requires 1 argument in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "wrmsr64" => {
+            if args.len() >= 2 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                if x86_64::is_32bit() {
+                    emitter.emit_insns(&x86_64::xor_rr(RDX, RDX));
+                } else {
+                    emitter.emit_bytes(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+                    emitter.emit_bytes(&[0x48, 0xC1, 0xEA, 0x20]); // shr rdx, 32
+                }
+                emitter.emit_insns(&x86_64::pop_r(RCX));
+                emitter.emit_bytes(&[0x0F, 0x30]); // wrmsr
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `wrmsr64` requires 2 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "wrmsr" => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RDX, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RAX));
+                emitter.emit_insns(&x86_64::pop_r(RCX));
+                emitter.emit_bytes(&[0x0F, 0x30]); // wrmsr
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `wrmsr` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "cpuid" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RDI, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RCX));
+                emitter.emit_insns(&x86_64::pop_r(RAX));
+                emitter.emit_insns(&x86_64::push_r(RBX));
+                emitter.emit_bytes(&[0x0F, 0xA2]); // cpuid
+                emitter.emit_bytes(&[0x89, 0x07]); // mov [edi/rdi + 0], eax
+                emitter.emit_bytes(&[0x89, 0x5F, 0x04]); // mov [edi/rdi + 4], ebx
+                emitter.emit_bytes(&[0x89, 0x4F, 0x08]); // mov [edi/rdi + 8], ecx
+                emitter.emit_bytes(&[0x89, 0x57, 0x0C]); // mov [edi/rdi + 12], edx
+                emitter.emit_insns(&x86_64::pop_r(RBX));
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `cpuid` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "rdrand64" if !ctx.functions.contains_key(target_name) => {
+            if x86_64::is_32bit() {
+                return Err(format!(
+                    "x86_64-lower: `rdrand64` requires 64-bit mode in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            if args.len() >= 1 {
+                lower_expr_into(emitter, ctx, &args[0], RDI, pending_calls)?;
+                emitter.emit_bytes(&[0x48, 0x0F, 0xC7, 0xF0]); // rdrand rax
+                emitter.emit_bytes(&[0x73, 0x0A]); // jnc +10 (.fail)
+                emitter.emit_bytes(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+                emitter.emit_bytes(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+                emitter.emit_bytes(&[0xEB, 0x02]); // jmp +2 (.done)
+                emitter.emit_bytes(&[0x31, 0xC0]); // .fail: xor eax, eax
+                if target_reg != RAX {
+                    emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+                }
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `rdrand64` requires 1 argument in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "mem-fill8" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RCX, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RAX));
+                emitter.emit_insns(&x86_64::pop_r(RDI));
+                emitter.emit_bytes(&[0xFC, 0xF3, 0xAA]); // cld; rep stosb
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `mem-fill8` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "mem-copy8" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RCX, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RSI));
+                emitter.emit_insns(&x86_64::pop_r(RDI));
+                emitter.emit_bytes(&[0xFC, 0xF3, 0xA4]); // cld; rep movsb
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `mem-copy8` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "mem-fill64" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RCX, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RAX));
+                emitter.emit_insns(&x86_64::pop_r(RDI));
+                emitter.emit_width(&[0xFC, 0xF3, 0xAB], &[0xFC, 0xF3, 0x48, 0xAB]); // cld; rep stosd/stosq
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `mem-fill64` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "mem-copy64" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RCX, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RSI));
+                emitter.emit_insns(&x86_64::pop_r(RDI));
+                emitter.emit_width(&[0xFC, 0xF3, 0xA5], &[0xFC, 0xF3, 0x48, 0xA5]); // cld; rep movsd/movsq
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `mem-copy64` requires 3 arguments in `{}`",
                     ctx.fn_name
                 ));
             }
@@ -3614,6 +4121,59 @@ fn lower_call_argument(
     lower_expr_into(emitter, ctx, arg, target_reg, pending_calls)
 }
 
+fn lower_record_address(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    arg: &Expr,
+    target_reg: u8,
+    pending_calls: &mut Vec<PendingCall>,
+) -> Result<(), String> {
+    if scalar_expr_type(arg, ctx)
+        .as_ref()
+        .and_then(crate::core_ir::rust_references::aggregate_referent)
+        .is_some()
+    {
+        return lower_expr_into(emitter, ctx, arg, target_reg, pending_calls);
+    }
+    if let Expr::Field { base, name } = arg
+        && let Some((pointer, offset)) = borrowed_field_place(ctx, base, name)?
+    {
+        lower_expr_into(emitter, ctx, pointer, target_reg, pending_calls)?;
+        emitter.emit_insns(&x86_64::sub_rmi32(target_reg, -offset));
+        return Ok(());
+    }
+    if let Expr::Index { base, index } = arg {
+        let slots = stage_record_index(emitter, ctx, base, index, pending_calls)?;
+        load_record_index_address(emitter, ctx, slots)?;
+        emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+        return Ok(());
+    }
+    if let Some((local, field)) = super::lower::field_path(arg)
+        && !field.is_empty()
+    {
+        let prefix = format!("{field}.");
+        let Some(StackSlot::Struct { fields }) = ctx.locals.get(local) else {
+            return Err("x86_64-lower: borrowed field needs a known local layout".into());
+        };
+        let offset = fields
+            .iter()
+            .filter(|(name, _)| name.starts_with(&prefix))
+            .map(|(_, offset)| *offset)
+            .max()
+            .ok_or("x86_64-lower: borrowed field has no addressable storage")?;
+        if let Some(&pointer) = ctx.receiver_pointers.get(local) {
+            let root = *fields.values().max().unwrap();
+            emitter.emit_insns(&x86_64::ldr64(target_reg, pointer as u16));
+            emitter.emit_insns(&x86_64::sub_rmi32(target_reg, -((root - offset) as i32)));
+        } else {
+            emitter.emit_insns(&x86_64::mov_rr(target_reg, RBP));
+            emitter.emit_insns(&x86_64::sub_rmi32(target_reg, offset as i32 + 8));
+        }
+        return Ok(());
+    }
+    lower_call_argument(emitter, ctx, arg, target_reg, pending_calls)
+}
+
 fn lower_call_args(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -3643,6 +4203,10 @@ fn lower_call_args(
     for (index, arg) in args.iter().enumerate() {
         let slot = ctx.alloc_slot();
         if let Some((_, typ)) = params.as_ref().and_then(|params| params.get(index))
+            && crate::core_ir::rust_references::aggregate_referent(typ).is_some()
+        {
+            lower_record_address(emitter, ctx, arg, RAX, pending_calls)?;
+        } else if let Some((_, typ)) = params.as_ref().and_then(|params| params.get(index))
             && record_array_fields(ctx.structs, typ)?.is_some()
         {
             lower_typed_sequence_value(emitter, ctx, arg, typ, RAX, pending_calls)?;
@@ -3691,34 +4255,7 @@ fn lower_call_args(
         } else if matches!(params.as_ref().and_then(|params| params.get(index)), Some((name, Typ::Named(_))) if name == "self")
             && matches!(arg, Expr::Field { .. })
         {
-            let mut base = arg;
-            let mut path = Vec::new();
-            while let Expr::Field { base: parent, name } = base {
-                path.push(name.as_str());
-                base = parent;
-            }
-            path.reverse();
-            let Expr::Ident(local) = base else {
-                return Err("x86_64-lower: receiver field needs addressable storage".into());
-            };
-            let prefix = format!("{}.", path.join("."));
-            let Some(StackSlot::Struct { fields }) = ctx.locals.get(local) else {
-                return Err("x86_64-lower: receiver field needs a known local layout".into());
-            };
-            let offset = fields
-                .iter()
-                .filter(|(name, _)| name.starts_with(&prefix))
-                .map(|(_, offset)| *offset)
-                .max()
-                .ok_or("x86_64-lower: receiver field has no addressable storage")?;
-            if let Some(&pointer) = ctx.receiver_pointers.get(local) {
-                let root = *fields.values().max().unwrap();
-                emitter.emit_insns(&x86_64::ldr64(RAX, pointer as u16));
-                emitter.emit_insns(&x86_64::sub_rmi32(RAX, -((root - offset) as i32)));
-            } else {
-                emitter.emit_insns(&x86_64::mov_rr(RAX, RBP));
-                emitter.emit_insns(&x86_64::sub_rmi32(RAX, offset as i32 + 8));
-            }
+            lower_record_address(emitter, ctx, arg, RAX, pending_calls)?;
         } else {
             lower_call_argument(emitter, ctx, arg, RAX, pending_calls)?;
         }
@@ -3771,6 +4308,47 @@ fn lower_call_expr(
         }
     };
 
+    if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(&target_name) {
+        let [value] = args else {
+            return Err("x86_64-lower: Box allocation requires one value".into());
+        };
+        if ctx.functions.contains_key(&target_name) {
+            return Err("x86_64-lower: private Box allocation cannot be declared".into());
+        }
+        let layout = if crate::core_ir::rust_references::aggregate_referent(&payload).is_some() {
+            Typ::Int
+        } else {
+            payload.canonical()
+        };
+        let offsets = match layout {
+            Typ::Named(name) => {
+                let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, &name)?;
+                let fields: HashMap<_, _> = schema
+                    .iter()
+                    .rev()
+                    .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
+                    .collect();
+                store_struct_value(emitter, ctx, value, &fields, pending_calls)?;
+                schema
+                    .iter()
+                    .map(|(field, _)| fields[field])
+                    .collect::<Vec<_>>()
+            }
+            Typ::Int | Typ::Bool | Typ::Float | Typ::String | Typ::Void => {
+                let slot = ctx.alloc_slot();
+                lower_expr_into(emitter, ctx, value, RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::str64(RAX, slot as u16));
+                vec![slot]
+            }
+            _ => return Err("x86_64-lower: Box payload needs an owned word layout".into()),
+        };
+        lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
+        emitter.emit_insns(&x86_64::add_rmi8(RAX, 16));
+        if target_reg != RAX {
+            emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+        }
+        return Ok(());
+    }
     if target_name == crate::core_ir::COMPILER_UNREACHABLE {
         if !args.is_empty() || ctx.functions.contains_key(&target_name) {
             return Err(
@@ -3786,7 +4364,7 @@ fn lower_call_expr(
         if ctx.functions.contains_key(&target_name) {
             return Err("x86_64-lower: private print operation cannot be declared".into());
         }
-        if !ctx.runtime_error_slot || x86_64::is_32bit() {
+        if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() {
             return Err("x86_64-lower: private print requires hosted 64-bit wrappers".into());
         }
         crate::native_emit::stdlib_wrappers::validate_intrinsic_call(
@@ -3834,10 +4412,10 @@ fn lower_call_expr(
     if matches!(
         target_name.as_str(),
         "vector-push" | "vector-extend" | "vector-clear"
-    ) && !ctx
+    ) && ctx
         .functions
         .get(&target_name)
-        .is_some_and(|function| !function.body.is_empty())
+        .is_none_or(|function| function.body.is_empty())
     {
         let expected_args = if target_name == "vector-clear" { 1 } else { 2 };
         if args.len() != expected_args {
@@ -3861,7 +4439,7 @@ fn lower_call_expr(
         {
             return Err("x86_64-lower: vector mutation requires matching scalar elements".into());
         }
-        if !ctx.runtime_error_slot || x86_64::is_32bit() || ctx.is_interrupt {
+        if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
             return Err("x86_64-lower: vector mutation requires the 64-bit JIT runtime".into());
         }
         let (root, path) = crate::native_emit::lower::field_path(vector)
@@ -3937,7 +4515,7 @@ fn lower_call_expr(
         return Ok(());
     }
 
-    if ctx.runtime_error_slot {
+    if ctx.runtime == RuntimeAbi::Jit {
         let base = target_name
             .rsplit("::")
             .next()
@@ -3968,7 +4546,8 @@ fn lower_call_expr(
             .functions
             .get(&target_name)
             .is_none_or(|function| function.body.is_empty())
-            && let Some(wrapper) = jit_stdlib_wrapper(&base)
+            && let Some(wrapper) =
+                jit_stdlib_wrapper(&target_name).or_else(|| jit_stdlib_wrapper(&base))
             && let Some(ptr) = crate::native_emit::native_link::resolve_native_fn(wrapper)
         {
             if x86_64::is_32bit() || args.len() > 6 {
@@ -4074,6 +4653,30 @@ fn store_struct_value(
     fields: &HashMap<String, u32>,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
+    let indirect = match expr {
+        Expr::Unary { op, expr: pointer } if op == crate::core_ir::rust_boxes::DEREF => {
+            Some((pointer.as_ref(), 0))
+        }
+        Expr::Field { base, name } => borrowed_field_place(ctx, base, name)?,
+        _ => None,
+    };
+    if let Some((pointer, offset)) = indirect {
+        let name = match scalar_expr_type(expr, ctx).map(|typ| typ.canonical()) {
+            Some(Typ::Named(name)) => name,
+            Some(Typ::Vector(_)) => "Vec".into(),
+            _ => return Err("x86_64-lower: indirect value needs a record layout".into()),
+        };
+        let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, &name)?;
+        lower_expr_into(emitter, ctx, pointer, RAX, pending_calls)?;
+        for (index, (field, _)) in schema.iter().enumerate() {
+            let destination = *fields
+                .get(field)
+                .ok_or("x86_64-lower: missing indirect record destination field")?;
+            emitter.emit_insns(&x86_64::mov_r_m(RCX, RAX, offset + (index * 8) as i32));
+            emitter.emit_insns(&x86_64::str64(RCX, destination as u16));
+        }
+        return Ok(());
+    }
     if matches!(
         expr,
         Expr::Conditional { .. } | Expr::Block { .. } | Expr::MatchValue { .. }
@@ -4200,11 +4803,11 @@ fn lower_struct_init(
             } else {
                 format!("{prefix}.{field}")
             };
-            if let Expr::StructInit { fields, .. } = value {
-                store(emitter, ctx, fields, &field, slots, pending_calls)?;
-            } else if let Some(&slot) = slots.get(&field) {
-                lower_expr_into(emitter, ctx, value, RAX, pending_calls)?;
+            if let Some(&slot) = slots.get(&field) {
+                lower_call_argument(emitter, ctx, value, RAX, pending_calls)?;
                 emitter.emit_insns(&x86_64::str64(RAX, slot as u16));
+            } else if let Expr::StructInit { fields, .. } = value {
+                store(emitter, ctx, fields, &field, slots, pending_calls)?;
             } else {
                 let nested: HashMap<_, _> = slots
                     .iter()
@@ -4225,6 +4828,44 @@ fn lower_struct_init(
     Ok(())
 }
 
+fn borrowed_field_place<'a>(
+    ctx: &LowerCtx<'_>,
+    base: &'a Expr,
+    name: &str,
+) -> Result<Option<(&'a Expr, i32)>, String> {
+    let base = if let Expr::Unary { op, expr } = base
+        && op == crate::core_ir::rust_boxes::DEREF
+        && scalar_expr_type(base, ctx)
+            .as_ref()
+            .and_then(crate::core_ir::rust_references::aggregate_referent)
+            .is_none()
+    {
+        expr.as_ref()
+    } else {
+        base
+    };
+    if let Some(Typ::Named(record)) = scalar_expr_type(base, ctx)
+        .as_ref()
+        .and_then(crate::core_ir::rust_references::aggregate_referent)
+    {
+        let fields = crate::native_emit::struct_layout::x86_fields(ctx.structs, &record)?;
+        let prefix = format!("{name}.");
+        let index = fields
+            .iter()
+            .position(|(field, _)| field == name || field.starts_with(&prefix))
+            .ok_or_else(|| format!("x86_64-lower: unknown borrowed field `{record}.{name}`"))?;
+        let offset = index
+            .checked_mul(8)
+            .and_then(|offset| i32::try_from(offset).ok())
+            .ok_or("x86_64-lower: borrowed field offset overflow")?;
+        return Ok(Some((base, offset)));
+    }
+    if let Expr::Field { base, name: parent } = base {
+        return borrowed_field_place(ctx, base, &format!("{parent}.{name}"));
+    }
+    Ok(None)
+}
+
 fn lower_field_access(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -4233,6 +4874,33 @@ fn lower_field_access(
     name: &str,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
+    if let Some((pointer, offset)) = borrowed_field_place(ctx, base, name)? {
+        let typ = scalar_expr_type(
+            &Expr::Field {
+                base: Box::new(base.clone()),
+                name: name.into(),
+            },
+            ctx,
+        )
+        .ok_or("x86_64-lower: unknown borrowed field type")?;
+        lower_expr_into(emitter, ctx, pointer, target_reg, pending_calls)?;
+        if crate::core_ir::rust_references::aggregate_referent(&typ).is_some()
+            || matches!(
+                typ.canonical(),
+                Typ::Int | Typ::Bool | Typ::Float | Typ::String | Typ::Vector(_) | Typ::Array(_)
+            )
+        {
+            emitter.emit_insns(&x86_64::mov_r_m(target_reg, target_reg, offset));
+        } else {
+            emitter.emit_insns(&x86_64::sub_rmi32(target_reg, -offset));
+        }
+        return Ok(());
+    }
+    if let Expr::Unary { op, expr } = base
+        && crate::core_ir::rust_references::value_kind(op).is_some()
+    {
+        return lower_field_access(emitter, ctx, target_reg, expr, name, pending_calls);
+    }
     if let Expr::Index { base: array, index } = base {
         let typ = scalar_expr_type(array, ctx).ok_or("x86_64-lower: unknown record array")?;
         let FlatRecordArray { fields: schema, .. } = record_array_fields(ctx.structs, &typ)?
@@ -4477,6 +5145,37 @@ fn lower_unary_expr(
     expr: &Expr,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
+    if matches!(
+        op,
+        crate::core_ir::rust_boxes::DEREF
+            | crate::core_ir::rust_boxes::SHARED
+            | crate::core_ir::rust_boxes::MUTABLE
+    ) {
+        let source = if op == crate::core_ir::rust_boxes::DEREF {
+            expr.clone()
+        } else {
+            crate::core_ir::rust_boxes::data(expr.clone())
+        };
+        lower_expr_into(emitter, ctx, &source, target_reg, pending_calls)?;
+        if let Some(result) = scalar_expr_type(&source, ctx).as_ref().and_then(|typ| {
+            crate::core_ir::rust_boxes::value_type(crate::core_ir::rust_boxes::DEREF, typ)
+        }) && (crate::core_ir::rust_references::aggregate_referent(&result).is_some()
+            || (op == crate::core_ir::rust_boxes::DEREF
+                && !matches!(result.canonical(), Typ::Named(_))))
+        {
+            emitter.emit_insns(&x86_64::mov_r_m(target_reg, target_reg, 0));
+        }
+        return Ok(());
+    }
+    if crate::core_ir::rust_references::value_kind(op).is_some() {
+        if let Some(Typ::Named(name)) = scalar_expr_type(expr, ctx)
+            .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
+            && ctx.structs.contains_key(&name)
+        {
+            return lower_record_address(emitter, ctx, expr, target_reg, pending_calls);
+        }
+        return lower_expr_into(emitter, ctx, expr, target_reg, pending_calls);
+    }
     if op == "!" && scalar_expr_type(expr, ctx).is_some_and(|typ| typ.canonical() == Typ::Float) {
         // Reuse the ordered Float equality path, including its NaN parity guard.
         return lower_binary_expr(
@@ -4531,7 +5230,7 @@ fn lower_unary_expr(
     lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
     match op {
         "vector-clone" => {
-            if !ctx.runtime_error_slot || x86_64::is_32bit() || ctx.is_interrupt {
+            if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
                 return Err("x86_64-lower: vector clone requires the 64-bit JIT runtime".into());
             }
             emitter.emit_insns(&x86_64::mov_r_m(RDX, RAX, 0));
@@ -4847,7 +5546,7 @@ fn lower_array_copy(
         emitter.emit_insns(&x86_64::jcc_near(0x03, 0));
         emitter.patch_u32(null + 2, emitter.len() - null - 6);
         emitter.patch_u32(unaligned + 2, emitter.len() - unaligned - 6);
-        if ctx.runtime_error_slot
+        if !matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
             || !matches!(
                 ctx.ret_typ.canonical(),
                 Typ::String | Typ::Array(_) | Typ::Vector(_) | Typ::Named(_)
@@ -4871,7 +5570,7 @@ fn lower_array_copy(
         }
         emitter.patch_u32(enough + 2, emitter.len() - enough - 6);
     }
-    if ctx.runtime_error_slot {
+    if ctx.runtime == RuntimeAbi::Jit {
         emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
         emitter.emit_insns(&x86_64::ldr64(RSI, source_slot as u16));
         emitter.emit_insns(&x86_64::add_rmi8(RSI, 16));
@@ -4921,7 +5620,13 @@ fn lower_array_allocation(
     if x86_64::is_32bit() || ctx.is_interrupt {
         return Err("x86_64-lower: escaping arrays require the 64-bit hosted ABI".into());
     }
-    if ctx.runtime_error_slot {
+    if ctx.runtime == RuntimeAbi::Sci {
+        return Err(format!(
+            "SCI array allocation in `{}` requires a target allocator and failure handler declaration; target runtime declarations are not yet supported",
+            ctx.fn_name
+        ));
+    }
+    if ctx.runtime == RuntimeAbi::Jit {
         emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
         emitter.emit_insns(&x86_64::load_i64(RSI, count as i64));
         emitter.emit_insns(&x86_64::load_i64(
@@ -4941,7 +5646,7 @@ fn lower_array_allocation(
     emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
     emitter.emit_insns(&x86_64::sub_rsp_i8(16));
     emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-    if ctx.runtime_error_slot {
+    if ctx.runtime == RuntimeAbi::Jit {
         emitter.emit_insns(&[0xFF, 0xD0]);
     } else {
         let site = emitter.len();
@@ -5020,8 +5725,7 @@ fn materialize_array_literal(
     Ok(offsets)
 }
 
-/// A vector literal keeps its legacy lowering. Only a known fixed-array
-/// destination selects record payload storage; inference alone is ambiguous.
+/// A known sequence destination selects its element storage representation.
 fn lower_typed_sequence_value(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -5046,6 +5750,16 @@ fn lower_typed_sequence_value(
                 lower_typed_sequence_value(emitter, ctx, value, typ, target, pending_calls)
             },
         );
+    }
+    if matches!(typ.canonical(), Typ::Vector(_))
+        && let Expr::ArrayLit(items) = expr
+    {
+        let offsets = materialize_array_literal(emitter, ctx, items, pending_calls, None)?;
+        lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
+        if target != RAX {
+            emitter.emit_insns(&x86_64::mov_rr(target, RAX));
+        }
+        return Ok(());
     }
     if let (Some(record), Expr::ArrayLit(items)) = (&record, expr) {
         let offsets = materialize_array_literal(emitter, ctx, items, pending_calls, Some(record))?;
@@ -5291,6 +6005,12 @@ where
             let empty = ctx.empty_struct_bases.clone();
             let lowered = (|| {
                 for stmt in body {
+                    if let Stmt::Declare(name, _) = stmt {
+                        ctx.locals.remove(name);
+                        ctx.receiver_pointers.remove(name);
+                        ctx.empty_struct_bases.remove(name);
+                        alloc_declared_locals(ctx, std::slice::from_ref(stmt))?;
+                    }
                     if let Stmt::Let(name, typ, value) = stmt {
                         let resolved = typ
                             .clone()
@@ -5399,7 +6119,12 @@ fn lower_expr_into(
                 return Err("x86_64-lower: unit array elements require a zero-width layout".into());
             }
 
-            let offsets = materialize_array_literal(emitter, ctx, items, pending_calls, None)?;
+            let record = scalar_expr_type(expr, ctx)
+                .map(|typ| record_array_fields(ctx.structs, &typ))
+                .transpose()?
+                .flatten();
+            let offsets =
+                materialize_array_literal(emitter, ctx, items, pending_calls, record.as_ref())?;
             lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
             if target_reg != RAX {
                 emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
@@ -5749,11 +6474,12 @@ fn main()->Int {return 42;}
         )
         .unwrap();
         for (layout, runtime) in [
-            (X86StringLayout::Cstring, true),
-            (X86StringLayout::Instring, false),
+            (X86StringLayout::Cstring, RuntimeAbi::Jit),
+            (X86StringLayout::Instring, RuntimeAbi::Freestanding),
+            (X86StringLayout::Instring, RuntimeAbi::Linux),
         ] {
             assert!(
-                lower_module_impl(&module, "concat", 0, 0, layout, runtime)
+                lower_module_impl(&module, "concat", 0, 0, layout, runtime, false)
                     .err()
                     .unwrap()
                     .contains("hosted 64-bit Instring")
@@ -5768,10 +6494,18 @@ fn main()->Int {return 42;}
         let _guard = WidthGuard(x86_64::is_32bit());
         x86_64::set_32bit(true);
         assert!(
-            lower_module_impl(&module, "concat", 0, 0, X86StringLayout::Instring, true)
-                .err()
-                .unwrap()
-                .contains("hosted 64-bit Instring")
+            lower_module_impl(
+                &module,
+                "concat",
+                0,
+                0,
+                X86StringLayout::Instring,
+                RuntimeAbi::Jit,
+                false,
+            )
+            .err()
+            .unwrap()
+            .contains("hosted 64-bit Instring")
         );
     }
 
@@ -6187,6 +6921,7 @@ fn main() -> void { return }
     fn lowers_vec_for_loop() {
         let module = UnifiedModule {
             identity: Default::default(),
+            regions: vec![],
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("values".into(), Typ::Array(Box::new(Typ::Int)))],
@@ -7036,9 +7771,16 @@ fn main()->Int{let rows:[Row]=[];if read(rows,0)==1{return 42;}return 0;}"#,
                 let _profile = antidecomp::ProfileGuard::new(profile);
                 let mut module = crate::in_lang_parse::parse_in_source(source).unwrap();
                 crate::core_opt::optimize_with_profile(&mut module.decls, Some("main"), profile);
-                let result =
-                    lower_module_impl(&module, "main", 0, 0, X86StringLayout::Instring, true)
-                        .unwrap();
+                let result = lower_module_impl(
+                    &module,
+                    "main",
+                    0,
+                    0,
+                    X86StringLayout::Instring,
+                    RuntimeAbi::Jit,
+                    false,
+                )
+                .unwrap();
                 let offsets: Vec<_> = result
                     .exports
                     .iter()
@@ -7553,5 +8295,164 @@ mod ieee_bit_cast_tests {
                 numeric_start.as_slice()
             );
         }
+    }
+
+    #[test]
+    fn bare_metal_cpu_control_and_msr_intrinsics_encode_expected_x86_64_opcodes() {
+        let _restore = Restore(x86_64::is_32bit());
+        x86_64::set_32bit(false);
+        let module = UnifiedModule::new(vec![Decl::Function {
+            name: "cpu_probe".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("lgdt".into())),
+                    args: vec![Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("ltr".into())),
+                    args: vec![Expr::IntLit(0x28)],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("cr3-write".into())),
+                    args: vec![Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("wrmsr".into())),
+                    args: vec![
+                        Expr::IntLit(0xC0000081),
+                        Expr::IntLit(0),
+                        Expr::IntLit(0x00130008),
+                    ],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("wrmsr64".into())),
+                    args: vec![Expr::IntLit(0xC0000082), Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("cpuid".into())),
+                    args: vec![Expr::IntLit(1), Expr::IntLit(0), Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("rdrand64".into())),
+                    args: vec![Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-fill8".into())),
+                    args: vec![Expr::Ident("addr".into()), Expr::IntLit(0), Expr::IntLit(8)],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-copy8".into())),
+                    args: vec![
+                        Expr::Ident("addr".into()),
+                        Expr::Ident("addr".into()),
+                        Expr::IntLit(8),
+                    ],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-fill64".into())),
+                    args: vec![Expr::Ident("addr".into()), Expr::IntLit(0), Expr::IntLit(8)],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-copy64".into())),
+                    args: vec![
+                        Expr::Ident("addr".into()),
+                        Expr::Ident("addr".into()),
+                        Expr::IntLit(8),
+                    ],
+                }),
+                Stmt::Return(Some(Expr::Binary {
+                    op: "+".into(),
+                    lhs: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("cr3-read".into())),
+                        args: vec![],
+                    }),
+                    rhs: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("rdmsr".into())),
+                        args: vec![Expr::IntLit(0xC0000080)],
+                    }),
+                })),
+            ],
+        }]);
+        let lowered = lower_native_module(&module, "cpu_probe").expect("cpu_probe lowers");
+        for expected in [
+            &[0x0F, 0x01, 0x17][..],       // lgdt [rdi]
+            &[0x0F, 0x00, 0xD8][..],       // ltr ax
+            &[0x0F, 0x22, 0xD8][..],       // mov cr3, rax
+            &[0x0F, 0x30][..],             // wrmsr
+            &[0x0F, 0xA2, 0x89, 0x07][..], // cpuid; mov [rdi], eax
+            &[0x48, 0x0F, 0xC7, 0xF0][..], // rdrand rax
+            &[0xFC, 0xF3, 0xAA][..],       // cld; rep stosb
+            &[0xFC, 0xF3, 0xA4][..],       // cld; rep movsb
+            &[0xFC, 0xF3, 0x48, 0xAB][..], // cld; rep stosq
+            &[0xFC, 0xF3, 0x48, 0xA5][..], // cld; rep movsq
+            &[0x0F, 0x20, 0xD8][..],       // mov rax, cr3
+            &[0x0F, 0x32][..],             // rdmsr
+        ] {
+            assert!(
+                lowered.code.windows(expected.len()).any(|w| w == expected),
+                "missing expected opcode sequence {expected:02X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn freestanding_cpuid_and_byte_rep_string_work_in_32bit_and_64bit_only_intrinsics_reject_32bit()
+    {
+        let _restore = Restore(x86_64::is_32bit());
+        x86_64::set_32bit(true);
+        let ok_module = UnifiedModule::new(vec![Decl::Function {
+            name: "probe32".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("cpuid".into())),
+                    args: vec![Expr::IntLit(0), Expr::IntLit(0), Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-fill8".into())),
+                    args: vec![Expr::Ident("addr".into()), Expr::IntLit(0), Expr::IntLit(4)],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-copy8".into())),
+                    args: vec![
+                        Expr::Ident("addr".into()),
+                        Expr::Ident("addr".into()),
+                        Expr::IntLit(4),
+                    ],
+                }),
+                Stmt::Return(Some(Expr::IntLit(0))),
+            ],
+        }]);
+        let lowered = lower_native_module(&ok_module, "probe32").expect("probe32 lowers");
+        for expected in [
+            &[0x0F, 0xA2, 0x89, 0x07][..],
+            &[0xFC, 0xF3, 0xAA][..],
+            &[0xFC, 0xF3, 0xA4][..],
+        ] {
+            assert!(
+                lowered.code.windows(expected.len()).any(|w| w == expected),
+                "missing 32-bit opcode sequence {expected:02X?}"
+            );
+        }
+        let bad_module = UnifiedModule::new(vec![Decl::Function {
+            name: "bad32".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![Stmt::Return(Some(Expr::Call {
+                callee: Box::new(Expr::Ident("rdrand64".into())),
+                args: vec![Expr::Ident("addr".into())],
+            }))],
+        }]);
+        let err = match lower_native_module(&bad_module, "bad32") {
+            Err(err) => err,
+            Ok(_) => panic!("rdrand64 must reject 32-bit mode"),
+        };
+        assert!(err.contains("requires 64-bit mode"), "rdrand64: {err}");
     }
 }

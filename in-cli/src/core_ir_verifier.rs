@@ -220,8 +220,23 @@ const INTRINSICS: &[(&str, IntrinsicRet)] = &[
     ("sti", IntrinsicRet::Void),
     ("pause", IntrinsicRet::Void),
     ("lidt", IntrinsicRet::Void),
+    ("lgdt", IntrinsicRet::Void),
+    ("ltr", IntrinsicRet::Void),
     ("invlpg", IntrinsicRet::Void),
     ("read-cr2", IntrinsicRet::Int),
+    ("read-cr3", IntrinsicRet::Int),
+    ("cr3-read", IntrinsicRet::Int),
+    ("write-cr3", IntrinsicRet::Void),
+    ("cr3-write", IntrinsicRet::Void),
+    ("rdmsr", IntrinsicRet::Int),
+    ("wrmsr", IntrinsicRet::Void),
+    ("wrmsr64", IntrinsicRet::Void),
+    ("cpuid", IntrinsicRet::Void),
+    ("rdrand64", IntrinsicRet::Int),
+    ("mem-fill8", IntrinsicRet::Void),
+    ("mem-copy8", IntrinsicRet::Void),
+    ("mem-fill64", IntrinsicRet::Void),
+    ("mem-copy64", IntrinsicRet::Void),
     ("invoke", IntrinsicRet::Int),
     ("invoke1", IntrinsicRet::Int),
     ("invoke2", IntrinsicRet::Int),
@@ -271,6 +286,10 @@ const INTRINSICS: &[(&str, IntrinsicRet)] = &[
     ("str-to-int", IntrinsicRet::Int),
     ("str-is-int", IntrinsicRet::Bool),
     ("str-index-of", IntrinsicRet::Int),
+    (
+        crate::compiler::rust_front::integer_parse::STR_BYTE,
+        IntrinsicRet::Int,
+    ),
     ("str-table-has", IntrinsicRet::Bool),
     ("str-table-get-int", IntrinsicRet::Int),
     ("array-len", IntrinsicRet::Int),
@@ -337,6 +356,9 @@ pub(crate) fn intrinsic_return_type(name: &str) -> Option<&'static Typ> {
     }
     static VOID_RET: Typ = Typ::Void;
     static INT_RET: Typ = Typ::Int;
+    if crate::core_ir::rust_boxes::allocation_payload(name).is_some() {
+        return Some(&INT_RET);
+    }
     static STRING_RET: Typ = Typ::String;
     static BOOL_RET: Typ = Typ::Bool;
     static STRING_ARRAY_RET: std::sync::LazyLock<Typ> =
@@ -405,6 +427,9 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
     }
     match name {
         crate::core_ir::COMPILER_UNREACHABLE => return Some(&[]),
+        crate::compiler::rust_front::integer_parse::STR_BYTE => {
+            return Some(&[Typ::String, Typ::Int]);
+        }
         "__inrt_array_len" => return Some(&[Typ::Int]),
         crate::inrt::INRT_VECTOR_CLONE => return Some(&[Typ::Int, Typ::Int, Typ::Int]),
         crate::inrt::INRT_VECTOR_EXTEND => return Some(&[Typ::Int, Typ::Int, Typ::Int, Typ::Int]),
@@ -425,6 +450,12 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
         "store8" | "store16" | "store32" | "store64" => &[Typ::Int, Typ::Int],
         "inb" | "inw" | "inl" => &[Typ::Int],
         "outb" | "outw" | "outl" => &[Typ::Int, Typ::Int],
+        "read-cr3" | "cr3-read" => &[],
+        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "rdmsr" | "rdrand64" => &[Typ::Int],
+        "wrmsr64" => &[Typ::Int, Typ::Int],
+        "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => {
+            &[Typ::Int, Typ::Int, Typ::Int]
+        }
         "str-concat" | "str-eq" | "str-contains" | "str-starts-with" | "str-ends-with"
         | "str-index-of" | "path-join" | "write-file" | "env-set" | "str-table-has" => {
             &[Typ::String, Typ::String]
@@ -1098,10 +1129,8 @@ fn completion_match_with_fallthrough<'a>(
                 {
                     pending = false;
                 }
-                if typ.canonical() == Typ::Bool
-                    && let crate::core_ir::MatchPattern::BoolPat(value) = pattern
-                {
-                    bools[usize::from(*value)] = true;
+                if let Some(value) = crate::core_ir::binary_pattern_case(pattern, &typ, &schema) {
+                    bools[usize::from(value)] = true;
                     if bools.into_iter().all(|covered| covered) {
                         pending = false;
                     }
@@ -1380,7 +1409,7 @@ fn check_stmt(
             check_expr_in_loop(fn_name, index, facts, env, call_edges, loop_depth)?;
             check_expr_in_loop(fn_name, value, facts, env, call_edges, loop_depth)?;
             require_type(fn_name, "array index", &Typ::Int, index, facts, env)?;
-            match expr_type(base, facts, env) {
+            match expr_type(base, facts, env).map(|typ| typ.canonical()) {
                 Some(Typ::Array(item) | Typ::Vector(item)) => {
                     if let Some(value_typ) = expr_type(value, facts, env)
                         && *item != value_typ
@@ -1717,6 +1746,16 @@ fn check_expr_with_array_borrow(
         }
         Expr::Unary { op, expr } => {
             check_expr_in_loop(fn_name, expr, facts, env, call_edges, loop_depth)?;
+            if crate::core_ir::rust_references::iteration_reference(op).is_some()
+                && expr_type(expr, facts, env).is_none_or(|typ| {
+                    crate::core_ir::rust_references::iteration_type(op, typ).is_none()
+                })
+            {
+                return Err((
+                    "type-mismatch".into(),
+                    "borrowed iteration requires a compatible sequence borrow".into(),
+                ));
+            }
             if matches!(
                 op.as_str(),
                 "-" | crate::core_ir::rust_references::NEGATE_VALUE
@@ -2026,7 +2065,7 @@ fn check_expr_with_array_borrow(
             check_expr_with_array_borrow(fn_name, base, facts, env, call_edges, true, loop_depth)?;
             check_expr_in_loop(fn_name, index, facts, env, call_edges, loop_depth)?;
             require_type(fn_name, "array index", &Typ::Int, index, facts, env)?;
-            if let Some(base_typ) = expr_type(base, facts, env)
+            if let Some(base_typ) = expr_type(base, facts, env).map(|typ| typ.canonical())
                 && !matches!(base_typ, Typ::Array(_) | Typ::Vector(_))
                 && base_typ != Typ::Int
             {
@@ -2042,6 +2081,24 @@ fn check_expr_with_array_borrow(
         }
         Expr::Call { callee, args, .. } => {
             if let Expr::Ident(name) = callee.as_ref() {
+                if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name) {
+                    if facts.declared_functions.contains(name.as_str())
+                        || env.contains_key(name)
+                        || args.len() != 1
+                    {
+                        return Err(("invalid-box-allocation".into(), "private Box allocation requires one payload and cannot be declared or shadowed".into()));
+                    }
+                    check_expr_in_loop(fn_name, &args[0], facts, env, call_edges, loop_depth)?;
+                    if expr_type(&args[0], facts, env).map(|typ| typ.canonical())
+                        != Some(payload.canonical())
+                    {
+                        return Err((
+                            "type-mismatch".into(),
+                            "Box allocation payload does not match its owned layout".into(),
+                        ));
+                    }
+                    return Ok(());
+                }
                 if env.contains_key(name) && invoke_param_types(name).is_some() {
                     return Err((
                         "unresolved-symbol".into(),
@@ -2365,8 +2422,8 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             }),
         Expr::StructInit { name, .. } => Some(Typ::Named(name.clone())),
         Expr::Field { base, name, .. } => {
-            if let Some(Typ::Named(struct_name)) =
-                expr_type(base, facts, env).map(|typ| typ.canonical())
+            if let Some(Typ::Named(struct_name)) = expr_type(base, facts, env)
+                .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
                 && let Some(schema) = facts.structs.get(struct_name.as_str())
                 && let Some((_, typ)) = schema.iter().find(|(field, _)| field == name)
             {
@@ -2383,7 +2440,9 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             Some(Typ::Array(Box::new(item_typ)))
         }
         Expr::Index { base, .. } => {
-            if let Some(Typ::Array(item) | Typ::Vector(item)) = expr_type(base, facts, env) {
+            if let Some(Typ::Array(item) | Typ::Vector(item)) =
+                expr_type(base, facts, env).map(|typ| typ.canonical())
+            {
                 Some(*item)
             } else if expr_type(base, facts, env) == Some(Typ::Int) {
                 // Indexing an Int pointer returns Int
@@ -2396,6 +2455,21 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             if crate::core_ir::rust_references::value_kind(op).is_some() =>
         {
             crate::core_ir::rust_references::value_type(op, expr_type(expr, facts, env)?)
+        }
+        Expr::Unary { op, expr }
+            if crate::core_ir::rust_references::iteration_reference(op).is_some() =>
+        {
+            crate::core_ir::rust_references::iteration_type(op, expr_type(expr, facts, env)?)
+        }
+        Expr::Unary { op, expr }
+            if matches!(
+                op.as_str(),
+                crate::core_ir::rust_boxes::DEREF
+                    | crate::core_ir::rust_boxes::SHARED
+                    | crate::core_ir::rust_boxes::MUTABLE
+            ) =>
+        {
+            crate::core_ir::rust_boxes::value_type(op, &expr_type(expr, facts, env)?)
         }
         Expr::Unary { op, expr, .. } => match op.as_str() {
             "!" => Some(Typ::Bool),
@@ -2442,6 +2516,12 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             }
         }
         Expr::Call { callee, args } => {
+            if let Expr::Ident(name) = callee.as_ref()
+                && let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name)
+                && args.len() == 1
+            {
+                return Some(crate::core_ir::rust_boxes::address(payload));
+            }
             if let Expr::Ident(name) = callee.as_ref()
                 && name == crate::core_ir::BORROW
                 && let [value] = args.as_slice()
@@ -2523,6 +2603,48 @@ fn canonical_type(typ: &Typ) -> Typ {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Boot emit type-checks and lowers x86 bare-metal intrinsics without this
+    /// verifier, while SCI and static-lib emit run it. Every intrinsic the type
+    /// checker accepts must therefore also be in `INTRINSICS`, or it compiles
+    /// into a boot image but fails as an SCI component.
+    #[test]
+    fn every_typechecked_x86_intrinsic_is_a_verifier_intrinsic() {
+        let typecheck = include_str!("typecheck.rs");
+        let marker = "// x86 bare-metal intrinsics";
+        let group =
+            &typecheck[typecheck.find(marker).expect("x86 intrinsic group") + marker.len()..];
+        let group = &group[..group.find("\n    )").expect("end of x86 intrinsic group")];
+        let names: Vec<&str> = group.split('"').skip(1).step_by(2).collect();
+        assert!(names.len() > 30, "x86 intrinsic group not found: {names:?}");
+        for name in names {
+            assert!(
+                intrinsic_ret(name).is_some(),
+                "`{name}` missing from INTRINSICS"
+            );
+            // Indirect-call intrinsics take a callable; the rest take Int words.
+            if name.starts_with("invoke") {
+                continue;
+            }
+            // Expected arities are stated here, independent of the verifier's
+            // own signature tables, so a missing signature cannot make an
+            // invalid call look valid. A new intrinsic must be added here.
+            let arity = match name {
+                "hlt" | "cli" | "sti" | "pause" | "read-cr2" | "read-cr3" | "cr3-read" => 0,
+                "inb" | "inw" | "inl" | "load8" | "load16" | "load32" | "load64" | "lidt"
+                | "lgdt" | "ltr" | "invlpg" | "write-cr3" | "cr3-write" | "rdmsr" | "rdrand64" => 1,
+                "outb" | "outw" | "outl" | "store8" | "store16" | "store32" | "store64"
+                | "wrmsr64" => 2,
+                "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => 3,
+                _ => panic!("give `{name}` an expected arity in this test"),
+            };
+            let args = vec!["p"; arity].join(", ");
+            let source = format!("fn main(p: Int)->Int{{ {name}({args}); return 0; }}");
+            let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
+            let report = verify_for_entry(&module, "main");
+            assert!(report.ok, "`{source}` rejected: {:?}", report.reason_code);
+        }
+    }
+
     #[test]
     fn private_unreachable_is_a_reserved_zero_argument_terminator() {
         let module = crate::in_lang_parse::parse_in_source(
