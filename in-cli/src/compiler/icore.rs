@@ -1152,4 +1152,43 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("icore JSON:"));
     }
+
+    #[test]
+    fn parses_icore_file_decodes_the_body() {
+        let guard = TempDirGuard::new("test_icore_body");
+        let path = guard.path().join("test.icore");
+        let source = r#"{
+            "icoreVersion": 2,
+            "decls": [
+                {
+                    "kind": "function",
+                    "name": "main",
+                    "params": [],
+                    "return": "Int",
+                    "body": [
+                        {
+                            "kind": "return",
+                            "expr": { "kind": "int", "value": 7 }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        std::fs::write(&path, source).unwrap();
+        let module = super::parse_icore_file(&path).unwrap();
+        let body = module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                crate::core_ir::Decl::Function { name, body, .. } if name == "main" => Some(body),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            body.as_slice(),
+            &[crate::core_ir::Stmt::Return(Some(
+                crate::core_ir::Expr::IntLit(7)
+            ))]
+        );
+    }
 }
