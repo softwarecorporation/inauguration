@@ -128,7 +128,6 @@ jobs:
         working-directory: in-cli
       - name: Add to PATH
         run: echo "$PWD/in-cli/target/release" >> "$GITHUB_PATH"
-        working-directory: in-cli
       - name: Static coverage
         run: bash scripts/check-coverage.sh
       - name: Backend differential
