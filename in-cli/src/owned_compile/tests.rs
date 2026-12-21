@@ -12863,7 +12863,8 @@ fn npm_project(entry: &str) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     fs::write(package.join("index.js"), entry).unwrap();
-    (root, root.join("main.in"))
+    let source = root.join("main.in");
+    (root, source)
 }
 
 fn write_npm_project_main(source: &std::path::Path, body: &str) {

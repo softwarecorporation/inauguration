@@ -211,7 +211,8 @@ fn compile_function(
         .filter(|(_, typ)| *typ == Typ::String)
         .cloned()
         .collect();
-    let mut locals = decided.clone();
+    // The local types of the last pass type the `return` expressions.
+    let mut locals;
     loop {
         let mut usage = Usage {
             constraints: HashMap::new(),
@@ -599,7 +600,7 @@ fn binary_type(op: &str, lhs: Option<Typ>, rhs: Option<Typ>) -> Option<Typ> {
 
 /// One type that satisfies every use, or the conflict between two of them.
 fn join(types: &[Typ]) -> Result<Option<Typ>, String> {
-    let text = types.iter().any(|typ| *typ == Typ::String);
+    let text = types.contains(&Typ::String);
     let number = types
         .iter()
         .any(|typ| matches!(typ, Typ::Int | Typ::Float | Typ::Bool));
@@ -609,10 +610,10 @@ fn join(types: &[Typ]) -> Result<Option<Typ>, String> {
     if text {
         return Ok(Some(Typ::String));
     }
-    if types.iter().any(|typ| *typ == Typ::Float) {
+    if types.contains(&Typ::Float) {
         return Ok(Some(Typ::Float));
     }
-    if types.iter().any(|typ| *typ == Typ::Int) {
+    if types.contains(&Typ::Int) {
         return Ok(Some(Typ::Int));
     }
     Ok(number.then_some(Typ::Bool))
@@ -701,15 +702,19 @@ fn type_name(typ: &Typ) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scratch() -> PathBuf {
+        // Tests start together, so the clock alone does not name a directory.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let temp = std::env::temp_dir().join(format!(
-            "package-js-{}-{}",
+            "package-js-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&temp).expect("temp dir");
         std::fs::write(temp.join("package.json"), "{\"main\":\"index.js\"}").expect("manifest");
@@ -820,13 +825,17 @@ mod tests {
 
     #[test]
     fn a_parameter_with_no_inferable_type_is_refused_by_name() {
-        for (entry, parameter) in [
-            ("function id(n) { return n; }\n", "n"),
-            ("function add(a, b) { return a + b; }\n", "a"),
+        for (entry, function, parameter) in [
+            ("function id(n) { return n; }\n", "id", "n"),
+            ("function add(a, b) { return a + b; }\n", "add", "a"),
         ] {
-            let error = compile(entry, &[calling("demo_id", Expr::IntLit(1))])
+            let callee = format!("demo_{function}");
+            let error = compile(entry, &[calling(&callee, Expr::IntLit(1))])
                 .expect_err("a call to it must fail");
-            assert!(error.contains("`main` calls `demo_id`"), "{error}");
+            assert!(
+                error.contains(&format!("`main` calls `{callee}`")),
+                "{error}"
+            );
             assert!(
                 error.contains(&format!(
                     "the type of parameter `{parameter}` cannot be inferred"

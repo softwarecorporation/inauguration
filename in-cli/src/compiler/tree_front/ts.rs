@@ -5,7 +5,7 @@ use super::js::{
     js_body, resolve_template_substitutions, rewrite_constructor_calls,
     rewrite_this_receiver_in_body,
 };
-use crate::core_ir::{Decl, MethodSig, Typ, Visibility};
+use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
 pub(super) fn extract_ts_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {

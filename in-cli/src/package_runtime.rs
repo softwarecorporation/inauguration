@@ -152,10 +152,10 @@ mod tests {
             let binding = PackageExportBinding {
                 symbol: "test_sym".to_string(),
                 returns: input.to_string(),
-                invoke: PackageInvokeSpec {
+                invoke: Some(PackageInvokeSpec {
                     program: "test".to_string(),
                     args: vec![],
-                },
+                }),
             };
             assert_eq!(
                 binding_return_type(&binding),
@@ -207,10 +207,10 @@ mod tests {
             let binding = PackageExportBinding {
                 symbol: "test".to_string(),
                 returns: return_str.to_string(),
-                invoke: PackageInvokeSpec {
+                invoke: Some(PackageInvokeSpec {
                     program: "true".to_string(),
                     args: vec![],
-                },
+                }),
             };
             assert_eq!(binding_return_type(&binding), expected);
         }
