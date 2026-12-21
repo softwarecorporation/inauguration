@@ -98,6 +98,7 @@ pub(crate) fn qualify_module_decls(decls: &mut Vec<Decl>, module: &str) {
                 generic_type: None,
                 type_name: &type_name,
                 value_name: &value_name,
+                candidate_name: &value_name,
                 constructors: true,
             };
             declaration(decl, &names, &HashSet::new());
@@ -153,6 +154,7 @@ pub(crate) fn qualify_module_artifact(
 fn qualified(name: &str, module: &str, root: &str) -> String {
     if crate::core_ir::tuples::fields(name).is_some()
         || crate::core_ir::rust_options::payload(name).is_some()
+        || crate::core_ir::rust_boxes::payload(name).is_some()
         || name.starts_with(&format!("{root}::"))
     {
         name.into()
@@ -209,6 +211,7 @@ struct NominalNames<'a> {
     generic_type: Option<&'a dyn Fn(&str) -> Option<Typ>>,
     type_name: &'a dyn Fn(&str) -> Option<Typ>,
     value_name: &'a dyn Fn(&str) -> Option<String>,
+    candidate_name: &'a dyn Fn(&str) -> Option<String>,
     constructors: bool,
 }
 
@@ -219,10 +222,22 @@ pub(crate) fn rewrite_nominal_names(
     resolve_type: &impl Fn(&str) -> Option<String>,
     resolve_value: &impl Fn(&str) -> Option<String>,
 ) {
+    rewrite_nominal_names_with_candidates(decls, resolve_type, resolve_value, resolve_value);
+}
+
+/// Candidate symbols need qualification but do not form execution/proof edges
+/// until specialization selects one. Observers can distinguish those roles.
+pub(crate) fn rewrite_nominal_names_with_candidates(
+    decls: &mut [Decl],
+    resolve_type: &impl Fn(&str) -> Option<String>,
+    resolve_value: &impl Fn(&str) -> Option<String>,
+    resolve_candidate: &impl Fn(&str) -> Option<String>,
+) {
     let names = NominalNames {
         generic_type: None,
         type_name: &|name| resolve_type(name).map(Typ::Named),
         value_name: resolve_value,
+        candidate_name: resolve_candidate,
         constructors: true,
     };
     for decl in decls {
@@ -237,6 +252,7 @@ pub(crate) fn rewrite_named_types(decls: &mut [Decl], resolve_type: &impl Fn(&st
         generic_type: None,
         type_name: resolve_type,
         value_name: &|_| None,
+        candidate_name: &|_| None,
         constructors: true,
     };
     for decl in decls {
@@ -253,6 +269,7 @@ pub(crate) fn rewrite_type_annotations(
         generic_type: None,
         type_name: resolve_type,
         value_name: &|_| None,
+        candidate_name: &|_| None,
         constructors: false,
     };
     for decl in decls {
@@ -268,6 +285,7 @@ pub(crate) fn substitute_type_parameters(decl: &mut Decl, bindings: &HashMap<Str
         generic_type: Some(&generic_type),
         type_name: &|_| None,
         value_name: &|_| None,
+        candidate_name: &|_| None,
         constructors: true,
     };
     declaration(decl, &names, &HashSet::new());
@@ -328,6 +346,16 @@ fn typ(value: &mut Typ, names: &NominalNames<'_>, generics: &HashSet<String>) {
                 typ(&mut reference.referent, names, generics);
                 typ(&mut reference.runtime, names, generics);
                 *value = crate::core_ir::rust_references::rebuild(name, reference);
+                return;
+            }
+            if let Some(mut payload) = crate::core_ir::rust_boxes::payload(name) {
+                typ(&mut payload, names, generics);
+                *value = crate::core_ir::rust_boxes::typ(payload);
+                return;
+            }
+            if let Some(mut payload) = crate::core_ir::rust_boxes::address_payload(name) {
+                typ(&mut payload, names, generics);
+                *value = crate::core_ir::rust_boxes::address(payload);
                 return;
             }
             if let Some(mut payload) = crate::core_ir::rust_options::payload(name) {
@@ -400,7 +428,21 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
                 for argument in &mut arguments {
                     typ(argument, names, generics);
                 }
-                *op = crate::core_ir::rust_generics::arguments(&arguments);
+                *op = if crate::core_ir::rust_generics::is_inferred(op) {
+                    crate::core_ir::rust_generics::inferred_arguments(&arguments)
+                } else {
+                    crate::core_ir::rust_generics::arguments(&arguments)
+                };
+            }
+            if let Some(mut obligations) = crate::core_ir::rust_generics::decode_callable_bounds(op)
+            {
+                for obligation in &mut obligations {
+                    typ(&mut obligation.receiver, names, generics);
+                    obligation
+                        .signature
+                        .visit_types_mut(&mut |child| typ(child, names, generics));
+                }
+                *op = crate::core_ir::rust_generics::callable_bounds(&obligations);
             }
             if let Some(mut obligations) = crate::core_ir::rust_generics::decode_neg_bounds(op) {
                 for obligation in &mut obligations {
@@ -411,6 +453,23 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
                 }
                 *op = crate::core_ir::rust_generics::neg_bounds(&obligations);
             }
+            if let Some(mut obligations) = crate::core_ir::rust_generics::decode_trait_bounds(op) {
+                for obligation in &mut obligations {
+                    typ(&mut obligation.receiver, names, generics);
+                    for implementation in &mut obligation.implementations {
+                        typ(implementation, names, generics);
+                    }
+                    for method in &mut obligation.methods {
+                        trait_method(method, names, generics);
+                    }
+                }
+                *op = crate::core_ir::rust_generics::trait_bounds(&obligations);
+            }
+            if let Some(mut call) = crate::core_ir::rust_generics::decode_bound_method(op) {
+                typ(&mut call.receiver, names, generics);
+                trait_method(&mut call.method, names, generics);
+                *op = crate::core_ir::rust_generics::bound_method(&call);
+            }
             if let Some(mut proof) = crate::core_ir::rust_generics::decode_neg_implementation(op) {
                 typ(&mut proof.receiver, names, generics);
                 typ(&mut proof.output, names, generics);
@@ -418,7 +477,13 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
             }
         }
         Expr::Ident(name) => {
-            if let Some(target) = (names.value_name)(name) {
+            if let Some(mut payload) = crate::core_ir::rust_boxes::constructor_payload(name) {
+                typ(&mut payload, names, generics);
+                *name = crate::core_ir::rust_boxes::typed_constructor(payload);
+            } else if let Some(mut payload) = crate::core_ir::rust_boxes::allocation_payload(name) {
+                typ(&mut payload, names, generics);
+                *name = crate::core_ir::rust_boxes::allocation(payload);
+            } else if let Some(target) = (names.value_name)(name) {
                 *name = target;
             }
         }
@@ -448,6 +513,19 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
         _ => {}
     }
     crate::core_ir::for_each_expr_child_mut(value, &mut |value| expr(value, names, generics));
+}
+
+fn trait_method(
+    method: &mut crate::core_ir::rust_generics::TraitMethod,
+    names: &NominalNames<'_>,
+    generics: &HashSet<String>,
+) {
+    method.visit_types_mut(&mut |child| typ(child, names, generics));
+    for (_, target) in &mut method.targets {
+        if let Some(qualified) = (names.candidate_name)(target) {
+            *target = qualified;
+        }
+    }
 }
 fn statements(body: &mut [Stmt], names: &NominalNames<'_>, generics: &HashSet<String>) {
     for stmt in body {
@@ -539,6 +617,10 @@ fn declaration(decl: &mut Decl, names: &NominalNames<'_>, outer: &HashSet<String
         }
         Decl::Struct { name, fields, .. } => {
             let tuple = crate::core_ir::tuples::fields(name).is_some();
+            let projected_box = crate::core_ir::rust_boxes::payload(name).map(|mut payload| {
+                typ(&mut payload, names, &generics);
+                crate::core_ir::rust_boxes::typ(payload)
+            });
             let option = crate::core_ir::rust_options::payload(name);
             let projected_option = option.map(|mut payload| {
                 typ(&mut payload, names, &generics);
@@ -547,7 +629,7 @@ fn declaration(decl: &mut Decl, names: &NominalNames<'_>, outer: &HashSet<String
             for (_, value) in fields.iter_mut() {
                 typ(value, names, &generics);
             }
-            if let Some(Typ::Named(target)) = projected_option {
+            if let Some(Typ::Named(target)) = projected_option.or(projected_box) {
                 *name = target;
             } else if tuple {
                 if let Typ::Named(target) = crate::core_ir::tuples::typ(
@@ -1059,6 +1141,7 @@ mod tests {
                 generic_type: None,
                 type_name: &|name| (name == "Pair").then(|| Typ::Named("dep::Pair".into())),
                 value_name: &|_| None,
+                candidate_name: &|_| None,
                 constructors: true,
             },
             &HashSet::new(),
