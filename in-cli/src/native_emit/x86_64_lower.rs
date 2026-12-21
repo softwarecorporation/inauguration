@@ -4514,6 +4514,22 @@ fn lower_call_expr(
     )? {
         return Ok(());
     }
+    // The verifier accepts `_` where an intrinsic name has `-`. Lower the
+    // alias the same way, or it compiles to an external call.
+    let hyphenated = target_name.replace('_', "-");
+    if hyphenated != target_name
+        && !ctx.functions.contains_key(&target_name)
+        && lower_builtin_call(
+            emitter,
+            ctx,
+            hyphenated.as_str(),
+            target_reg,
+            args,
+            pending_calls,
+        )?
+    {
+        return Ok(());
+    }
 
     if ctx.runtime == RuntimeAbi::Jit {
         let base = target_name

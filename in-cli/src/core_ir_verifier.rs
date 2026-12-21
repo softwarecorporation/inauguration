@@ -450,8 +450,10 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
         "store8" | "store16" | "store32" | "store64" => &[Typ::Int, Typ::Int],
         "inb" | "inw" | "inl" => &[Typ::Int],
         "outb" | "outw" | "outl" => &[Typ::Int, Typ::Int],
-        "read-cr3" | "cr3-read" => &[],
-        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "rdmsr" | "rdrand64" => &[Typ::Int],
+        "read-cr2" | "read-cr3" | "cr3-read" | "hlt" | "cli" | "sti" | "pause" => &[],
+        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "lidt" | "invlpg" | "rdmsr" | "rdrand64" => {
+            &[Typ::Int]
+        }
         "wrmsr64" => &[Typ::Int, Typ::Int],
         "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => {
             &[Typ::Int, Typ::Int, Typ::Int]
