@@ -165,6 +165,66 @@ fn rust_source_trait_bounds_require_exact_owned_implementations() {
 }
 
 #[test]
+fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("deferred-trait-bounds.rs");
+    // `Read` is imported from another crate, so no catalog of this source lists
+    // the trait or its implementations. Each bound is proved where it is used.
+    let implementation = "struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}";
+    for source in [
+        format!("use other::Read;fn show(row:&impl Read)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
+        format!("use other::Read;fn show<T:Read>(row:&T)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
+        // A bound that the body never uses is accepted without a check.
+        "use other::Read;fn show<T:Read>(row:&T)->i64{42}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // A bound on a trait of the standard library is proved the same way.
+        "struct Row{value:i64}fn show<T:std::fmt::Debug>(row:&T)->i64{42}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // A method call on a concrete receiver resolves through the same index,
+        // here to an implementation in the same file.
+        "trait Read{fn read(&self)->i64;}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}fn main()->i64{let row=Row{value:42};row.read()}".to_string(),
+    ] {
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    for source in [
+        // No implementation provides the method for the concrete type.
+        "use other::Read;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // Two traits provide the method for the concrete type. Neither is picked.
+        "use other::Read;use other::Peek;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}impl Peek for Row{fn read(&self)->i64{7}}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // A trait that no import and no catalog names stays refused.
+        "fn show(row:&impl MissingTrait)->i64{row.read()}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+    ] {
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(!report.success, "{source}: {report:?}");
+        let reason = report.error.unwrap_or_default();
+        if !source.contains("MissingTrait") {
+            assert!(
+                reason.contains("`read`") && reason.contains("Row"),
+                "{source}: {reason}"
+            );
+        }
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
