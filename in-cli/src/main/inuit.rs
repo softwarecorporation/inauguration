@@ -86,8 +86,10 @@ fn inuit_program(
         .find(|program| runnable(program))
 }
 
-/// True when a file can be run: it is a file, and on a Unix system one of its
-/// permission bits for executing is set.
+/// True when a file can be run: it is a file, and on a Unix system the user
+/// of this process may execute it. A file that carries a permission to run
+/// only for its group or for others is not taken, because the launch would
+/// then be refused, and the program called `inuit` is looked up instead.
 fn runnable(path: &std::path::Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -99,8 +101,13 @@ fn runnable(path: &std::path::Path) -> bool {
     return true;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a valid string of the C kind, and `access` only
+        // reads it and answers for the user of this process.
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
     }
 }
 
@@ -186,6 +193,8 @@ mod tests {
         std::fs::write(&dormant, b"").unwrap();
         let found = inuit_program(Some(dormant.into_os_string()), None);
         std::fs::remove_dir_all(&folder).unwrap();
+        // Only a Unix system refuses a file that has no permission to run.
+        #[cfg(unix)]
         assert_eq!(
             found, None,
             "a file without a permission to run is not taken"
