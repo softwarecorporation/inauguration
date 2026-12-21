@@ -225,6 +225,35 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
 }
 
 #[test]
+fn a_path_as_a_result_payload_needs_no_library_source() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("path-payload.rs");
+    // The library's own definitions of the path types depend on the target
+    // and are not read. A `Result` that carries a path, written out in full
+    // or named by an alias, is resolved from the path's type alone.
+    for source in [
+        r#"mod m{use std::path::PathBuf;pub fn echo(text:&str)->std::result::Result<PathBuf,u64>{Ok(text)}}fn main()->i64{let c=m::echo("x");42}"#,
+        r#"mod m{use crate::R;use std::path::PathBuf;pub fn echo(text:&str)->R<PathBuf>{Ok(text)}}type R<T>=std::result::Result<T,u64>;fn main()->i64{let c=m::echo("x");42}"#,
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
