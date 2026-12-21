@@ -47,17 +47,21 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
   numbers (`/` only by a literal other than zero), comparisons of two values
   of one type, order comparisons of numbers, `&&` and `||` on booleans, `!`,
   unary `-`, `if`/`else`, `while`, `return`, comments between statements,
-  string concatenation with `+` and template literals with the escapes `\n`,
-  `\t`, `\r`, `\b`, `\f`, `\v`, `\\`, `` ` ``, `$` and a line
-  continuation, and calls to other declared functions of the same file that
-  also compile. Everything else does not run, including classes, objects,
+  string concatenation with `+` and template literals that substitute
+  strings, with the escapes `\n`, `\t`, `\r`, `\b`, `\f`, `\v`, `\\`,
+  `` ` ``, `$` and a line continuation, and calls to other declared functions
+  of the same file that also compile. `exports.f = …` may assign to a property
+  more than once: the last assignment is the one that counts. Everything else
+  does not run, including classes, objects,
   arrays, closures, variables defined outside functions, `require` or imports
   of other files, `for` loops, `try`/`catch`, `switch`, compound assignments
   such as `+=`, `%`, an assignment inside an expression, division by a value
   that may be zero, a variable that changes type, a function declared inside
   another function, a name defined or assigned more than once at the top
-  level, a call to a name that is a variable in the function, any other
-  template escape, and any other call, such as `console.log` or a method.
+  level, a call to a name that is a variable in the function, including the
+  name of a function expression, a tagged template, any other template
+  escape, an assignment to `exports` through a key that is not a plain
+  string, and any other call, such as `console.log` or a method.
   A function that cannot be compiled is not offered: a program that calls it
   does not compile. `in execute` stops before anything runs and `in build`
   writes no artifact, and the error names the function and, when a parameter's

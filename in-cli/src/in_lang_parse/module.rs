@@ -615,8 +615,9 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
         .pop()
         .ok_or_else(|| format!("{}: missing root module", path.display()))?;
     let identity = root.module.identity.clone();
-    // A package that more than one file imports is compiled once. Two
-    // packages that offer the same name would replace each other silently.
+    // A name that more than one file imports from one package is listed once,
+    // with the package it comes from. Two packages that offer the same name
+    // would replace each other silently.
     let mut package_decls = root.package_decls.clone();
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();

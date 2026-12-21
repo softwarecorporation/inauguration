@@ -57,38 +57,41 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
     if strict {
         // A later assignment replaces an earlier one, so only the last
         // assignment to a property decides what the package offers.
-        let mut last_assignment: HashMap<String, (usize, bool)> = HashMap::new();
-        for (index, statement) in root.named_children(&mut root.walk()).enumerate() {
-            if let Some(property) = exported_property(src, statement) {
-                let is_function = js_exported_function(src, statement, strict).is_some();
-                last_assignment.insert(property, (index, is_function));
-            }
-        }
-        for (index, statement) in root.named_children(&mut root.walk()).enumerate() {
+        let mut assignments: Vec<(String, Option<Decl>)> = Vec::new();
+        let mut last: HashMap<String, usize> = HashMap::new();
+        for statement in root.named_children(&mut root.walk()) {
             let Some(property) = exported_property(src, statement) else {
                 continue;
             };
-            let Some(decl) = js_exported_function(src, statement, strict) else {
+            last.insert(property.clone(), assignments.len());
+            assignments.push((property, js_exported_function(src, statement, strict)));
+        }
+        // A statement that uses the exports object in any other way, such as
+        // `exports[key] = …` or `module.exports = …`, may replace any of
+        // these functions.
+        let opaque = root.named_children(&mut root.walk()).any(|statement| {
+            exported_property(src, statement).is_none() && uses_module(src, statement)
+        });
+        for position in 0..assignments.len() {
+            let property = assignments[position].0.clone();
+            let is_last = last[&property] == position;
+            let replaced = !is_last && assignments[last[&property]].1.is_none();
+            let Some(decl) = assignments[position].1.take() else {
                 continue;
             };
-            if last_assignment
-                .get(&property)
-                .is_some_and(|(last, _)| *last == index)
-            {
-                exported.push(decl);
-            } else if last_assignment
-                .get(&property)
-                .is_some_and(|(_, function)| !function)
-            {
+            if is_last {
+                exported.push(if opaque {
+                    refused_export(&property, EXPORTS_OPAQUE)
+                } else {
+                    decl
+                });
+            } else if replaced {
                 // A later value that is not a function replaced this function.
                 // Offer the name as refused, so a program that calls it learns why.
-                exported.push(Decl::Function {
-                    name: format!("exports.{property}"),
-                    params: vec![],
-                    ret: Typ::Void,
-                    body: vec![refused_body_stmt("a second definition of the same name")],
-                    type_params: vec![],
-                });
+                exported.push(refused_export(
+                    &property,
+                    "a second definition of the same name",
+                ));
             }
         }
     } else {
@@ -343,10 +346,48 @@ fn exported_property(src: &[u8], statement: Node<'_>) -> Option<String> {
             if !is_exports_object(src, object) || index.kind() != "string" {
                 return None;
             }
+            // The front reads no escape, so `exports["\x66"]` is not read as `f`.
+            if index
+                .named_children(&mut index.walk())
+                .any(|part| part.kind() != "string_fragment")
+            {
+                return None;
+            }
             let text = node_txt(src, index);
             Some(text[1..text.len().saturating_sub(1)].to_string())
         }
         _ => None,
+    }
+}
+
+/// Whether a statement names the exports object outside a function of its own.
+fn uses_module(src: &[u8], node: Node<'_>) -> bool {
+    if matches!(
+        node.kind(),
+        "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "arrow_function"
+            | "class_declaration"
+            | "method_definition"
+    ) {
+        return false;
+    }
+    (node.kind() == "identifier" && matches!(node_txt(src, node), "exports" | "module"))
+        || node
+            .named_children(&mut node.walk())
+            .any(|child| uses_module(src, child))
+}
+
+/// A function a package offers only as refused, so that a program which
+/// calls it learns why.
+fn refused_export(property: &str, reason: &str) -> Decl {
+    Decl::Function {
+        name: format!("exports.{property}"),
+        params: vec![],
+        ret: Typ::Void,
+        body: vec![refused_body_stmt(reason)],
+        type_params: vec![],
     }
 }
 
@@ -435,6 +476,8 @@ fn js_function(src: &[u8], name: String, fun: Node<'_>, strict: bool) -> Decl {
 
 /// Lower a function body and give String to the parameters it builds strings
 /// from. Every other parameter keeps `Any` for the language's type pass.
+/// A package function keeps every parameter `Any`: the names here are read
+/// without their scopes, so `package_js` infers its strings instead.
 fn js_typed_body(
     src: &[u8],
     fun: Node<'_>,
@@ -445,11 +488,15 @@ fn js_typed_body(
         .child_by_field_name("body")
         .map(|body| js_body(src, body, strict))
         .unwrap_or_default();
-    let strings = string_names(&body, &params);
-    resolve_template_substitutions(&mut body, &strings);
-    for (name, typ) in &mut params {
-        if strings.contains(name.as_str()) {
-            *typ = Typ::String;
+    // A package function has its strings inferred where every binding has
+    // its own scope (`package_js`), so a substitution stays wrapped here.
+    if !strict {
+        let strings = string_names(&body, &params);
+        resolve_template_substitutions(&mut body, &strings);
+        for (name, typ) in &mut params {
+            if strings.contains(name.as_str()) {
+                *typ = Typ::String;
+            }
         }
     }
     (body, params)
@@ -936,6 +983,10 @@ const PACKAGE_AST: AstShape = AstShape {
     ..JS_AST
 };
 
+/// The marker of a function that a statement using the exports object in a
+/// way the front cannot read may have replaced.
+const EXPORTS_OPAQUE: &str = "an assignment to the exports object Inauguration cannot read";
+
 /// A statement the front would otherwise drop, or syntax outside the package
 /// subset. The callee carries the syntax node's name.
 fn refused_body_stmt(kind: &str) -> Stmt {
@@ -998,6 +1049,15 @@ fn unsupported_syntax(src: &[u8], fun: Node<'_>) -> Option<String> {
             }
         }
     }
+    // The name of a function expression binds that function alone inside it,
+    // so a call to that name is not a call to a package function.
+    let mut expressions = Vec::new();
+    collect_kinds(fun, &["function_expression"], &mut expressions);
+    variables.extend(
+        expressions
+            .into_iter()
+            .filter_map(|expression| expression.child_by_field_name("name")),
+    );
     if let Some(name) = called_variable(src, body, &variables) {
         return Some(format!("a call to the variable `{name}`"));
     }
@@ -1109,16 +1169,25 @@ fn declarations_of_block(src: &[u8], block: Node<'_>) -> HashMap<String, bool> {
     names
 }
 
+/// The name a call calls, with the parentheses around a callee removed.
+fn called_name<'a>(src: &'a [u8], call: Node<'a>) -> Option<&'a str> {
+    let mut callee = call.child_by_field_name("function")?;
+    while callee.kind() == "parenthesized_expression" {
+        let inner = u32::try_from(callee.named_child_count() - 1).ok()?;
+        callee = callee.named_child(inner)?;
+    }
+    (callee.kind() == "identifier").then(|| node_txt(src, callee))
+}
+
 /// A call, anywhere under `node`, to a name in `variables`.
 fn called_variable(src: &[u8], node: Node<'_>, variables: &[Node<'_>]) -> Option<String> {
     if node.kind() == "call_expression"
-        && let Some(function) = node.child_by_field_name("function")
-        && function.kind() == "identifier"
+        && let Some(name) = called_name(src, node)
         && variables
             .iter()
-            .any(|name| node_txt(src, *name) == node_txt(src, function))
+            .any(|variable| node_txt(src, *variable) == name)
     {
-        return Some(node_txt(src, function).to_string());
+        return Some(name.to_string());
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -1180,6 +1249,15 @@ fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
         "statement_block" => node
             .parent()
             .is_some_and(|parent| parent.kind() == "statement_block"),
+        // A tagged template passes its substitutions inside one object. The
+        // shared lowering would call the function with no argument at all.
+        "call_expression"
+            if !node
+                .named_children(&mut node.walk())
+                .any(|child| child.kind() == "arguments") =>
+        {
+            return Some("a tagged template".to_string());
+        }
         _ => !PACKAGE_SYNTAX.contains(&node.kind()),
     };
     if refused {
@@ -1211,7 +1289,7 @@ fn js_return_type(body: &[Stmt], params: &[(String, Typ)]) -> Typ {
 pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
     // `x => expr` has an expression for a body and returns its value.
     if body.kind() != "statement_block" {
-        return ast_expr(src, body, package_shape(strict))
+        return ast_expr(src, body, if strict { PACKAGE_AST } else { JS_AST })
             .map(|expr| vec![Stmt::Return(Some(expr))])
             .unwrap_or_else(|| vec![unsupported_body_stmt()]);
     }
@@ -1252,20 +1330,6 @@ fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
         statements.push(js_statement(src, child, &mut locals));
     }
     statements
-}
-
-/// The lowering rules for a body. A package keeps an expression that cannot
-/// be lowered as a refusal, including an argument: the shared lowering would
-/// drop that argument and compile a call to a different function.
-fn package_shape(strict: bool) -> AstShape {
-    if strict {
-        AstShape {
-            strict_args: true,
-            ..JS_AST
-        }
-    } else {
-        JS_AST
-    }
 }
 
 fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -> Stmt {

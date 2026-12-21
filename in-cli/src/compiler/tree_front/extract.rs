@@ -1079,7 +1079,7 @@ pub(super) fn unsupported_body_stmt() -> Stmt {
 
 /// A template substitution keeps this wrapper until the language front has
 /// proved that its value is a String.
-pub(super) const TEMPLATE_SUBSTITUTION: &str = "#template-substitution";
+pub(crate) const TEMPLATE_SUBSTITUTION: &str = "#template-substitution";
 
 /// An expression Inauguration refuses to compile. The identifier continues
 /// with a name for what was refused.
