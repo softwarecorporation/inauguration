@@ -4,9 +4,10 @@ pub(crate) use definite_initialization::{
     initialization_errors_by_global,
 };
 
+use crate::core_ir::type_proofs::ResolutionFailure;
 use crate::core_ir::{Decl, UnifiedModule};
 use crate::core_ir::{Expr, Stmt, Typ};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyOptions {
@@ -24,15 +25,290 @@ pub struct VerifyReport {
 }
 
 /// Runtime/source emission requires all retained source contracts to be resolved.
+/// The first line keeps the single-contract spelling that callers match. It is
+/// followed by every unresolved contract, with the count and the distinct messages.
 pub(crate) fn check_execution_contracts(module: &UnifiedModule) -> Result<(), String> {
     let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
-    if let Some((name, proof)) = proofs.iter().min_by_key(|(name, _)| *name) {
-        return Err(format!(
-            "source-type-proof: unresolved contract in `{name}`: {}",
+    let Some((name, proof)) = proofs.iter().min_by_key(|(name, _)| *name) else {
+        return check_definite_initialization(module);
+    };
+    let mut reason = format!(
+        "source-type-proof: unresolved contract in `{name}`: {}",
+        proof.message()
+    );
+    let reachable = entry_reachable(module);
+    reason.push_str(&unresolved_contracts(module, &proofs, reachable.as_ref()));
+    reason.push_str(&unresolved_calls(module, reachable.as_ref()));
+    Err(reason)
+}
+
+/// Functions an entry can reach, or None when the module declares no `main`.
+fn entry_reachable(module: &UnifiedModule) -> Option<HashSet<String>> {
+    let bodies: HashMap<&str, &[Stmt]> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Function { name, body, .. } => Some((name.as_str(), body.as_slice())),
+            _ => None,
+        })
+        .collect();
+    if !bodies.contains_key("main") {
+        return None;
+    }
+    let mut reachable = HashSet::from(["main".to_string()]);
+    let mut pending = vec!["main".to_string()];
+    while let Some(name) = pending.pop() {
+        let Some(body) = bodies.get(name.as_str()) else {
+            continue;
+        };
+        let mut calls = HashSet::new();
+        for stmt in body.iter() {
+            crate::core_opt::collect_calls_in_stmt(stmt, &mut calls);
+        }
+        for call in calls {
+            if reachable.insert(call.clone()) {
+                pending.push(call);
+            }
+        }
+    }
+    // Callees such as runtime builtins are not declarations of this module.
+    reachable.retain(|name| bodies.contains_key(name));
+    Some(reachable)
+}
+
+/// A declaration either states its failure itself or inherits it through a call
+/// to another declaration that does.
+fn unresolved_contracts(
+    module: &UnifiedModule,
+    proofs: &HashMap<String, ResolutionFailure>,
+    reachable: Option<&HashSet<String>>,
+) -> String {
+    let functions = |decls: &[Decl]| {
+        decls
+            .iter()
+            .filter(|decl| matches!(decl, Decl::Function { .. }))
+            .count()
+    };
+    let declarations: HashMap<&str, &Decl> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Function { name, .. } | Decl::Global { name, .. } => Some((name.as_str(), decl)),
+            _ => None,
+        })
+        .collect();
+    let mut ordered: Vec<_> = proofs.iter().collect();
+    ordered.sort_by_key(|(name, _)| *name);
+    let mut messages: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut stated = 0;
+    let mut from_entry = 0;
+    let mut lines = Vec::with_capacity(ordered.len());
+    for (name, proof) in ordered {
+        *messages.entry(proof.message()).or_default() += 1;
+        let own = declarations
+            .get(name.as_str())
+            .is_some_and(|decl| crate::core_ir::type_proofs::present(std::slice::from_ref(*decl)));
+        let reached = reachable.map(|names| names.contains(name.as_str()));
+        stated += usize::from(own);
+        from_entry += usize::from(reached == Some(true));
+        lines.push(format!(
+            "  {}\t{}\t{name}: {}",
+            match reached {
+                Some(true) => "reachable",
+                Some(false) => "unreachable",
+                None => "no entry",
+            },
+            if own { "stated" } else { "inherited" },
             proof.message()
         ));
     }
-    check_definite_initialization(module)
+    let origin = format!(
+        "{stated} state the failure themselves and {} inherit it through a call; {} distinct messages",
+        proofs.len() - stated,
+        messages.len()
+    );
+    let mut report = match reachable {
+        Some(names) => format!(
+            "\nunresolved contracts: {} declarations carry one ({from_entry} reachable from `main`) out of {} functions ({} reachable); {origin}",
+            proofs.len(),
+            functions(&module.decls),
+            names.len()
+        ),
+        None => format!(
+            "\nunresolved contracts: {} declarations carry one out of {} functions (no `main`, so reachability is not computed); {origin}",
+            proofs.len(),
+            functions(&module.decls)
+        ),
+    };
+    report.push_str("\ndistinct messages:");
+    for (message, count) in &messages {
+        report.push_str(&format!("\n  {count}x {message}"));
+    }
+    report.push_str("\nevery unresolved contract (reachability, origin, declaration: message)");
+    for line in &lines {
+        report.push('\n');
+        report.push_str(line);
+    }
+    report
+}
+
+/// Calls that no type check rewrote, in the declarations the entry can reach.
+/// Lowering refuses these after the contract check, so they also stand between
+/// a module and execution.
+fn unresolved_calls(module: &UnifiedModule, reachable: Option<&HashSet<String>>) -> String {
+    let Some(reachable) = reachable else {
+        return String::new();
+    };
+    let declared: HashSet<&str> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Function { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut methods: BTreeMap<String, usize> = BTreeMap::new();
+    let mut private: BTreeMap<String, usize> = BTreeMap::new();
+    let mut missing: BTreeMap<String, usize> = BTreeMap::new();
+    let mut declarations = 0;
+    for decl in &module.decls {
+        if !matches!(decl, Decl::Function { name, .. } if reachable.contains(name.as_str())) {
+            continue;
+        }
+        let mut copy = decl.clone();
+        let mut methods_here = false;
+        crate::core_opt::map_decl_exprs_mut(std::slice::from_mut(&mut copy), &mut |expr| {
+            let Expr::Call { callee, .. } = expr else {
+                return;
+            };
+            let Expr::Ident(name) = callee.as_ref() else {
+                return;
+            };
+            if let Some(method) = name.strip_prefix(crate::core_ir::METHOD_PREFIX) {
+                *methods.entry(method.to_string()).or_default() += 1;
+                methods_here = true;
+            } else if name.starts_with('#') {
+                *private.entry(name.clone()).or_default() += 1;
+            } else if !declared.contains(name.as_str()) {
+                *missing.entry(name.clone()).or_default() += 1;
+            }
+        });
+        declarations += usize::from(methods_here);
+    }
+    let sites = |values: &BTreeMap<String, usize>| values.values().sum::<usize>();
+    let mut report = format!(
+        "\nunresolved calls in the {} functions reachable from `main`: {} calls to a method of a receiver remain in {} declarations, {} call other private compiler operations, {} call names the module does not declare",
+        reachable.len(),
+        sites(&methods),
+        declarations,
+        sites(&private),
+        sites(&missing)
+    );
+    for (title, values) in [
+        ("receiver methods", &methods),
+        ("private compiler callees", &private),
+        ("undeclared callees", &missing),
+    ] {
+        let mut ordered: Vec<_> = values.iter().collect();
+        ordered.sort_by(|(left, left_count), (right, right_count)| {
+            right_count.cmp(left_count).then_with(|| left.cmp(right))
+        });
+        report.push_str(&format!("\n  {title}:"));
+        for (name, count) in ordered.iter().take(60) {
+            report.push_str(&format!("\n    {count}x {name}"));
+        }
+        if ordered.len() > 60 {
+            report.push_str(&format!("\n    ... and {} more", ordered.len() - 60));
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod contract_report_tests {
+    use super::*;
+    use crate::core_ir::type_proofs::ResolutionFailure;
+
+    #[test]
+    fn failure_lists_every_unresolved_contract_with_counts() {
+        let failure = |message: &str| {
+            Stmt::Expr(Expr::Ident(
+                ResolutionFailure::Unsupported(message.into()).symbol(),
+            ))
+        };
+        let call = |name: &str| {
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(name.into())),
+                args: vec![],
+            })
+        };
+        let function = |name: &str, body: Vec<Stmt>| Decl::Function {
+            name: name.into(),
+            params: vec![],
+            ret: Typ::Void,
+            type_params: vec![],
+            body,
+        };
+        let module = UnifiedModule::new(vec![
+            function("left", vec![failure("first contract")]),
+            function(
+                "right",
+                vec![failure("second contract"), failure("second contract")],
+            ),
+            function("caller", vec![call("left")]),
+            function("main", vec![call("caller")]),
+        ]);
+        let error = check_execution_contracts(&module).unwrap_err();
+        assert!(
+            error.starts_with("source-type-proof: unresolved contract in `caller`: first contract"),
+            "{error}"
+        );
+        assert!(
+            error.contains("unresolved contracts: 4 declarations carry one (3 reachable from `main`) out of 4 functions (3 reachable); 2 state the failure themselves and 2 inherit it through a call; 2 distinct messages"),
+            "{error}"
+        );
+        assert!(
+            error.contains("\n  3x first contract\n  1x second contract"),
+            "{error}"
+        );
+        assert!(
+            error.contains("\n  reachable\tinherited\tmain: first contract"),
+            "{error}"
+        );
+        assert!(
+            error.contains("\n  unreachable\tstated\tright: second contract"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn resolved_modules_and_modules_without_main_keep_their_result() {
+        let module = UnifiedModule::new(vec![Decl::Function {
+            name: "main".into(),
+            params: vec![],
+            ret: Typ::Void,
+            type_params: vec![],
+            body: vec![Stmt::Return(None)],
+        }]);
+        check_execution_contracts(&module).unwrap();
+        let mut without_main = module.clone();
+        without_main.decls[0] = Decl::Function {
+            name: "entry".into(),
+            params: vec![],
+            ret: Typ::Void,
+            type_params: vec![],
+            body: vec![Stmt::Expr(Expr::Ident(
+                ResolutionFailure::Unsupported("no entry".into()).symbol(),
+            ))],
+        };
+        let error = check_execution_contracts(&without_main).unwrap_err();
+        assert!(
+            error.starts_with("source-type-proof: unresolved contract in `entry`: no entry")
+                && error.contains("(no `main`, so reachability is not computed)")
+                && error.contains("\n  no entry\tstated\tentry: no entry"),
+            "{error}"
+        );
+    }
 }
 
 pub fn verify_for_entry(module: &UnifiedModule, entry: &str) -> VerifyReport {
