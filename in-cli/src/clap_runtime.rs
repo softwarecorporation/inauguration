@@ -59,6 +59,9 @@ pub(crate) struct Arg {
     /// The width in bits of the float an argument holds, when it holds one.
     #[serde(default)]
     pub float: Option<u32>,
+    /// The Rust integer type of the value an argument holds, when it holds one.
+    #[serde(default)]
+    pub integer: Option<String>,
 }
 
 /// What an argument holds.
@@ -81,8 +84,9 @@ pub(crate) enum Kind {
 /// performs the exit: 0 for help and version, 2 for a usage error.
 #[derive(Debug)]
 pub(crate) enum Stop {
-    Help,
-    Version,
+    /// Help was asked for this command.
+    Help(Arc<Command>),
+    Version(Arc<Command>),
     Usage(String),
 }
 
@@ -151,6 +155,15 @@ impl Matches {
                 .map_or(0, |parsed| f64::from(parsed).to_bits());
         }
         value.parse::<f64>().map_or(0, |parsed| parsed.to_bits())
+    }
+    /// The value of an argument's integer type, as the 64 bits the engine stores.
+    fn int(&self, id: &str) -> i64 {
+        integer_bits(
+            self.argument(id)
+                .and_then(|arg| arg.integer.as_deref())
+                .unwrap_or("i64"),
+            &self.value(id),
+        )
     }
     /// The 32 bits of an argument's `f32`.
     fn float32_bits(&self, id: &str) -> u64 {
@@ -249,25 +262,104 @@ fn missing_value(arg: &Arg, spec: &Command) -> Stop {
     )
 }
 
-/// Store a value an argument was given. A value outside those an enumerated
-/// argument accepts, or text that is not the argument's float, stops matching
-/// with a usage error, as it does in clap.
-fn store_value(matches: &mut Matches, argument: &Arg, value: String) -> Result<(), Stop> {
-    if !argument.variants.is_empty() && !argument.variants.contains(&value) {
-        return Err(invalid_value(
-            argument,
-            &value,
-            &format!("\n  [possible values: {}]", argument.variants.join(", ")),
-        ));
+/// clap's refusal of a value for an argument, followed by `detail` and the
+/// help hint. `detail` starts with a newline or a colon.
+fn invalid_value(argument: &Arg, value: &str, detail: &str) -> Stop {
+    Stop::Usage(format!(
+        "error: invalid value '{value}' for '{}'{detail}\n\nFor more information, try '--help'.",
+        spelling(argument)
+    ))
+}
+
+/// How clap names an argument in an error: `--path <PATH>`, `-p <PATH>`, or
+/// `--verbose` for a flag.
+fn name(argument: &Arg) -> String {
+    if argument.kind == Kind::Flag {
+        return match (&argument.long, &argument.short) {
+            (Some(long), _) => format!("--{long}"),
+            (None, Some(short)) => format!("-{short}"),
+            (None, None) => argument.id.clone(),
+        };
     }
-    if let Some(width) = argument.float {
+    spelling(argument)
+}
+
+/// clap's refusal of a second occurrence of an argument that takes one value.
+fn repeated(spec: &Command, argument: &Arg) -> Stop {
+    stopped(
+        spec,
+        format!(
+            "error: the argument '{}' cannot be used multiple times",
+            name(argument)
+        ),
+    )
+}
+
+/// Why text is not a value of an argument's integer type, when it is not. The
+/// reason is the one the type's own parsing gives, as it is in clap.
+fn integer_problem(kind: &str, value: &str) -> Option<String> {
+    let parsed = match kind {
+        "u8" => value.parse::<u8>().map(|_| ()),
+        "u16" => value.parse::<u16>().map(|_| ()),
+        "u32" => value.parse::<u32>().map(|_| ()),
+        "u64" | "usize" => value.parse::<u64>().map(|_| ()),
+        "i8" => value.parse::<i8>().map(|_| ()),
+        "i16" => value.parse::<i16>().map(|_| ()),
+        "i32" => value.parse::<i32>().map(|_| ()),
+        "i64" | "isize" => value.parse::<i64>().map(|_| ()),
+        _ => Ok(()),
+    };
+    parsed.err().map(|error| error.to_string())
+}
+
+/// The value of an argument's integer type as the 64 bits the engine stores,
+/// or zero when the text does not parse.
+fn integer_bits(kind: &str, value: &str) -> i64 {
+    let parsed = match kind {
+        "u8" => value.parse::<u8>().map(i64::from).ok(),
+        "u16" => value.parse::<u16>().map(i64::from).ok(),
+        "u32" => value.parse::<u32>().map(i64::from).ok(),
+        "u64" | "usize" => value.parse::<u64>().map(|parsed| parsed as i64).ok(),
+        "i8" => value.parse::<i8>().map(i64::from).ok(),
+        "i16" => value.parse::<i16>().map(i64::from).ok(),
+        "i32" => value.parse::<i32>().map(i64::from).ok(),
+        "i64" | "isize" => value.parse::<i64>().ok(),
+        _ => value.parse::<i64>().ok(),
+    };
+    parsed.unwrap_or(0)
+}
+
+/// Store a value an argument was given. A second occurrence of an argument
+/// that takes one value, a value outside those an enumerated argument
+/// accepts, text that is not the argument's float and text that is not its
+/// integer each stop matching with a usage error, as they do in clap.
+fn store_value(
+    spec: &Command,
+    matches: &mut Matches,
+    argument: &Arg,
+    value: String,
+) -> Result<(), Stop> {
+    if argument.kind != Kind::Multiple && matches.values.contains_key(&argument.id) {
+        return Err(repeated(spec, argument));
+    }
+    let detail = if !argument.variants.is_empty() && !argument.variants.contains(&value) {
+        Some(format!(
+            "\n  [possible values: {}]",
+            argument.variants.join(", ")
+        ))
+    } else if let Some(width) = argument.float {
         let parsed = match width {
             32 => value.parse::<f32>().map(|_| ()),
             _ => value.parse::<f64>().map(|_| ()),
         };
-        if let Err(reason) = parsed {
-            return Err(invalid_value(argument, &value, &format!(": {reason}")));
-        }
+        parsed.err().map(|reason| format!(": {reason}"))
+    } else if let Some(kind) = &argument.integer {
+        integer_problem(kind, &value).map(|reason| format!(": {reason}"))
+    } else {
+        None
+    };
+    if let Some(detail) = detail {
+        return Err(invalid_value(argument, &value, &detail));
     }
     matches
         .values
@@ -277,13 +369,17 @@ fn store_value(matches: &mut Matches, argument: &Arg, value: String) -> Result<(
     Ok(())
 }
 
-/// clap's refusal of a value for an argument, followed by `detail` and the
-/// help hint. `detail` starts with a newline or a colon.
-fn invalid_value(argument: &Arg, value: &str, detail: &str) -> Stop {
-    Stop::Usage(format!(
-        "error: invalid value '{value}' for '{}'{detail}\n\nFor more information, try '--help'.",
-        spelling(argument)
-    ))
+/// The positional argument that takes the next positional value, when one
+/// does. An argument that takes several values takes all that follow it.
+fn positional_target<'a>(places: &'a [&'a Arg], filled: usize) -> Option<&'a Arg> {
+    places
+        .get(filled)
+        .or_else(|| {
+            places
+                .last()
+                .filter(|argument| argument.kind == Kind::Multiple)
+        })
+        .copied()
 }
 
 /// clap's help text for a command.
@@ -357,6 +453,17 @@ pub(crate) fn help(spec: &Command) -> String {
     text
 }
 
+/// The next token as the value of an option, when it is one. A token that
+/// starts with `-` is another option, unless it is `-` alone.
+fn next_value(args: &[String], index: &mut usize) -> Option<String> {
+    let next = args.get(*index)?;
+    if next.starts_with('-') && next != "-" {
+        return None;
+    }
+    *index += 1;
+    Some(next.clone())
+}
+
 /// Match a command's arguments the way clap does for what the expansion
 /// supports. A subcommand takes every argument that follows it.
 pub(crate) fn parse(spec: Arc<Command>, args: &[String]) -> Result<Matches, Stop> {
@@ -366,145 +473,153 @@ pub(crate) fn parse(spec: Arc<Command>, args: &[String]) -> Result<Matches, Stop
         flags: BTreeMap::new(),
         subcommand: None,
     };
-    let mut positionals = Vec::new();
-    let mut only_positional = false;
-    let mut index = 0;
-    while let Some(arg) = args.get(index) {
-        index += 1;
-        if only_positional {
-            positionals.push(arg.clone());
-            continue;
-        }
-        if arg == "--" {
-            only_positional = true;
-            continue;
-        }
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, inline) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            match name {
-                "help" => return Err(Stop::Help),
-                "version" if spec.version.is_some() => return Err(Stop::Version),
-                _ => {}
-            }
-            let Some(argument) = spec
-                .args
-                .iter()
-                .find(|argument| argument.long.as_deref() == Some(name))
-            else {
-                return Err(stopped(
-                    &spec,
-                    format!("error: unexpected argument '{arg}' found"),
-                ));
-            };
-            if argument.kind == Kind::Flag {
-                if let Some(inline) = inline {
-                    return Err(stopped(
-                        &spec,
-                        format!(
-                            "error: unexpected value '{inline}' for '--{name}' found; no more were expected"
-                        ),
-                    ));
-                }
-                matches.flags.insert(argument.id.clone(), true);
-                continue;
-            }
-            // clap lets an optional argument stand alone with an empty value.
-            let alone = argument.kind == Kind::Optional
-                && args.get(index).is_none_or(|next| next.starts_with('-'));
-            let value = match inline {
-                Some(value) => value.to_string(),
-                None if alone => String::new(),
-                None => match args.get(index) {
-                    Some(next) => {
-                        index += 1;
-                        next.clone()
-                    }
-                    None => return Err(missing_value(argument, &spec)),
-                },
-            };
-            store_value(&mut matches, argument, value)?;
-            continue;
-        }
-        if arg.len() > 1 && arg.starts_with('-') {
-            let letters: Vec<char> = arg[1..].chars().collect();
-            let mut at = 0;
-            while at < letters.len() {
-                let letter = letters[at];
-                match letter {
-                    'h' => return Err(Stop::Help),
-                    'V' if spec.version.is_some() => return Err(Stop::Version),
-                    _ => {}
-                }
-                let Some(argument) = spec.args.iter().find(|argument| {
-                    argument.short.as_deref() == Some(letter.encode_utf8(&mut [0u8; 4]))
-                }) else {
-                    return Err(stopped(
-                        &spec,
-                        format!("error: unexpected argument '-{letter}' found"),
-                    ));
-                };
-                if argument.kind == Kind::Flag {
-                    matches.flags.insert(argument.id.clone(), true);
-                    at += 1;
-                    continue;
-                }
-                // The rest of the cluster is the value, with or without `=`.
-                let rest: String = letters[at + 1..].iter().collect();
-                let rest = rest.strip_prefix('=').unwrap_or(&rest);
-                let value = if rest.is_empty() {
-                    match args.get(index) {
-                        Some(next) => {
-                            index += 1;
-                            next.clone()
-                        }
-                        None => return Err(missing_value(argument, &spec)),
-                    }
-                } else {
-                    rest.to_string()
-                };
-                store_value(&mut matches, argument, value)?;
-                break;
-            }
-            continue;
-        }
-        if let Some((position, subcommand)) =
-            spec.subcommands.iter().enumerate().find(|(_, subcommand)| {
-                &subcommand.name == arg || subcommand.aliases.iter().any(|alias| alias == arg)
-            })
-        {
-            let sub = parse(Arc::new(subcommand.clone()), &args[index..])?;
-            matches.subcommand = Some((position, Subcommand::Nested(Box::new(sub))));
-            break;
-        }
-        if !spec.subcommands.is_empty() {
-            return Err(stopped(
-                &spec,
-                format!("error: unrecognized subcommand '{arg}'"),
-            ));
-        }
-        positionals.push(arg.clone());
-    }
     let mut places: Vec<&Arg> = spec
         .args
         .iter()
         .filter(|arg| arg.positional.is_some())
         .collect();
     places.sort_by_key(|arg| arg.positional);
-    for (place, value) in positionals.into_iter().enumerate() {
-        let target = places.get(place).or_else(|| {
-            places
-                .last()
-                .filter(|argument| argument.kind == Kind::Multiple)
-        });
-        let Some(argument) = target else {
-            return Err(stopped(
-                &spec,
-                format!("error: unexpected argument '{value}' found"),
-            ));
-        };
-        store_value(&mut matches, argument, value)?;
+    let mut filled = 0;
+    let mut only_positional = false;
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        index += 1;
+        if !only_positional {
+            if arg == "--" {
+                only_positional = true;
+                continue;
+            }
+            if let Some(long) = arg.strip_prefix("--") {
+                let (name, inline) = long
+                    .split_once('=')
+                    .map_or((long, None), |(name, value)| (name, Some(value)));
+                match name {
+                    "help" => return Err(Stop::Help(spec.clone())),
+                    "version" if spec.version.is_some() => return Err(Stop::Version(spec.clone())),
+                    _ => {}
+                }
+                let Some(argument) = spec
+                    .args
+                    .iter()
+                    .find(|argument| argument.long.as_deref() == Some(name))
+                else {
+                    return Err(stopped(
+                        &spec,
+                        format!("error: unexpected argument '{arg}' found"),
+                    ));
+                };
+                if argument.kind == Kind::Flag {
+                    if let Some(inline) = inline {
+                        return Err(stopped(
+                            &spec,
+                            format!(
+                                "error: unexpected value '{inline}' for '--{name}' found; no more were expected"
+                            ),
+                        ));
+                    }
+                    if matches.flags.contains_key(&argument.id) {
+                        return Err(repeated(&spec, argument));
+                    }
+                    matches.flags.insert(argument.id.clone(), true);
+                    continue;
+                }
+                let value = match inline {
+                    Some(value) => value.to_string(),
+                    None => next_value(args, &mut index)
+                        .ok_or_else(|| missing_value(argument, &spec))?,
+                };
+                store_value(&spec, &mut matches, argument, value)?;
+                continue;
+            }
+            if arg.len() > 1 && arg.starts_with('-') {
+                let letters: Vec<char> = arg[1..].chars().collect();
+                let mut at = 0;
+                while at < letters.len() {
+                    let letter = letters[at];
+                    match letter {
+                        'h' => return Err(Stop::Help(spec.clone())),
+                        'V' if spec.version.is_some() => return Err(Stop::Version(spec.clone())),
+                        _ => {}
+                    }
+                    let Some(argument) = spec.args.iter().find(|argument| {
+                        argument.short.as_deref() == Some(letter.encode_utf8(&mut [0u8; 4]))
+                    }) else {
+                        return Err(stopped(
+                            &spec,
+                            format!("error: unexpected argument '-{letter}' found"),
+                        ));
+                    };
+                    if argument.kind == Kind::Flag {
+                        if matches.flags.contains_key(&argument.id) {
+                            return Err(repeated(&spec, argument));
+                        }
+                        matches.flags.insert(argument.id.clone(), true);
+                        at += 1;
+                        continue;
+                    }
+                    // The rest of the cluster is the value, with or without `=`.
+                    let rest: String = letters[at + 1..].iter().collect();
+                    let rest = rest.strip_prefix('=').unwrap_or(&rest);
+                    let value = if rest.is_empty() {
+                        next_value(args, &mut index)
+                            .ok_or_else(|| missing_value(argument, &spec))?
+                    } else {
+                        rest.to_string()
+                    };
+                    store_value(&spec, &mut matches, argument, value)?;
+                    break;
+                }
+                continue;
+            }
+            if let Some((position, subcommand)) =
+                spec.subcommands.iter().enumerate().find(|(_, subcommand)| {
+                    &subcommand.name == arg || subcommand.aliases.iter().any(|alias| alias == arg)
+                })
+            {
+                let sub = parse(Arc::new(subcommand.clone()), &args[index..])?;
+                matches.subcommand = Some((position, Subcommand::Nested(Box::new(sub))));
+                break;
+            }
+            // clap adds `help` to a command that has subcommands. It prints
+            // the help of that command, or of the subcommand whose path
+            // follows it.
+            if arg == "help" && !spec.subcommands.is_empty() {
+                let mut target = spec.clone();
+                while let Some(name) = args.get(index) {
+                    let Some(found) = target.subcommands.iter().find(|subcommand| {
+                        &subcommand.name == name
+                            || subcommand.aliases.iter().any(|alias| alias == name)
+                    }) else {
+                        return Err(stopped(
+                            &spec,
+                            format!("error: unrecognized subcommand '{name}'"),
+                        ));
+                    };
+                    target = Arc::new(found.clone());
+                    index += 1;
+                }
+                return Err(Stop::Help(target));
+            }
+        }
+        // A bare token, and every token after `--`, is a positional value.
+        match positional_target(&places, filled) {
+            Some(argument) => {
+                store_value(&spec, &mut matches, argument, arg.clone())?;
+            }
+            None if only_positional || spec.subcommands.is_empty() => {
+                return Err(stopped(
+                    &spec,
+                    format!("error: unexpected argument '{arg}' found"),
+                ));
+            }
+            None => {
+                return Err(stopped(
+                    &spec,
+                    format!("error: unrecognized subcommand '{arg}'"),
+                ));
+            }
+        }
+        filled += 1;
     }
     if spec.subcommand_required && matches.subcommand.is_none() {
         return Err(stopped(
@@ -528,6 +643,15 @@ pub(crate) fn parse(spec: Arc<Command>, args: &[String]) -> Result<Matches, Stop
                 spelling(first)
             ),
         ));
+    }
+    // A default is the value an argument takes when it was not given, so an
+    // optional or a repeated argument shows it, as in clap.
+    for argument in spec.args.iter().filter(|arg| arg.kind != Kind::Flag) {
+        if let Some(default) = &argument.default
+            && !matches.values.contains_key(&argument.id)
+        {
+            store_value(&spec, &mut matches, argument, default.clone())?;
+        }
     }
     Ok(matches)
 }
@@ -598,11 +722,12 @@ pub(crate) fn match_arguments(spec: &str, arguments: &[String]) -> i64 {
         Ok(matches) => store(matches),
         // clap prints help to the standard output and errors to the error
         // output.
-        Err(Stop::Help) => {
+        // Help was asked for this command or for one of its subcommands.
+        Err(Stop::Help(spec)) => {
             print!("{}", help(&spec));
             -1
         }
-        Err(Stop::Version) => {
+        Err(Stop::Version(spec)) => {
             println!(
                 "{} {}",
                 spec.name,
@@ -663,6 +788,11 @@ pub(crate) fn flag(matches: i64, id: &str) -> bool {
 /// Which of an argument's accepted values was given, when it was.
 pub(crate) fn enum_index(matches: i64, id: &str) -> Option<usize> {
     read(matches, id, |matches, id| matches.enum_index(id)).flatten()
+}
+
+/// The value of an argument's integer type, as the 64 bits the engine stores.
+pub(crate) fn int(matches: i64, id: &str) -> i64 {
+    read(matches, id, |matches, id| matches.int(id)).unwrap_or(0)
 }
 
 /// The bits of an `f64` equal to an argument's float value.
@@ -827,6 +957,142 @@ mod tests {
                 "{arguments:?}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn an_option_that_takes_one_value_is_not_given_twice() {
+        for (arguments, expected) in [
+            (
+                vec!["--path", "a.in", "--path=b.in", "build"],
+                "the argument '--path <path>' cannot be used multiple times",
+            ),
+            (
+                vec!["--path", "a.in", "--verbose", "--verbose", "build"],
+                "the argument '--verbose' cannot be used multiple times",
+            ),
+        ] {
+            let Stop::Usage(message) = parse(sample(), &words(&arguments)).unwrap_err() else {
+                panic!("expected a usage error for {arguments:?}");
+            };
+            assert!(message.contains(expected), "{arguments:?}: {message}");
+        }
+        // An argument that takes several values is given more than once.
+        let matches = parse(
+            sample(),
+            &words(&["--path", "a.in", "--many", "x", "--many=y", "build"]),
+        )
+        .unwrap();
+        assert_eq!(matches.count("many"), 2);
+    }
+
+    #[test]
+    fn an_option_needs_its_value_even_when_the_field_is_optional() {
+        // A token that starts with `-` is another option, so it is not the
+        // value of the option before it.
+        let arguments = vec!["--path", "a.in", "--out", "--verbose", "build"];
+        let Stop::Usage(message) = parse(sample(), &words(&arguments)).unwrap_err() else {
+            panic!("expected a usage error for {arguments:?}");
+        };
+        assert!(
+            message.contains("a value is required for '--out <out>'"),
+            "{arguments:?}: {message}"
+        );
+        // An empty value that was written out is a value.
+        let matches = parse(sample(), &words(&["--path", "a.in", "--out=", "build"])).unwrap();
+        assert_eq!(matches.value("out"), "");
+    }
+
+    #[test]
+    fn a_positional_takes_a_bare_token_before_a_subcommand_is_required() {
+        let spec = command(
+            r#"{"name":"in","args":[{"id":"input","kind":"value","positional":0}],"subcommands":[{"name":"run","args":[],"subcommands":[],"subcommand_required":false}],"subcommand_required":true}"#,
+        );
+        let matches = parse(spec.clone(), &words(&["a.txt", "run"])).unwrap();
+        assert_eq!(matches.value("input"), "a.txt");
+        assert_eq!(matches.subcommand(), Some(0));
+        // A second bare token is not a positional value and not a subcommand.
+        let Stop::Usage(message) = parse(spec, &words(&["a.txt", "b.txt"])).unwrap_err() else {
+            panic!("expected a usage error for a second bare token");
+        };
+        assert!(
+            message.contains("unrecognized subcommand 'b.txt'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_default_is_a_value_an_optional_or_repeated_argument_shows() {
+        let spec = command(
+            r#"{"name":"in","args":[{"id":"out","long":"out","kind":"optional","default":"fallback"},{"id":"many","long":"many","kind":"multiple","default":"first"},{"id":"chosen","long":"chosen","kind":"enum","default":"fast","variants":["fast","slow"]}],"subcommands":[]}"#,
+        );
+        let matches = parse(spec.clone(), &[]).unwrap();
+        assert!(matches.present("out"));
+        assert_eq!(matches.value("out"), "fallback");
+        assert_eq!(matches.count("many"), 1);
+        assert_eq!(matches.value("many"), "first");
+        assert_eq!(matches.enum_index("chosen"), Some(0));
+        // A value that was given is kept ahead of the default.
+        let matches = parse(spec, &words(&["--out", "given", "--many", "a", "--many=b"])).unwrap();
+        assert_eq!(matches.value("out"), "given");
+        assert_eq!(matches.count("many"), 2);
+    }
+
+    #[test]
+    fn help_is_printed_for_the_command_that_was_asked() {
+        let Stop::Help(help) = parse(sample(), &words(&["build", "--help"])).unwrap_err() else {
+            panic!("expected help for the subcommand");
+        };
+        assert_eq!(help.name, "build");
+        // clap's own `help` command prints the help of the command it names.
+        let Stop::Help(help) = parse(sample(), &words(&["help"])).unwrap_err() else {
+            panic!("expected help for the command");
+        };
+        assert_eq!(help.name, "in");
+        let Stop::Help(help) = parse(sample(), &words(&["help", "build"])).unwrap_err() else {
+            panic!("expected help for the named subcommand");
+        };
+        assert_eq!(help.name, "build");
+        let Stop::Usage(message) = parse(sample(), &words(&["help", "nope"])).unwrap_err() else {
+            panic!("expected a usage error for a name that is no subcommand");
+        };
+        assert!(
+            message.contains("unrecognized subcommand 'nope'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_integer_is_read_as_its_type_and_text_outside_it_is_a_usage_error() {
+        let spec = command(
+            r#"{"name":"in","args":[{"id":"count","long":"count","kind":"value","integer":"u8"},{"id":"wide","long":"wide","kind":"value","integer":"u64"}],"subcommands":[]}"#,
+        );
+        for (arguments, expected) in [
+            (
+                vec!["--count=abc", "--wide=1"],
+                "error: invalid value 'abc' for '--count <count>': invalid digit found in string",
+            ),
+            (
+                vec!["--count=300", "--wide=1"],
+                "error: invalid value '300' for '--count <count>': number too large to fit in target type",
+            ),
+            (
+                vec!["--count=1", "--wide=-1"],
+                "error: invalid value '-1' for '--wide <wide>': invalid digit found in string",
+            ),
+        ] {
+            let Stop::Usage(message) = parse(spec.clone(), &words(&arguments)).unwrap_err() else {
+                panic!("expected a usage error for {arguments:?}");
+            };
+            assert!(message.starts_with(expected), "{arguments:?}: {message}");
+        }
+        // A value wider than an i64 keeps its bits.
+        let matches = parse(
+            spec,
+            &words(&["--count=200", "--wide=18446744073709551615"]),
+        )
+        .unwrap();
+        assert_eq!(matches.int("count"), 200);
+        assert_eq!(matches.int("wide"), -1);
     }
 
     #[test]

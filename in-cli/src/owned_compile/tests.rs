@@ -269,6 +269,21 @@ fn clap_derives_parse_arguments_like_clap() {
             "{arguments:?}"
         );
     }
+    // An integer option is read as its type, with its default when it was
+    // not given.
+    let integers = r#"#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
+    for (arguments, expected) in [(&["run"][..], 3), (&["--count=7", "run"][..], 256)] {
+        let report = compile(integers, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
     // `--` ends the options: what follows is positional, flags included. The
     // `Vec<String>` positional needs the AArch64 backend's vector runtime.
     if cfg!(target_arch = "aarch64") {
@@ -301,6 +316,25 @@ fn clap_derives_parse_arguments_like_clap() {
                 false,
             ),
             ("help", 0, "Usage: sample", true),
+            ("subcommand-help", 0, "Usage: list", true),
+            (
+                "repeat",
+                2,
+                "error: the argument '--path <PATH>' cannot be used multiple times",
+                false,
+            ),
+            (
+                "integer",
+                2,
+                "error: invalid value 'abc' for '--count <COUNT>': invalid digit found in string",
+                false,
+            ),
+            (
+                "missing",
+                2,
+                "a value is required for '--out <OUT>' but none was supplied",
+                false,
+            ),
         ];
         for (case, expected, text, on_stdout) in cases {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -326,12 +360,18 @@ fn clap_derives_parse_arguments_like_clap() {
     }
     let case = std::env::var("IN_CLAP_DERIVE_CHILD").unwrap();
     let report = match case.as_str() {
-        // A usage error, a value outside an enumerated option and text that
-        // is not a float stop the program with exit code 2, as they do in clap.
+        // A usage error, a value outside an enumerated option, text that is
+        // not a float or an integer, a repeated option and an option without
+        // its value stop the program with exit code 2, as they do in clap.
+        // Help asked for in a subcommand prints that subcommand's help.
         "usage" => compile(&source, &["--other", "x"]),
         "value" => compile(&source, &["--mode=bogus", "run"]),
         "float" => compile(&source, &["--width=abc", "run"]),
         "help" => compile(&source, &["--help"]),
+        "subcommand-help" => compile(&source, &["list", "--help"]),
+        "repeat" => compile(&source, &["--path", "a.in", "--path", "b.in", "run"]),
+        "integer" => compile(integers, &["--count=abc", "run"]),
+        "missing" => compile(&source, &["--path", "a.in", "--out"]),
         _ => unreachable!(),
     };
     panic!("the program did not stop: {report:?}");

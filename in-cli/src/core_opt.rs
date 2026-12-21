@@ -2514,6 +2514,7 @@ fn is_stdlib_or_reserved(name: &str) -> bool {
             | "clap-flag"
             | "clap-float-bits"
             | "clap-float32-bits"
+            | "clap-int"
     ) || name.starts_with("in_")
         || name.starts_with("std.")
 }

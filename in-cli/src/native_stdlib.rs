@@ -1108,6 +1108,16 @@ pub unsafe extern "C" fn in_clap_float32_bits(matches: i64, id_ptr: *const u8) -
     unsafe { crate::clap_runtime::float32_bits(matches, clap_id(id_ptr)) as i64 }
 }
 
+/// `clap-int(matches, id)` -> the value of the argument's integer type, as
+/// the 64 bits the engine stores.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_int(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { crate::clap_runtime::int(matches, clap_id(id_ptr)) }
+}
+
 /// `text.parse::<i64>().is_ok()` -> `bool`
 ///
 /// # Safety

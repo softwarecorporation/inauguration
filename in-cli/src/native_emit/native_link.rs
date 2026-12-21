@@ -423,6 +423,10 @@ fn register_clap_funcs<S: std::hash::BuildHasher>(
             "in_clap_float32_bits",
             crate::native_stdlib::in_clap_float32_bits as *const u8,
         ),
+        (
+            "in_clap_int",
+            crate::native_stdlib::in_clap_int as *const u8,
+        ),
     ] {
         c.insert(name.to_string(), NativePtr(pointer));
     }

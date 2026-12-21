@@ -563,6 +563,7 @@ const INTRINSICS: &[(&str, IntrinsicRet)] = &[
     ("clap-flag", IntrinsicRet::Bool),
     ("clap-float-bits", IntrinsicRet::Int),
     ("clap-float32-bits", IntrinsicRet::Int),
+    ("clap-int", IntrinsicRet::Int),
     ("str-contains", IntrinsicRet::Bool),
     ("str-starts-with", IntrinsicRet::Bool),
     ("str-ends-with", IntrinsicRet::Bool),
@@ -738,7 +739,7 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
         "clap-value-at" => return Some(&[Typ::Int, Typ::String, Typ::Int]),
         "clap-values" => return Some(&[Typ::Int, Typ::String]),
         "clap-value" | "clap-count" | "clap-enum-index" | "clap-present" | "clap-flag"
-        | "clap-float-bits" | "clap-float32-bits" => {
+        | "clap-float-bits" | "clap-float32-bits" | "clap-int" => {
             return Some(&[Typ::Int, Typ::String]);
         }
         crate::inrt::INRT_VECTOR_CLONE => return Some(&[Typ::Int, Typ::Int, Typ::Int]),

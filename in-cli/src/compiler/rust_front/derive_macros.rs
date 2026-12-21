@@ -318,7 +318,8 @@ fn library_enums(base_dir: &Path) -> HashMap<String, Vec<(usize, String)>> {
 enum Shape {
     Flag,
     Text,
-    Integer,
+    /// An integer, of the type its type names.
+    Integer(String),
     /// A float, of the width its type names.
     Float(crate::core_ir::rust_floats::Kind),
     Optional(Box<Shape>),
@@ -356,7 +357,7 @@ impl Shape {
             "bool" => Ok(Shape::Flag),
             "String" => Ok(Shape::Text),
             "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => {
-                Ok(Shape::Integer)
+                Ok(Shape::Integer(segment.ident.to_string()))
             }
             "f32" | "f64" => Ok(Shape::Float(
                 crate::core_ir::rust_floats::Kind::parse(&segment.ident.to_string())
@@ -470,7 +471,7 @@ fn kebab(name: &str) -> String {
         let mut start = 0;
         let mut mode = Mode::Boundary;
         for (position, &(index, letter)) in letters.iter().enumerate() {
-            let Some((_, next)) = letters.get(position + 1) else {
+            let Some(&(next_index, next)) = letters.get(position + 1) else {
                 // The rest of the word is the last word.
                 if !first_word {
                     text.push('-');
@@ -492,9 +493,9 @@ fn kebab(name: &str) -> String {
                 if !first_word {
                     text.push('-');
                 }
-                text.extend(word[start..index].chars().flat_map(char::to_lowercase));
+                text.extend(word[start..next_index].chars().flat_map(char::to_lowercase));
                 first_word = false;
-                start = index;
+                start = next_index;
                 mode = Mode::Boundary;
             } else if mode == Mode::Uppercase && letter.is_uppercase() && next.is_lowercase() {
                 // A word starts at this letter.
@@ -920,6 +921,7 @@ impl Expansion<'_> {
             required: true,
             variants: Vec::new(),
             float: None,
+            integer: None,
         };
         let mut value_enum = false;
         for (key, value) in keys(&field.attrs, "arg").map_err(&unsupported)? {
@@ -1058,6 +1060,9 @@ impl Expansion<'_> {
                 crate::core_ir::rust_floats::Kind::F32 => 32,
                 crate::core_ir::rust_floats::Kind::F64 => 64,
             });
+        }
+        if let Shape::Integer(kind) = leaf {
+            description.integer = Some(kind.clone());
         }
         if let Shape::Named(name) = leaf {
             // clap reads a type as an enum of values when it derives
@@ -1214,7 +1219,9 @@ impl Expansion<'_> {
         let leaf_value = |_enum_name: &str, body: &mut Vec<Stmt>| -> Result<Expr, String> {
             match leaf {
                 Shape::Text => Ok(text()),
-                Shape::Integer => Ok(call("str-to-int", vec![text()])),
+                // The value arrives as the bits of the field's integer type,
+                // which matching has checked the text against.
+                Shape::Integer(_) => Ok(call("clap-int", vec![Expr::Ident(own.into()), id()])),
                 Shape::Float(kind) => {
                     // The bits arrive as the unsigned integer of the float's
                     // width, which is what builds the float.
