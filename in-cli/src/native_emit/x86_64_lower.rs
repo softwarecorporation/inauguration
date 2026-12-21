@@ -4542,6 +4542,14 @@ fn lower_call_expr(
         {
             return Err("x86_64-lower: vector mutation cannot use fixed array storage".into());
         }
+        // A vector value is three words on AArch64. This backend has no code
+        // that builds one, so refuse rather than return a pointer alone.
+        if target_name == "clap-values" {
+            return Err(
+                "x86_64-lower: `clap-values` needs the vector runtime of the AArch64 backend"
+                    .into(),
+            );
+        }
         if ctx
             .functions
             .get(&target_name)
