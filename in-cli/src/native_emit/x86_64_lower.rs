@@ -8399,6 +8399,49 @@ mod ieee_bit_cast_tests {
     }
 
     #[test]
+    fn underscore_spelled_control_register_intrinsics_lower_as_intrinsics() {
+        let _restore = Restore(x86_64::is_32bit());
+        x86_64::set_32bit(false);
+        let call = |name: &str, args: Vec<Expr>| Stmt::Expr(Expr::Call {
+            callee: Box::new(Expr::Ident(name.into())),
+            args,
+        });
+        let module = UnifiedModule::new(vec![Decl::Function {
+            name: "probe".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![
+                call("cr3_write", vec![Expr::Ident("addr".into())]),
+                call("write_cr3", vec![Expr::Ident("addr".into())]),
+                call("read_cr2", vec![]),
+                call("cr3_read", vec![]),
+                Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident("read_cr2".into())),
+                    args: vec![],
+                })),
+            ],
+        }]);
+        let lowered = lower_native_module(&module, "probe").expect("probe lowers");
+        for expected in [
+            &[0x0F, 0x22, 0xD8][..], // mov cr3, rax
+            &[0x0F, 0x20, 0xD0][..], // mov rax, cr2
+            &[0x0F, 0x20, 0xD8][..], // mov rax, cr3
+        ] {
+            assert!(
+                lowered.code.windows(expected.len()).any(|w| w == expected),
+                "missing expected opcode sequence {expected:02X?}"
+            );
+        }
+        assert!(
+            lowered.externs.is_empty() && lowered.extern_calls.is_empty(),
+            "underscore spellings became external calls: {:?} {:?}",
+            lowered.externs,
+            lowered.extern_calls
+        );
+    }
+
+    #[test]
     fn freestanding_cpuid_and_byte_rep_string_work_in_32bit_and_64bit_only_intrinsics_reject_32bit()
     {
         let _restore = Restore(x86_64::is_32bit());
