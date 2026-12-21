@@ -243,11 +243,22 @@ fn string_consts(items: &[syn::Item]) -> HashMap<String, String> {
 fn value_variants(item: &syn::ItemEnum) -> Result<Vec<(usize, String)>, String> {
     let mut values = Vec::new();
     for (position, variant) in variants(item)? {
-        let skipped = keys(&variant.attrs, "value").is_ok_and(|keys| {
-            keys.iter()
-                .any(|(key, value)| key == "skip" && value.is_none())
-        });
-        if skipped {
+        // Only `skip` is supported on a variant. Any other `value` attribute
+        // is refused where the enum is defined, never ignored.
+        let attributes = keys(&variant.attrs, "value").map_err(|reason| {
+            Expansion::refuse("clap::ValueEnum", &variant.ident.to_string(), reason)
+        })?;
+        if let Some((key, _)) = attributes
+            .iter()
+            .find(|(key, value)| !(key == "skip" && value.is_none()))
+        {
+            return Err(Expansion::refuse(
+                "clap::ValueEnum",
+                &variant.ident.to_string(),
+                format!("`{key}` on a variant is not supported"),
+            ));
+        }
+        if !attributes.is_empty() {
             continue;
         }
         if !matches!(variant.fields, syn::Fields::Unit) {
@@ -419,13 +430,12 @@ fn value_text(expression: &syn::Expr) -> Option<String> {
         ..
     }) = expression
     {
-        // The value as it was written, without the suffix that names its type.
+        // The value as it was written, without the suffix that names its type
+        // and without the separators between its digits, which a float does
+        // not parse from text.
         let text = value.token().to_string();
-        return Some(
-            text.strip_suffix(value.suffix())
-                .unwrap_or(&text)
-                .to_string(),
-        );
+        let text = text.strip_suffix(value.suffix()).unwrap_or(&text);
+        return Some(text.replace('_', ""));
     }
     literal(expression).or_else(|| {
         let syn::Expr::Path(path) = expression else {
@@ -439,31 +449,67 @@ fn value_text(expression: &syn::Expr) -> Option<String> {
     })
 }
 
-/// Kebab case, as clap names subcommands and values.
+/// Kebab case, as clap names subcommands and values. This is the rule of the
+/// `heck` crate, which clap's derive uses. One word ends after a lowercase
+/// letter that an uppercase letter follows. Another starts at an uppercase
+/// letter that follows uppercase letters and precedes a lowercase one. Any
+/// character that is not a letter or a digit separates words.
 fn kebab(name: &str) -> String {
-    let letters: Vec<char> = name.chars().collect();
+    /// The case of the last cased letter of the current word.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        /// No lowercase or uppercase letter yet in this word.
+        Boundary,
+        Lowercase,
+        Uppercase,
+    }
     let mut text = String::with_capacity(name.len() + 4);
-    let mut uppercase: Option<bool> = None;
-    for (index, letter) in letters.iter().enumerate() {
-        let cased = if letter.is_lowercase() {
-            Some(false)
-        } else if letter.is_uppercase() {
-            Some(true)
-        } else {
-            uppercase
-        };
-        let boundary = match letters.get(index + 1) {
-            Some(next) => {
-                cased == Some(false) && next.is_uppercase()
-                    || uppercase == Some(true) && letter.is_uppercase() && next.is_lowercase()
+    let mut first_word = true;
+    for word in name.split(|letter: char| !letter.is_alphanumeric()) {
+        let letters: Vec<(usize, char)> = word.char_indices().collect();
+        let mut start = 0;
+        let mut mode = Mode::Boundary;
+        for (position, &(index, letter)) in letters.iter().enumerate() {
+            let Some((_, next)) = letters.get(position + 1) else {
+                // The rest of the word is the last word.
+                if !first_word {
+                    text.push('-');
+                }
+                first_word = false;
+                text.extend(word[start..].chars().flat_map(char::to_lowercase));
+                break;
+            };
+            // The mode with this letter, when it starts no new word.
+            let with_letter = if letter.is_lowercase() {
+                Mode::Lowercase
+            } else if letter.is_uppercase() {
+                Mode::Uppercase
+            } else {
+                mode
+            };
+            if with_letter == Mode::Lowercase && next.is_uppercase() {
+                // A word ends after this letter.
+                if !first_word {
+                    text.push('-');
+                }
+                text.extend(word[start..index].chars().flat_map(char::to_lowercase));
+                first_word = false;
+                start = index;
+                mode = Mode::Boundary;
+            } else if mode == Mode::Uppercase && letter.is_uppercase() && next.is_lowercase() {
+                // A word starts at this letter.
+                if !first_word {
+                    text.push('-');
+                } else {
+                    first_word = false;
+                }
+                text.extend(word[start..index].chars().flat_map(char::to_lowercase));
+                start = index;
+                mode = Mode::Boundary;
+            } else {
+                mode = with_letter;
             }
-            None => false,
-        };
-        if boundary || (index > 0 && !letters[index - 1].is_alphanumeric()) {
-            text.push('-');
         }
-        text.extend(letter.to_lowercase());
-        uppercase = cased;
     }
     text
 }
@@ -766,9 +812,11 @@ impl Expansion<'_> {
                 "the enum needs `#[derive(Subcommand)]`",
             ));
         }
-        item.variants
-            .iter()
-            .map(|variant| self.variant_command(item, variant))
+        // The same active variants, in the same order, as the constructor
+        // reads, so that the index of a matched subcommand selects it.
+        variants(item)?
+            .into_iter()
+            .map(|(_, variant)| self.variant_command(item, variant))
             .collect()
     }
 
@@ -1523,6 +1571,36 @@ mod tests {
             "{:?}",
             enums.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn names_take_kebab_case_as_clap_does() {
+        // The examples are those of the `heck` crate, whose rule clap uses.
+        for (name, expected) in [
+            ("CamelCase", "camel-case"),
+            ("This is Human case.", "this-is-human-case"),
+            (
+                "MixedUP CamelCase, with some Spaces",
+                "mixed-up-camel-case-with-some-spaces",
+            ),
+            (
+                "mixed_up_ snake_case with some _spaces",
+                "mixed-up-snake-case-with-some-spaces",
+            ),
+            ("kebab-case", "kebab-case"),
+            ("SHOUTY_SNAKE_CASE", "shouty-snake-case"),
+            ("snake_case", "snake-case"),
+            (
+                "this-contains_ ALLKinds OfWord_Boundaries",
+                "this-contains-all-kinds-of-word-boundaries",
+            ),
+            ("XMLHttpRequest", "xml-http-request"),
+            ("StaticLib", "static-lib"),
+            ("BuildAll", "build-all"),
+            ("dry_run", "dry-run"),
+        ] {
+            assert_eq!(kebab(name), expected, "{name}");
+        }
     }
 
     #[test]
