@@ -175,6 +175,8 @@ pub(super) fn builtin(
     {
         ["str"] | ["std" | "core", "primitive", "str"] => ("primitive:str", 0),
         ["String"] | ["std" | "alloc", "string", "String"] => ("std:string:String", 0),
+        ["std" | "alloc", "path", "PathBuf"] => ("std:path:PathBuf", 0),
+        ["std" | "alloc", "path", "Path"] => ("std:path:Path", 0),
         ["Result"] | ["std" | "core", "result", "Result"] => ("std:result:Result", 2),
         ["Option"] | ["std" | "core", "option", "Option"] => ("std:option:Option", 1),
         ["Vec"] | ["std" | "alloc", "vec", "Vec"] => ("std:vec:Vec", 1),
