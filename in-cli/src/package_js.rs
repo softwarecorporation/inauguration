@@ -1917,6 +1917,12 @@ mod tests {
                 "demo_f",
                 UNFOLLOWED,
             ),
+            // A class named with an escape hides `Object` all the same.
+            (
+                "exports.f = () => 1;\nclass \\u004fbject { static defineProperty() { exports.f = () => 2; } }\nObject.defineProperty(exports, \"__esModule\", { value: true });\n",
+                "demo_f",
+                "a statement of kind `class_declaration` at its top level",
+            ),
             // A name written with an escape is the same name.
             (
                 "exports.f = () => 1;\nexports.\\u0066 = () => 2;\n",
@@ -2052,10 +2058,26 @@ mod tests {
             signatures(&decls),
             vec![("demo_greet".to_string(), vec![Typ::String], Typ::String)]
         );
+        // An assignment is read through the one name it uses. The other may be
+        // bound at the top level without hiding it.
+        for entry in [
+            "var module = 0;\nexports.f = () => 1;\n",
+            "var exports = 0;\nmodule.exports.f = () => 1;\n",
+        ] {
+            let decls = compile(entry, &[]).expect("compile");
+            assert_eq!(
+                signatures(&decls),
+                vec![("demo_f".to_string(), vec![], Typ::Float)]
+            );
+        }
         // A name of the top level that hides `exports` leaves no function to offer.
-        let error = compile("const exports = {};\nexports.f = () => 1;\n", &[])
-            .expect_err("no function is offered");
-        assert!(error.contains("declares no function"), "{error}");
+        for entry in [
+            "const exports = {};\nexports.f = () => 1;\n",
+            "var module = 0;\nmodule.exports.f = () => 1;\n",
+        ] {
+            let error = compile(entry, &[]).expect_err("no function is offered");
+            assert!(error.contains("declares no function"), "{entry}: {error}");
+        }
         // The marker leaves every other property alone, a property assigned from
         // a declared function is not offered under that name, and a comment
         // between the methods of a class runs nothing.

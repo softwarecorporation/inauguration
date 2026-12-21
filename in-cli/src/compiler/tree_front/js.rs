@@ -472,7 +472,16 @@ fn followed(
             Some(_) => Followed::Declaration,
             None => Followed::Not(kind.to_string()),
         },
-        "class_declaration" if class_runs_nothing(statement) => Followed::Declaration,
+        // `class \u004fbject` hides `Object` in JavaScript. Inauguration compares
+        // names as written, so a class named with an escape is not followed.
+        "class_declaration"
+            if class_runs_nothing(statement)
+                && statement
+                    .child_by_field_name("name")
+                    .is_some_and(|name| plain_identifier(src, name)) =>
+        {
+            Followed::Declaration
+        }
         "expression_statement" => {
             // A directive such as "use strict" is a literal and does nothing.
             let literal = statement.named_child(0).is_some_and(|expression| {
@@ -543,6 +552,22 @@ fn inert_value(
     }
 }
 
+/// The name an assignment to an exported property goes through: `exports` for
+/// `exports.f`, and `module` for `module.exports.f`.
+fn export_binding(src: &[u8], statement: Node<'_>) -> Option<&'static str> {
+    let assignment = statement.named_child(0)?;
+    let target = assignment.child_by_field_name("left")?;
+    let object = match target.kind() {
+        "member_expression" | "subscript_expression" => target.child_by_field_name("object")?,
+        _ => return None,
+    };
+    match object.kind() {
+        "identifier" if node_txt(src, object) == "exports" => Some("exports"),
+        "member_expression" if is_module_exports(src, object) => Some("module"),
+        _ => None,
+    }
+}
+
 /// An assignment to one exported property whose value has no effect, with the
 /// function it assigns when the value is one. The property is not read when a
 /// name of the top level hides `exports`, or when the property is written with
@@ -563,7 +588,10 @@ fn export_write(
         && assignment
             .child_by_field_name("right")
             .is_some_and(|value| inert_value(src, value, functions, shadowing));
-    if !plain || shadowing.contains("exports") || shadowing.contains("module") {
+    // The assignment goes through one name, and that name must be the one the
+    // module system provides.
+    let binding = export_binding(src, statement)?;
+    if !plain || shadowing.contains(binding) {
         return None;
     }
     let property = exported_property(src, statement)?;

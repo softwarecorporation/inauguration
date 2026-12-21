@@ -67,16 +67,18 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
   a declared function, `void`, `typeof`, `!` or a sign applied to such a value, or
   a call to `require` with a string; a class with plain methods only; an
   assignment of such a value to one exported property;
-  `Object.defineProperty(exports, "__esModule", { value: true });` and a
-  declaration of a function. Any other statement at the top level keeps every
-  function of the package from being offered, because Inauguration cannot follow
-  what it does while the package loads. A declaration at the top level that binds
-  the name `exports`, `module`, `require` or `Object` makes the statements that
-  use that name refused, and so does a name written with a Unicode escape.
-  Inauguration assumes that a module loaded with `require` does not write the
-  exports of the package. A property assigned from a declared function under
-  another name, as in `exports.alias = greet`, is not offered under that name;
-  `greet` itself is.
+  `Object.defineProperty(exports, "__esModule", { value: true });` when no
+  statement assigns to `exports.__esModule`; and a declaration of a function. Any
+  other statement at the top level keeps every function of the package from being
+  offered, because Inauguration cannot follow what it does while the package
+  loads. A declaration at the top level that binds the name `exports`, `module`,
+  `require` or `Object` makes the statements that use that name refused, and so
+  does a name written with a Unicode escape. Inauguration assumes that a module
+  loaded with `require` does not write the exports of the package. A property
+  assigned from a declared function under another name, as in `exports.alias =
+  greet`, is not offered under that name; `greet` itself is. `const g = () => 1;
+  exports.f = g;` refuses the whole package, because Inauguration does not track
+  whether `g` has its value there.
   A function that cannot be compiled is not offered: a program that calls it
   does not compile. `in execute` stops before anything runs and `in build`
   writes no artifact, and the error names the function and, when a parameter's
