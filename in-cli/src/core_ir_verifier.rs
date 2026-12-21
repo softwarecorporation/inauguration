@@ -6,7 +6,7 @@ pub(crate) use definite_initialization::{
 
 use crate::core_ir::{Decl, UnifiedModule};
 use crate::core_ir::{Expr, Stmt, Typ};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyOptions {
@@ -33,6 +33,280 @@ pub(crate) fn check_execution_contracts(module: &UnifiedModule) -> Result<(), St
         ));
     }
     check_definite_initialization(module)
+}
+
+/// Every contract that the entry can reach must be resolved before emission.
+/// A declaration the entry cannot reach never runs, so its contract is
+/// reported as information and does not fail the module. A module without the
+/// entry keeps the whole-module rule.
+pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Result<(), String> {
+    let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
+    if proofs.is_empty() {
+        return check_definite_initialization(module);
+    }
+    let Some(reachable) = entry_reachable(module, entry) else {
+        return check_execution_contracts(module);
+    };
+    let live = |name: &str| reachable.contains(name);
+    let mut ordered: Vec<_> = proofs
+        .iter()
+        .filter(|(name, _)| live(name.as_str()))
+        .collect();
+    ordered.sort_by_key(|(name, _)| *name);
+    let beyond = proofs.len() - ordered.len();
+    if let Some((name, proof)) = ordered.first() {
+        let mut reason = format!(
+            "source-type-proof: unresolved contract in `{name}`: {}",
+            proof.message()
+        );
+        reason.push_str(&format!(
+            "\nunresolved contracts reachable from `{entry}`: {} declarations carry one; {beyond} declarations the entry cannot reach also carry one",
+            ordered.len()
+        ));
+        reason.push_str("\nevery contract the entry can reach (declaration: message)");
+        for (name, proof) in ordered {
+            reason.push_str(&format!("\n  {name}: {}", proof.message()));
+        }
+        return Err(reason);
+    }
+    let mut messages: BTreeMap<&str, usize> = BTreeMap::new();
+    for proof in proofs.values() {
+        *messages.entry(proof.message()).or_default() += 1;
+    }
+    eprintln!(
+        "in: {beyond} declarations the entry cannot reach carry an unresolved contract ({} distinct messages)",
+        messages.len()
+    );
+    let mut messages: Vec<(&str, usize)> = messages.into_iter().collect();
+    messages.sort_by(|(left, left_count), (right, right_count)| {
+        right_count.cmp(left_count).then_with(|| left.cmp(right))
+    });
+    for (message, count) in messages.iter().take(8) {
+        eprintln!("  {count}x {message}");
+    }
+    if messages.len() > 8 {
+        eprintln!("  ... and {} more messages", messages.len() - 8);
+    }
+    check_definite_initialization(module)
+}
+
+/// The functions and globals an entry can reach, by the same closure of calls
+/// the JIT verifies. A call matches a declaration by its exact name or by a `::`
+/// suffix of it. A global is reachable when a reachable declaration names it.
+/// None when the module declares no such entry.
+fn entry_reachable(module: &UnifiedModule, entry: &str) -> Option<HashSet<String>> {
+    let bodies: HashMap<&str, &[Stmt]> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Function { name, body, .. } => Some((name.as_str(), body.as_slice())),
+            _ => None,
+        })
+        .collect();
+    let globals: HashSet<&str> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Global { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let start = bodies.contains_key(entry).then_some(entry).or_else(|| {
+        bodies
+            .keys()
+            .copied()
+            .find(|name| name.ends_with(&format!(".{entry}")))
+    })?;
+    let mut reachable = HashSet::from([start.to_string()]);
+    let mut pending = vec![start.to_string()];
+    while let Some(name) = pending.pop() {
+        let mut calls = HashSet::new();
+        for statement in bodies[name.as_str()] {
+            crate::core_opt::collect_calls_in_stmt(statement, &mut calls);
+        }
+        for call in calls {
+            let mut candidate = call.as_str();
+            loop {
+                if bodies.contains_key(candidate) && reachable.insert(candidate.to_string()) {
+                    pending.push(candidate.to_string());
+                }
+                match candidate.find("::") {
+                    Some(at) => candidate = &candidate[at + 2..],
+                    None => break,
+                }
+            }
+        }
+    }
+    // Globals are data: one is reachable as soon as a reachable declaration
+    // names it, including through another global's initializer.
+    let mut named = HashSet::new();
+    loop {
+        let mut names = HashSet::new();
+        for declaration in module.decls.iter().filter(|declaration| match declaration {
+            Decl::Function { name, .. } | Decl::Global { name, .. } => {
+                reachable.contains(name.as_str()) && named.insert(name.clone())
+            }
+            _ => false,
+        }) {
+            let mut copy = declaration.clone();
+            crate::core_opt::map_decl_exprs_mut(std::slice::from_mut(&mut copy), &mut |expr| {
+                if let Expr::Ident(name) = expr {
+                    names.insert(name.clone());
+                }
+            });
+        }
+        let mut changed = false;
+        for name in names {
+            if globals.contains(name.as_str()) && reachable.insert(name) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Some(reachable)
+}
+
+#[cfg(test)]
+mod entry_contract_tests {
+    use super::*;
+    use crate::core_ir::type_proofs::ResolutionFailure;
+
+    #[test]
+    fn a_contract_the_entry_cannot_reach_is_reported_and_does_not_fail() {
+        let failure = |message: &str| {
+            Stmt::Expr(Expr::Ident(
+                ResolutionFailure::Unsupported(message.into()).symbol(),
+            ))
+        };
+        let call = |name: &str| {
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(name.into())),
+                args: vec![],
+            })
+        };
+        let function = |name: &str, body: Vec<Stmt>| Decl::Function {
+            name: name.into(),
+            params: vec![],
+            ret: Typ::Void,
+            type_params: vec![],
+            body,
+        };
+        let module = UnifiedModule::new(vec![
+            function("main", vec![call("leaf")]),
+            function("leaf", vec![Stmt::Return(None)]),
+            function("dead", vec![failure("unreachable contract")]),
+        ]);
+        check_entry_contracts(&module, "main").unwrap();
+        assert!(check_execution_contracts(&module).is_err());
+    }
+
+    #[test]
+    fn a_reachable_contract_fails_and_names_the_unreachable_ones() {
+        let module = UnifiedModule::new(vec![
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Void,
+                type_params: vec![],
+                body: vec![Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("leaf".into())),
+                    args: vec![],
+                })],
+            },
+            Decl::Function {
+                name: "leaf".into(),
+                params: vec![],
+                ret: Typ::Void,
+                type_params: vec![],
+                body: vec![Stmt::Expr(Expr::Ident(
+                    ResolutionFailure::Unsupported("leaf contract".into()).symbol(),
+                ))],
+            },
+            Decl::Function {
+                name: "dead".into(),
+                params: vec![],
+                ret: Typ::Void,
+                type_params: vec![],
+                body: vec![Stmt::Expr(Expr::Ident(
+                    ResolutionFailure::Unsupported("dead contract".into()).symbol(),
+                ))],
+            },
+        ]);
+        let error = check_entry_contracts(&module, "main").unwrap_err();
+        assert!(
+            error.starts_with("source-type-proof: unresolved contract in `leaf`: leaf contract")
+                && error
+                    .contains("2 declarations carry one; 1 declarations the entry cannot reach"),
+            "{error}"
+        );
+        assert!(error.contains("\n  main: leaf contract"), "{error}");
+        assert!(!error.contains("dead contract"), "{error}");
+        // Without the entry the whole-module rule applies.
+        assert!(
+            check_entry_contracts(&module, "missing")
+                .unwrap_err()
+                .starts_with("source-type-proof: unresolved contract in `dead`")
+        );
+    }
+
+    #[test]
+    fn a_global_is_reachable_only_when_a_reachable_declaration_names_it() {
+        let function = |name: &str, message: &str| Decl::Function {
+            name: name.into(),
+            params: vec![],
+            ret: Typ::Void,
+            type_params: vec![],
+            body: vec![Stmt::Expr(Expr::Ident(
+                ResolutionFailure::Unsupported(message.into()).symbol(),
+            ))],
+        };
+        let global = |name: &str, message: &str| Decl::Global {
+            name: name.into(),
+            typ: Typ::Int,
+            init: Some(Box::new(Expr::Ident(
+                ResolutionFailure::Unsupported(message.into()).symbol(),
+            ))),
+            mutable: false,
+            constant_value: false,
+        };
+        let module = UnifiedModule::new(vec![
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                type_params: vec![],
+                body: vec![Stmt::Return(Some(Expr::Ident("USED".into())))],
+            },
+            function("leaf", "unused contract"),
+            global("UNUSED", "unused global contract"),
+            global("USED", "used global contract"),
+        ]);
+        let error = check_entry_contracts(&module, "main").unwrap_err();
+        assert!(
+            error.starts_with(
+                "source-type-proof: unresolved contract in `USED`: used global contract"
+            ) && error.contains("2 declarations carry one; 2 declarations the entry cannot reach"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn lowering_accepts_a_generic_function_with_a_bound_that_nothing_calls() {
+        let parsed = crate::compiler::rust_front::parse_rust_source(
+            "trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{42}",
+        )
+        .unwrap();
+        let module =
+            crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+        crate::native_emit::lower::lower_module(
+            &module,
+            "main",
+            crate::native_emit::NativeLinkage::Executable,
+        )
+        .unwrap();
+    }
 }
 
 pub fn verify_for_entry(module: &UnifiedModule, entry: &str) -> VerifyReport {
@@ -231,6 +505,10 @@ const INTRINSICS: &[(&str, IntrinsicRet)] = &[
     ("rdmsr", IntrinsicRet::Int),
     ("wrmsr", IntrinsicRet::Void),
     ("wrmsr64", IntrinsicRet::Void),
+    ("cpuid", IntrinsicRet::Void),
+    ("rdrand64", IntrinsicRet::Int),
+    ("mem-fill8", IntrinsicRet::Void),
+    ("mem-copy8", IntrinsicRet::Void),
     ("mem-fill64", IntrinsicRet::Void),
     ("mem-copy64", IntrinsicRet::Void),
     ("invoke", IntrinsicRet::Int),
@@ -446,10 +724,14 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
         "store8" | "store16" | "store32" | "store64" => &[Typ::Int, Typ::Int],
         "inb" | "inw" | "inl" => &[Typ::Int],
         "outb" | "outw" | "outl" => &[Typ::Int, Typ::Int],
-        "read-cr3" | "cr3-read" => &[],
-        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "rdmsr" => &[Typ::Int],
+        "read-cr2" | "read-cr3" | "cr3-read" | "hlt" | "cli" | "sti" | "pause" => &[],
+        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "lidt" | "invlpg" | "rdmsr" | "rdrand64" => {
+            &[Typ::Int]
+        }
         "wrmsr64" => &[Typ::Int, Typ::Int],
-        "wrmsr" | "mem-fill64" | "mem-copy64" => &[Typ::Int, Typ::Int, Typ::Int],
+        "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => {
+            &[Typ::Int, Typ::Int, Typ::Int]
+        }
         "str-concat" | "str-eq" | "str-contains" | "str-starts-with" | "str-ends-with"
         | "str-index-of" | "path-join" | "write-file" | "env-set" | "str-table-has" => {
             &[Typ::String, Typ::String]
@@ -2625,17 +2907,54 @@ mod tests {
             let arity = match name {
                 "hlt" | "cli" | "sti" | "pause" | "read-cr2" | "read-cr3" | "cr3-read" => 0,
                 "inb" | "inw" | "inl" | "load8" | "load16" | "load32" | "load64" | "lidt"
-                | "lgdt" | "ltr" | "invlpg" | "write-cr3" | "cr3-write" | "rdmsr" => 1,
+                | "lgdt" | "ltr" | "invlpg" | "write-cr3" | "cr3-write" | "rdmsr" | "rdrand64" => 1,
                 "outb" | "outw" | "outl" | "store8" | "store16" | "store32" | "store64"
                 | "wrmsr64" => 2,
-                "wrmsr" | "mem-fill64" | "mem-copy64" => 3,
+                "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => 3,
                 _ => panic!("give `{name}` an expected arity in this test"),
             };
+            let params = intrinsic_param_types(name)
+                .unwrap_or_else(|| panic!("`{name}` has no parameter signature"));
+            assert_eq!(params.len(), arity, "`{name}` parameter signature arity");
             let args = vec!["p"; arity].join(", ");
             let source = format!("fn main(p: Int)->Int{{ {name}({args}); return 0; }}");
             let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
             let report = verify_for_entry(&module, "main");
             assert!(report.ok, "`{source}` rejected: {:?}", report.reason_code);
+            // A signature that exists cannot be checked unless a wrong arity
+            // is refused, so probe one argument on each side of the expected count.
+            let mut wrong_arities = vec![arity + 1];
+            if arity > 0 {
+                wrong_arities.push(arity - 1);
+            }
+            for wrong in wrong_arities {
+                let args = vec!["p"; wrong].join(", ");
+                let source = format!("fn main(p: Int)->Int{{ {name}({args}); return 0; }}");
+                let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
+                let report = verify_for_entry(&module, "main");
+                assert_eq!(
+                    report.reason_code.as_deref(),
+                    Some("call-arity-mismatch"),
+                    "`{source}` was accepted with a wrong arity"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lidt_and_invlpg_check_their_single_int_argument() {
+        for name in ["lidt", "invlpg"] {
+            for (args, reason) in [
+                ("", Some("call-arity-mismatch")),
+                ("p, p", Some("call-arity-mismatch")),
+                ("\"ptr\"", Some("type-mismatch")),
+                ("p", None),
+            ] {
+                let source = format!("fn main(p: Int)->Int{{ {name}({args}); return 0; }}");
+                let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
+                let report = verify_for_entry(&module, "main");
+                assert_eq!(report.reason_code.as_deref(), reason, "{source}");
+            }
         }
     }
 

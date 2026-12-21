@@ -710,6 +710,17 @@ pub fn lower_boot_image(
     entry: &str,
     target_triple: Option<&str>,
 ) -> Result<(MirModule, Vec<u8>, Vec<(String, u32)>, Vec<u8>), String> {
+    lower_boot_image_with_data_base(module, entry, target_triple, 0x200000)
+}
+
+/// Like [`lower_boot_image`], placing writable globals at an explicit physical
+/// `data_base` when code and exports outgrow the legacy `0x200000` address.
+pub fn lower_boot_image_with_data_base(
+    module: &UnifiedModule,
+    entry: &str,
+    target_triple: Option<&str>,
+    data_base: u64,
+) -> Result<(MirModule, Vec<u8>, Vec<(String, u32)>, Vec<u8>), String> {
     let triple = target_triple.unwrap_or("x86_64-unknown-none");
     let (code, exports, data) = if triple.contains("aarch64") || triple.contains("arm64") {
         let result = crate::native_emit::lower::lower_module(
@@ -738,15 +749,10 @@ pub fn lower_boot_image(
             module,
             entry,
             0x101100,
-            0x200000,
+            data_base,
             crate::native_emit::x86_64_lower::X86StringLayout::Cstring,
         )?;
         result.require_resolved_imports()?;
-        if is_32bit && (!result.data.is_empty() || !result.global_relocs.is_empty()) {
-            return Err(
-                "native-lower: 32-bit x86 boot images do not yet relocate writable globals".into(),
-            );
-        }
         // References and payload pointers are already fixed to data_base by
         // the lowerer. The boot packager must load this data at that address.
         (result.code, result.exports, result.data)
@@ -829,13 +835,51 @@ mod tests {
     }
 
     #[test]
-    fn x86_boot_preserves_32bit_writable_data_refusal() {
+    fn x86_boot_relocates_globals_and_data_pointers_to_explicit_data_base() {
         let module = crate::in_lang_parse::parse_in_source(
-            "var count:Int=3;\nfn main()->Int{return count;}",
+            "var label: String = \"relocated\";\nvar count: Int = 7;\nfn main() -> Int { return count; }",
         )
         .unwrap();
-        let error = lower_boot_image(&module, "main", Some("i686-unknown-none")).unwrap_err();
-        assert!(error.contains("32-bit x86 boot images"), "{error}");
+        let data_base = 0x310000u64;
+        let (_, code, _, data) = lower_boot_image_with_data_base(
+            &module,
+            "main",
+            Some("x86_64-unknown-none"),
+            data_base,
+        )
+        .unwrap();
+        let label_ptr = u64::from_le_bytes(data[0..8].try_into().unwrap());
+        let label_off = usize::try_from(label_ptr.checked_sub(data_base).unwrap()).unwrap();
+        assert_eq!(
+            &data[label_off..label_off + b"relocated\0".len()],
+            b"relocated\0"
+        );
+        assert!(
+            code.windows(8)
+                .any(|w| u64::from_le_bytes(w.try_into().unwrap()) == data_base + 8),
+            "expected relocated global address 0x{:x} in emitted code",
+            data_base + 8
+        );
+    }
+
+    #[test]
+    fn x86_boot_32bit_relocates_writable_scalars_and_pointers() {
+        let module = crate::in_lang_parse::parse_in_source(
+            "var count:Int=3;\nvar text:String=\"hello\";\nfn main()->Int{count=count+39;return count;}",
+        )
+        .unwrap();
+        for triple in ["i386-unknown-none", "i686-unknown-none"] {
+            let (_, code, _, data) = lower_boot_image(&module, "main", Some(triple)).unwrap();
+            assert_eq!(i64::from_le_bytes(data[..8].try_into().unwrap()), 3);
+            // Word32 code uses moffs32, not moffs64 or RIP-relative addressing.
+            assert!(code.windows(5).any(|bytes| bytes == [0xa1, 0, 0, 0x20, 0]));
+            assert!(code.windows(5).any(|bytes| bytes == [0xa3, 0, 0, 0x20, 0]));
+            // Static storage retains eight-byte cells, with a bounded 32-bit
+            // address in the low word and zero in the unused high word.
+            let pointer = u64::from_le_bytes(data[8..16].try_into().unwrap());
+            let offset = usize::try_from(pointer.checked_sub(0x200000).unwrap()).unwrap();
+            assert_eq!(&data[offset..offset + 6], b"hello\0");
+        }
     }
 
     #[test]

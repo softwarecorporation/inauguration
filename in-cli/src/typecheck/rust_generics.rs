@@ -697,15 +697,35 @@ fn normalize_with_checks(module: &mut UnifiedModule, check_templates: bool) {
     }
     // Incomplete inference leaves the original callable reachable. Add its
     // obligation only AFTER all specialization, so concrete bodies were not
-    // discarded by instantiate's early proof validation.
+    // discarded by instantiate's early proof validation. A deferred bound
+    // waits for a call: a function that no declaration calls any more has
+    // nothing left to prove.
+    let referenced = referenced_names(&module.decls);
+    let retained: Vec<(String, ResolutionFailure)> = module
+        .decls
+        .iter()
+        .filter_map(|declaration| {
+            let Decl::Function {
+                name, type_params, ..
+            } = declaration
+            else {
+                return None;
+            };
+            let template = templates.get(name)?;
+            if type_params.is_empty()
+                || !has_constraints(template)
+                || (only_deferred_bounds(template) && !referenced.contains(name))
+            {
+                return None;
+            }
+            Some((name.clone(), unresolved_call_failure(template)))
+        })
+        .collect();
     for declaration in &mut module.decls {
-        if let Decl::Function {
-            name, type_params, ..
-        } = declaration
-            && !type_params.is_empty()
-            && templates.get(name).is_some_and(has_constraints)
+        if let Decl::Function { name, .. } = declaration
+            && let Some((_, failure)) = retained.iter().find(|(found, _)| found == name)
         {
-            retain_constraint_obligation(declaration);
+            retain_template_obligation(declaration, failure);
         }
         if let Decl::Function { body, .. } = declaration {
             body.retain(|statement| !matches!(statement, crate::core_ir::Stmt::Expr(Expr::Unary { op, expr }) if rust_generics::is_neg_implementation(op) && matches!(expr.as_ref(),Expr::UnitLit)));
@@ -839,7 +859,6 @@ fn instantiate(
     {
         return Err((*failure).clone());
     }
-    let constrained = has_constraints(template);
     if arguments.iter().any(contains_generic) {
         return Err(ResolutionFailure::Unsupported(format!(
             "generic function `{target}` has unresolved type arguments"
@@ -874,7 +893,11 @@ fn instantiate(
     type_params.clear();
     apply_alias_arguments(&mut instance, arguments);
     crate::core_bindings::substitute_type_parameters(&mut instance, &bindings);
-    let discharged = !constrained || discharge_obligations(&instance, neg_implementations);
+    // Deferred bounds carry no obligation of their own: the concrete body is
+    // resolved afterwards, and each use of a bound must find one implementation.
+    remove_deferred_bounds(&mut instance);
+    let discharged =
+        !has_constraints(&instance) || discharge_obligations(&instance, neg_implementations);
     super::rust_trait_methods::resolve_instance(&mut instance, templates);
     strip_template_marker(&mut instance);
     if !discharged {
@@ -925,7 +948,7 @@ fn is_source_template(declaration: &Decl) -> bool {
 fn strip_template_marker(declaration: &mut Decl) {
     if let Decl::Function { body, .. } = declaration {
         body.retain(|stmt| !matches!(stmt, crate::core_ir::Stmt::Expr(Expr::Unary { op, expr })
-            if (matches!(op.as_str(), rust_generics::TEMPLATE | rust_generics::CONSTRAINTS) || rust_generics::is_neg_bounds(op) || rust_generics::is_callable_bounds(op) || rust_generics::is_trait_bounds(op) || rust_generics::decode_explicit_arity(op).is_some()) && matches!(expr.as_ref(), Expr::UnitLit)
+            if (matches!(op.as_str(), rust_generics::TEMPLATE | rust_generics::CONSTRAINTS) || rust_generics::is_neg_bounds(op) || rust_generics::is_callable_bounds(op) || rust_generics::is_trait_bounds(op) || rust_generics::is_deferred_bounds(op) || rust_generics::decode_explicit_arity(op).is_some()) && matches!(expr.as_ref(), Expr::UnitLit)
                 || op == rust_generics::ALIAS && matches!(expr.as_ref(), Expr::Ident(_))));
     }
 }
@@ -960,12 +983,16 @@ fn validate_template(
         && body.iter().any(|statement| {
             matches!(statement,
                 crate::core_ir::Stmt::Expr(Expr::Unary { op, expr })
-                    if (op == rust_generics::CONSTRAINTS || rust_generics::is_neg_bounds(op))
+                    if (op == rust_generics::CONSTRAINTS
+                        || rust_generics::is_neg_bounds(op)
+                        || rust_generics::is_deferred_bounds(op))
                         && matches!(expr.as_ref(), Expr::UnitLit)
                         || op == rust_generics::ALIAS && matches!(expr.as_ref(), Expr::Ident(_)))
         })
     {
-        // Known source failures were handled above. Unproved obligations are
+        // Known source failures were handled above. A deferred bound has no
+        // rigid audit, because its methods resolve only for a concrete type.
+        // Other unproved obligations are
         // retained on concrete instances (or the still-reachable template), not
         // substituted for the original call before operator resolution.
         // Forwarding aliases have no independent source body: requested_templates
@@ -1213,7 +1240,15 @@ fn preserve_argument_proofs(module: &mut UnifiedModule) {
 fn has_constraints(declaration: &Decl) -> bool {
     matches!(declaration, Decl::Function { body, .. } if body.iter().any(|statement|
         matches!(statement, crate::core_ir::Stmt::Expr(Expr::Unary { op, expr })
-            if (op == rust_generics::CONSTRAINTS || rust_generics::is_neg_bounds(op) || rust_generics::is_callable_bounds(op) || rust_generics::is_trait_bounds(op)) && matches!(expr.as_ref(), Expr::UnitLit))))
+            if is_constraint_marker(op) && matches!(expr.as_ref(), Expr::UnitLit))))
+}
+fn remove_deferred_bounds(declaration: &mut Decl) {
+    if let Decl::Function { body, .. } = declaration {
+        body.retain(|statement| {
+            !matches!(statement, crate::core_ir::Stmt::Expr(Expr::Unary { op, expr })
+                if rust_generics::is_deferred_bounds(op) && matches!(expr.as_ref(), Expr::UnitLit))
+        });
+    }
 }
 fn collect_neg_implementations(module: &UnifiedModule) -> Vec<rust_generics::NegImplementation> {
     module
@@ -1355,12 +1390,72 @@ fn discharge_obligations(
     seen
 }
 fn retain_constraint_obligation(declaration: &mut Decl) {
+    retain_template_obligation(declaration, &constraint_failure());
+}
+fn retain_template_obligation(declaration: &mut Decl, failure: &ResolutionFailure) {
     if let Decl::Function { body, .. } = declaration {
-        let marker = crate::core_ir::Stmt::Expr(Expr::Ident(constraint_failure().symbol()));
+        let marker = crate::core_ir::Stmt::Expr(Expr::Ident(failure.symbol()));
         if !body.contains(&marker) {
             body.insert(0, marker);
         }
     }
+}
+/// A template that is still called without resolved type arguments cannot
+/// run. Its failure says which kind of bound was waiting for that call.
+fn unresolved_call_failure(template: &Decl) -> ResolutionFailure {
+    if only_deferred_bounds(template) {
+        ResolutionFailure::Unsupported(
+            "generic function is called without argument types that resolve its type parameters"
+                .into(),
+        )
+    } else {
+        constraint_failure()
+    }
+}
+fn is_constraint_marker(op: &str) -> bool {
+    op == rust_generics::CONSTRAINTS
+        || rust_generics::is_neg_bounds(op)
+        || rust_generics::is_callable_bounds(op)
+        || rust_generics::is_trait_bounds(op)
+        || rust_generics::is_deferred_bounds(op)
+}
+fn only_deferred_bounds(template: &Decl) -> bool {
+    let Decl::Function { body, .. } = template else {
+        return false;
+    };
+    let mut deferred = false;
+    for statement in body {
+        if let crate::core_ir::Stmt::Expr(Expr::Unary { op, expr }) = statement
+            && matches!(expr.as_ref(), Expr::UnitLit)
+            && is_constraint_marker(op)
+        {
+            if !rust_generics::is_deferred_bounds(op) {
+                return false;
+            }
+            deferred = true;
+        }
+    }
+    deferred
+}
+/// Every function that a declaration calls, not counting a function's own
+/// recursive calls.
+fn referenced_names(decls: &[Decl]) -> HashSet<String> {
+    let mut referenced = HashSet::new();
+    for declaration in decls {
+        let Decl::Function { name, body, .. } = declaration else {
+            continue;
+        };
+        let mut calls = HashSet::new();
+        for statement in body {
+            crate::core_opt::collect_calls_in_stmt(statement, &mut calls);
+        }
+        for call in calls {
+            if call != *name {
+                referenced.insert(call);
+            }
+        }
+    }
+    referenced
 }
 fn constraint_failure() -> ResolutionFailure {
     ResolutionFailure::Unsupported(

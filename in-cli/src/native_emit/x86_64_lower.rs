@@ -165,6 +165,7 @@ enum RuntimeAbi {
     Jit,
     Linux,
     Freestanding,
+    Sci,
 }
 
 struct LowerCtx<'a> {
@@ -454,6 +455,23 @@ pub fn lower_module_with_bases_layout(
         data_base,
         layout,
         RuntimeAbi::Freestanding,
+        false,
+    )
+}
+
+pub(crate) fn lower_sci_module(
+    module: &UnifiedModule,
+    entry: &str,
+    code_base: u64,
+    data_base: u64,
+) -> Result<X86_64CompileResult, String> {
+    lower_module_impl(
+        module,
+        entry,
+        code_base,
+        data_base,
+        X86StringLayout::Cstring,
+        RuntimeAbi::Sci,
         false,
     )
 }
@@ -2429,7 +2447,10 @@ fn store_local_error_type(
 }
 
 fn error_slot_offset(ctx: &LowerCtx<'_>, name: &str) -> Result<i32, String> {
-    if ctx.runtime == RuntimeAbi::Freestanding || x86_64::is_32bit() || ctx.is_interrupt {
+    if matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+        || x86_64::is_32bit()
+        || ctx.is_interrupt
+    {
         return Err(format!(
             "x86_64-lower: `{}` uses throw/try/propagate without a runtime-provided writable error slot",
             ctx.fn_name
@@ -3179,7 +3200,7 @@ fn lower_builtin_call(
     if target_name == crate::inrt::INRT_STR_CONCAT {
         if x86_64::is_32bit()
             || ctx.string_layout != X86StringLayout::Instring
-            || ctx.runtime == RuntimeAbi::Freestanding
+            || matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
             || ctx.is_interrupt
         {
             return Err(
@@ -3829,7 +3850,93 @@ fn lower_builtin_call(
             }
             Ok(true)
         }
-        "mem-fill64" => {
+        "cpuid" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RDI, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RCX));
+                emitter.emit_insns(&x86_64::pop_r(RAX));
+                emitter.emit_insns(&x86_64::push_r(RBX));
+                emitter.emit_bytes(&[0x0F, 0xA2]); // cpuid
+                emitter.emit_bytes(&[0x89, 0x07]); // mov [edi/rdi + 0], eax
+                emitter.emit_bytes(&[0x89, 0x5F, 0x04]); // mov [edi/rdi + 4], ebx
+                emitter.emit_bytes(&[0x89, 0x4F, 0x08]); // mov [edi/rdi + 8], ecx
+                emitter.emit_bytes(&[0x89, 0x57, 0x0C]); // mov [edi/rdi + 12], edx
+                emitter.emit_insns(&x86_64::pop_r(RBX));
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `cpuid` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "rdrand64" if !ctx.functions.contains_key(target_name) => {
+            if x86_64::is_32bit() {
+                return Err(format!(
+                    "x86_64-lower: `rdrand64` requires 64-bit mode in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            if args.len() >= 1 {
+                lower_expr_into(emitter, ctx, &args[0], RDI, pending_calls)?;
+                emitter.emit_bytes(&[0x48, 0x0F, 0xC7, 0xF0]); // rdrand rax
+                emitter.emit_bytes(&[0x73, 0x0A]); // jnc +10 (.fail)
+                emitter.emit_bytes(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+                emitter.emit_bytes(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+                emitter.emit_bytes(&[0xEB, 0x02]); // jmp +2 (.done)
+                emitter.emit_bytes(&[0x31, 0xC0]); // .fail: xor eax, eax
+                if target_reg != RAX {
+                    emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+                }
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `rdrand64` requires 1 argument in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "mem-fill8" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RCX, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RAX));
+                emitter.emit_insns(&x86_64::pop_r(RDI));
+                emitter.emit_bytes(&[0xFC, 0xF3, 0xAA]); // cld; rep stosb
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `mem-fill8` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "mem-copy8" if !ctx.functions.contains_key(target_name) => {
+            if args.len() >= 3 {
+                lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+                emitter.emit_insns(&x86_64::push_r(RAX));
+                lower_expr_into(emitter, ctx, &args[2], RCX, pending_calls)?;
+                emitter.emit_insns(&x86_64::pop_r(RSI));
+                emitter.emit_insns(&x86_64::pop_r(RDI));
+                emitter.emit_bytes(&[0xFC, 0xF3, 0xA4]); // cld; rep movsb
+            } else {
+                return Err(format!(
+                    "x86_64-lower: `mem-copy8` requires 3 arguments in `{}`",
+                    ctx.fn_name
+                ));
+            }
+            Ok(true)
+        }
+        "mem-fill64" if !ctx.functions.contains_key(target_name) => {
             if args.len() >= 3 {
                 lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
                 emitter.emit_insns(&x86_64::push_r(RAX));
@@ -3847,7 +3954,7 @@ fn lower_builtin_call(
             }
             Ok(true)
         }
-        "mem-copy64" => {
+        "mem-copy64" if !ctx.functions.contains_key(target_name) => {
             if args.len() >= 3 {
                 lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
                 emitter.emit_insns(&x86_64::push_r(RAX));
@@ -4405,6 +4512,22 @@ fn lower_call_expr(
         args,
         pending_calls,
     )? {
+        return Ok(());
+    }
+    // The verifier accepts `_` where an intrinsic name has `-`. Lower the
+    // alias the same way, or it compiles to an external call.
+    let hyphenated = target_name.replace('_', "-");
+    if hyphenated != target_name
+        && !ctx.functions.contains_key(&target_name)
+        && lower_builtin_call(
+            emitter,
+            ctx,
+            hyphenated.as_str(),
+            target_reg,
+            args,
+            pending_calls,
+        )?
+    {
         return Ok(());
     }
 
@@ -5439,7 +5562,7 @@ fn lower_array_copy(
         emitter.emit_insns(&x86_64::jcc_near(0x03, 0));
         emitter.patch_u32(null + 2, emitter.len() - null - 6);
         emitter.patch_u32(unaligned + 2, emitter.len() - unaligned - 6);
-        if ctx.runtime != RuntimeAbi::Freestanding
+        if !matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
             || !matches!(
                 ctx.ret_typ.canonical(),
                 Typ::String | Typ::Array(_) | Typ::Vector(_) | Typ::Named(_)
@@ -5512,6 +5635,12 @@ fn lower_array_allocation(
 ) -> Result<(), String> {
     if x86_64::is_32bit() || ctx.is_interrupt {
         return Err("x86_64-lower: escaping arrays require the 64-bit hosted ABI".into());
+    }
+    if ctx.runtime == RuntimeAbi::Sci {
+        return Err(format!(
+            "SCI array allocation in `{}` requires a target allocator and failure handler declaration; target runtime declarations are not yet supported",
+            ctx.fn_name
+        ));
     }
     if ctx.runtime == RuntimeAbi::Jit {
         emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
@@ -8219,6 +8348,26 @@ mod ieee_bit_cast_tests {
                     args: vec![Expr::IntLit(0xC0000082), Expr::Ident("addr".into())],
                 }),
                 Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("cpuid".into())),
+                    args: vec![Expr::IntLit(1), Expr::IntLit(0), Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("rdrand64".into())),
+                    args: vec![Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-fill8".into())),
+                    args: vec![Expr::Ident("addr".into()), Expr::IntLit(0), Expr::IntLit(8)],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-copy8".into())),
+                    args: vec![
+                        Expr::Ident("addr".into()),
+                        Expr::Ident("addr".into()),
+                        Expr::IntLit(8),
+                    ],
+                }),
+                Stmt::Expr(Expr::Call {
                     callee: Box::new(Expr::Ident("mem-fill64".into())),
                     args: vec![Expr::Ident("addr".into()), Expr::IntLit(0), Expr::IntLit(8)],
                 }),
@@ -8249,6 +8398,10 @@ mod ieee_bit_cast_tests {
             &[0x0F, 0x00, 0xD8][..],       // ltr ax
             &[0x0F, 0x22, 0xD8][..],       // mov cr3, rax
             &[0x0F, 0x30][..],             // wrmsr
+            &[0x0F, 0xA2, 0x89, 0x07][..], // cpuid; mov [rdi], eax
+            &[0x48, 0x0F, 0xC7, 0xF0][..], // rdrand rax
+            &[0xFC, 0xF3, 0xAA][..],       // cld; rep stosb
+            &[0xFC, 0xF3, 0xA4][..],       // cld; rep movsb
             &[0xFC, 0xF3, 0x48, 0xAB][..], // cld; rep stosq
             &[0xFC, 0xF3, 0x48, 0xA5][..], // cld; rep movsq
             &[0x0F, 0x20, 0xD8][..],       // mov rax, cr3
@@ -8259,5 +8412,108 @@ mod ieee_bit_cast_tests {
                 "missing expected opcode sequence {expected:02X?}"
             );
         }
+    }
+
+    #[test]
+    fn underscore_spelled_control_register_intrinsics_lower_as_intrinsics() {
+        let _restore = Restore(x86_64::is_32bit());
+        x86_64::set_32bit(false);
+        let call = |name: &str, args: Vec<Expr>| {
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(name.into())),
+                args,
+            })
+        };
+        let module = UnifiedModule::new(vec![Decl::Function {
+            name: "probe".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![
+                call("cr3_write", vec![Expr::Ident("addr".into())]),
+                call("write_cr3", vec![Expr::Ident("addr".into())]),
+                call("read_cr2", vec![]),
+                call("cr3_read", vec![]),
+                Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident("read_cr2".into())),
+                    args: vec![],
+                })),
+            ],
+        }]);
+        let lowered = lower_native_module(&module, "probe").expect("probe lowers");
+        for expected in [
+            &[0x0F, 0x22, 0xD8][..], // mov cr3, rax
+            &[0x0F, 0x20, 0xD0][..], // mov rax, cr2
+            &[0x0F, 0x20, 0xD8][..], // mov rax, cr3
+        ] {
+            assert!(
+                lowered.code.windows(expected.len()).any(|w| w == expected),
+                "missing expected opcode sequence {expected:02X?}"
+            );
+        }
+        assert!(
+            lowered.externs.is_empty() && lowered.extern_calls.is_empty(),
+            "underscore spellings became external calls: {:?} {:?}",
+            lowered.externs,
+            lowered.extern_calls
+        );
+    }
+
+    #[test]
+    fn freestanding_cpuid_and_byte_rep_string_work_in_32bit_and_64bit_only_intrinsics_reject_32bit()
+    {
+        let _restore = Restore(x86_64::is_32bit());
+        x86_64::set_32bit(true);
+        let ok_module = UnifiedModule::new(vec![Decl::Function {
+            name: "probe32".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("cpuid".into())),
+                    args: vec![Expr::IntLit(0), Expr::IntLit(0), Expr::Ident("addr".into())],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-fill8".into())),
+                    args: vec![Expr::Ident("addr".into()), Expr::IntLit(0), Expr::IntLit(4)],
+                }),
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident("mem-copy8".into())),
+                    args: vec![
+                        Expr::Ident("addr".into()),
+                        Expr::Ident("addr".into()),
+                        Expr::IntLit(4),
+                    ],
+                }),
+                Stmt::Return(Some(Expr::IntLit(0))),
+            ],
+        }]);
+        let lowered = lower_native_module(&ok_module, "probe32").expect("probe32 lowers");
+        for expected in [
+            &[0x0F, 0xA2, 0x89, 0x07][..],
+            &[0xFC, 0xF3, 0xAA][..],
+            &[0xFC, 0xF3, 0xA4][..],
+        ] {
+            assert!(
+                lowered.code.windows(expected.len()).any(|w| w == expected),
+                "missing 32-bit opcode sequence {expected:02X?}"
+            );
+        }
+        let bad_module = UnifiedModule::new(vec![Decl::Function {
+            name: "bad32".into(),
+            params: vec![("addr".into(), Typ::Int)],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![Stmt::Return(Some(Expr::Call {
+                callee: Box::new(Expr::Ident("rdrand64".into())),
+                args: vec![Expr::Ident("addr".into())],
+            }))],
+        }]);
+        let err = match lower_native_module(&bad_module, "bad32") {
+            Err(err) => err,
+            Ok(_) => panic!("rdrand64 must reject 32-bit mode"),
+        };
+        assert!(err.contains("requires 64-bit mode"), "rdrand64: {err}");
     }
 }

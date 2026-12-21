@@ -48,6 +48,8 @@ pub enum CompileTarget {
 pub enum OwnedEmit {
     /// Emit a raw SCI component binary loaded at the given virtual base address.
     Sci { base: u64 },
+    /// Emit a Linux executable that writes its typed result to descriptor 3.
+    ResultChannel,
 }
 
 /// Value an executed entry point produced, in the shape the source declared.
@@ -63,6 +65,7 @@ pub enum EvalValue {
     Bool(bool),
     Float(f64),
     Str(String),
+    Void,
 }
 
 impl EvalValue {
@@ -71,7 +74,7 @@ impl EvalValue {
         match self {
             EvalValue::Int(value) => Some(*value),
             EvalValue::Bool(value) => Some(i64::from(*value)),
-            EvalValue::Float(_) | EvalValue::Str(_) => None,
+            EvalValue::Float(_) | EvalValue::Str(_) | EvalValue::Void => None,
         }
     }
 }

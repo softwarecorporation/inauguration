@@ -11,6 +11,7 @@ fn parse_build_subcommand() {
             out,
             release,
             module_id,
+            result_channel,
             verbose,
             swiftpm,
             allow_external_toolchain,
@@ -25,6 +26,7 @@ fn parse_build_subcommand() {
             assert_eq!(out, None);
             assert!(!release);
             assert_eq!(module_id, "Foo");
+            assert!(!result_channel);
             assert!(!verbose);
             assert!(!swiftpm);
             assert!(!allow_external_toolchain);
@@ -181,6 +183,7 @@ fn execute_propagates_nonzero_jit_exit() {
         "Nonzero",
         false,
         false,
+        false,
     );
     let _ = std::fs::remove_file(&path);
     let error = result.expect_err("nonzero JIT result should fail execute");
@@ -197,6 +200,7 @@ fn execute_refuses_compile_only_aggregate_entry() {
         "Aggregate",
         false,
         false,
+        false,
     );
     std::fs::remove_file(path).unwrap();
     assert!(
@@ -205,6 +209,46 @@ fn execute_refuses_compile_only_aggregate_entry() {
             .to_string()
             .contains("compiled but was not executed")
     );
+}
+
+#[test]
+fn parse_inuit_render_flags() {
+    let cli = Cli::try_parse_from([
+        "in",
+        "inuit",
+        "render",
+        "screen.inui",
+        "--context",
+        "screen.json",
+        "--snap",
+        "screen.png",
+        "--width",
+        "64",
+        "--height",
+        "24",
+        "--scale",
+        "1",
+    ])
+    .unwrap();
+    let Commands::Inuit {
+        command:
+            crate::inuit::InuitCommand::Render {
+                path,
+                context,
+                snap,
+                width,
+                height,
+                scale,
+                ..
+            },
+    } = cli.command
+    else {
+        panic!("`in inuit render` was not parsed");
+    };
+    assert_eq!(path, "screen.inui");
+    assert_eq!(context.as_deref(), Some("screen.json"));
+    assert_eq!(snap.as_deref(), Some("screen.png"));
+    assert_eq!((width, height, scale), (64.0, 24.0, 1.0));
 }
 
 #[test]
@@ -746,11 +790,13 @@ fn parse_execute_subcommand() {
             module_id,
             verbose,
             debug,
+            result_channel,
         } => {
             assert_eq!(path, "apps/in-sample/hello.in");
             assert_eq!(module_id, "Hello");
             assert!(verbose);
             assert!(!debug);
+            assert!(!result_channel);
         }
         _ => panic!("expected execute command"),
     }
