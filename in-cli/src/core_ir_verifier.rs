@@ -72,7 +72,7 @@ fn entry_reachable(module: &UnifiedModule) -> Option<HashSet<String>> {
         }
     }
     // Callees such as runtime builtins are not declarations of this module.
-    reachable.retain(|name| bodies.contains_key(name));
+    reachable.retain(|name| bodies.contains_key(name.as_str()));
     Some(reachable)
 }
 
