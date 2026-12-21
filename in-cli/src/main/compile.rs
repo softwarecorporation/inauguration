@@ -350,7 +350,7 @@ fn cmd_emit_boot(
         inauguration::target::integer_semantics(target_triple),
     );
 
-    let (_mir, code, kernel_exports, data) =
+    let (_mir, mut code, kernel_exports, mut data) =
         inauguration::compiler::mir_lower::lower_boot_image(&module, entry_name, target_triple)
             .map_err(|e| InError::Message(format!("lower: {e}")))?;
 
@@ -362,6 +362,7 @@ fn cmd_emit_boot(
     }
     const SCI_HEADER_SIZE: usize = 256;
     const SCI_CODE_OFFSET: usize = 0x100;
+    const BOOT_LOAD_BASE: u64 = 0x100000;
     let mut sci_header = [0u8; SCI_HEADER_SIZE];
 
     let target_is_aarch64 = target_triple
@@ -379,8 +380,6 @@ fn cmd_emit_boot(
     sci_header[8..16].copy_from_slice(b"SCI\0\0\0\0\x01");
     sci_header[16..24].copy_from_slice(&1u64.to_le_bytes());
     sci_header[24..32].copy_from_slice(&(SCI_CODE_OFFSET as u64).to_le_bytes());
-    sci_header[32..40].copy_from_slice(&(code.len() as u64).to_le_bytes());
-    sci_header[40..48].copy_from_slice(&0u64.to_le_bytes());
     let mut flags = 0u64;
     for decl in &module.decls {
         if let inauguration::core_ir::Decl::Component {
@@ -403,38 +402,61 @@ fn cmd_emit_boot(
         }
     }
     sci_header[56..64].copy_from_slice(&caps_mask.to_le_bytes());
-    // Boot-only 256-byte wrapper extension (not the SCI v2 manifest):
-    // [64..72] writable data VA, [72..80] initialized data byte length.
-    // Consumers can reserve the complete loaded image before heap allocation.
-    write_boot_data_metadata(&mut sci_header, data.len());
 
     // Kernel export table: lets a dynamic loader register the kernel's
     // functions as symbol providers for dynamically linked components.
-    // The boot image loads at KERNEL_BASE 0x100000 (multiboot), so the code
+    // The boot image loads at BOOT_LOAD_BASE 0x100000 (multiboot), so the code
     // base is 0x100000 + trampoline (0x1000) + header (0x100) = 0x101100.
     // Layout at the address stored in header [40..48]:
     //   u64 count;
     //   count × { u64 name_off (table-relative), u64 fn_off (code-relative) };
     //   NUL-terminated names.
-    const BOOT_LOAD_BASE: u64 = 0x100000;
+    let mut table_bytes = build_boot_export_table(&kernel_exports);
+    let mut data_base = DEFAULT_BOOT_DATA_BASE;
+    if !data.is_empty() && !target_is_aarch64 {
+        for _ in 0..2 {
+            let prefix = tramp_size
+                .checked_add(SCI_HEADER_SIZE)
+                .and_then(|n| n.checked_add(code.len()))
+                .and_then(|n| n.checked_add(table_bytes.len()))
+                .ok_or_else(|| InError::Message("boot image section size overflow".into()))?;
+            let needed = boot_data_base_for_prefix(prefix).map_err(InError::Message)?;
+            if needed == data_base {
+                break;
+            }
+            data_base = needed;
+            let (_mir, new_code, new_exports, new_data) =
+                inauguration::compiler::mir_lower::lower_boot_image_with_data_base(
+                    &module,
+                    entry_name,
+                    target_triple,
+                    data_base,
+                )
+                .map_err(|e| InError::Message(format!("lower: {e}")))?;
+            table_bytes = build_boot_export_table(&new_exports);
+            code = new_code;
+            data = new_data;
+        }
+    }
+
     let code_load = BOOT_LOAD_BASE + tramp_size as u64 + SCI_HEADER_SIZE as u64;
     let export_table_addr = code_load + code.len() as u64;
-    let entries_size = 8 + kernel_exports.len() * 16;
-    let mut name_blob: Vec<u8> = Vec::new();
-    let mut table_bytes: Vec<u8> = Vec::with_capacity(entries_size);
-    table_bytes.extend_from_slice(&(kernel_exports.len() as u64).to_le_bytes());
-    for (name, fn_off) in &kernel_exports {
-        let name_off = (entries_size + name_blob.len()) as u64;
-        table_bytes.extend_from_slice(&name_off.to_le_bytes());
-        table_bytes.extend_from_slice(&(*fn_off as u64).to_le_bytes());
-        name_blob.extend_from_slice(name.as_bytes());
-        name_blob.push(0);
-    }
-    table_bytes.extend_from_slice(&name_blob);
+    sci_header[32..40].copy_from_slice(&(code.len() as u64).to_le_bytes());
     sci_header[40..48].copy_from_slice(&export_table_addr.to_le_bytes());
+    // Boot-only 256-byte wrapper extension (not the SCI v2 manifest):
+    // [64..72] writable data VA, [72..80] initialized data byte length.
+    // Consumers can reserve the complete loaded image before heap allocation.
+    write_boot_data_metadata(&mut sci_header, data_base, data.len());
 
-    let image = pack_boot_sections(&trampoline_bytes, &sci_header, &code, &table_bytes, &data)
-        .map_err(InError::Message)?;
+    let image = pack_boot_sections(
+        &trampoline_bytes,
+        &sci_header,
+        &code,
+        &table_bytes,
+        &data,
+        data_base,
+    )
+    .map_err(InError::Message)?;
 
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)
@@ -780,28 +802,73 @@ fn print_owned_report(report: &inauguration::owned_compile::OwnedCompileReport) 
     }
 }
 
-fn write_boot_data_metadata(header: &mut [u8; 256], data_len: usize) {
-    let address = if data_len == 0 { 0u64 } else { 0x200000u64 };
+const DEFAULT_BOOT_DATA_BASE: u64 = 0x200000;
+
+fn build_boot_export_table(kernel_exports: &[(String, u32)]) -> Vec<u8> {
+    let entries_size = 8 + kernel_exports.len() * 16;
+    let mut name_blob: Vec<u8> = Vec::new();
+    let mut table_bytes: Vec<u8> = Vec::with_capacity(entries_size);
+    table_bytes.extend_from_slice(&(kernel_exports.len() as u64).to_le_bytes());
+    for (name, fn_off) in kernel_exports {
+        let name_off = (entries_size + name_blob.len()) as u64;
+        table_bytes.extend_from_slice(&name_off.to_le_bytes());
+        table_bytes.extend_from_slice(&(*fn_off as u64).to_le_bytes());
+        name_blob.extend_from_slice(name.as_bytes());
+        name_blob.push(0);
+    }
+    table_bytes.extend_from_slice(&name_blob);
+    table_bytes
+}
+
+fn boot_data_base_for_prefix(prefix: usize) -> std::result::Result<u64, String> {
+    let prefix_u64 =
+        u64::try_from(prefix).map_err(|_| "boot image section size overflow".to_string())?;
+    let end = 0x100000u64
+        .checked_add(prefix_u64)
+        .ok_or_else(|| "boot image section size overflow".to_string())?;
+    if end <= DEFAULT_BOOT_DATA_BASE {
+        return Ok(DEFAULT_BOOT_DATA_BASE);
+    }
+    let aligned = end
+        .checked_add(0xFFF)
+        .map(|n| n & !0xFFFu64)
+        .ok_or_else(|| "boot image exceeds 32-bit physical address space".to_string())?;
+    if aligned > (u32::MAX as u64) + 1 {
+        return Err("boot image exceeds 32-bit physical address space".into());
+    }
+    Ok(aligned)
+}
+
+fn write_boot_data_metadata(header: &mut [u8; 256], data_base: u64, data_len: usize) {
+    let address = if data_len == 0 { 0u64 } else { data_base };
     header[64..72].copy_from_slice(&address.to_le_bytes());
     header[72..80].copy_from_slice(&(data_len as u64).to_le_bytes());
 }
 
-// Multiboot loads the whole file contiguously at 0x100000. x86 lowering
-// fixes writable globals to 0x200000, so retain that exact file offset.
+// Multiboot loads the whole file contiguously at 0x100000. Retain the exact
+// file offset corresponding to `data_base` (0x200000 for smaller images, or
+// the next 4 KiB page boundary after code and exports for larger images).
 fn pack_boot_sections(
     trampoline: &[u8],
     header: &[u8],
     code: &[u8],
     exports: &[u8],
     data: &[u8],
+    data_base: u64,
 ) -> std::result::Result<Vec<u8>, String> {
     let prefix = [trampoline.len(), header.len(), code.len(), exports.len()]
         .into_iter()
         .try_fold(0usize, |sum, len| sum.checked_add(len))
         .ok_or_else(|| "boot image section size overflow".to_string())?;
-    let data_offset = 0x100000usize;
+    if data_base < DEFAULT_BOOT_DATA_BASE || (data_base & 0xFFF) != 0 {
+        return Err(format!("invalid boot writable data base 0x{data_base:x}"));
+    }
+    let data_offset = usize::try_from(data_base - 0x100000)
+        .map_err(|_| "boot image data offset overflow".to_string())?;
     if !data.is_empty() && prefix > data_offset {
-        return Err("boot image code/export sections overlap writable data at 0x200000".into());
+        return Err(format!(
+            "boot image code/export sections overlap writable data at 0x{data_base:x}"
+        ));
     }
     let length = if data.is_empty() {
         prefix
@@ -834,22 +901,26 @@ fn pack_boot_sections(
 
 #[cfg(test)]
 mod boot_data_tests {
-    use super::{pack_boot_sections, write_boot_data_metadata};
+    use super::{
+        DEFAULT_BOOT_DATA_BASE, boot_data_base_for_prefix, pack_boot_sections,
+        write_boot_data_metadata,
+    };
     #[test]
     fn boot_pack_retains_data_at_fixed_load_address() {
-        let image = pack_boot_sections(&[1], &[2], &[3], &[4], &[5, 6]).unwrap();
+        let image =
+            pack_boot_sections(&[1], &[2], &[3], &[4], &[5, 6], DEFAULT_BOOT_DATA_BASE).unwrap();
         assert_eq!(&image[..4], &[1, 2, 3, 4]);
         assert_eq!(image.len(), 0x100002);
         assert_eq!(&image[0x100000..], &[5, 6]);
         assert_eq!(
-            pack_boot_sections(&[1], &[], &[], &[], &[]).unwrap(),
+            pack_boot_sections(&[1], &[], &[], &[], &[], DEFAULT_BOOT_DATA_BASE).unwrap(),
             vec![1]
         );
     }
     #[test]
     fn boot_data_metadata_preserves_existing_header_fields() {
         let mut header = [7u8; 256];
-        write_boot_data_metadata(&mut header, 123);
+        write_boot_data_metadata(&mut header, DEFAULT_BOOT_DATA_BASE, 123);
         assert_eq!(&header[..64], &[7u8; 64]);
         assert_eq!(
             u64::from_le_bytes(header[64..72].try_into().unwrap()),
@@ -857,21 +928,35 @@ mod boot_data_tests {
         );
         assert_eq!(u64::from_le_bytes(header[72..80].try_into().unwrap()), 123);
         assert_eq!(&header[80..], &[7u8; 176]);
-        write_boot_data_metadata(&mut header, 0);
+        write_boot_data_metadata(&mut header, 0x201000, 456);
+        assert_eq!(
+            u64::from_le_bytes(header[64..72].try_into().unwrap()),
+            0x201000
+        );
+        assert_eq!(u64::from_le_bytes(header[72..80].try_into().unwrap()), 456);
+        write_boot_data_metadata(&mut header, 0x201000, 0);
         assert_eq!(&header[64..80], &[0u8; 16]);
     }
 
     #[test]
-    fn boot_pack_refuses_code_export_overlap() {
+    fn boot_pack_relocates_data_past_legacy_ceiling_and_still_refuses_overlap() {
         let code = vec![0; 0x100000];
+        assert_eq!(boot_data_base_for_prefix(0x100000).unwrap(), 0x200000);
+        assert_eq!(boot_data_base_for_prefix(0x100001).unwrap(), 0x201000);
+        assert_eq!(boot_data_base_for_prefix(0x101000).unwrap(), 0x201000);
+        assert_eq!(boot_data_base_for_prefix(0x101001).unwrap(), 0x202000);
         assert_eq!(
-            pack_boot_sections(&[], &[], &code, &[], &[2])
+            pack_boot_sections(&[], &[], &code, &[], &[2], DEFAULT_BOOT_DATA_BASE)
                 .unwrap()
                 .len(),
             0x100001
         );
+        let relocated = pack_boot_sections(&[], &[], &code, &[1], &[2], 0x201000).unwrap();
+        assert_eq!(relocated.len(), 0x101001);
+        assert_eq!(relocated[0x100000], 1);
+        assert_eq!(relocated[0x101000], 2);
         assert!(
-            pack_boot_sections(&[], &[], &code, &[1], &[2])
+            pack_boot_sections(&[], &[], &code, &[1], &[2], DEFAULT_BOOT_DATA_BASE)
                 .unwrap_err()
                 .contains("overlap")
         );
