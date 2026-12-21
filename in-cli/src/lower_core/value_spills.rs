@@ -28,7 +28,11 @@ fn is_addressable(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(_) => true,
         Expr::Field { base, .. } | Expr::Index { base, .. } => is_addressable(base),
-        Expr::Unary { op, expr } if crate::core_ir::rust_references::value_kind(op).is_some() => {
+        Expr::Unary { op, expr }
+            if crate::core_ir::rust_references::value_kind(op).is_some()
+                || op == crate::core_ir::rust_references::VIEW_READ
+                || op == crate::core_ir::rust_boxes::DEREF =>
+        {
             is_addressable(expr)
         }
         Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
@@ -55,7 +59,7 @@ fn expr_needs_spills(expr: &Expr, facts: &crate::typecheck::Facts) -> bool {
     if matches!(expr, Expr::Field { base, .. } if !is_addressable(base)) {
         return true;
     }
-    if matches!(expr, Expr::Unary { op, expr } if crate::core_ir::rust_references::value_kind(op).is_some() && !is_addressable(expr))
+    if matches!(expr, Expr::Unary { op, expr } if (crate::core_ir::rust_references::value_kind(op).is_some() || op == crate::core_ir::rust_references::VIEW_READ) && !is_addressable(expr))
     {
         return true;
     }
@@ -323,8 +327,14 @@ impl Lower {
                 **index = self.save((**index).clone(), out);
             }
             Expr::Field { base, .. } => self.stage_receiver_place(base, out),
+            Expr::Unary { op, expr: pointer } if op == crate::core_ir::rust_boxes::DEREF => {
+                // Capture the allocation address, never a copy of its pointee.
+                self.expr(pointer, out);
+                **pointer = self.save((**pointer).clone(), out);
+            }
             Expr::Unary { op, expr }
-                if crate::core_ir::rust_references::value_kind(op).is_some() =>
+                if crate::core_ir::rust_references::value_kind(op).is_some()
+                    || op == crate::core_ir::rust_references::VIEW_READ =>
             {
                 self.stage_receiver_place(expr, out);
             }
@@ -349,12 +359,24 @@ impl Lower {
     fn pattern_body(&mut self, body: &mut Vec<Stmt>, pattern: &str, typ: Option<Typ>) {
         let constants = self.constants.clone();
         let types = self.types.clone();
+        let mut bindings = typ
+            .as_ref()
+            .and_then(|typ| {
+                crate::core_ir::MatchPattern::parse(pattern)
+                    .ok()?
+                    .typed_bindings(typ, &|name| self.facts.pattern_fields(name))
+                    .ok()
+            })
+            .map(|bindings| bindings.into_iter().collect::<HashMap<_, _>>())
+            .unwrap_or_default();
         let mut names = HashSet::new();
         crate::core_bindings::reserve_pattern(pattern, &mut names);
         for name in names {
             self.constants.remove(&name);
-            self.types
-                .insert(name, typ.clone().unwrap_or(Typ::Generic("_".into())));
+            // Destructured bindings own their field types, not the scrutinee
+            // type. Unproved patterns must also shadow any outer source facts.
+            let typ = bindings.remove(&name).unwrap_or(Typ::Generic("_".into()));
+            self.types.insert(name, typ);
         }
         self.body(body);
         self.constants = constants;
@@ -513,9 +535,19 @@ impl Lower {
         }
 
         if let Expr::Unary { op, expr: referent } = expr
-            && crate::core_ir::rust_references::value_kind(op).is_some()
+            && (crate::core_ir::rust_references::value_kind(op).is_some()
+                || op == crate::core_ir::rust_references::VIEW_READ)
         {
             self.stage_receiver_place(referent, out);
+            return;
+        }
+
+        if let Expr::Field { base, .. } = expr {
+            // A field projection borrows its receiver place. Capture effectful
+            // producers without moving a borrowed Box into an owned temporary.
+            if !is_addressable(base) || expr_needs_spills(base, &self.facts) {
+                self.stage_receiver_place(base, out);
+            }
             return;
         }
 

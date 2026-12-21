@@ -5,20 +5,42 @@ use crate::native_emit::NativeSection;
 use crate::native_emit::x86_64_lower::{lower_linux_module, patch_absolute_reference};
 
 pub(crate) fn lower_x86_executable(module: &UnifiedModule, entry: &str) -> Result<Vec<u8>, String> {
-    let returns_status = module
+    lower_executable(module, entry, false)
+}
+
+pub(crate) fn lower_x86_executable_with_result_channel(
+    module: &UnifiedModule,
+    entry: &str,
+) -> Result<Vec<u8>, String> {
+    lower_executable(module, entry, true)
+}
+
+fn lower_executable(
+    module: &UnifiedModule,
+    entry: &str,
+    result_channel: bool,
+) -> Result<Vec<u8>, String> {
+    let result_tag = module
         .decls
         .iter()
         .find_map(|decl| match decl {
             Decl::Function {
                 name, params, ret, ..
             } if name == entry && params.is_empty() => match ret.canonical() {
-                Typ::Int | Typ::Bool => Some(true),
-                Typ::Void => Some(false),
+                Typ::Int => Some(1u8),
+                Typ::Bool => Some(2u8),
+                Typ::Void => Some(if result_channel { 3u8 } else { 0u8 }),
+                Typ::Float if result_channel => Some(4u8),
                 _ => None,
             },
             _ => None,
         })
-        .ok_or("native ELF requires a no-argument Int, Bool or Void entry")?;
+        .ok_or(if result_channel {
+            "native ELF result channel requires a no-argument Int, Bool, Void or Float entry"
+        } else {
+            "native ELF requires a no-argument Int, Bool or Void entry"
+        })?;
+    let returns_status = matches!(result_tag, 1 | 2);
     struct WidthGuard(bool);
     impl Drop for WidthGuard {
         fn drop(&mut self) {
@@ -35,6 +57,7 @@ pub(crate) fn lower_x86_executable(module: &UnifiedModule, entry: &str) -> Resul
     for symbol in &lowered.externs {
         let code = match symbol.as_str() {
             "malloc" => linux_malloc(),
+            crate::inrt::INRT_STR_CONCAT => linux_str_concat(),
             // SysV memcpy returns its original destination and clears DF.
             "memcpy" => vec![0x48, 0x89, 0xf8, 0x48, 0x89, 0xd1, 0xfc, 0xf3, 0xa4, 0xc3],
             "abort" => vec![
@@ -73,6 +96,38 @@ pub(crate) fn lower_x86_executable(module: &UnifiedModule, entry: &str) -> Resul
             .map_err(|_| "native ELF entry call exceeds rel32")?;
     lowered.code.push(0xe8);
     lowered.code.extend_from_slice(&displacement.to_le_bytes());
+    if result_channel {
+        // A runtime error must never produce a valid result record.
+        lowered
+            .code
+            .extend_from_slice(&[0x49, 0x83, 0x3f, 0, 0x0f, 0x85]);
+        let error_jump = lowered.code.len();
+        lowered.code.extend_from_slice(&0i32.to_le_bytes());
+        if result_tag == 3 {
+            lowered.code.extend_from_slice(&[0x31, 0xc0]); // xor eax,eax
+        }
+        lowered.code.extend_from_slice(&[
+            0x48, 0x83, 0xec, 24, // sub rsp,24
+            0x48, 0x89, 0x44, 0x24, 16, // mov [rsp+16],rax
+            0xc7, 0x04, 0x24, b'I', b'N', b'R', b'1', // magic
+            0xc6, 0x44, 0x24, 4, result_tag, // type
+            0x48, 0x89, 0x44, 0x24, 5, // payload
+            0xb8, 1, 0, 0, 0, // write
+            0xbf, 3, 0, 0, 0, // fd 3
+            0x48, 0x89, 0xe6, // buffer
+            0xba, 13, 0, 0, 0, // length
+            0x0f, 0x05, // syscall
+            0x48, 0x83, 0xf8, 13, // cmp rax,13
+            0x74, 12, // je success
+            0xbf, 125, 0, 0, 0, // failure status
+            0xb8, 60, 0, 0, 0, 0x0f, 0x05, // exit
+            0x48, 0x8b, 0x44, 0x24, 16, // restore result
+            0x48, 0x83, 0xc4, 24, // add rsp,24
+        ]);
+        let displacement = i32::try_from(lowered.code.len() - error_jump - 4)
+            .map_err(|_| "native ELF result error branch exceeds rel32")?;
+        lowered.code[error_jump..error_jump + 4].copy_from_slice(&displacement.to_le_bytes());
+    }
     if returns_status {
         lowered.code.extend_from_slice(&[0x48, 0x89, 0xc7]); // mov rdi,rax
     } else {
@@ -163,4 +218,58 @@ fn linux_malloc() -> Vec<u8> {
         0x0f, 0x05, 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0x72, 2, 0x31, 0xc0, 0xc3,
     ]);
     code
+}
+
+fn linux_str_concat() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    // Preserve the inputs and their byte lengths across mmap's syscall ABI.
+    e.emit_insns(&x::push_r(7)); // left
+    e.emit_insns(&x::push_r(6)); // right
+    e.emit_insns(&x::mov_r_m(8, 7, 0));
+    e.emit_insns(&x::mov_r_m(9, 6, 0));
+    e.emit_insns(&x::push_r(8));
+    e.emit_insns(&x::push_r(9));
+    e.emit_insns(&x::mov_rr(6, 8));
+    e.emit_insns(&x::add_rr(6, 9));
+    let sum_overflow = e.len();
+    e.emit_insns(&x::jcc_near(2, 0)); // carry
+    e.emit_insns(&x::add_rmi8(6, 8)); // instring header
+    let header_overflow = e.len();
+    e.emit_insns(&x::jcc_near(2, 0));
+    e.emit_insns(&x::mov_rr(7, 6)); // malloc(size)
+    e.emit_insns(&x::sub_rsp_i8(8)); // align the stack for the helper call
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::add_rmi8(x::RSP, 8));
+    e.emit_insns(&x::test_rr(0, 0));
+    let allocation_failed = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_r_m(8, 4, 8)); // len(left)
+    e.emit_insns(&x::mov_r_m(9, 4, 0)); // len(right)
+    e.emit_insns(&x::mov_rr(1, 8));
+    e.emit_insns(&x::add_rr(1, 9));
+    e.emit_insns(&x::mov_m_r(0, 0, 1)); // header
+    e.emit_insns(&x::mov_rr(7, 0));
+    e.emit_insns(&x::add_rmi8(7, 8)); // destination payload
+    e.emit_insns(&x::mov_r_m(6, 4, 24));
+    e.emit_insns(&x::add_rmi8(6, 8)); // left payload
+    e.emit_insns(&x::mov_rr(1, 8));
+    e.emit_insns(&[0xfc, 0xf3, 0xa4]); // cld; rep movsb
+    e.emit_insns(&x::mov_r_m(6, 4, 16));
+    e.emit_insns(&x::add_rmi8(6, 8)); // right payload, no word padding
+    e.emit_insns(&x::mov_rr(1, 9));
+    e.emit_insns(&[0xf3, 0xa4]);
+    e.emit_insns(&x::add_rmi8(x::RSP, 32));
+    e.emit_insns(&[0xc3]);
+    for branch in [sum_overflow, header_overflow, allocation_failed] {
+        e.patch_u32(branch + 2, e.len() - branch - 6);
+    }
+    // Allocation failure must not return an invalid String to generated code.
+    e.emit_insns(&x::load_i64(7, i64::from(crate::inrt::INRT_TRAP_EXIT_CODE)));
+    e.emit_insns(&x::load_i64(0, 231)); // exit_group
+    e.emit_insns(&[0x0f, 0x05, 0x0f, 0x0b]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
 }
