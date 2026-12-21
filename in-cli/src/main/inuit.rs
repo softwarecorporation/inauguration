@@ -46,7 +46,9 @@ pub enum InuitCommand {
 ///
 /// A name without a directory in it is not taken as the named program: it
 /// would be checked beside the current directory and run from the path, which
-/// may hold a different file. It is looked up on the path instead.
+/// may hold a different file. It is looked up on the path under its own name
+/// first, so that `inuit-debug` names a program of its own, and then the file
+/// called `inuit` is looked up.
 ///
 /// The caller reads `INUIT_BIN` and `PATH` and passes them in, so the lookup
 /// itself changes nothing and the tests of this file do not touch the
@@ -55,7 +57,8 @@ fn inuit_program(
     named: Option<std::ffi::OsString>,
     paths: Option<std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
-    if let Some(named) = named.filter(|named| {
+    let named = named.filter(|named| !named.is_empty());
+    if let Some(named) = named.as_ref().filter(|named| {
         let named = std::path::Path::new(named);
         named.is_absolute() || named.components().count() > 1
     }) {
@@ -64,7 +67,21 @@ fn inuit_program(
             return Some(named);
         }
     }
-    std::env::split_paths(&paths?)
+    let directories: Vec<std::path::PathBuf> = std::env::split_paths(&paths?).collect();
+    let bare = named.filter(|named| {
+        std::path::Path::new(named).components().count() == 1
+            && !std::path::Path::new(named).is_absolute()
+    });
+    if let Some(found) = bare.and_then(|bare| {
+        directories
+            .iter()
+            .map(|dir| dir.join(&bare))
+            .find(|program| runnable(program))
+    }) {
+        return Some(found);
+    }
+    directories
+        .iter()
         .map(|dir| dir.join("inuit"))
         .find(|program| runnable(program))
 }
@@ -189,6 +206,25 @@ mod tests {
         assert_eq!(found, direct);
         assert_eq!(direct, Some(program));
         assert_eq!(inuit_program(None, None), None);
+    }
+
+    #[test]
+    fn a_bare_name_of_its_own_is_looked_up_before_inuit() {
+        let folder = std::env::temp_dir().join(format!("inuit-own-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let other = empty_program(&folder, "inuit");
+        let named = empty_program(&folder, "inuit-debug");
+        let paths = std::env::join_paths([&folder]).unwrap();
+        let found = inuit_program(Some("inuit-debug".into()), Some(paths.clone()));
+        // A bare name that the path does not hold gives way to `inuit`.
+        let fallback = inuit_program(Some("inuit-release".into()), Some(paths));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(
+            found,
+            Some(named),
+            "a bare name is looked up under its own name"
+        );
+        assert_eq!(fallback, Some(other));
     }
 
     #[test]
