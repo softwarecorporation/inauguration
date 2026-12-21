@@ -1471,6 +1471,28 @@ impl Ctx {
                 a(1),
                 a(2)
             ),
+            "cpuid" => format!(
+                "__extension__({{ uint32_t _leaf = (uint32_t)({}); uint32_t _sub = (uint32_t)({}); volatile uint32_t *_o = (volatile uint32_t*)({}); uint32_t _a, _b, _c, _d; __asm__ volatile(\"cpuid\" : \"=a\"(_a), \"=b\"(_b), \"=c\"(_c), \"=d\"(_d) : \"a\"(_leaf), \"c\"(_sub) : \"memory\"); _o[0] = _a; _o[1] = _b; _o[2] = _c; _o[3] = _d; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
+            "rdrand64" => format!(
+                "__extension__({{ volatile uint64_t *_o = (volatile uint64_t*)({}); uint64_t _v = 0; unsigned char _ok = 0; __asm__ volatile(\"rdrand %0; setc %1\" : \"=r\"(_v), \"=qm\"(_ok) : : \"cc\"); if (_ok) *_o = _v; (int64_t)_ok; }})",
+                a(0)
+            ),
+            "mem_fill8" | "mem-fill8" => format!(
+                "__extension__({{ volatile uint8_t *_d = (volatile uint8_t*)({}); uint8_t _v = (uint8_t)({}); int64_t _n = (int64_t)({}); for (int64_t _i = 0; _i < _n; _i++) _d[_i] = _v; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
+            "mem_copy8" | "mem-copy8" => format!(
+                "__extension__({{ volatile uint8_t *_d = (volatile uint8_t*)({}); const volatile uint8_t *_s = (const volatile uint8_t*)({}); int64_t _n = (int64_t)({}); for (int64_t _i = 0; _i < _n; _i++) _d[_i] = _s[_i]; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
             "mem_fill64" | "mem-fill64" => format!(
                 "__extension__({{ volatile uint64_t *_d = (volatile uint64_t*)({}); uint64_t _v = (uint64_t)({}); int64_t _n = (int64_t)({}); for (int64_t _i = 0; _i < _n; _i++) _d[_i] = _v; }})",
                 a(0),

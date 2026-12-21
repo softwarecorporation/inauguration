@@ -15,11 +15,13 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use syn::parse::Parser;
 
+mod callable_bounds;
 mod collections;
 mod enums;
 mod function_access;
 mod imports;
 pub(crate) mod integer_parse;
+mod item_macros;
 mod type_aliases;
 mod unary_methods;
 
@@ -87,6 +89,7 @@ fn parse_rust_source_unit(
     // Build one source catalog before lowering any module. Parsing external files
     // as independent roots loses crate/super imports, visibility and alias proofs.
     load_source_modules(&mut file.items, base_dir, base_dir, &mut HashSet::new(), 0)?;
+    item_macros::expand(&mut file)?;
     let catalog = if owns_crate_root {
         type_aliases::Catalog::new(&file)
     } else {
@@ -940,27 +943,51 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Fn(f) => {
-                let obligations = unary_methods::generic_neg_obligations(file, f);
-                let mut declaration = lower_fn(f.clone());
-                match obligations {
-                    Ok(Some(obligations)) => {
-                        if let Decl::Function { body, .. } = &mut declaration {
-                            for statement in body {
-                                if let Stmt::Expr(Expr::Unary { op, expr }) = statement
-                                    && op == crate::core_ir::rust_generics::CONSTRAINTS
-                                    && matches!(expr.as_ref(), Expr::UnitLit)
-                                {
-                                    *op = crate::core_ir::rust_generics::neg_bounds(&obligations);
+                let mut function = f.clone();
+                let explicit_arity = callable_bounds::desugar_arguments(&mut function);
+                let obligations =
+                    unary_methods::generic_neg_obligations(file, &function).map(|values| {
+                        values.map(|values| crate::core_ir::rust_generics::neg_bounds(&values))
+                    });
+                let callables = callable_bounds::obligations(file, &function).map(|values| {
+                    values.map(|values| crate::core_ir::rust_generics::callable_bounds(&values))
+                });
+                let traits = type_aliases::generic_trait_bounds(&function).map(|values| {
+                    values.map(|values| crate::core_ir::rust_generics::trait_bounds(&values))
+                });
+                let mut declaration = lower_fn(function);
+                if let (Some(arity), Decl::Function { body, .. }) =
+                    (explicit_arity, &mut declaration)
+                {
+                    body.insert(
+                        0,
+                        Stmt::Expr(Expr::Unary {
+                            op: crate::core_ir::rust_generics::explicit_arity(arity),
+                            expr: Box::new(Expr::UnitLit),
+                        }),
+                    );
+                }
+                for obligations in [obligations, callables, traits] {
+                    match obligations {
+                        Ok(Some(obligations)) => {
+                            if let Decl::Function { body, .. } = &mut declaration {
+                                for statement in body {
+                                    if let Stmt::Expr(Expr::Unary { op, expr }) = statement
+                                        && op == crate::core_ir::rust_generics::CONSTRAINTS
+                                        && matches!(expr.as_ref(), Expr::UnitLit)
+                                    {
+                                        *op = obligations.clone();
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(proof) => {
-                        if let Decl::Function { body, .. } = &mut declaration {
-                            body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
+                        Err(proof) => {
+                            if let Decl::Function { body, .. } = &mut declaration {
+                                body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
+                            }
                         }
+                        Ok(None) => {}
                     }
-                    Ok(None) => {}
                 }
                 decls.push(declaration);
             }
@@ -1070,7 +1097,12 @@ fn lower_file_items_at_visited(
                                 sig: method.sig.clone(),
                                 block: Box::new(block.clone()),
                             };
-                            decls.push(lower_fn(f));
+                            let mut declaration = lower_fn(f);
+                            if let Decl::Function { name, .. } = &mut declaration {
+                                // A default body belongs to its trait, never the free-function namespace.
+                                *name = format!("{}::{name}", tr.ident);
+                            }
+                            decls.push(declaration);
                         }
                     }
                 }
@@ -1564,6 +1596,9 @@ fn alias_fn(decls: &mut Vec<Decl>, full: &str, short: &str, file: &syn::File, ro
                 Stmt::Expr(Expr::Unary { op, expr })
                     if (op == crate::core_ir::rust_generics::CONSTRAINTS
                         || crate::core_ir::rust_generics::is_neg_bounds(op)
+                        || crate::core_ir::rust_generics::is_callable_bounds(op)
+                        || crate::core_ir::rust_generics::is_trait_bounds(op)
+                        || crate::core_ir::rust_generics::decode_explicit_arity(op).is_some()
                         || crate::core_ir::rust_callables::is_declaration(op))
                         && matches!(expr.as_ref(), Expr::UnitLit)
             )).cloned().collect::<Vec<_>>();
@@ -2231,10 +2266,9 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                                 },
                             )
                         } else if let Typ::Named(name) = &proof
-                            && let Some(mut reference) =
-                                crate::core_ir::rust_references::decode(name)
+                            && let Some(reference) = crate::core_ir::rust_references::decode(name)
                         {
-                            reference.runtime = runtime;
+                            // A by-value reference receiver already names its pointee layout.
                             crate::core_ir::rust_references::typ(reference)
                         } else {
                             runtime
@@ -2283,13 +2317,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             decls.push(declaration);
         }
     }
-    let mut self_proof = map_type(&i.self_ty);
-    if let Typ::Named(name) = &self_proof
-        && let Some(mut reference) = crate::core_ir::rust_references::decode(name)
-    {
-        reference.runtime = Typ::Named(self_type.clone());
-        self_proof = crate::core_ir::rust_references::typ(reference);
-    }
+    let self_proof = map_type(&i.self_ty);
     crate::core_bindings::rewrite_type_annotations(&mut decls, &|name| {
         (name == "Self" || name.starts_with("Self::")).then(|| {
             resolve_impl_type(Typ::Named(name.into()), &self_proof, i)
@@ -3101,11 +3129,17 @@ fn map_type(ty: &syn::Type) -> Typ {
             };
             if matches!(&typ, Typ::Vector(_)) {
                 // shortcut: vector borrows need an address ABI before header mutations can be shared.
-                Typ::Named("#unsupported-borrowed-vector".into())
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "borrowed Rust vectors require shared header storage".into(),
+                )
+                .typ()
             } else if matches!(&typ, Typ::Named(name) if crate::core_ir::tuples::fields(name).is_some())
             {
                 // shortcut: tuple borrows need reference types and an address ABI before native execution.
-                Typ::Named("#unsupported-borrowed-tuple".into())
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "borrowed Rust tuples require shared aggregate storage".into(),
+                )
+                .typ()
             } else {
                 let runtime = crate::core_ir::rust_references::erase_type(typ.clone());
                 crate::core_ir::rust_references::typ(
@@ -4477,10 +4511,41 @@ fn lower_expr_with_types_inner(
                 )
             }
             syn::Lit::Bool(b) => Expr::BoolLit(b.value),
-            syn::Lit::Str(s) => Expr::StringLit(s.value()),
+            // Rust literals are borrowed str values, not owned String values.
+            // Preserve that source identity until reference ABI erasure.
+            syn::Lit::Str(s) => Expr::Unary {
+                op: crate::core_ir::rust_references::SHARED_VALUE.into(),
+                expr: Box::new(Expr::StringLit(s.value())),
+            },
             _ => Expr::Ident(l.lit.to_token_stream().to_string()),
         },
         syn::Expr::Path(p) => {
+            if call_target
+                && p.qself.is_none()
+                && p.path
+                    .segments
+                    .last()
+                    .is_some_and(|part| part.ident == "new")
+            {
+                let mut owner = p.path.clone();
+                owner.segments.pop();
+                if !owner.segments.is_empty()
+                    && let Some(constructor) = type_aliases::box_constructor(&owner)
+                {
+                    if !matches!(
+                        p.path.segments.last().unwrap().arguments,
+                        syn::PathArguments::None
+                    ) {
+                        return Expr::Ident(
+                            crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                "Box::new requires zero method type arguments".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
+                    return Expr::Ident(constructor);
+                }
+            }
             let scoped_path = match scoped_vector_path(&p.path) {
                 Ok(path) => path,
                 Err(proof) => return Expr::Ident(proof.symbol()),
@@ -4822,10 +4887,34 @@ fn lower_expr_with_types_inner(
                 _ => ef.member.to_token_stream().to_string(),
             },
         },
-        syn::Expr::Index(index) => Expr::Index {
-            base: Box::new(lower_expr_with_types(&index.expr, local_types)),
-            index: Box::new(lower_expr_with_types(&index.index, local_types)),
-        },
+        syn::Expr::Index(index) => {
+            let base = lower_expr_with_types(&index.expr, local_types);
+            let index_value = lower_expr_with_types(&index.index, local_types);
+            if matches!(&index_value, Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Ident(name)
+                    if matches!(name.as_str(), "range-exclusive" | "range-inclusive" | "range-from" | "range-to" | "range-to-inclusive" | "range-full")))
+            {
+                // Range indexing produces a borrowed view, not one element.
+                // Its offset/length and aliasing need an owned slice ABI before
+                // either type inference or native scalar indexing can use it.
+                Expr::Block {
+                    // Retain source obligations in both operands even though
+                    // the view itself cannot yet be executed.
+                    body: vec![Stmt::Expr(base), Stmt::Expr(index_value)],
+                    result: Some(Box::new(Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                            "Rust range indexing requires source-owned slice views".into(),
+                        )
+                        .symbol(),
+                    ))),
+                }
+            } else {
+                Expr::Index {
+                    base: Box::new(base),
+                    index: Box::new(index_value),
+                }
+            }
+        }
         syn::Expr::Cast(cast) => {
             let target_type = map_type(&cast.ty);
             if let Some(failure) = crate::core_ir::type_proofs::failure_in_type(&target_type) {
@@ -5067,7 +5156,13 @@ fn lower_expr_with_types_inner(
         },
         syn::Expr::Struct(s) => {
             enums::record_value(s, local_types).unwrap_or_else(|| Expr::StructInit {
-                name: nominal_path_name(&s.path),
+                name: match map_type(&syn::Type::Path(syn::TypePath {
+                    qself: s.qself.clone(),
+                    path: s.path.clone(),
+                })) {
+                    Typ::Named(name) => name,
+                    _ => nominal_path_name(&s.path),
+                },
                 fields: s
                     .fields
                     .iter()
@@ -8288,7 +8383,7 @@ mod forwarding_generic_contract_tests {
             };
             assert_eq!(type_params, &["T"]);
             assert_eq!(params[0].1, Typ::Generic("T".into()));
-            assert_eq!(ret, &Typ::Named("crate::child::Output".into()));
+            assert_eq!(ret, &Typ::Named("child::Output".into()));
             assert_eq!(
                 body.iter()
                     .filter(|stmt| matches!(stmt, Stmt::Return(Some(Expr::Call { .. }))))
