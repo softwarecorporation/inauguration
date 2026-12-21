@@ -85,23 +85,32 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
             &mut var_nodes,
         );
     }
-    // The names the entry gives to functions, which another function calls.
+    // The functions the top level declares with `function`.
+    let functions: HashSet<String> = func_nodes
+        .iter()
+        .filter_map(|function| function.child_by_field_name("name"))
+        .map(|name| node_txt(src, name).trim().to_string())
+        .collect();
+    // How many times the top level binds each name. `var f = 42` binds the
+    // name of `function f() {}` a second time and leaves a number in it.
+    let mut bound: HashMap<String, usize> = HashMap::new();
     let mut names: Vec<Node> = func_nodes
         .iter()
         .filter_map(|function| function.child_by_field_name("name"))
         .collect();
     for declaration in &var_nodes {
-        names.extend(
-            declaration
-                .named_children(&mut declaration.walk())
-                .filter(|child| child.kind() == "variable_declarator")
-                .filter_map(|declarator| declarator.child_by_field_name("name")),
-        );
+        for declarator in declaration
+            .named_children(&mut declaration.walk())
+            .filter(|child| child.kind() == "variable_declarator")
+        {
+            names.extend(declarator.child_by_field_name("name"));
+        }
     }
-    let declared: HashSet<String> = names
-        .into_iter()
-        .map(|name| node_txt(src, name).trim().to_string())
-        .collect();
+    for name in names {
+        *bound
+            .entry(node_txt(src, name).trim().to_string())
+            .or_default() += 1;
+    }
     for f in func_nodes {
         if let Some(d) = js_function_decl(src, f, strict) {
             decls.push(d);
@@ -128,30 +137,26 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
 
     // `exports.f = …` and `module.exports.f = …` publish a function.
     let mut exported = Vec::new();
-    // Names that statements at the top level assign to when the package loads.
-    let mut reassigned = Vec::new();
-    // What a statement at the top level calls that Inauguration cannot follow.
-    let mut called: Option<String> = None;
+    // A statement at the top level whose effect Inauguration cannot follow.
+    let mut unfollowed: Option<String> = None;
     if strict {
         // A later assignment replaces an earlier one, so only the last
         // assignment to a property decides what the package offers.
         let mut assignments: Vec<(String, Option<Decl>)> = Vec::new();
         let mut last: HashMap<String, usize> = HashMap::new();
-        // The statements are read once, in order. A statement Inauguration
-        // does not follow may replace any function published with `exports`.
-        let mut opaque = false;
+        // The statements are read once, in order. One Inauguration cannot
+        // follow may change any function of the package.
         for statement in root.named_children(&mut root.walk()) {
-            match top_level(src, statement) {
-                TopLevel::Export(property, function) => {
+            match followed(src, statement, &functions) {
+                Followed::Export(property, function) => {
                     last.insert(property.clone(), assignments.len());
                     assignments.push((property, function));
                 }
-                // A statement other than a plain assignment to one property
-                // may replace any function published with `exports`.
-                TopLevel::Declaration | TopLevel::Other => opaque |= names_module(src, statement),
+                Followed::Declaration => {}
+                Followed::Not(kind) => {
+                    unfollowed.get_or_insert(kind);
+                }
             }
-            called = called.or_else(|| calls_unfollowed(src, statement, &declared));
-            reassigned.extend(written(src, statement));
         }
         for position in 0..assignments.len() {
             let property = assignments[position].0.clone();
@@ -161,11 +166,7 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
                 continue;
             };
             if is_last {
-                exported.push(if opaque {
-                    refused_export(&property, EXPORTS_OPAQUE)
-                } else {
-                    decl
-                });
+                exported.push(decl);
             } else if replaced {
                 // A later value that is not a function replaced this function.
                 // Offer the name as refused, so a program that calls it learns why.
@@ -206,22 +207,21 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
                 .entry(decl.trim_start_matches("exports.").to_string())
                 .or_default() += 1;
         }
-        // A call made while the package loads may change any of them.
-        if let Some(what) = called {
-            let marker = format!("a call made while the package loads to {what}");
+        // A statement Inauguration cannot follow may change any of them.
+        if let Some(kind) = unfollowed {
+            let marker = format!("a statement at the top level Inauguration cannot follow: {kind}");
             for decl in exported.iter_mut().chain(decls.iter_mut()) {
                 if let Decl::Function { body, .. } = decl {
                     body.insert(0, refused_body_stmt(&marker));
                 }
             }
         }
-        // A top-level assignment to a declared function replaces it as well.
         for decl in exported.iter_mut().chain(decls.iter_mut()) {
             let Decl::Function { name, body, .. } = decl else {
                 continue;
             };
-            let defined_again = definitions.get(name.trim_start_matches("exports.")) > Some(&1)
-                || reassigned.iter().any(|target| target == name);
+            let name = name.trim_start_matches("exports.");
+            let defined_again = definitions.get(name) > Some(&1) || bound.get(name) > Some(&1);
             if defined_again {
                 body.insert(0, refused_body_stmt("a second definition of the same name"));
             }
@@ -381,150 +381,215 @@ fn exported_property(src: &[u8], statement: Node<'_>) -> Option<String> {
     }
 }
 
-/// What one statement at the top level of a package entry does.
-enum TopLevel {
-    /// A declaration. Only the functions it declares are read.
+/// What Inauguration follows of one statement at the top level of a package
+/// entry.
+enum Followed {
+    /// A declaration that runs no code while the package loads.
     Declaration,
-    /// `exports.f = value`, the one write of the statement, with the function
-    /// it assigns when the value is one.
+    /// An assignment to one exported property whose value has no effect, with
+    /// the function it assigns when the value is one.
     Export(String, Option<Decl>),
-    /// Any other statement. Inauguration follows neither its reads nor its
-    /// writes, so the functions they may replace are refused.
-    Other,
+    /// A statement with an effect Inauguration does not follow, by its kind.
+    Not(String),
 }
 
-fn top_level(src: &[u8], statement: Node<'_>) -> TopLevel {
-    match statement.kind() {
-        "function_declaration"
-        | "generator_function_declaration"
-        | "class_declaration"
-        | "lexical_declaration"
-        | "variable_declaration"
-        | "export_statement" => TopLevel::Declaration,
-        "expression_statement" => {
-            let assignment = statement
-                .named_child(0)
-                .filter(|node| node.kind() == "assignment_expression");
-            // `exports.g = exports.f = …` writes two properties. Inauguration
-            // reads neither of them.
-            let plain = assignment.is_some_and(|node| {
-                node.child_by_field_name("right")
-                    .is_none_or(|right| !has_write(right))
-            });
-            match (plain, exported_property(src, statement)) {
-                (true, Some(property)) => {
-                    TopLevel::Export(property, js_exported_function(src, statement, true))
-                }
-                _ => TopLevel::Other,
+fn followed(src: &[u8], statement: Node<'_>, functions: &HashSet<String>) -> Followed {
+    let kind = statement.kind();
+    match kind {
+        "comment" | "empty_statement" => Followed::Declaration,
+        "function_declaration" | "generator_function_declaration"
+            if statement.child_by_field_name("decorator").is_none() =>
+        {
+            Followed::Declaration
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let declarators = statement
+                .named_children(&mut statement.walk())
+                .filter(|child| child.kind() != "comment")
+                .all(|declarator| {
+                    declarator.kind() == "variable_declarator"
+                        && declarator
+                            .child_by_field_name("name")
+                            .is_some_and(|name| name.kind() == "identifier")
+                        && declarator
+                            .child_by_field_name("value")
+                            .is_none_or(|value| inert_value(src, value, functions))
+                });
+            if declarators {
+                Followed::Declaration
+            } else {
+                Followed::Not(kind.to_string())
             }
         }
-        _ => TopLevel::Other,
-    }
-}
-
-/// Whether the code of a statement that runs when the package loads names
-/// the exports object.
-fn names_module(src: &[u8], statement: Node<'_>) -> bool {
-    let mut found = false;
-    load_time(statement, false, &mut |node| {
-        found |= node.kind() == "identifier" && matches!(node_txt(src, node), "exports" | "module");
-    });
-    found
-}
-
-/// Call `visit` on every node of a statement that runs when the package is
-/// loaded: everything outside a function body, and the body of a function
-/// called at once. `callee` says that `node` is the function a call invokes.
-fn load_time<'a>(node: Node<'a>, callee: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(node);
-    let is_function = matches!(
-        node.kind(),
-        "function_declaration"
-            | "generator_function_declaration"
-            | "function_expression"
-            | "arrow_function"
-            | "class_declaration"
-            | "method_definition"
-    );
-    if is_function && !callee {
-        return;
-    }
-    for child in node.named_children(&mut node.walk()) {
-        // `(function () { … })()` calls the function through parentheses.
-        let called = (callee && node.kind() == "parenthesized_expression")
-            || (node.kind() == "call_expression"
-                && node.child_by_field_name("function") == Some(child));
-        load_time(child, called, visit);
-    }
-}
-
-/// A call a statement makes while the package loads that Inauguration cannot
-/// follow: one to a function of the package, or one that receives a function
-/// of the package. The result says which.
-fn calls_unfollowed(src: &[u8], statement: Node<'_>, declared: &HashSet<String>) -> Option<String> {
-    let mut called = None;
-    load_time(statement, false, &mut |node| {
-        if called.is_some() || node.kind() != "call_expression" {
-            return;
-        }
-        if let Some(name) = called_name(src, node).filter(|name| declared.contains(*name)) {
-            called = Some(format!("`{name}`"));
-            return;
-        }
-        // A function handed to another function may run now.
-        let receives = node
-            .child_by_field_name("arguments")
-            .is_some_and(|arguments| {
-                arguments
-                    .named_children(&mut arguments.walk())
-                    .any(|argument| {
-                        matches!(
-                            unparenthesized(argument).kind(),
-                            "arrow_function" | "function_expression"
-                        )
-                    })
+        "export_statement" => match statement.child_by_field_name("declaration") {
+            Some(declaration)
+                if !matches!(followed(src, declaration, functions), Followed::Declaration) =>
+            {
+                Followed::Not(kind.to_string())
+            }
+            Some(_) => Followed::Declaration,
+            None => Followed::Not(kind.to_string()),
+        },
+        "class_declaration" if class_runs_nothing(statement) => Followed::Declaration,
+        "expression_statement" => {
+            // A directive such as "use strict" is a literal and does nothing.
+            let literal = statement.named_child(0).is_some_and(|expression| {
+                matches!(
+                    expression.kind(),
+                    "string" | "number" | "true" | "false" | "null"
+                )
             });
-        if receives {
-            called = Some("a function it defines".to_string());
+            match (!literal, export_write(src, statement, functions)) {
+                (false, _) => Followed::Declaration,
+                (_, Some((property, function))) => Followed::Export(property, function),
+                (_, None) => Followed::Not(kind.to_string()),
+            }
         }
-    });
-    called
+        _ => Followed::Not(kind.to_string()),
+    }
 }
 
-/// The name an assignment writes to, when it writes to a plain name.
-fn write_target<'a>(src: &'a [u8], node: Node<'a>) -> Option<&'a str> {
-    let target = match node.kind() {
-        "assignment_expression" | "augmented_assignment_expression" => {
-            node.child_by_field_name("left")?
+/// A value that has no effect while the package loads: a function, whose body
+/// runs when it is called, a literal, the name of a declared function, an
+/// operator on such a value, or a call to `require` with a string.
+fn inert_value(src: &[u8], value: Node<'_>, functions: &HashSet<String>) -> bool {
+    match value.kind() {
+        "arrow_function" | "function_expression" => true,
+        "number" | "string" | "true" | "false" | "null" => true,
+        // A function declaration is initialized before any statement runs.
+        "identifier" => functions.contains(node_txt(src, value).trim()),
+        "unary_expression" => {
+            let operator = value
+                .child_by_field_name("operator")
+                .is_some_and(|operator| {
+                    matches!(node_txt(src, operator), "-" | "+" | "!" | "void" | "typeof")
+                });
+            operator
+                && value
+                    .child_by_field_name("argument")
+                    .is_some_and(|argument| inert_value(src, argument, functions))
         }
-        "update_expression" => node.child_by_field_name("argument")?,
-        _ => return None,
+        "call_expression" => {
+            let callee = unparenthesized(value.child_by_field_name("function").unwrap_or(value));
+            callee.kind() == "identifier"
+                && node_txt(src, callee) == "require"
+                && value
+                    .child_by_field_name("arguments")
+                    .is_some_and(|arguments| {
+                        let mut cursor = arguments.walk();
+                        let mut arguments = arguments.named_children(&mut cursor);
+                        arguments
+                            .next()
+                            .is_some_and(|argument| argument.kind() == "string")
+                            && arguments.next().is_none()
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// An assignment to one exported property whose value has no effect, with the
+/// function it assigns when the value is one. `Object.defineProperty(exports,
+/// "key", …)` counts as an assignment of a value that is not a function.
+fn export_write(
+    src: &[u8],
+    statement: Node<'_>,
+    functions: &HashSet<String>,
+) -> Option<(String, Option<Decl>)> {
+    let assignment = statement.named_child(0)?;
+    if assignment.kind() == "call_expression" {
+        return defined_property(src, assignment).map(|key| (key, None));
+    }
+    // `exports.f ||= …` and `exports.f += …` are assignments of another meaning.
+    let plain = assignment.kind() == "assignment_expression"
+        && assignment
+            .children(&mut assignment.walk())
+            .filter(|token| !token.is_named())
+            .all(|token| token.kind() == "=")
+        && assignment
+            .child_by_field_name("right")
+            .is_some_and(|value| inert_value(src, value, functions));
+    if !plain {
+        return None;
+    }
+    let property = exported_property(src, statement)?;
+    Some((property.clone(), js_exported_function(src, statement, true)))
+}
+
+/// The key of `Object.defineProperty(exports, "key", …)`, which TypeScript
+/// writes before the functions it exports.
+fn defined_property(src: &[u8], call: Node<'_>) -> Option<String> {
+    let callee = call.child_by_field_name("function")?;
+    let defines = callee.kind() == "member_expression"
+        && callee
+            .child_by_field_name("object")
+            .is_some_and(|object| node_txt(src, object) == "Object")
+        && callee
+            .child_by_field_name("property")
+            .is_some_and(|property| node_txt(src, property) == "defineProperty");
+    let arguments = call.child_by_field_name("arguments").filter(|_| defines)?;
+    let mut cursor = arguments.walk();
+    let mut arguments = arguments.named_children(&mut cursor);
+    let exports = arguments.next()?;
+    let key = arguments.next()?;
+    let descriptor = arguments.next()?;
+    if exports.kind() != "identifier"
+        || node_txt(src, exports) != "exports"
+        || key.kind() != "string"
+        || arguments.next().is_some()
+        || !inert_descriptor(descriptor)
+    {
+        return None;
+    }
+    let text = node_txt(src, key);
+    let inner = text.get(1..text.len().saturating_sub(1))?;
+    (!inner.contains('\\')).then(|| inner.to_string())
+}
+
+/// Whether the descriptor given to `Object.defineProperty` holds values only.
+/// A method of it runs when the property is read, and nothing else may run
+/// while the package loads.
+fn inert_descriptor(node: Node<'_>) -> bool {
+    match node.kind() {
+        "arrow_function" | "function_expression" => true,
+        "object"
+        | "pair"
+        | "property_identifier"
+        | "string"
+        | "number"
+        | "true"
+        | "false"
+        | "null"
+        | "comment" => node
+            .named_children(&mut node.walk())
+            .all(|child| inert_descriptor(child)),
+        _ => false,
+    }
+}
+
+/// Whether a class declaration runs no code while the package loads: it has
+/// plain methods only, with no heritage, field initializer, static block,
+/// computed name or decorator.
+fn class_runs_nothing(class: Node<'_>) -> bool {
+    let Some(body) = class.child_by_field_name("body") else {
+        return false;
     };
-    (target.kind() == "identifier").then(|| node_txt(src, target).trim())
-}
-
-/// The names a statement assigns to when the package loads. Parentheses, a
-/// block or a chain around the assignment do not hide it.
-fn written(src: &[u8], statement: Node<'_>) -> Vec<String> {
-    let mut names = Vec::new();
-    load_time(statement, false, &mut |node| {
-        if let Some(name) = write_target(src, node) {
-            names.push(name.to_string());
+    for member in body.named_children(&mut body.walk()) {
+        // A field initializer, a static block or a computed name runs code.
+        if member.kind() != "method_definition"
+            || member.child_by_field_name("decorator").is_some()
+            || member
+                .child_by_field_name("name")
+                .is_some_and(|name| name.kind() == "computed_property_name")
+        {
+            return false;
         }
-    });
-    names
-}
-
-/// Whether an assignment runs under `node` when the package loads.
-fn has_write(node: Node<'_>) -> bool {
-    let mut found = false;
-    load_time(node, false, &mut |inner| {
-        found |= matches!(
-            inner.kind(),
-            "assignment_expression" | "augmented_assignment_expression" | "update_expression"
-        );
-    });
-    found
+    }
+    // An `extends` clause runs code as well.
+    class.child_by_field_name("decorator").is_none()
+        && class
+            .named_children(&mut class.walk())
+            .all(|child| matches!(child.kind(), "identifier" | "class_body" | "comment"))
 }
 
 /// A function a package offers only as refused, so that a program which
@@ -1130,10 +1195,6 @@ const PACKAGE_AST: AstShape = AstShape {
     strict_args: true,
     ..JS_AST
 };
-
-/// The marker of a function that a statement using the exports object in a
-/// way the front cannot read may have replaced.
-const EXPORTS_OPAQUE: &str = "an assignment to the exports object Inauguration cannot read";
 
 /// A statement the front would otherwise drop, or syntax outside the package
 /// subset. The callee carries the syntax node's name.

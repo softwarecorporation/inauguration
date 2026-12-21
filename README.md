@@ -60,12 +60,17 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
   a function declared inside another function, a name defined or assigned more
   than once at the top level, a call to a name that is a variable in the function,
   including the name of a function expression, a tagged template, any other
-  template escape, any other statement that names the exports object, which keeps
-  every function published with `exports` from being offered, a statement at the
-  top level that assigns to a declared function, a call made while the package
-  loads to one of its own functions or with one of them as an argument, which
-  keeps every function of the package from being offered, and any other call
-  inside a function, such as `console.log` or a method.
+  escape, and any other call inside a function, such as `console.log` or a
+  method.
+  Outside its functions, the entry file may contain only a directive such as `"use
+  strict"`; a declaration whose initializer is a literal, a function, the name of
+  a declared function, `void`, `typeof`, `!` or a sign applied to such a value, or
+  a call to `require` with a string; a class with plain methods only; an
+  assignment of such a value to one exported property, including
+  `Object.defineProperty(exports, "…", …)`; and a declaration of a function. Any
+  other statement at the top level keeps every function of the package from being
+  offered, because Inauguration cannot follow what it does while the package
+  loads.
   A function that cannot be compiled is not offered: a program that calls it
   does not compile. `in execute` stops before anything runs and `in build`
   writes no artifact, and the error names the function and, when a parameter's
