@@ -561,6 +561,8 @@ const INTRINSICS: &[(&str, IntrinsicRet)] = &[
     ("clap-values", IntrinsicRet::StringVector),
     ("clap-present", IntrinsicRet::Bool),
     ("clap-flag", IntrinsicRet::Bool),
+    ("clap-float-bits", IntrinsicRet::Int),
+    ("clap-float32-bits", IntrinsicRet::Int),
     ("str-contains", IntrinsicRet::Bool),
     ("str-starts-with", IntrinsicRet::Bool),
     ("str-ends-with", IntrinsicRet::Bool),
@@ -657,6 +659,16 @@ pub(crate) fn intrinsic_return_type(name: &str) -> Option<&'static Typ> {
         std::sync::LazyLock::new(|| Typ::Vector(Box::new(Typ::Bool)));
     static STRING_VECTOR_RET: std::sync::LazyLock<Typ> =
         std::sync::LazyLock::new(|| Typ::Vector(Box::new(Typ::String)));
+    // The bits of a float, in the unsigned type that `from_bits` requires.
+    static FLOAT_BITS_RET: std::sync::LazyLock<Typ> =
+        std::sync::LazyLock::new(|| Typ::Named("#rust-integer-u64".into()));
+    static FLOAT32_BITS_RET: std::sync::LazyLock<Typ> =
+        std::sync::LazyLock::new(|| Typ::Named("#rust-integer-u32".into()));
+    match name {
+        "clap-float-bits" => return Some(&FLOAT_BITS_RET),
+        "clap-float32-bits" => return Some(&FLOAT32_BITS_RET),
+        _ => {}
+    }
     Some(match intrinsic_ret(name)? {
         IntrinsicRet::Void => &VOID_RET,
         IntrinsicRet::Int => &INT_RET,
@@ -725,7 +737,8 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
         "clap-subcommand" | "clap-sub-matches" => return Some(&[Typ::Int]),
         "clap-value-at" => return Some(&[Typ::Int, Typ::String, Typ::Int]),
         "clap-values" => return Some(&[Typ::Int, Typ::String]),
-        "clap-value" | "clap-count" | "clap-enum-index" | "clap-present" | "clap-flag" => {
+        "clap-value" | "clap-count" | "clap-enum-index" | "clap-present" | "clap-flag"
+        | "clap-float-bits" | "clap-float32-bits" => {
             return Some(&[Typ::Int, Typ::String]);
         }
         crate::inrt::INRT_VECTOR_CLONE => return Some(&[Typ::Int, Typ::Int, Typ::Int]),

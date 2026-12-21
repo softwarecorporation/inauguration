@@ -27,7 +27,7 @@ pub(crate) struct OwnedMacro {
 pub(crate) const OWNED_MACROS: &[OwnedMacro] = &[
     OwnedMacro {
         path: "clap::Parser",
-        supports: "a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`.",
+        supports: "a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, `f32` and `f64`, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`.",
     },
     OwnedMacro {
         path: "clap::Subcommand",
@@ -308,6 +308,8 @@ enum Shape {
     Flag,
     Text,
     Integer,
+    /// A float, of the width its type names.
+    Float(crate::core_ir::rust_floats::Kind),
     Optional(Box<Shape>),
     Multiple(Box<Shape>),
     /// A type named by a path, which `value_enum` or `#[command(subcommand)]`
@@ -345,6 +347,10 @@ impl Shape {
             "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => {
                 Ok(Shape::Integer)
             }
+            "f32" | "f64" => Ok(Shape::Float(
+                crate::core_ir::rust_floats::Kind::parse(&segment.ident.to_string())
+                    .expect("a float type names a width"),
+            )),
             "Option" => single(Shape::Optional),
             "Vec" => single(Shape::Multiple),
             other => Ok(Shape::Named(other.to_string())),
@@ -408,6 +414,19 @@ fn literal(expression: &syn::Expr) -> Option<String> {
 
 /// A literal, or the name of the variant a path such as `Profile::Lean` names.
 fn value_text(expression: &syn::Expr) -> Option<String> {
+    if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Float(value),
+        ..
+    }) = expression
+    {
+        // The value as it was written, without the suffix that names its type.
+        let text = value.token().to_string();
+        return Some(
+            text.strip_suffix(value.suffix())
+                .unwrap_or(&text)
+                .to_string(),
+        );
+    }
     literal(expression).or_else(|| {
         let syn::Expr::Path(path) = expression else {
             return None;
@@ -600,6 +619,8 @@ fn zero(typ: &Typ, enums: &HashMap<String, &syn::ItemEnum>) -> Result<Expr, Stri
         Typ::Named(name) => {
             if let Some(kind) = crate::core_ir::rust_integer_type_name(name) {
                 rust_integer_literal(0, kind)
+            } else if let Some(kind) = crate::core_ir::rust_floats::kind(typ) {
+                crate::core_ir::rust_floats::literal("0", Some(kind))
             } else if let Some(payload) = crate::core_ir::rust_options::payload(name) {
                 Expr::StructInit {
                     name: name.clone(),
@@ -850,6 +871,7 @@ impl Expansion<'_> {
             positional: None,
             required: true,
             variants: Vec::new(),
+            float: None,
         };
         let mut value_enum = false;
         for (key, value) in keys(&field.attrs, "arg").map_err(&unsupported)? {
@@ -907,6 +929,21 @@ impl Expansion<'_> {
                     );
                 }
                 ("default_value_t", Some(value)) => {
+                    // A float literal suits a float field, and only a float
+                    // field takes its default from a float literal.
+                    let float = matches!(
+                        value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Float(_),
+                            ..
+                        })
+                    );
+                    if float != matches!(shape, Shape::Float(_)) {
+                        return Err(unsupported(
+                            "`default_value_t` must be a literal of the field's type or a variant"
+                                .into(),
+                        ));
+                    }
                     let text = value_text(value).ok_or_else(|| {
                         unsupported("`default_value_t` must be a literal or a variant".into())
                     })?;
@@ -968,6 +1005,12 @@ impl Expansion<'_> {
         description.required =
             matches!(description.kind, Kind::Value) && description.default.is_none();
         let leaf = inner.unwrap_or(&shape);
+        if let Shape::Float(kind) = leaf {
+            description.float = Some(match kind {
+                crate::core_ir::rust_floats::Kind::F32 => 32,
+                crate::core_ir::rust_floats::Kind::F64 => 64,
+            });
+        }
         if let Shape::Named(name) = leaf {
             // clap reads a type as an enum of values when it derives
             // `ValueEnum`, whether or not the field says `value_enum`.
@@ -1124,6 +1167,21 @@ impl Expansion<'_> {
             match leaf {
                 Shape::Text => Ok(text()),
                 Shape::Integer => Ok(call("str-to-int", vec![text()])),
+                Shape::Float(kind) => {
+                    // The bits arrive as the unsigned integer of the float's
+                    // width, which is what builds the float.
+                    let bits = call(
+                        match kind {
+                            crate::core_ir::rust_floats::Kind::F32 => "clap-float32-bits",
+                            crate::core_ir::rust_floats::Kind::F64 => "clap-float-bits",
+                        },
+                        vec![Expr::Ident(own.into()), id()],
+                    );
+                    Ok(call(
+                        &format!("#rust-float-{}::from_bits", kind.name()),
+                        vec![bits],
+                    ))
+                }
                 Shape::Named(name) => {
                     let positions: Vec<usize> = self
                         .enum_values(name)?
@@ -1306,14 +1364,20 @@ mod tests {
         .unwrap()
         .semantic;
         let functions = functions(&module);
-        for name in [
+        // `src/main/inuit.rs` declares the Inuit subcommand. Its enum is
+        // expanded when that file is part of the source.
+        let mut expected = vec![
             "Cli::parse",
             "Commands::__in_clap_from",
             "PackageCommands::__in_clap_from",
             "PackCommands::__in_clap_from",
             "PluginAction::__in_clap_from",
             "DaemonAction::__in_clap_from",
-        ] {
+        ];
+        if root.join("src/main/inuit.rs").is_file() {
+            expected.push("inuit::InuitCommand::__in_clap_from");
+        }
+        for name in &expected {
             assert!(
                 functions.iter().any(|(found, _)| found == name),
                 "{name} was not produced"
@@ -1323,7 +1387,7 @@ mod tests {
             .iter()
             .filter(|(name, _)| name.ends_with("::parse") || name.ends_with("::__in_clap_from"))
             .collect();
-        assert_eq!(generated.len(), 6);
+        assert_eq!(generated.len(), expected.len(), "{generated:?}");
         for (name, body) in generated {
             assert!(
                 !body.contains("unsupported:derive `"),
@@ -1400,6 +1464,49 @@ mod tests {
             .filter(|name| name.contains(':'))
             .collect();
         assert_eq!(names, vec!["Other::parse".to_string()]);
+    }
+
+    #[test]
+    fn a_float_literal_is_the_default_of_a_float_field() {
+        let module = crate::compiler::rust_front::parse_rust_artifact_source(
+            r#"#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 390.0)] width: f32, #[arg(long, default_value_t = 2.5f64)] scale: f64, #[arg(long)] ratio: Option<f32> } fn main() {}"#,
+            "floats",
+        )
+        .unwrap();
+        let expanded = functions(&module.semantic);
+        let parse = expanded
+            .iter()
+            .find(|(name, _)| name == "Cli::parse")
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(!parse.contains("unsupported:derive `"), "{parse}");
+        // Each default is the literal as it was written, without a suffix.
+        assert!(parse.contains(r#"\"default\":\"390.0\""#), "{parse}");
+        assert!(parse.contains(r#"\"default\":\"2.5\""#), "{parse}");
+        // A field of each width builds its float from bits of that width.
+        assert!(parse.contains("clap-float32-bits"), "{parse}");
+        assert!(parse.contains("#rust-float-f32::from_bits"), "{parse}");
+        assert!(parse.contains("clap-float-bits"), "{parse}");
+        assert!(parse.contains("#rust-float-f64::from_bits"), "{parse}");
+        // A float field and an optional float field both record their width,
+        // so that matching refuses text that is not their float.
+        assert_eq!(parse.matches(r#"\"float\":32"#).count(), 2, "{parse}");
+        assert_eq!(parse.matches(r#"\"float\":64"#).count(), 1, "{parse}");
+        // A float default suits only a float field, and a float field takes
+        // its default only from a float literal.
+        let refusal = "derive `clap::Parser` on `Cli`: `default_value_t` must be a literal of the field's type or a variant";
+        for source in [
+            r#"#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 390.0)] width: u32 } fn main() {}"#,
+            r#"#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 3)] width: f32 } fn main() {}"#,
+        ] {
+            let module =
+                crate::compiler::rust_front::parse_rust_artifact_source(source, "refused").unwrap();
+            let lowered = functions(&module.semantic);
+            assert!(
+                lowered.iter().any(|(_, body)| body.contains(refusal)),
+                "{source}: {lowered:?}"
+            );
+        }
     }
 
     #[test]

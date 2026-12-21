@@ -170,8 +170,8 @@ fn clap_derives_parse_arguments_like_clap() {
         return;
     }
     let path = temp_path("clap-derives.rs");
-    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
-    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
+    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}if cli.width==100.5f32{score+=128;}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
     let compile = |source: &str, arguments: &[&str]| {
         fs::write(&path, source).unwrap();
         let mut argv = vec!["sample".to_string()];
@@ -196,6 +196,7 @@ fn clap_derives_parse_arguments_like_clap() {
         (&["-pa.in", "run"][..], 17),
         (&["run"][..], 16),
         (&["--path", "a.in", "--mode=slow", "run"][..], 81),
+        (&["--path", "a.in", "--width=100.5", "run"][..], 145),
     ] {
         let report = compile(&source, arguments);
         assert!(
@@ -233,6 +234,12 @@ fn clap_derives_parse_arguments_like_clap() {
                 "error: invalid value 'bogus' for '--mode <MODE>'",
                 false,
             ),
+            (
+                "float",
+                2,
+                "error: invalid value 'abc' for '--width <WIDTH>': invalid float literal",
+                false,
+            ),
             ("help", 0, "Usage: sample", true),
         ];
         for (case, expected, text, on_stdout) in cases {
@@ -259,10 +266,11 @@ fn clap_derives_parse_arguments_like_clap() {
     }
     let case = std::env::var("IN_CLAP_DERIVE_CHILD").unwrap();
     let report = match case.as_str() {
-        // A usage error, and a value outside an enumerated option, stop the
-        // program with exit code 2, as they do in clap.
+        // A usage error, a value outside an enumerated option and text that
+        // is not a float stop the program with exit code 2, as they do in clap.
         "usage" => compile(&source, &["--other", "x"]),
         "value" => compile(&source, &["--mode=bogus", "run"]),
+        "float" => compile(&source, &["--width=abc", "run"]),
         "help" => compile(&source, &["--help"]),
         _ => unreachable!(),
     };

@@ -83,11 +83,11 @@ Inauguration expands the procedural macros below itself. It never runs a macro's
 
 | Macro | What it supports |
 |---|---|
-| `clap::Parser` | a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`. |
+| `clap::Parser` | a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, `f32` and `f64`, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`. |
 | `clap::Subcommand` | an enum whose variants are unit variants or struct variants with the fields `clap::Parser` accepts. `#[command]` accepts `name`, `about`, `visible_alias`, `visible_aliases` and `subcommand`. |
 | `clap::ValueEnum` | an enum of unit variants. A value is the variant's name in kebab case. |
 
-For what they support, the clap derives reproduce clap's outcome: which value, flag or subcommand each argument produces, the defaults, a short option joined to its value, `--` ending the options, and a usage error, including a value outside an enumerated option, that stops the program with exit code 2. Help is printed to the standard output. Help and usage text follow clap's layout and the wording of the attributes, without aiming for byte-for-byte agreement.
+For what they support, the clap derives reproduce clap's outcome: which value, flag or subcommand each argument produces, the defaults, a short option joined to its value, `--` ending the options, and a usage error, including a value outside an enumerated option or text that is not the option's float, that stops the program with exit code 2. Help is printed to the standard output. Help and usage text follow clap's layout and the wording of the attributes, without aiming for byte-for-byte agreement.
 
 A derive that is not in the table is left on the item and is not expanded. An attribute or a field type that these three macros do not support is refused where the item is defined, with a message such as: derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported. It is never expanded as something else.
 

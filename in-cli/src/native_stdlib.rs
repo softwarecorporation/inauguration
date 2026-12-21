@@ -1088,6 +1088,26 @@ pub unsafe extern "C" fn in_clap_sub_matches(matches: i64) -> i64 {
     crate::clap_runtime::sub_matches(matches).unwrap_or(-1)
 }
 
+/// `clap-float-bits(matches, id)` -> the bits of an `f64` equal to the
+/// argument's float value.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_float_bits(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { crate::clap_runtime::float_bits(matches, clap_id(id_ptr)) as i64 }
+}
+
+/// `clap-float32-bits(matches, id)` -> the 32 bits of the argument's `f32`
+/// value.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_float32_bits(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { crate::clap_runtime::float32_bits(matches, clap_id(id_ptr)) as i64 }
+}
+
 /// `text.parse::<i64>().is_ok()` -> `bool`
 ///
 /// # Safety

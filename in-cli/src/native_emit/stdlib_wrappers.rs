@@ -37,6 +37,8 @@ const WRAPPERS: &[(&str, &str)] = &[
     ("clap-count", "in_clap_count"),
     ("clap-flag", "in_clap_flag"),
     ("clap-enum-index", "in_clap_enum_index"),
+    ("clap-float-bits", "in_clap_float_bits"),
+    ("clap-float32-bits", "in_clap_float32_bits"),
     ("clap-subcommand", "in_clap_subcommand"),
     ("clap-sub-matches", "in_clap_sub_matches"),
     ("json-stringify", "in_json_stringify"),

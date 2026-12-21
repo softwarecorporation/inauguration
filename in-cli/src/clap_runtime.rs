@@ -56,6 +56,9 @@ pub(crate) struct Arg {
     /// The values an argument with `value_enum` accepts, in variant order.
     #[serde(default)]
     pub variants: Vec<String>,
+    /// The width in bits of the float an argument holds, when it holds one.
+    #[serde(default)]
+    pub float: Option<u32>,
 }
 
 /// What an argument holds.
@@ -136,6 +139,24 @@ impl Matches {
         let value = self.value(id);
         self.argument(id)
             .and_then(|arg| arg.variants.iter().position(|variant| *variant == value))
+    }
+    /// The bits of an `f64` equal to an argument's float. The text is read as
+    /// an `f32` when the argument is 32 bits wide. Matching admits only text
+    /// that parses, so a value that fails to parse was never given.
+    fn float_bits(&self, id: &str) -> u64 {
+        let value = self.value(id);
+        if self.argument(id).and_then(|arg| arg.float) == Some(32) {
+            return value
+                .parse::<f32>()
+                .map_or(0, |parsed| f64::from(parsed).to_bits());
+        }
+        value.parse::<f64>().map_or(0, |parsed| parsed.to_bits())
+    }
+    /// The 32 bits of an argument's `f32`.
+    fn float32_bits(&self, id: &str) -> u64 {
+        self.value(id)
+            .parse::<f32>()
+            .map_or(0, |parsed| u64::from(parsed.to_bits()))
     }
     pub(crate) fn subcommand(&self) -> Option<usize> {
         self.subcommand.as_ref().map(|(index, _)| *index)
@@ -229,14 +250,24 @@ fn missing_value(arg: &Arg, spec: &Command) -> Stop {
 }
 
 /// Store a value an argument was given. A value outside those an enumerated
-/// argument accepts stops matching with a usage error, as it does in clap.
+/// argument accepts, or text that is not the argument's float, stops matching
+/// with a usage error, as it does in clap.
 fn store_value(matches: &mut Matches, argument: &Arg, value: String) -> Result<(), Stop> {
     if !argument.variants.is_empty() && !argument.variants.contains(&value) {
-        return Err(Stop::Usage(format!(
-            "error: invalid value '{value}' for '{}'\n  [possible values: {}]\n\nFor more information, try '--help'.",
-            spelling(argument),
-            argument.variants.join(", ")
-        )));
+        return Err(invalid_value(
+            argument,
+            &value,
+            &format!("\n  [possible values: {}]", argument.variants.join(", ")),
+        ));
+    }
+    if let Some(width) = argument.float {
+        let parsed = match width {
+            32 => value.parse::<f32>().map(|_| ()),
+            _ => value.parse::<f64>().map(|_| ()),
+        };
+        if let Err(reason) = parsed {
+            return Err(invalid_value(argument, &value, &format!(": {reason}")));
+        }
     }
     matches
         .values
@@ -244,6 +275,15 @@ fn store_value(matches: &mut Matches, argument: &Arg, value: String) -> Result<(
         .or_default()
         .push(value);
     Ok(())
+}
+
+/// clap's refusal of a value for an argument, followed by `detail` and the
+/// help hint. `detail` starts with a newline or a colon.
+fn invalid_value(argument: &Arg, value: &str, detail: &str) -> Stop {
+    Stop::Usage(format!(
+        "error: invalid value '{value}' for '{}'{detail}\n\nFor more information, try '--help'.",
+        spelling(argument)
+    ))
 }
 
 /// clap's help text for a command.
@@ -625,6 +665,16 @@ pub(crate) fn enum_index(matches: i64, id: &str) -> Option<usize> {
     read(matches, id, |matches, id| matches.enum_index(id)).flatten()
 }
 
+/// The bits of an `f64` equal to an argument's float value.
+pub(crate) fn float_bits(matches: i64, id: &str) -> u64 {
+    read(matches, id, |matches, id| matches.float_bits(id)).unwrap_or(0)
+}
+
+/// The 32 bits of an argument's `f32` value.
+pub(crate) fn float32_bits(matches: i64, id: &str) -> u64 {
+    read(matches, id, |matches, id| matches.float32_bits(id)).unwrap_or(0)
+}
+
 /// Which subcommand was matched, when one was.
 pub(crate) fn subcommand(matches: i64) -> Option<usize> {
     read(matches, "", |matches, _| matches.subcommand()).flatten()
@@ -777,6 +827,32 @@ mod tests {
                 "{arguments:?}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn text_that_is_not_the_arguments_float_is_a_usage_error() {
+        let spec = command(
+            r#"{"name":"in","args":[{"id":"width","long":"width","kind":"value","default":"390.0","float":32},{"id":"scale","long":"scale","kind":"value","float":64}],"subcommands":[]}"#,
+        );
+        let Stop::Usage(message) =
+            parse(spec.clone(), &words(&["--width=abc", "--scale=2"])).unwrap_err()
+        else {
+            panic!("expected a usage error for a width that is not a float");
+        };
+        assert_eq!(
+            message,
+            "error: invalid value 'abc' for '--width <width>': invalid float literal\n\nFor more information, try '--help'."
+        );
+        let matches = parse(spec, &words(&["--width=100.5", "--scale=1e3"])).unwrap();
+        assert_eq!(matches.float32_bits("width"), u64::from(100.5f32.to_bits()));
+        assert_eq!(matches.float_bits("width"), f64::from(100.5f32).to_bits());
+        assert_eq!(matches.float_bits("scale"), 1000.0f64.to_bits());
+        // A default is read like a value that was given.
+        let spec = command(
+            r#"{"name":"in","args":[{"id":"width","long":"width","kind":"value","default":"390.0","float":32}],"subcommands":[]}"#,
+        );
+        let matches = parse(spec, &[]).unwrap();
+        assert_eq!(matches.float32_bits("width"), u64::from(390.0f32.to_bits()));
     }
 
     #[test]

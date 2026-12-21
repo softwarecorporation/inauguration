@@ -1704,7 +1704,11 @@ impl Pass<'_> {
                                                 .enumerate()
                                                 .map(|(index, typ)| (format!("arg{index}"), typ))
                                                 .collect(),
-                                            Typ::Int,
+                                            // An operation that returns a Rust integer type,
+                                            // such as the bits of a float, keeps that type.
+                                            crate::core_ir_verifier::intrinsic_return_type(name)
+                                                .cloned()
+                                                .unwrap_or(Typ::Int),
                                         ))
                                     })
                             })
