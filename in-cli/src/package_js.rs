@@ -246,6 +246,11 @@ fn compile_function(
                 Some(kind) if kind.starts_with("a second definition") => {
                     "it is defined more than once, and Inauguration cannot tell which definition applies".to_string()
                 }
+                Some(kind) if let Some(what) = kind.strip_prefix("a call made while the package loads to ") => {
+                    format!(
+                        "while the package loads it calls {what}, and Inauguration cannot follow what that call changes"
+                    )
+                }
                 Some(kind) if kind.starts_with("an assignment to the exports object") => {
                     "it may be replaced by an assignment to the exports object that Inauguration cannot read, such as `exports[key] = …` or `module.exports = …`".to_string()
                 }
@@ -683,6 +688,17 @@ struct Local {
     alias_of: Option<String>,
 }
 
+impl Local {
+    /// A name a block declares before its `let` statement runs. JavaScript
+    /// throws when it is read there.
+    fn uninitialized() -> Local {
+        Local {
+            typ: None,
+            alias_of: None,
+        }
+    }
+}
+
 /// What a body requires of its parameters, read with the types known so far.
 struct Usage<'a> {
     constraints: HashMap<String, Vec<Typ>>,
@@ -715,6 +731,13 @@ impl<'a> Usage<'a> {
 /// A branch sees the locals of the statements around it, and its own locals
 /// stay inside it, as in JavaScript.
 fn inspect_stmts(stmts: &[Stmt], locals: &mut HashMap<String, Local>, usage: &mut Usage<'_>) {
+    // A block's own declarations hold for the whole block. Before `let x` runs,
+    // `x` is that declaration and not the `x` of the block around it.
+    for stmt in stmts {
+        if let Stmt::Let(name, _, _) = stmt {
+            locals.insert(name.clone(), Local::uninitialized());
+        }
+    }
     for stmt in stmts {
         if usage.check {
             check_statement(stmt, locals, usage);
@@ -806,6 +829,11 @@ fn check_statement(stmt: &Stmt, locals: &HashMap<String, Local>, usage: &mut Usa
         _ => Vec::new(),
     };
     for expr in expressions {
+        if usage.mismatch.is_none()
+            && let Some(name) = uninitialized_read(expr, types)
+        {
+            usage.mismatch = Some(format!("it reads `{name}` before its declaration"));
+        }
         if usage.shadowed.is_none() {
             usage.shadowed = shadowed_call(expr, types);
         }
@@ -818,15 +846,21 @@ fn check_statement(stmt: &Stmt, locals: &HashMap<String, Local>, usage: &mut Usa
         usage.returned.push(type_of(value, types));
     }
     // JavaScript throws when an assignment finds no variable, as it does for
-    // a local of another block.
+    // a local of another block, and when the variable is not declared yet.
     if let Stmt::Assign(name, _) = stmt
-        && !types.locals.contains_key(name)
-        && !types.parameters.contains_key(name)
         && usage.mismatch.is_none()
     {
-        usage.mismatch = Some(format!(
-            "it assigns to `{name}`, which is not a variable where it is assigned"
-        ));
+        if types
+            .locals
+            .get(name)
+            .is_some_and(|local| local.typ.is_none())
+        {
+            usage.mismatch = Some(format!("it assigns to `{name}` before its declaration"));
+        } else if !types.locals.contains_key(name) && !types.parameters.contains_key(name) {
+            usage.mismatch = Some(format!(
+                "it assigns to `{name}`, which is not a variable where it is assigned"
+            ));
+        }
     }
     // A variable keeps one type here. JavaScript lets it change, and one
     // Core IR type cannot hold both values.
@@ -844,6 +878,25 @@ fn check_statement(stmt: &Stmt, locals: &HashMap<String, Local>, usage: &mut Usa
             type_name(&declared)
         ));
     }
+}
+
+/// The first name an expression reads that its block declares further down.
+fn uninitialized_read(expr: &Expr, types: Types<'_>) -> Option<String> {
+    if let Expr::Ident(name) = expr
+        && types
+            .locals
+            .get(name)
+            .is_some_and(|local| local.typ.is_none())
+    {
+        return Some(name.clone());
+    }
+    let mut found = None;
+    crate::core_ir::for_each_expr_child(expr, &mut |child| {
+        if found.is_none() {
+            found = uninitialized_read(child, types);
+        }
+    });
+    found
 }
 
 /// A call whose name is a local variable or parameter in scope. JavaScript
@@ -1770,6 +1823,108 @@ mod tests {
             "`main` calls `demo_r`, which Inauguration cannot compile: \
              it calls `r`, which Inauguration cannot compile, \
              a circle of calls Inauguration cannot compile in any order"
+        );
+    }
+
+    #[test]
+    fn a_statement_that_replaces_a_function_is_read() {
+        for (entry, callee, reason) in [
+            // Both properties receive the second function.
+            (
+                "exports.f = () => 1;\nexports.g = exports.f = () => 2;\n",
+                "demo_f",
+                "it may be replaced by an assignment to the exports object",
+            ),
+            // Parentheses do not hide the assignment.
+            (
+                "function f() { return 1; }\n(f = () => 2);\n",
+                "demo_f",
+                "it is defined more than once",
+            ),
+            // Nor does a block around it.
+            (
+                "function f() { return 1; }\nif (true) { f = () => 2; }\n",
+                "demo_f",
+                "it is defined more than once",
+            ),
+            // A function called at once writes the exports object.
+            (
+                "exports.f = () => 1;\n(function () { module.exports = {}; })();\n",
+                "demo_f",
+                "it may be replaced by an assignment to the exports object",
+            ),
+            // A function called at once assigns to a declared function.
+            (
+                "function f() { return 1; }\n(function () { f = () => 2; })();\n",
+                "demo_f",
+                "it is defined more than once",
+            ),
+            // The initializer of a declaration writes the exports object.
+            (
+                "exports.f = () => 1;\nconst x = (module.exports = {}, 1);\n",
+                "demo_f",
+                "it may be replaced by an assignment to the exports object",
+            ),
+            // A function of the package called while it loads may change any of them.
+            (
+                "function f() { return 1; }\nfunction reset() { return 0; }\nreset();\n",
+                "demo_f",
+                "while the package loads it calls `reset`",
+            ),
+            // So may a function of the package handed to another function.
+            (
+                "exports.f = () => 1;\n[1].forEach(function () {});\n",
+                "demo_f",
+                "while the package loads it calls a function it defines",
+            ),
+            (
+                "exports.f = () => 1;\n[1].forEach((function () {}));\n",
+                "demo_f",
+                "while the package loads it calls a function it defines",
+            ),
+            // `let x` holds for its whole block, so `x` above it is not declared yet.
+            (
+                "function f() { let x = 1; if (true) { let y = x; let x = 2; return y; } return x; }\n",
+                "demo_f",
+                "it reads `x` before its declaration",
+            ),
+            (
+                "function f(b) { if (b) { x = 1; let x = 2; return x; } return 0; }\n",
+                "demo_f",
+                "it assigns to `x` before its declaration",
+            ),
+        ] {
+            let error = compile(entry, &[calling(callee, Expr::IntLit(1))])
+                .expect_err("a call to it must fail");
+            assert!(
+                error.contains(&format!("`main` calls `{callee}`")),
+                "{entry}: {error}"
+            );
+            assert!(error.contains(reason), "{entry}: {error}");
+        }
+        // A variable read after its declaration in the same block is fine, and
+        // a function another one assigns to is still offered when nothing at
+        // the top level does.
+        let decls = compile(
+            "function f() { let x = 1; if (true) { let x = 2; return x; } return x; }\n\
+             function g() { f = 1; return 2; }\n",
+            &[],
+        )
+        .expect("compile");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_f".to_string(), vec![], Typ::Float)]
+        );
+        // A declared function that reads the exports object in its body is
+        // refused alone. It runs only when it is called.
+        let decls = compile(
+            "exports.g = () => 1;\nfunction reader() { return exports; }\n",
+            &[],
+        )
+        .expect("compile");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_g".to_string(), vec![], Typ::Float)]
         );
     }
 
