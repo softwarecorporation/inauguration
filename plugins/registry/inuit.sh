@@ -20,16 +20,28 @@ if [[ -z "$INUIT_BIN" ]]; then
 fi
 
 if [[ -d "$TARGET" ]]; then
+  # The list is made before any file is drawn, and a discovery that fails ends
+  # the run: a failure inside a process substitution would not be reported.
+  list="$(mktemp "${TMPDIR:-/tmp}/inuit-list.XXXXXX")"
+  find "$TARGET" -type f -name '*.inui' -print0 | sort -z > "$list"
+  staged_picture=""
+  staged_tree=""
+  staged_ir=""
+  # The names of the staged files are read when the trap runs. The trap is set
+  # before the first file is made, so a later one that cannot be made leaves none behind.
+  # shellcheck disable=SC2064
+  trap 'rm -f -- "${staged_picture:+"$staged_picture"}" "${staged_tree:+"$staged_tree"}" "${staged_ir:+"$staged_ir"}" "$list"' EXIT
   while IFS= read -r -d '' file; do
     base="$(basename "$file" .inui)"
     folder="$(dirname "$file")"
     picture="$folder/$base.png"
     tree="$folder/$base.tree.json"
-    staged_picture="$(mktemp "$folder/.inuit-$base-picture.XXXXXX")"
-    staged_tree="$(mktemp "$folder/.inuit-$base-tree.XXXXXX")"
-    staged_ir="$(mktemp "$folder/.inuit-$base-ir.XXXXXX")"
-    # shellcheck disable=SC2064  # the names are fixed for this turn of the loop
-    trap 'rm -f "$staged_picture" "$staged_tree" "$staged_ir"' EXIT
+    ir="$folder/$base.view-ir.json"
+    # The staged files have short names of their own: a long name of a screen
+    # would not leave room for the letters `mktemp` adds.
+    staged_picture="$(mktemp "$folder/.inuit-picture.XXXXXX")"
+    staged_tree="$(mktemp "$folder/.inuit-tree.XXXXXX")"
+    staged_ir="$(mktemp "$folder/.inuit-ir.XXXXXX")"
     if [[ -n "$CREPUS_BIN" ]]; then
       echo "[inuit] lower $file"
       if ! "$CREPUS_BIN" native ir "$file" > "$staged_ir"; then
@@ -37,7 +49,7 @@ if [[ -d "$TARGET" ]]; then
         exit 1
       fi
     else
-      rm -f "$staged_ir"
+      rm -f -- "$staged_ir"
       staged_ir=""
     fi
     echo "[inuit] draw $file"
@@ -45,11 +57,26 @@ if [[ -d "$TARGET" ]]; then
       echo "[inuit] could not draw $file" >&2
       exit 1
     fi
-    [[ -n "$staged_ir" ]] && mv -f "$staged_ir" "$folder/$base.view-ir.json"
-    mv -f "$staged_picture" "$picture"
-    mv -f "$staged_tree" "$tree"
-    trap - EXIT
-  done < <(find "$TARGET" -type f -name '*.inui' -print0 | sort -z)
+    staged=("$staged_picture" "$staged_tree")
+    finals=("$picture" "$tree")
+    if [[ -n "$staged_ir" ]]; then
+      staged+=("$staged_ir")
+      finals+=("$ir")
+    fi
+    # Nothing is put in place while a destination is a directory: `mv` would
+    # put the staged file inside it and report success.
+    for final in "${finals[@]}"; do
+      if [[ -d "$final" ]]; then
+        echo "[inuit] $final is a directory, so nothing was put in its place" >&2
+        exit 1
+      fi
+    done
+    for at in "${!staged[@]}"; do
+      mv -f -- "${staged[$at]}" "${finals[$at]}"
+    done
+  done < "$list"
+  trap - EXIT
+  rm -f -- "$list"
 fi
 
 echo "[inuit] plugin complete"
