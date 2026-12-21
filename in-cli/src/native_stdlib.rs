@@ -966,10 +966,13 @@ unsafe fn clap_id(id_ptr: *const u8) -> &'static str {
 pub unsafe extern "C" fn in_clap_matches(spec_ptr: *const u8) -> i64 {
     unsafe {
         match instring_to_str(spec_ptr) {
-            Some(spec) => crate::clap_runtime::match_arguments(
-                spec,
-                &crate::clap_runtime::process_arguments(),
-            ),
+            Some(spec) => match crate::clap_runtime::process_arguments() {
+                Ok(arguments) => crate::clap_runtime::match_arguments(spec, &arguments),
+                Err(crate::clap_runtime::NotUtf8) => {
+                    eprintln!("{}", crate::clap_runtime::invalid_utf8(spec));
+                    -2
+                }
+            },
             None => -2,
         }
     }

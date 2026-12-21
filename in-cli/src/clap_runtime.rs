@@ -412,7 +412,31 @@ pub(crate) fn help(spec: &Command) -> String {
             "help"
         ));
     }
-    text.push_str("\nOptions:\n");
+    // clap describes a positional argument by its value alone: `<NAME>`,
+    // `[NAME]` when it may be absent and `[NAME]...` when it takes several.
+    let mut positionals: Vec<&Arg> = spec
+        .args
+        .iter()
+        .filter(|arg| arg.positional.is_some())
+        .collect();
+    positionals.sort_by_key(|arg| arg.positional);
+    let arguments: Vec<(String, String)> = positionals
+        .iter()
+        .map(|arg| {
+            let name = value_name(arg);
+            let spelling = if arg.kind == Kind::Multiple {
+                format!("[{name}]...")
+            } else if arg.kind == Kind::Optional || arg.default.is_some() {
+                format!("[{name}]")
+            } else {
+                format!("<{name}>")
+            };
+            (
+                spelling,
+                description(arg, arg.help.clone().unwrap_or_default()),
+            )
+        })
+        .collect();
     let mut lines: Vec<(String, String)> = spec
         .args
         .iter()
@@ -428,29 +452,45 @@ pub(crate) fn help(spec: &Command) -> String {
             if arg.kind != Kind::Flag {
                 spelling.push_str(&format!(" <{}>", value_name(arg)));
             }
-            let mut help = arg.help.clone().unwrap_or_default();
-            if arg.kind == Kind::Enum {
-                help.push_str(&format!(" [possible values: {}]", arg.variants.join(", ")));
-            }
-            if let Some(default) = &arg.default {
-                help.push_str(&format!(" [default: {default}]"));
-            }
-            (spelling, help)
+            (
+                spelling,
+                description(arg, arg.help.clone().unwrap_or_default()),
+            )
         })
         .collect();
     lines.push(("-h, --help".into(), "Print help".into()));
     if spec.version.is_some() {
         lines.push(("-V, --version".into(), "Print version".into()));
     }
-    let width = lines
+    let width = arguments
         .iter()
+        .chain(lines.iter())
         .map(|(spelling, _)| spelling.len())
         .max()
         .unwrap_or(0);
+    if !arguments.is_empty() {
+        text.push_str("\nArguments:\n");
+        for (spelling, help) in arguments {
+            text.push_str(&format!("  {spelling:<width$}  {help}\n"));
+        }
+    }
+    text.push_str("\nOptions:\n");
     for (spelling, help) in lines {
         text.push_str(&format!("  {spelling:<width$}  {help}\n"));
     }
     text
+}
+
+/// An argument's description: its help text, then the values an enumerated
+/// argument accepts and its default.
+fn description(arg: &Arg, mut help: String) -> String {
+    if !arg.variants.is_empty() {
+        help.push_str(&format!(" [possible values: {}]", arg.variants.join(", ")));
+    }
+    if let Some(default) = &arg.default {
+        help.push_str(&format!(" [default: {default}]"));
+    }
+    help
 }
 
 /// The next token as the value of an option, when it is one. A token that
@@ -701,13 +741,32 @@ pub(crate) fn set_process_arguments(arguments: Option<Vec<String>>) {
     *PROCESS_ARGUMENTS.lock().unwrap() = arguments;
 }
 
-/// The process arguments, with the program's name first.
-pub(crate) fn process_arguments() -> Vec<String> {
+/// The process arguments, with the program's name first. An argument that is
+/// not UTF-8 is refused, as clap refuses it.
+pub(crate) fn process_arguments() -> Result<Vec<String>, NotUtf8> {
     #[cfg(test)]
     if let Some(arguments) = PROCESS_ARGUMENTS.lock().unwrap().clone() {
-        return arguments;
+        return Ok(arguments);
     }
-    std::env::args().collect()
+    std::env::args_os()
+        .map(|argument| argument.into_string().map_err(|_| NotUtf8))
+        .collect()
+}
+
+/// An argument of the process that is not UTF-8.
+pub(crate) struct NotUtf8;
+
+/// clap's refusal of an argument that is not UTF-8, with the usage of the
+/// command whose description is `spec`.
+pub(crate) fn invalid_utf8(spec: &str) -> String {
+    let problem = "error: invalid UTF-8 was detected in one or more arguments";
+    let Ok(command) = serde_json::from_str::<Command>(spec) else {
+        return problem.into();
+    };
+    match stopped(&command, problem.into()) {
+        Stop::Usage(message) => message,
+        _ => problem.into(),
+    }
 }
 
 /// Match a command's description against the process arguments. Returns a
@@ -1093,6 +1152,44 @@ mod tests {
         .unwrap();
         assert_eq!(matches.int("count"), 200);
         assert_eq!(matches.int("wide"), -1);
+    }
+
+    #[test]
+    fn help_describes_positional_arguments() {
+        let spec = command(
+            r#"{"name":"in","about":"sample","args":[{"id":"input","kind":"value","positional":0,"value_name":"INPUT","help":"File to compile"},{"id":"extra","kind":"multiple","positional":1,"value_name":"EXTRA"}],"subcommands":[]}"#,
+        );
+        let text = help(&spec);
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| *line == "Arguments:")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(lines[at + 1].starts_with("  <INPUT> "), "{}", lines[at + 1]);
+        assert!(lines[at + 1].ends_with("File to compile"));
+        assert!(
+            lines[at + 2].starts_with("  [EXTRA]..."),
+            "{}",
+            lines[at + 2]
+        );
+        assert_eq!(lines[at + 3], "");
+        assert_eq!(lines[at + 4], "Options:");
+    }
+
+    #[test]
+    fn an_argument_that_is_not_utf8_is_a_usage_error() {
+        let text = invalid_utf8(r#"{"name":"sample","args":[],"subcommands":[]}"#);
+        assert!(
+            text.starts_with(
+                "error: invalid UTF-8 was detected in one or more arguments\n\nUsage: sample\n\nFor more information, try '--help'."
+            ),
+            "{text}"
+        );
+        // A description that cannot be read still names the problem.
+        assert_eq!(
+            invalid_utf8("not a description"),
+            "error: invalid UTF-8 was detected in one or more arguments"
+        );
     }
 
     #[test]
