@@ -4190,6 +4190,43 @@ fn lower_match_with_types(
     out.push(Stmt::Match { scrutinee, arms });
 }
 
+/// The loop statement of a `while`. `while let Pat = Expr { ... }` loops
+/// while the value matches: every turn matches the value again and breaks
+/// when it does not, so a `continue` tests the value once more.
+fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, String>) -> Stmt {
+    if let syn::Expr::Let(expr_let) = &*w.cond {
+        let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
+        let body = lower_block_no_implicit_return_with_types(
+            &w.body,
+            &mut length_pattern_locals(&expr_let.pat, local_types),
+        );
+        return Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: vec![Stmt::Match {
+                scrutinee,
+                arms: vec![
+                    MatchArm {
+                        guard: None,
+                        pattern: enums::pattern(&expr_let.pat),
+                        body,
+                    },
+                    MatchArm {
+                        guard: None,
+                        pattern: "_".to_string(),
+                        body: vec![Stmt::Break],
+                    },
+                ],
+            }],
+        };
+    }
+    Stmt::Loop {
+        kind: LoopKind::While,
+        cond: Some(lower_expr_with_types(&w.cond, local_types)),
+        body: lower_block_no_implicit_return_with_types(&w.body, local_types),
+    }
+}
+
 fn lower_if_with_types(
     eif: &syn::ExprIf,
     tail: bool,
@@ -4298,13 +4335,7 @@ fn lower_expr_stmt(
                 body: prefix,
             });
         }
-        syn::Expr::While(w) => {
-            out.push(Stmt::Loop {
-                kind: LoopKind::While,
-                cond: Some(lower_expr_with_types(&w.cond, local_types)),
-                body: lower_block_no_implicit_return_with_types(&w.body, local_types),
-            });
-        }
+        syn::Expr::While(w) => out.push(lower_while_with_types(w, local_types)),
         syn::Expr::Loop(l) => {
             out.push(Stmt::Loop {
                 kind: LoopKind::Infinite,
@@ -5235,11 +5266,7 @@ fn lower_expr_with_types_inner(
         syn::Expr::While(w) => Expr::Closure {
             params: vec![],
             ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::While,
-                cond: Some(lower_expr_with_types(&w.cond, local_types)),
-                body: lower_block_no_implicit_return_with_types(&w.body, local_types),
-            }],
+            body: vec![lower_while_with_types(w, local_types)],
             captures: vec![],
         },
         syn::Expr::Struct(s) => {
