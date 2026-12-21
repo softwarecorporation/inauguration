@@ -42,7 +42,7 @@ jobs:
         run: python3 scripts/check-i386-boot-data.py --compiler in-cli/target/debug/in
 
   ecosystem-execution:
-    name: Ecosystem import execution (known gap)
+    name: Ecosystem import execution
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
