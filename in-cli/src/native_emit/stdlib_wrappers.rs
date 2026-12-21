@@ -28,6 +28,20 @@ const WRAPPERS: &[(&str, &str)] = &[
     ("str-concat", "in_str_concat"),
     (crate::inrt::INRT_STR_CONCAT, "in_str_concat"),
     ("str-eq", "in_str_eq"),
+    ("clap-exit", "in_clap_exit"),
+    ("clap-matches", "in_clap_matches"),
+    ("clap-value", "in_clap_value"),
+    ("clap-value-at", "in_clap_value_at"),
+    ("clap-values", "in_clap_values_into"),
+    ("clap-present", "in_clap_present"),
+    ("clap-count", "in_clap_count"),
+    ("clap-flag", "in_clap_flag"),
+    ("clap-enum-index", "in_clap_enum_index"),
+    ("clap-float-bits", "in_clap_float_bits"),
+    ("clap-float32-bits", "in_clap_float32_bits"),
+    ("clap-int", "in_clap_int"),
+    ("clap-subcommand", "in_clap_subcommand"),
+    ("clap-sub-matches", "in_clap_sub_matches"),
     ("json-stringify", "in_json_stringify"),
     ("str-table-has", "in_str_table_has"),
     ("str-table-get-int", "in_str_table_get_int"),
@@ -68,6 +82,16 @@ pub(crate) fn wrapper(name: &str) -> Option<&'static str> {
     WRAPPERS
         .iter()
         .find_map(|(surface, wrapper)| (*surface == name).then_some(*wrapper))
+}
+
+/// The surface name a source call should carry for a spelling such as
+/// `std::env::var`, which names the same wrapper as `env-get`. Lowering and
+/// verification know the wrapper under the shorter name.
+pub(crate) fn canonical_surface(name: &str) -> Option<&'static str> {
+    let wrapper = WRAPPERS.iter().find(|(surface, _)| *surface == name)?.1;
+    WRAPPERS.iter().find_map(|(surface, candidate)| {
+        (*candidate == wrapper && !surface.contains("::")).then_some(*surface)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

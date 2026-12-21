@@ -266,7 +266,7 @@ fn ts_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
 fn ts_body(src: &[u8], fun: Node<'_>, params: &[(String, Typ)]) -> Vec<Stmt> {
     let mut body = fun
         .child_by_field_name("body")
-        .map(|body| js_body(src, body, false))
+        .map(|body| js_body(src, body))
         .unwrap_or_default();
     let strings = params
         .iter()

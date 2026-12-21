@@ -312,6 +312,33 @@ fn dylib_lowering_tracks_export_symbols() {
 }
 
 #[test]
+fn a_library_fails_on_a_contract_its_entry_cannot_reach() {
+    // Every function of a library can be called from outside, so a contract
+    // in any of them fails its lowering. An executable keeps the rule of the
+    // entry and reports such a contract without failing.
+    let mut module = answer_module();
+    module.decls.push(crate::core_ir::Decl::Function {
+        name: "exported".into(),
+        params: vec![],
+        ret: crate::core_ir::Typ::Void,
+        type_params: vec![],
+        body: vec![crate::core_ir::Stmt::Expr(crate::core_ir::Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::Unsupported("exported contract".into())
+                .symbol(),
+        ))],
+    });
+    crate::core_ir_verifier::check_entry_contracts(&module, "answer")
+        .expect("the entry of an executable reaches no contract");
+    for linkage in [NativeLinkage::Dylib, NativeLinkage::StaticLib] {
+        let error = lower_module(&module, "answer", linkage).unwrap_err();
+        assert!(
+            error.contains("unresolved contract in `exported`: exported contract"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn dylib_compile_emits_abi_json() {
     let mut module = answer_module();
     module.identity = CoreModuleIdentity {

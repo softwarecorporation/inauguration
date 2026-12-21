@@ -34,6 +34,7 @@ pub mod boundary_emit;
 pub mod boundary_ir;
 pub mod boundary_verify;
 pub mod cargo_linker;
+pub(crate) mod clap_runtime;
 pub mod compile_cache;
 pub mod compile_error;
 pub mod compiler;

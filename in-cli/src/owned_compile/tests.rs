@@ -225,6 +225,315 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
 }
 
 #[test]
+fn clap_derives_parse_arguments_like_clap() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("clap-derives.rs");
+    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}if cli.width==100.5f32{score+=128;}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
+    let compile = |source: &str, arguments: &[&str]| {
+        fs::write(&path, source).unwrap();
+        let mut argv = vec!["sample".to_string()];
+        argv.extend(arguments.iter().map(|argument| argument.to_string()));
+        crate::clap_runtime::set_process_arguments(Some(argv));
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        crate::clap_runtime::set_process_arguments(None);
+        report
+    };
+    let source = format!("{definitions}{check}");
+    for (arguments, expected) in [
+        (
+            &["--path", "a.in", "--verbose", "--out", "b.out", "run"][..],
+            27,
+        ),
+        (&["--path=a.in", "--out=b.out", "list"][..], 41),
+        (&["-pa.in", "run"][..], 17),
+        (&["run"][..], 16),
+        (&["--path", "a.in", "--mode=slow", "run"][..], 81),
+        (&["--path", "a.in", "--width=100.5", "run"][..], 145),
+    ] {
+        let report = compile(&source, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
+    // An integer option is read as its type, with its default when it was
+    // not given.
+    let integers = r#"#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
+    for (arguments, expected) in [(&["run"][..], 3), (&["--count=7", "run"][..], 256)] {
+        let report = compile(integers, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
+    // `--` ends the options: what follows is positional, flags included. The
+    // `Vec<String>` positional needs the AArch64 backend's vector runtime.
+    if cfg!(target_arch = "aarch64") {
+        let tail = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
+        let report = compile(tail, &["--", "--verbose", "-p"]);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    }
+    // Ending the process can only be observed from outside it, so a child
+    // process of this test runs the programs that stop. As in clap, a usage
+    // error goes to the error output and help to the standard output.
+    if std::env::var_os("IN_CLAP_DERIVE_CHILD").is_none() {
+        // Each case: its name, its exit code, the text it prints and whether
+        // that text goes to the standard output.
+        let cases = [
+            ("usage", 2, "Usage: sample", false),
+            (
+                "value",
+                2,
+                "error: invalid value 'bogus' for '--mode <MODE>'",
+                false,
+            ),
+            (
+                "float",
+                2,
+                "error: invalid value 'abc' for '--width <WIDTH>': invalid float literal",
+                false,
+            ),
+            ("help", 0, "Usage: sample", true),
+            ("subcommand-help", 0, "Usage: list", true),
+            (
+                "repeat",
+                2,
+                "error: the argument '--path <PATH>' cannot be used multiple times",
+                false,
+            ),
+            (
+                "integer",
+                2,
+                "error: invalid value 'abc' for '--count <COUNT>': invalid digit found in string",
+                false,
+            ),
+            (
+                "missing",
+                2,
+                "a value is required for '--out <OUT>' but none was supplied",
+                false,
+            ),
+        ];
+        for (case, expected, text, on_stdout) in cases {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "owned_compile::tests::clap_derives_parse_arguments_like_clap",
+                    "--nocapture",
+                ])
+                .env("IN_CLAP_DERIVE_CHILD", case)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{case}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                (stdout.contains(text), stderr.contains(text)),
+                (on_stdout, !on_stdout),
+                "{case}: {stdout}{stderr}"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+        return;
+    }
+    let case = std::env::var("IN_CLAP_DERIVE_CHILD").unwrap();
+    let report = match case.as_str() {
+        // A usage error, a value outside an enumerated option, text that is
+        // not a float or an integer, a repeated option and an option without
+        // its value stop the program with exit code 2, as they do in clap.
+        // Help asked for in a subcommand prints that subcommand's help.
+        "usage" => compile(&source, &["--other", "x"]),
+        "value" => compile(&source, &["--mode=bogus", "run"]),
+        "float" => compile(&source, &["--width=abc", "run"]),
+        "help" => compile(&source, &["--help"]),
+        "subcommand-help" => compile(&source, &["list", "--help"]),
+        "repeat" => compile(&source, &["--path", "a.in", "--path", "b.in", "run"]),
+        "integer" => compile(integers, &["--count=abc", "run"]),
+        "missing" => compile(&source, &["--path", "a.in", "--out"]),
+        _ => unreachable!(),
+    };
+    panic!("the program did not stop: {report:?}");
+}
+
+#[test]
+fn standard_library_functions_with_a_wrapper_use_it_instead_of_source() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("stdlib-wrappers.rs");
+    let source =
+        r#"fn main()->i64{let directory=std::env::temp_dir();if directory.len()>0{42}else{7}}"#;
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // A call to the library's function by its full path keeps the surface
+    // name of its wrapper instead of being lowered from the library's source.
+    let parsed = crate::compiler::rust_front::parse_rust_source(
+        r#"fn main()->i64{let path=std::env::current_dir().unwrap();path.len() as i64}"#,
+    )
+    .unwrap();
+    assert!(
+        format!("{:?}", parsed.decls).contains("env-current-dir"),
+        "{:?}",
+        parsed.decls
+    );
+    // The wrapper is used only for the library's function. A program's own
+    // function of that name, bare or under a path of its own, is called.
+    for source in [
+        r#"fn current_dir()->i64{42}fn main()->i64{current_dir()}"#,
+        r#"mod util{pub fn current_dir()->i64{42}}fn main()->i64{util::current_dir()}"#,
+        r#"mod std{pub mod env{pub fn current_dir()->i64{42}}}fn main()->i64{std::env::current_dir()}"#,
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_path_as_a_result_payload_needs_no_library_source() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("path-payload.rs");
+    // The library's own definitions of the path types depend on the target
+    // and are not read. A `Result` that carries a path, written out in full
+    // or named by an alias, is resolved from the path's type alone.
+    for source in [
+        r#"mod m{use std::path::PathBuf;pub fn echo(text:&str)->std::result::Result<PathBuf,u64>{Ok(text)}}fn main()->i64{let c=m::echo("x");42}"#,
+        r#"mod m{use crate::R;use std::path::PathBuf;pub fn echo(text:&str)->R<PathBuf>{Ok(text)}}type R<T>=std::result::Result<T,u64>;fn main()->i64{let c=m::echo("x");42}"#,
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn javascript_assignments_store_what_the_source_stores() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("counter.js");
+    // A method stores into a field of its object, and a compound assignment
+    // keeps its operator. Neither statement is dropped.
+    let source = r#"class Counter {
+  constructor(start) {
+    this.value = start;
+  }
+  inc() {
+    this.value = this.value + 1;
+    return this.value;
+  }
+}
+function main() {
+  const c = new Counter(41);
+  const first = c.inc();
+  c.inc();
+  let n = 5;
+  n += 2;
+  const a = [1, 2];
+  a[0] = 9;
+  return c.value * 10000 + first * 1000 + n * 10 + a[0];
+}
+"#;
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.eval_result,
+        Some(EvalValue::Int(43 * 10000 + 42 * 1000 + 7 * 10 + 9))
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn javascript_a_statement_the_front_cannot_lower_stops_the_program() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("unlowered.js");
+    // `return value` used to become `return`, and the program exited 0 where
+    // Node returns 5.
+    fs::write(
+        &path,
+        "function main() {\n  return /ab/.test(\"ab\") ? 5 : 6;\n}\n",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(!report.success, "{report:?}");
+    assert!(
+        format!("{report:?}").contains("return_statement"),
+        "{report:?}"
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
@@ -976,6 +1285,237 @@ fn linux_native_executables_execute_bodies_and_error_paths() {
                     Some(status),
                     "{source} {profile:?} {target_triple:?}"
                 );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+/// Programs a Linux native build refused before String results reached the
+/// result channel and the string and print routines were embedded.
+const LINUX_REFUSED_FIXTURES: [&str; 15] = [
+    "classes/class-basic.in",
+    "classes/class-extends.in",
+    "classes/class-interface-dispatch.in",
+    "classes/class-method-override.in",
+    "classes/interface-basic.in",
+    "control-flow/match-string.in",
+    "errors/throw-caught.in",
+    "errors/throw-from-function.in",
+    "errors/throw.in",
+    "errors/try-catch.in",
+    "functions/string-return.in",
+    "runtime/print.in",
+    "runtime/string-ops.in",
+    "types/string-aliases.in",
+    "types/string-concat.in",
+];
+
+fn linux_fixture(fixture: &str) -> OwnedCompileRequest {
+    // The cross-target route emits the same executable on every host.
+    let out = temp_path("linux-refused-fixture");
+    let mut request = default_request(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../conformance")
+            .join(fixture),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out),
+    );
+    request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+    request
+}
+
+#[test]
+fn linux_executables_build_the_previously_refused_fixtures() {
+    for fixture in LINUX_REFUSED_FIXTURES {
+        let request = linux_fixture(fixture);
+        let report = compile_owned(&request);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{fixture}: {report:?}"
+        );
+        let out = request.out.unwrap();
+        assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF", "{fixture}");
+        fs::remove_file(out).unwrap();
+
+        // The result channel takes the entry's String result as well.
+        let source = fs::read_to_string(&request.path).unwrap();
+        let module = in_lang_parse::parse_in_source(&source).unwrap();
+        let module = super::native::native_entry_module(&module, "main");
+        let executable =
+            crate::native_emit::elf::lower_x86_executable_with_result_channel(&module, "main");
+        let executable = executable.expect("{fixture}: result channel executable");
+        assert_eq!(&executable[..4], b"\x7fELF", "{fixture}");
+    }
+}
+
+#[test]
+fn linux_runtime_routines_serve_only_what_the_jit_serves() {
+    let out = temp_path("linux-runtime-selection");
+    for (source, error) in [
+        // A wrapper with no embedded routine is refused by name.
+        (
+            "fn main()->Int{let text=read-file(\"x\");return str-len(text);}",
+            "native ELF unresolved runtime import `read-file`",
+        ),
+        // The runtime's own names are not wrapper calls. The JIT refuses them
+        // as imports, so an executable does too.
+        (
+            "fn main()->Int{__inrt_print(\"x\");return 0;}",
+            "unresolved runtime import `__inrt_print`",
+        ),
+        (
+            "fn main()->Int{__inrt_print_int(1);return 0;}",
+            "unresolved runtime import `__inrt_print_int`",
+        ),
+        (
+            "fn main()->Int{if __inrt_str_eq(\"a\",\"a\"){return 0;}return 1;}",
+            "unresolved runtime import `__inrt_str_eq`",
+        ),
+        (
+            "fn main()->Int{if __inrt_str_contains(\"ab\",\"a\"){return 0;}return 1;}",
+            "unresolved runtime import `__inrt_str_contains`",
+        ),
+        // A call with another contract never reaches a routine.
+        (
+            "fn main()->Int{print(42);return 0;}",
+            "expected String, got Int",
+        ),
+        (
+            "fn main()->Int{print-int(\"42\");return 0;}",
+            "expected Int, got String",
+        ),
+        ("fn main()->Int{print();return 0;}", "expects 1 args, got 0"),
+        (
+            "fn main()->Int{if str_eq(\"a\"){return 0;}return 1;}",
+            "expects 2 args, got 1",
+        ),
+        (
+            "fn print(value:Int)->Void;\nfn main()->Int{print(42);return 0;}",
+            "incompatible native runtime declaration `print`",
+        ),
+        (
+            "fn print(value:String)->Int;\nfn main()->Int{return print(\"x\");}",
+            "incompatible native runtime declaration `print`",
+        ),
+        (
+            "fn str_eq(left:Int,right:Int)->Bool;\nfn main()->Int{if str_eq(1,1){return 0;}return 1;}",
+            "incompatible string equality declaration",
+        ),
+    ] {
+        let path = temp_path("linux-runtime-refusal.in");
+        fs::write(&path, source).unwrap();
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let report = compile_owned(&request);
+        assert!(!report.success, "{source}: {report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains(error)),
+            "{source}: expected {error:?}, got {report:?}"
+        );
+        assert!(!out.exists(), "{source} wrote an artifact");
+    }
+    // A body of the program's own keeps its meaning, as it does in the JIT.
+    for (source, status) in [
+        (
+            "fn print(value:Int)->Int{return value+1;}\nfn main()->Int{return print(20);}",
+            21,
+        ),
+        (
+            "fn print(value:String)->Void{__inrt_print_int(str-len(value));}\nfn main()->Int{print(\"abc\");return 0;}",
+            -1,
+        ),
+    ] {
+        let path = temp_path("linux-runtime-body.in");
+        fs::write(&path, source).unwrap();
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let report = compile_owned(&request);
+        if status < 0 {
+            // The body itself calls a name the runtime does not serve.
+            assert!(!report.success, "{source}: {report:?}");
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("__inrt_print_int")),
+                "{source}: {report:?}"
+            );
+            continue;
+        }
+        assert!(report.success, "{source}: {report:?}");
+        assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF", "{source}");
+        fs::remove_file(&out).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_native_executables_print_and_concat_like_the_jit() {
+    for (source, stdout, status) in [
+        (
+            include_str!("../../../conformance/runtime/print.in"),
+            "value:42-70-9223372036854775808",
+            0,
+        ),
+        (
+            "fn main()->Int{print(\"Lλ\");print(\"\");print(\"雪\0tail\");print_int(0);print(\"|\");print-int(-1234567890);print(\"|\");print_int(9223372036854775807);print(\"R🦀\");return 37;}",
+            "Lλ雪\0tail0|-1234567890|9223372036854775807R🦀",
+            37,
+        ),
+        (
+            "fn main()->Int{print-int(-9223372036854775807-1);return 0;}",
+            "-9223372036854775808",
+            0,
+        ),
+        (
+            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name, depth - 1);}return \"hello \"+name;}\nfn main()->Int{let r=greet(\"world\",1);print(r);if r==\"hello world\"{return 0;}return 1;}",
+            "hello world",
+            0,
+        ),
+        (
+            "fn main()->Int{print(str-concat(\"a\",\"λ\"));print(str_concat(\"b\",\"\"));return 0;}",
+            "aλb",
+            0,
+        ),
+    ] {
+        let path = temp_path("linux-native-print.in");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            for target_triple in [None, Some("x86_64-unknown-linux-gnu")] {
+                let out = temp_path("linux-native-print");
+                let mut request = default_request(
+                    path.clone(),
+                    CompileTarget::Native,
+                    Some("main"),
+                    Some(out.clone()),
+                );
+                request.profile = profile;
+                request.target_triple = target_triple.map(str::to_owned);
+                let report = compile_owned(&request);
+                assert!(
+                    report.success && report.degradations.is_empty(),
+                    "{source} {profile:?} {target_triple:?}: {report:?}"
+                );
+                let output = std::process::Command::new(&out).output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "{profile:?}: {output:?}"
+                );
+                assert_eq!(
+                    output.stdout,
+                    stdout.as_bytes(),
+                    "{profile:?} {target_triple:?}"
+                );
+                assert!(output.stderr.is_empty(), "{output:?}");
                 fs::remove_file(out).unwrap();
             }
         }
@@ -3416,7 +3956,6 @@ fn cross_target_exit_stubs_reject_observable_entry_bodies() {
     )
     .unwrap();
     for target in [
-        "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "armv7-unknown-linux-gnueabihf",
         "x86_64-pc-windows-msvc",
@@ -3430,19 +3969,26 @@ fn cross_target_exit_stubs_reject_observable_entry_bodies() {
         );
         request.target_triple = Some(target.into());
         let result = super::native::compile_native(&module, "App", &request);
-        let expected = if target == "x86_64-unknown-linux-gnu" {
-            // This backend lowers bodies now, but cannot link JIT-only print wrappers.
-            "native ELF unresolved runtime import `print`"
-        } else {
-            "pure scalar exit entry"
-        };
         assert!(
-            matches!(result, Err(ref error) if error.contains(expected)),
+            matches!(result, Err(ref error) if error.contains("pure scalar exit entry")),
             "{target}: {:?}",
             result.err()
         );
         assert!(!out.exists(), "{target} wrote an incomplete artifact");
     }
+    // The Linux x86-64 backend lowers the body and embeds the print routine.
+    let out = temp_path("side-effect-native");
+    let mut request = default_request(
+        PathBuf::from("effects.in"),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    );
+    request.target_triple = Some("x86_64-unknown-linux-gnu".into());
+    let result = super::native::compile_native(&module, "App", &request);
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF");
+    fs::remove_file(out).unwrap();
 }
 
 #[test]

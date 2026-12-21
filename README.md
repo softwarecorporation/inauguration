@@ -60,12 +60,25 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
   a function declared inside another function, a name defined or assigned more
   than once at the top level, a call to a name that is a variable in the function,
   including the name of a function expression, a tagged template, any other
-  template escape, any other statement that names the exports object, which keeps
-  every function published with `exports` from being offered, a statement at the
-  top level that assigns to a declared function, a call made while the package
-  loads to one of its own functions or with one of them as an argument, which
-  keeps every function of the package from being offered, and any other call
-  inside a function, such as `console.log` or a method.
+  escape, and any other call inside a function, such as `console.log` or a
+  method.
+  Outside its functions, the entry file may contain only a directive such as `"use
+  strict"`; a declaration whose initializer is a literal, a function, the name of
+  a declared function, `void`, `typeof`, `!` or a sign applied to such a value, or
+  a call to `require` with a string; a class with plain methods only; an
+  assignment of such a value to one exported property;
+  `Object.defineProperty(exports, "__esModule", { value: true });` when no
+  statement assigns to `exports.__esModule`; and a declaration of a function. Any
+  other statement at the top level keeps every function of the package from being
+  offered, because Inauguration cannot follow what it does while the package
+  loads. A declaration at the top level that binds the name `exports`, `module`,
+  `require` or `Object` makes the statements that use that name refused, and so
+  does a name written with a Unicode escape. Inauguration assumes that a module
+  loaded with `require` does not write the exports of the package. A property
+  assigned from a declared function under another name, as in `exports.alias =
+  greet`, is not offered under that name; `greet` itself is. `const g = () => 1;
+  exports.f = g;` refuses the whole package, because Inauguration does not track
+  whether `g` has its value there.
   A function that cannot be compiled is not offered: a program that calls it
   does not compile. `in execute` stops before anything runs and `in build`
   writes no artifact, and the error names the function and, when a parameter's
@@ -119,6 +132,20 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 | Self-hosting (native) | in progress |
 
 A generic function or `impl Trait` parameter specializes when a call's argument types are known. A trait bound is checked where the function body uses it: each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. A bound that the body never uses is accepted without a check, which is a deliberate difference from rustc.
+
+## Procedural macros the compiler expands
+
+Inauguration expands the procedural macros below itself. It never runs a macro's own code and never calls rustc. The list lives in one place in the code, `OWNED_MACROS` in `in-cli/src/compiler/rust_front/derive_macros.rs`, and a test keeps this section in step with it.
+
+| Macro | What it supports |
+|---|---|
+| `clap::Parser` | a struct whose fields are `bool` flags, `String`, `Option<String>`, `Vec<String>`, integers, `f32` and `f64`, enums with `ValueEnum`, or one field with `#[command(subcommand)]`. `#[arg]` accepts `long`, `short`, `default_value`, `default_value_t`, `help`, `value_name`, `value_enum` and `action = clap::ArgAction::SetTrue`. `#[command]` accepts `name`, `version` and `about`. |
+| `clap::Subcommand` | an enum whose variants are unit variants or struct variants with the fields `clap::Parser` accepts. `#[command]` accepts `name`, `about`, `visible_alias`, `visible_aliases` and `subcommand`. |
+| `clap::ValueEnum` | an enum of unit variants. A value is the variant's name in kebab case. |
+
+For what they support, the clap derives reproduce clap's outcome: which value, flag or subcommand each argument produces, the defaults, a short option joined to its value, `--` ending the options, and a usage error, including a repeated option, an option given without its value, a value outside an enumerated option, or text that is not the option's float or integer, that stops the program with exit code 2. Help is printed to the standard output, for the command that was asked. Help and usage text follow clap's layout and the wording of the attributes, without aiming for byte-for-byte agreement.
+
+A derive that is not in the table is left on the item and is not expanded. An attribute or a field type that these three macros do not support is refused where the item is defined, with a message such as: derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported. It is never expanded as something else.
 
 ## Performance
 

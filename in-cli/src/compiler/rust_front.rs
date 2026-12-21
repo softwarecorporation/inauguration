@@ -17,6 +17,7 @@ use syn::parse::Parser;
 
 mod callable_bounds;
 mod collections;
+mod derive_macros;
 mod enums;
 mod function_access;
 mod imports;
@@ -210,6 +211,32 @@ fn lower_file_items_at(
         access,
     } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0)?;
     let module = &mut artifact.semantic;
+    // A standard library function the engine owns is called through its
+    // wrapper, never lowered from the library's source, when a call names it
+    // by its full path and the program declares no function of that path. A
+    // program's own function of that name is called.
+    let declared: HashSet<String> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Function { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        let Expr::Call { callee, .. } = expr else {
+            return;
+        };
+        let Expr::Ident(name) = callee.as_mut() else {
+            return;
+        };
+        if declared.contains(name.as_str()) {
+            return;
+        }
+        if let Some(public) = crate::native_emit::stdlib_wrappers::canonical_surface(name) {
+            *name = public.into();
+        }
+    });
     let references = module
         .decls
         .iter()
@@ -941,6 +968,7 @@ fn lower_file_items_at_visited(
                 };
                 retain_generic_scope(&mut declaration, declared_type_parameters(&s.generics));
                 decls.push(declaration);
+                derive_macros::expand_struct(s, &file.items, base_dir, &mut decls);
             }
             syn::Item::Fn(f) => {
                 let mut function = f.clone();
@@ -1073,6 +1101,7 @@ fn lower_file_items_at_visited(
                 } else if let Some(decl) = lower_enum(e) {
                     decls.push(decl);
                 }
+                derive_macros::expand_enum(e, &file.items, base_dir, &mut decls);
             }
             syn::Item::Use(u) => uses.push(u.clone()),
             syn::Item::Const(c) => {

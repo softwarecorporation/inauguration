@@ -1790,20 +1790,33 @@ fn primitive(parts: &[String], generic: bool) -> Result<Resolved, Failure> {
         {
             Some("String")
         }
+        // A path is its text, as `str` and `String` are. The library's own
+        // definition of these aliases depends on the target and is not read.
+        [root, module, name]
+            if matches!(root.as_str(), "std" | "alloc")
+                && module == "path"
+                && matches!(name.as_str(), "Path" | "PathBuf") =>
+        {
+            Some("Path")
+        }
         _ => None,
     };
     let path = syn::parse_str::<syn::Path>(&parts.join("::"))
         .map_err(|_| unsupported("unresolved type path"))?;
     let integer = rust_integer_path(&path);
     if generic
-        && (integer.is_some() || matches!(builtin, Some("bool" | "f32" | "f64" | "str" | "String")))
+        && (integer.is_some()
+            || matches!(
+                builtin,
+                Some("bool" | "f32" | "f64" | "str" | "String" | "Path")
+            ))
     {
         return Err(Failure::Invalid(
             "primitive type requires zero generic arguments".into(),
         ));
     }
     match builtin {
-        Some("String" | "str") => return Ok(Resolved::Type(Typ::String)),
+        Some("String" | "str" | "Path") => return Ok(Resolved::Type(Typ::String)),
         Some("bool") => return Ok(Resolved::Type(Typ::Bool)),
         Some("f32") => {
             return Ok(Resolved::Type(crate::core_ir::rust_floats::typ(
@@ -2496,6 +2509,36 @@ mod tests {
             Some(Typ::Named(format!("#rust-integer-{kind}")))
         );
     }
+
+    #[test]
+    fn path_types_resolve_to_their_text_without_the_library_source() {
+        for name in ["std::path::PathBuf", "std::path::Path"] {
+            let root = frame("type Unused=u8;");
+            assert_eq!(query(&root, name), Ok(Some(Typ::String)), "{name}");
+        }
+        // A path is the payload of a `Result`, written out in full or named
+        // by an alias, as the functions of a program that return a path use it.
+        for (source, path) in [
+            (
+                "use std::path::PathBuf;type Back=std::result::Result<PathBuf,u64>;",
+                "Back",
+            ),
+            (
+                "type Back<T>=std::result::Result<T,u64>;type Paths=Back<std::path::PathBuf>;",
+                "Paths",
+            ),
+        ] {
+            let root = frame(source);
+            assert_eq!(query(&root, path), Ok(Some(Typ::String)), "{source}");
+        }
+        // A path type takes no type arguments.
+        let root = frame("type Unused=u8;");
+        assert!(matches!(
+            query(&root, "std::path::PathBuf<u8>"),
+            Err(Failure::Invalid(_))
+        ));
+    }
+
     #[test]
     fn current_module_identity_distinguishes_absence_root_and_nested_scope() {
         {
