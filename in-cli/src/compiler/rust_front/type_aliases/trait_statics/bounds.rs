@@ -2,11 +2,22 @@
 use super::*;
 use crate::core_ir::rust_generics::{TraitMethod, TraitObligation};
 
+/// The bounds of one generic function, split by where each is proved.
+#[derive(Default)]
+pub(crate) struct Bounds {
+    /// Proved by the declaring file's catalog, which lists every implementation.
+    pub(crate) proved: Vec<TraitObligation>,
+    /// Parameters whose bound names a trait that catalog cannot see. A
+    /// specialization proves such a bound at each use, where the method must
+    /// resolve to one implementation for the concrete type.
+    pub(crate) deferred: Vec<Typ>,
+}
+
 pub(super) fn obligations(
     index: &Index,
     function: &syn::ItemFn,
     frame: &Frame,
-) -> Result<Option<Vec<TraitObligation>>, Failure> {
+) -> Result<Option<Bounds>, Failure> {
     if !frame.source_is_active()
         || attrs_presence(&function.attrs) != Presence::Active
         || index.incomplete
@@ -14,10 +25,12 @@ pub(super) fn obligations(
         return Ok(None);
     }
     let frame = frame.generics(&function.sig.generics);
-    let mut obligations = Vec::new();
+    let parameters = crate::compiler::rust_front::declared_type_parameters(&function.sig.generics);
+    let mut result = Bounds::default();
     let mut seen = Vec::new();
     let mut add = |receiver: Typ,
-                   bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>|
+                   bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+                   result: &mut Bounds|
      -> Result<bool, Failure> {
         if let Some(failure) = crate::core_ir::type_proofs::failure_in_type(&receiver) {
             return Err(failure);
@@ -30,22 +43,41 @@ pub(super) fn obligations(
             {
                 return Ok(false);
             }
-            let Some((identity, false)) = trait_nominal(&bound.path, &frame)? else {
-                return Ok(false);
-            };
-            if seen.contains(&(receiver.clone(), identity.clone())) {
-                continue;
+            match trait_nominal(&bound.path, &frame) {
+                Err(failure) if failure.is_invalid() => return Err(failure),
+                // A trait imported from another crate is outside this catalog.
+                Err(_)
+                    if !named(&bound.path, REFUSED_PRELUDE_TRAITS)
+                        && deferrable(&receiver, &parameters, &bound.path) =>
+                {
+                    defer(&receiver, result)
+                }
+                // A trait of the standard library, named by its crate path or
+                // by its prelude name, is outside every source catalog too.
+                Ok(None)
+                    if standard_library_trait(&bound.path, frame.implicit_prelude())
+                        && !named(&bound.path, REFUSED_PRELUDE_TRAITS)
+                        && deferrable(&receiver, &parameters, &bound.path) =>
+                {
+                    defer(&receiver, result)
+                }
+                Ok(Some((identity, false))) => {
+                    if seen.contains(&(receiver.clone(), identity.clone())) {
+                        continue;
+                    }
+                    let Some(implementations) = implementations(index, &identity, &frame)? else {
+                        return Ok(false);
+                    };
+                    let methods = methods(index, &identity, &receiver, &frame)?;
+                    seen.push((receiver.clone(), identity));
+                    result.proved.push(TraitObligation {
+                        receiver: receiver.clone(),
+                        implementations,
+                        methods,
+                    });
+                }
+                _ => return Ok(false),
             }
-            let Some(implementations) = implementations(index, &identity, &frame)? else {
-                return Ok(false);
-            };
-            let methods = methods(index, &identity, &receiver, &frame)?;
-            seen.push((receiver.clone(), identity));
-            obligations.push(TraitObligation {
-                receiver: receiver.clone(),
-                implementations,
-                methods,
-            });
         }
         Ok(true)
     };
@@ -55,7 +87,11 @@ pub(super) fn obligations(
         };
         if attrs_presence(&parameter.attrs) != Presence::Active
             || parameter.default.is_some()
-            || !add(Typ::Generic(parameter.ident.to_string()), &parameter.bounds)?
+            || !add(
+                Typ::Generic(parameter.ident.to_string()),
+                &parameter.bounds,
+                &mut result,
+            )?
         {
             return Ok(None);
         }
@@ -72,12 +108,85 @@ pub(super) fn obligations(
             if !add(
                 crate::compiler::rust_front::map_type(&predicate.bounded_ty),
                 &predicate.bounds,
+                &mut result,
             )? {
                 return Ok(None);
             }
         }
     }
-    Ok((!obligations.is_empty()).then_some(obligations))
+    Ok((!result.proved.is_empty() || !result.deferred.is_empty()).then_some(result))
+}
+
+/// A bound is proved where a specialization calls one of the trait's methods.
+/// Auto traits and `Copy` act without a method call, and the engine does not
+/// model what they guarantee, so a bound on one still needs constraint resolution.
+const REFUSED_PRELUDE_TRAITS: &[&str] = &[
+    "Send",
+    "Sync",
+    "Unpin",
+    "UnwindSafe",
+    "RefUnwindSafe",
+    "Freeze",
+    "Copy",
+];
+/// The traits the standard prelude brings into scope without a path.
+const PRELUDE_TRAITS: &[&str] = &[
+    "Copy",
+    "Clone",
+    "Sized",
+    "Default",
+    "Drop",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "Iterator",
+    "Extend",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "AsRef",
+    "AsMut",
+    "Into",
+    "From",
+    "ToString",
+    "TryFrom",
+    "TryInto",
+];
+fn named(path: &syn::Path, names: &[&str]) -> bool {
+    path.segments
+        .last()
+        .is_some_and(|segment| names.contains(&segment.ident.to_string().as_str()))
+}
+fn standard_library_trait(path: &syn::Path, prelude: bool) -> bool {
+    path.segments.first().is_some_and(|segment| {
+        matches!(segment.ident.to_string().as_str(), "std" | "core" | "alloc")
+            || (prelude && path.segments.len() == 1 && named(path, PRELUDE_TRAITS))
+    })
+}
+fn defer(receiver: &Typ, result: &mut Bounds) {
+    if !result.deferred.contains(receiver) {
+        result.deferred.push(receiver.clone());
+    }
+}
+/// Only a bound on one of the function's own type parameters can wait for its
+/// uses. The trait path may carry type arguments but nothing else: associated
+/// type bindings, lifetimes, const arguments and `Fn` sugar all need the bound
+/// itself to be checked.
+fn deferrable(receiver: &Typ, parameters: &[String], path: &syn::Path) -> bool {
+    match receiver {
+        Typ::Generic(name) if parameters.contains(name) => {}
+        _ => return false,
+    }
+    path.segments
+        .iter()
+        .all(|segment| match &segment.arguments {
+            syn::PathArguments::None => true,
+            syn::PathArguments::AngleBracketed(arguments) => arguments
+                .args
+                .iter()
+                .all(|argument| matches!(argument, syn::GenericArgument::Type(_))),
+            syn::PathArguments::Parenthesized(_) => false,
+        })
 }
 
 fn methods(

@@ -1,8 +1,11 @@
 use super::extract::{
     collect_kinds, decl_fn, first_named, named_descendant, node_txt, normalize_entry,
 };
-use super::js::{js_body, rewrite_constructor_calls, rewrite_this_receiver_in_body};
-use crate::core_ir::{Decl, MethodSig, Typ, Visibility};
+use super::js::{
+    js_body, resolve_template_substitutions, rewrite_constructor_calls,
+    rewrite_this_receiver_in_body,
+};
+use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
 pub(super) fn extract_ts_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
@@ -157,10 +160,7 @@ fn ts_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
     let name = node_txt(src, name_n).trim().to_string();
     let params = ts_params(src, m);
     let ret = ts_return_type(src, m);
-    let mut body = m
-        .child_by_field_name("body")
-        .map(|b| js_body(src, b))
-        .unwrap_or_default();
+    let mut body = ts_body(src, m, &params);
     rewrite_this_receiver_in_body(&mut body);
     Some(Decl::Function {
         name,
@@ -205,10 +205,7 @@ fn ts_var_function<'a>(src: &[u8], vd: Node<'a>) -> Option<Decl> {
     let name = normalize_entry(node_txt(src, name_n).trim());
     let params = ts_params(src, value);
     let ret = ts_return_type(src, value);
-    let body = value
-        .child_by_field_name("body")
-        .map(|b| js_body(src, b))
-        .unwrap_or_default();
+    let body = ts_body(src, value, &params);
     Some(Decl::Function {
         name,
         params,
@@ -253,17 +250,31 @@ fn ts_method_sig<'a>(src: &[u8], m: Node<'a>) -> Option<MethodSig> {
 fn ts_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     let name_n = n.child_by_field_name("name")?;
     let name = normalize_entry(node_txt(src, name_n).trim());
-    let body = n
-        .child_by_field_name("body")
-        .map(|b| js_body(src, b))
-        .unwrap_or_default();
+    let params = ts_params(src, n);
+    let body = ts_body(src, n, &params);
     Some(Decl::Function {
         name,
-        params: ts_params(src, n),
+        params,
         ret: ts_return_type(src, n),
         body,
         type_params: vec![],
     })
+}
+
+/// A template substitution is kept where TypeScript declared a string
+/// parameter. Anything else stays as an explicit refusal.
+fn ts_body(src: &[u8], fun: Node<'_>, params: &[(String, Typ)]) -> Vec<Stmt> {
+    let mut body = fun
+        .child_by_field_name("body")
+        .map(|body| js_body(src, body, false))
+        .unwrap_or_default();
+    let strings = params
+        .iter()
+        .filter(|(_, typ)| matches!(typ, Typ::Named(name) if name == "string"))
+        .map(|(name, _)| name.clone())
+        .collect();
+    resolve_template_substitutions(&mut body, &strings);
+    body
 }
 
 fn ts_params(src: &[u8], n: Node<'_>) -> Vec<(String, Typ)> {

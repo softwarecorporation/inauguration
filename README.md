@@ -31,6 +31,46 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
 
 - **JIT execution**: `.in`, `.icore`, and many polyglot samples run through the
   owned JIT on macOS and Linux.
+- **npm functions**: `use npm:<package>;` in a `.in` program calls the package's
+  JavaScript as `<package>_<function>`. Inauguration lowers the package entry
+  file (`main` in `package.json`, else `index.js`) with its own JavaScript
+  front and compiles those functions into the same program. It starts no Node
+  process and embeds no JavaScript engine. A package that ships an
+  `inauguration.adapter.json` keeps the adapter its author declared.
+- **Which JavaScript runs**: a function declared at the top level of that
+  entry file whose parameters and return value are `Float`, `Bool` or
+  `String` (or that returns nothing), with types Inauguration infers from how
+  the function uses them. Every JavaScript number is a double, so every number
+  is a `Float`. Its body may use number, boolean and string literals without
+  escapes or a quote beside the delimiter (an integer literal must fit a signed
+  64-bit integer and be exact as a double), parameters, local variables that keep
+  one type, assignments as separate statements, `+`, `-`, `*` and `/` on numbers
+  (`/` only by a literal other than zero), comparisons of two values of one type,
+  order comparisons of numbers, `&&` and `||` on booleans, `!`, unary `-`,
+  `if`/`else`, `while`, `return`, comments between statements, string
+  concatenation with `+` and template literals that substitute
+  strings, with the escapes `\n`, `\t`, `\r`, `\b`, `\f`, `\v`, `\\`,
+  `` ` ``, `$` and a line continuation, and calls to other declared functions of
+  the same file that also compile. `exports.f = …` may assign to a property more
+  than once: the last assignment is the one that counts. Everything else does not
+  run, including classes, objects, arrays, closures, variables defined outside
+  functions, `require` or imports of other files, `for` loops, `try`/`catch`,
+  `switch`, compound assignments such as `+=`, `%`, an assignment inside an
+  expression, division by a value that may be zero, a variable that changes type,
+  a function declared inside another function, a name defined or assigned more
+  than once at the top level, a call to a name that is a variable in the function,
+  including the name of a function expression, a tagged template, any other
+  template escape, any other statement that names the exports object, which keeps
+  every function published with `exports` from being offered, a statement at the
+  top level that assigns to a declared function, a call made while the package
+  loads to one of its own functions or with one of them as an argument, which
+  keeps every function of the package from being offered, and any other call
+  inside a function, such as `console.log` or a method.
+  A function that cannot be compiled is not offered: a program that calls it
+  does not compile. `in execute` stops before anything runs and `in build`
+  writes no artifact, and the error names the function and, when a parameter's
+  type cannot be inferred, the parameter. See
+  [Language fronts](docs/languages.md#npm-packages).
 - **Native binaries**: Mach-O arm64 executables via `as`+`ld` on macOS; static
   libs / boot images for x86_64 freestanding.
 - **Compiler daemon**: `in daemon start` keeps the compiler resident; repeated
@@ -69,13 +109,16 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 |---------|--------|
 | `.in` / `.icore` | parse, typecheck, native/JIT |
 | Rust (simple functions, structs, methods) | parse, native binary (as+ld) |
-| Rust (closures, generics, traits, async, unsafe) | parse only / skipped |
+| Rust (closures, traits, async, unsafe) | parse only / skipped |
+| Rust generic functions and `impl Trait` parameters | specialize when argument types are known; a trait bound is checked where the body uses it |
 | 37 other languages (Swift, Go, Zig, etc.) | Tree-sitter parse → Core IR |
 | Native AArch64 backend | JIT + Mach-O binary |
 | Native x86_64 backend | JIT + freestanding boot image |
 | MIR layer | offset-deferred assembly |
 | Compiler daemon | Unix socket server, eval/build path |
 | Self-hosting (native) | in progress |
+
+A generic function or `impl Trait` parameter specializes when a call's argument types are known. A trait bound is checked where the function body uses it: each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. A bound that the body never uses is accepted without a check, which is a deliberate difference from rustc.
 
 ## Performance
 

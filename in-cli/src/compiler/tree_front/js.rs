@@ -1,9 +1,10 @@
 use super::extract::{
-    AstShape, ast_body, collect_kinds, find_return_expr, first_named, infer_expr_type, node_txt,
-    normalize_entry,
+    AstShape, TEMPLATE_SUBSTITUTION, ast_body, ast_expr, ast_stmt, collect_kinds, find_return_expr,
+    first_named, last_named, node_txt, normalize_entry, refused_expr, unsupported_body_stmt,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
-use std::collections::HashMap;
+use crate::core_opt::map_stmt_exprs_mut;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 const JS_AST: AstShape = AstShape {
@@ -37,7 +38,152 @@ const JS_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_js_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    extract_js(src, root, false)
+}
+
+/// Lower an npm package entry. JavaScript the front cannot compile stays as an
+/// explicit refusal; it is neither dropped nor lowered with another meaning.
+pub(super) fn extract_js_package(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    extract_js(src, root, true)
+}
+
+/// A strict entry is a package: a function may use only the JavaScript that
+/// Inauguration compiles, and anything else marks the function as refused.
+fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
+
+    // A package offers only what the top level declares. A function declared
+    // inside another function is not visible from elsewhere, so it is not collected.
+    let mut func_nodes = Vec::new();
+    let mut var_nodes = Vec::new();
+    if strict {
+        for statement in root.named_children(&mut root.walk()) {
+            let declaration = match statement.kind() {
+                "export_statement" => statement.child_by_field_name("declaration"),
+                _ => Some(statement),
+            };
+            let Some(declaration) = declaration else {
+                continue;
+            };
+            match declaration.kind() {
+                "function_declaration" | "generator_function_declaration" => {
+                    func_nodes.push(declaration)
+                }
+                "lexical_declaration" | "variable_declaration" => var_nodes.push(declaration),
+                _ => {}
+            }
+        }
+    } else {
+        collect_kinds(
+            root,
+            &["function_declaration", "generator_function_declaration"],
+            &mut func_nodes,
+        );
+        collect_kinds(
+            root,
+            &["lexical_declaration", "variable_declaration"],
+            &mut var_nodes,
+        );
+    }
+    // The names the entry gives to functions, which another function calls.
+    let mut names: Vec<Node> = func_nodes
+        .iter()
+        .filter_map(|function| function.child_by_field_name("name"))
+        .collect();
+    for declaration in &var_nodes {
+        names.extend(
+            declaration
+                .named_children(&mut declaration.walk())
+                .filter(|child| child.kind() == "variable_declarator")
+                .filter_map(|declarator| declarator.child_by_field_name("name")),
+        );
+    }
+    let declared: HashSet<String> = names
+        .into_iter()
+        .map(|name| node_txt(src, name).trim().to_string())
+        .collect();
+    for f in func_nodes {
+        if let Some(d) = js_function_decl(src, f, strict) {
+            decls.push(d);
+        }
+    }
+    for v in var_nodes {
+        let mut vdec_nodes = Vec::new();
+        if strict {
+            // Only this declaration's own declarators: one nested in an
+            // initializer belongs to another scope.
+            vdec_nodes.extend(
+                v.named_children(&mut v.walk())
+                    .filter(|child| child.kind() == "variable_declarator"),
+            );
+        } else {
+            collect_kinds(v, &["variable_declarator"], &mut vdec_nodes);
+        }
+        for vd in vdec_nodes {
+            if let Some(d) = js_var_function(src, vd, strict) {
+                decls.push(d);
+            }
+        }
+    }
+
+    // `exports.f = …` and `module.exports.f = …` publish a function.
+    let mut exported = Vec::new();
+    // Names that statements at the top level assign to when the package loads.
+    let mut reassigned = Vec::new();
+    // What a statement at the top level calls that Inauguration cannot follow.
+    let mut called: Option<String> = None;
+    if strict {
+        // A later assignment replaces an earlier one, so only the last
+        // assignment to a property decides what the package offers.
+        let mut assignments: Vec<(String, Option<Decl>)> = Vec::new();
+        let mut last: HashMap<String, usize> = HashMap::new();
+        // The statements are read once, in order. A statement Inauguration
+        // does not follow may replace any function published with `exports`.
+        let mut opaque = false;
+        for statement in root.named_children(&mut root.walk()) {
+            match top_level(src, statement) {
+                TopLevel::Export(property, function) => {
+                    last.insert(property.clone(), assignments.len());
+                    assignments.push((property, function));
+                }
+                // A statement other than a plain assignment to one property
+                // may replace any function published with `exports`.
+                TopLevel::Declaration | TopLevel::Other => opaque |= names_module(src, statement),
+            }
+            called = called.or_else(|| calls_unfollowed(src, statement, &declared));
+            reassigned.extend(written(src, statement));
+        }
+        for position in 0..assignments.len() {
+            let property = assignments[position].0.clone();
+            let is_last = last[&property] == position;
+            let replaced = !is_last && assignments[last[&property]].1.is_none();
+            let Some(decl) = assignments[position].1.take() else {
+                continue;
+            };
+            if is_last {
+                exported.push(if opaque {
+                    refused_export(&property, EXPORTS_OPAQUE)
+                } else {
+                    decl
+                });
+            } else if replaced {
+                // A later value that is not a function replaced this function.
+                // Offer the name as refused, so a program that calls it learns why.
+                exported.push(refused_export(
+                    &property,
+                    "a second definition of the same name",
+                ));
+            }
+        }
+    } else {
+        for statement in root.named_children(&mut root.walk()) {
+            if statement.kind() == "expression_statement"
+                && let Some(decl) = js_exported_function(src, statement, strict)
+            {
+                exported.push(decl);
+            }
+        }
+    }
 
     let mut class_nodes = Vec::new();
     collect_kinds(root, &["class_declaration"], &mut class_nodes);
@@ -47,36 +193,61 @@ pub(super) fn extract_js_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<
         }
     }
 
-    let mut func_nodes = Vec::new();
-    collect_kinds(
-        root,
-        &["function_declaration", "generator_function_declaration"],
-        &mut func_nodes,
-    );
-    for f in func_nodes {
-        if let Some(d) = js_function_decl(src, f) {
-            decls.push(d);
+    if strict {
+        // JavaScript lets a later definition replace an earlier one of the same
+        // name. Refuse the name instead of guessing which definition runs.
+        let mut definitions: HashMap<String, usize> = HashMap::new();
+        for decl in exported
+            .iter()
+            .chain(decls.iter())
+            .filter_map(function_name)
+        {
+            *definitions
+                .entry(decl.trim_start_matches("exports.").to_string())
+                .or_default() += 1;
         }
-    }
-
-    let mut var_nodes = Vec::new();
-    collect_kinds(
-        root,
-        &["lexical_declaration", "variable_declaration"],
-        &mut var_nodes,
-    );
-    for v in var_nodes {
-        let mut vdec_nodes = Vec::new();
-        collect_kinds(v, &["variable_declarator"], &mut vdec_nodes);
-        for vd in vdec_nodes {
-            if let Some(d) = js_var_function(src, vd) {
-                decls.push(d);
+        // A call made while the package loads may change any of them.
+        if let Some(what) = called {
+            let marker = format!("a call made while the package loads to {what}");
+            for decl in exported.iter_mut().chain(decls.iter_mut()) {
+                if let Decl::Function { body, .. } = decl {
+                    body.insert(0, refused_body_stmt(&marker));
+                }
+            }
+        }
+        // A top-level assignment to a declared function replaces it as well.
+        for decl in exported.iter_mut().chain(decls.iter_mut()) {
+            let Decl::Function { name, body, .. } = decl else {
+                continue;
+            };
+            let defined_again = definitions.get(name.trim_start_matches("exports.")) > Some(&1)
+                || reassigned.iter().any(|target| target == name);
+            if defined_again {
+                body.insert(0, refused_body_stmt("a second definition of the same name"));
+            }
+        }
+        decls.extend(exported);
+    } else {
+        // A file run on its own keeps a declared function over an export of
+        // the same name, as it did before exports were read.
+        for decl in exported {
+            if function_name(&decl)
+                .is_none_or(|name| !decls.iter().any(|decl| function_name(decl) == Some(name)))
+            {
+                decls.push(decl);
             }
         }
     }
 
     rewrite_constructor_calls(&mut decls);
     Ok(decls)
+}
+
+fn function_name(decl: &Decl) -> Option<&str> {
+    match decl {
+        Decl::Function { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 fn js_class_decl<'a>(src: &[u8], class_node: Node<'a>) -> Option<Decl> {
@@ -144,13 +315,9 @@ fn js_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
         .child_by_field_name("name")
         .or_else(|| first_named(m, "property_identifier"))?;
     let name = node_txt(src, name_n).trim().to_string();
-    let params = js_formal_params(src, m);
-    let mut body = m
-        .child_by_field_name("body")
-        .map(|b| js_body(src, b))
-        .unwrap_or_default();
+    let (mut body, params) = js_typed_body(src, m, js_formal_params(src, m), false);
     rewrite_this_receiver_in_body(&mut body);
-    let ret = js_return_type(&body);
+    let ret = js_return_type(&body, &params);
     Some(Decl::Function {
         name,
         params,
@@ -158,6 +325,234 @@ fn js_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
         body,
         type_params: vec![],
     })
+}
+
+/// A CommonJS module publishes `f` with `exports.f = …` or `module.exports.f = …`.
+fn js_exported_function(src: &[u8], statement: Node<'_>, strict: bool) -> Option<Decl> {
+    let property = exported_property(src, statement)?;
+    let assignment = statement.named_child(0)?;
+    // A function published only here has no name of its own: `h` in
+    // `exports.h = …` is a property, so another function cannot call `h()`.
+    let name = format!("{}{property}", if strict { "exports." } else { "" });
+    let value = assignment.child_by_field_name("right")?;
+    if !matches!(value.kind(), "arrow_function" | "function_expression") {
+        return None;
+    }
+    Some(js_function(src, name, value, strict))
+}
+
+/// The property that a top-level `exports.f = …`, `exports["f"] = …` or
+/// `module.exports.f = …` statement assigns to.
+fn exported_property(src: &[u8], statement: Node<'_>) -> Option<String> {
+    let assignment = statement.named_child(0)?;
+    if assignment.kind() != "assignment_expression" {
+        return None;
+    }
+    let target = assignment.child_by_field_name("left")?;
+    match target.kind() {
+        "member_expression"
+            if target
+                .child_by_field_name("object")
+                .is_some_and(|object| is_exports_object(src, object)) =>
+        {
+            Some(
+                node_txt(src, target.child_by_field_name("property")?)
+                    .trim()
+                    .to_string(),
+            )
+        }
+        "subscript_expression" => {
+            let object = target.child_by_field_name("object")?;
+            let index = target.child_by_field_name("index")?;
+            if !is_exports_object(src, object) || index.kind() != "string" {
+                return None;
+            }
+            // The front reads no escape, so `exports["\x66"]` is not read as `f`.
+            if index
+                .named_children(&mut index.walk())
+                .any(|part| part.kind() != "string_fragment")
+            {
+                return None;
+            }
+            let text = node_txt(src, index);
+            Some(text[1..text.len().saturating_sub(1)].to_string())
+        }
+        _ => None,
+    }
+}
+
+/// What one statement at the top level of a package entry does.
+enum TopLevel {
+    /// A declaration. Only the functions it declares are read.
+    Declaration,
+    /// `exports.f = value`, the one write of the statement, with the function
+    /// it assigns when the value is one.
+    Export(String, Option<Decl>),
+    /// Any other statement. Inauguration follows neither its reads nor its
+    /// writes, so the functions they may replace are refused.
+    Other,
+}
+
+fn top_level(src: &[u8], statement: Node<'_>) -> TopLevel {
+    match statement.kind() {
+        "function_declaration"
+        | "generator_function_declaration"
+        | "class_declaration"
+        | "lexical_declaration"
+        | "variable_declaration"
+        | "export_statement" => TopLevel::Declaration,
+        "expression_statement" => {
+            let assignment = statement
+                .named_child(0)
+                .filter(|node| node.kind() == "assignment_expression");
+            // `exports.g = exports.f = …` writes two properties. Inauguration
+            // reads neither of them.
+            let plain = assignment.is_some_and(|node| {
+                node.child_by_field_name("right")
+                    .is_none_or(|right| !has_write(right))
+            });
+            match (plain, exported_property(src, statement)) {
+                (true, Some(property)) => {
+                    TopLevel::Export(property, js_exported_function(src, statement, true))
+                }
+                _ => TopLevel::Other,
+            }
+        }
+        _ => TopLevel::Other,
+    }
+}
+
+/// Whether the code of a statement that runs when the package loads names
+/// the exports object.
+fn names_module(src: &[u8], statement: Node<'_>) -> bool {
+    let mut found = false;
+    load_time(statement, false, &mut |node| {
+        found |= node.kind() == "identifier" && matches!(node_txt(src, node), "exports" | "module");
+    });
+    found
+}
+
+/// Call `visit` on every node of a statement that runs when the package is
+/// loaded: everything outside a function body, and the body of a function
+/// called at once. `callee` says that `node` is the function a call invokes.
+fn load_time<'a>(node: Node<'a>, callee: bool, visit: &mut impl FnMut(Node<'a>)) {
+    visit(node);
+    let is_function = matches!(
+        node.kind(),
+        "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "arrow_function"
+            | "class_declaration"
+            | "method_definition"
+    );
+    if is_function && !callee {
+        return;
+    }
+    for child in node.named_children(&mut node.walk()) {
+        // `(function () { … })()` calls the function through parentheses.
+        let called = (callee && node.kind() == "parenthesized_expression")
+            || (node.kind() == "call_expression"
+                && node.child_by_field_name("function") == Some(child));
+        load_time(child, called, visit);
+    }
+}
+
+/// A call a statement makes while the package loads that Inauguration cannot
+/// follow: one to a function of the package, or one that receives a function
+/// of the package. The result says which.
+fn calls_unfollowed(src: &[u8], statement: Node<'_>, declared: &HashSet<String>) -> Option<String> {
+    let mut called = None;
+    load_time(statement, false, &mut |node| {
+        if called.is_some() || node.kind() != "call_expression" {
+            return;
+        }
+        if let Some(name) = called_name(src, node).filter(|name| declared.contains(*name)) {
+            called = Some(format!("`{name}`"));
+            return;
+        }
+        // A function handed to another function may run now.
+        let receives = node
+            .child_by_field_name("arguments")
+            .is_some_and(|arguments| {
+                arguments
+                    .named_children(&mut arguments.walk())
+                    .any(|argument| {
+                        matches!(
+                            unparenthesized(argument).kind(),
+                            "arrow_function" | "function_expression"
+                        )
+                    })
+            });
+        if receives {
+            called = Some("a function it defines".to_string());
+        }
+    });
+    called
+}
+
+/// The name an assignment writes to, when it writes to a plain name.
+fn write_target<'a>(src: &'a [u8], node: Node<'a>) -> Option<&'a str> {
+    let target = match node.kind() {
+        "assignment_expression" | "augmented_assignment_expression" => {
+            node.child_by_field_name("left")?
+        }
+        "update_expression" => node.child_by_field_name("argument")?,
+        _ => return None,
+    };
+    (target.kind() == "identifier").then(|| node_txt(src, target).trim())
+}
+
+/// The names a statement assigns to when the package loads. Parentheses, a
+/// block or a chain around the assignment do not hide it.
+fn written(src: &[u8], statement: Node<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    load_time(statement, false, &mut |node| {
+        if let Some(name) = write_target(src, node) {
+            names.push(name.to_string());
+        }
+    });
+    names
+}
+
+/// Whether an assignment runs under `node` when the package loads.
+fn has_write(node: Node<'_>) -> bool {
+    let mut found = false;
+    load_time(node, false, &mut |inner| {
+        found |= matches!(
+            inner.kind(),
+            "assignment_expression" | "augmented_assignment_expression" | "update_expression"
+        );
+    });
+    found
+}
+
+/// A function a package offers only as refused, so that a program which
+/// calls it learns why.
+fn refused_export(property: &str, reason: &str) -> Decl {
+    Decl::Function {
+        name: format!("exports.{property}"),
+        params: vec![],
+        ret: Typ::Void,
+        body: vec![refused_body_stmt(reason)],
+        type_params: vec![],
+    }
+}
+
+/// Whether a node is `exports` or `module.exports`.
+fn is_exports_object(src: &[u8], object: Node<'_>) -> bool {
+    match object.kind() {
+        "identifier" => node_txt(src, object) == "exports",
+        "member_expression" => is_module_exports(src, object),
+        _ => false,
+    }
+}
+
+fn is_module_exports(src: &[u8], member: Node<'_>) -> bool {
+    let object = member.child_by_field_name("object");
+    let property = member.child_by_field_name("property");
+    object.is_some_and(|object| object.kind() == "identifier" && node_txt(src, object) == "module")
+        && property.is_some_and(|property| node_txt(src, property) == "exports")
 }
 
 fn js_ctor_fields<'a>(src: &[u8], ctor: Node<'a>) -> Option<Vec<(String, Typ)>> {
@@ -185,26 +580,181 @@ fn js_ctor_fields<'a>(src: &[u8], ctor: Node<'a>) -> Option<Vec<(String, Typ)>> 
     Some(fields)
 }
 
-fn js_var_function<'a>(src: &[u8], vd: Node<'a>) -> Option<Decl> {
+fn js_var_function(src: &[u8], vd: Node<'_>, strict: bool) -> Option<Decl> {
     let value = vd.child_by_field_name("value")?;
     if value.kind() != "arrow_function" && value.kind() != "function_expression" {
         return None;
     }
     let name_n = vd.child_by_field_name("name")?;
-    let name = normalize_entry(node_txt(src, name_n).trim());
-    let params = js_formal_params(src, value);
-    let body = value
-        .child_by_field_name("body")
-        .map(|b| js_body(src, b))
-        .unwrap_or_default();
-    let ret = js_return_type(&body);
-    Some(Decl::Function {
+    Some(js_function(
+        src,
+        declared_name(src, name_n, strict),
+        value,
+        strict,
+    ))
+}
+
+/// The name a declaration binds. A file run on its own looks for a `main`
+/// entry under a few spellings; a package must keep each name exactly, or
+/// `Main` could be called as `main`.
+fn declared_name(src: &[u8], name: Node<'_>, strict: bool) -> String {
+    let name = node_txt(src, name).trim();
+    if strict {
+        name.to_string()
+    } else {
+        normalize_entry(name)
+    }
+}
+
+/// Lower a function value: a declaration, an arrow or a function expression.
+fn js_function(src: &[u8], name: String, fun: Node<'_>, strict: bool) -> Decl {
+    let (mut body, params) = js_typed_body(src, fun, js_formal_params(src, fun), strict);
+    if strict && let Some(kind) = unsupported_syntax(src, fun) {
+        body.insert(0, refused_body_stmt(&kind));
+    }
+    let ret = js_return_type(&body, &params);
+    Decl::Function {
         name,
         params,
         ret,
         body,
         type_params: vec![],
-    })
+    }
+}
+
+/// Lower a function body and give String to the parameters it builds strings
+/// from. Every other parameter keeps `Any` for the language's type pass.
+/// A package function keeps every parameter `Any`: the names here are read
+/// without their scopes, so `package_js` infers its strings instead.
+fn js_typed_body(
+    src: &[u8],
+    fun: Node<'_>,
+    mut params: Vec<(String, Typ)>,
+    strict: bool,
+) -> (Vec<Stmt>, Vec<(String, Typ)>) {
+    let mut body = fun
+        .child_by_field_name("body")
+        .map(|body| js_body(src, body, strict))
+        .unwrap_or_default();
+    // A package function has its strings inferred where every binding has
+    // its own scope (`package_js`), so a substitution stays wrapped here.
+    if !strict {
+        let strings = string_names(&body, &params);
+        resolve_template_substitutions(&mut body, &strings);
+        for (name, typ) in &mut params {
+            if strings.contains(name.as_str()) {
+                *typ = Typ::String;
+            }
+        }
+    }
+    (body, params)
+}
+
+/// Names a function body uses as strings. JavaScript builds a string from a
+/// `${x}` substitution and from `+` beside a string, so a parameter used that
+/// way is a String. A local counts only when every binding of it in the body
+/// builds a string.
+fn string_names(body: &[Stmt], params: &[(String, Typ)]) -> HashSet<String> {
+    let mut strings = HashSet::new();
+    loop {
+        let before = strings.len();
+        let mut names = Vec::new();
+        for stmt in body {
+            let mut scanned = stmt.clone();
+            map_stmt_exprs_mut(&mut scanned, &mut |expr| match expr {
+                Expr::Unary { op, expr: value } if op.as_str() == TEMPLATE_SUBSTITUTION => {
+                    if let Expr::Ident(name) = value.as_ref() {
+                        names.push(name.clone());
+                    }
+                }
+                Expr::Binary { op, lhs, rhs, .. } if op.as_str() == "+" => {
+                    for (value, other) in
+                        [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
+                    {
+                        if let Expr::Ident(name) = value
+                            && is_string_expr(other, &strings)
+                        {
+                            names.push(name.clone());
+                        }
+                    }
+                }
+                _ => {}
+            });
+        }
+        for name in names {
+            if builds_string(&name, body, params, &strings) {
+                strings.insert(name);
+            }
+        }
+        // A string local copied from a parameter makes that parameter a string.
+        for stmt in body {
+            if let Stmt::Let(local, _, Expr::Ident(source)) = stmt
+                && strings.contains(local.as_str())
+                && params.iter().any(|(param, _)| param == source)
+            {
+                strings.insert(source.clone());
+            }
+        }
+        if strings.len() == before {
+            return strings;
+        }
+    }
+}
+
+fn builds_string(
+    name: &str,
+    body: &[Stmt],
+    params: &[(String, Typ)],
+    strings: &HashSet<String>,
+) -> bool {
+    if params.iter().any(|(param, _)| param.as_str() == name) {
+        return true;
+    }
+    let mut bound = false;
+    for stmt in body {
+        if let Stmt::Let(local, _, init) = stmt
+            && local.as_str() == name
+        {
+            bound = true;
+            let copied_parameter = matches!(init, Expr::Ident(source) if params.iter().any(|(param, _)| param == source));
+            if !copied_parameter && !is_string_expr(init, strings) {
+                return false;
+            }
+        }
+    }
+    bound
+}
+
+fn is_string_expr(expr: &Expr, strings: &HashSet<String>) -> bool {
+    match expr {
+        Expr::StringLit(_) => true,
+        Expr::Ident(name) => strings.contains(name),
+        Expr::Unary { op, .. } => op == TEMPLATE_SUBSTITUTION,
+        Expr::Binary { op, lhs, rhs } => {
+            op == "+" && (is_string_expr(lhs, strings) || is_string_expr(rhs, strings))
+        }
+        _ => false,
+    }
+}
+
+/// Keep a template substitution only where its value is a string the function
+/// already builds. Anything else stays as an explicit refusal.
+pub(super) fn resolve_template_substitutions(body: &mut [Stmt], strings: &HashSet<String>) {
+    for stmt in body {
+        map_stmt_exprs_mut(stmt, &mut |expr| {
+            let Expr::Unary { op, expr: value } = expr else {
+                return;
+            };
+            if op.as_str() != TEMPLATE_SUBSTITUTION {
+                return;
+            }
+            if is_string_expr(value, strings) {
+                *expr = value.as_ref().clone();
+            } else {
+                *expr = refused_expr("a template substitution whose value is not a string");
+            }
+        });
+    }
 }
 
 pub(super) fn rewrite_this_receiver_in_body(body: &mut [Stmt]) {
@@ -501,8 +1051,16 @@ fn rewrite_constructor_calls_in_expr(expr: &mut Expr, class_fields: &HashMap<Str
     }
 }
 
-fn js_formal_params<'a>(src: &[u8], fun: Node<'a>) -> Vec<(String, Typ)> {
+fn js_formal_params(src: &[u8], fun: Node<'_>) -> Vec<(String, Typ)> {
     let mut out = Vec::new();
+    if let Some(single) = fun.child_by_field_name("parameter") {
+        // `name => …` has one parameter and no parentheses.
+        out.push((
+            node_txt(src, single).trim().to_string(),
+            Typ::Named("Any".into()),
+        ));
+        return out;
+    }
     let Some(plist) = fun.child_by_field_name("parameters") else {
         return out;
     };
@@ -520,33 +1078,382 @@ fn js_formal_params<'a>(src: &[u8], fun: Node<'a>) -> Vec<(String, Typ)> {
     out
 }
 
-fn js_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
-    let name_n = n.child_by_field_name("name")?;
-    let name = normalize_entry(node_txt(src, name_n).trim());
-    let params = js_formal_params(src, n);
-    let body = n
-        .child_by_field_name("body")
-        .map(|b| js_body(src, b))
-        .unwrap_or_default();
-    let ret = js_return_type(&body);
-    Some(Decl::Function {
-        name,
-        params,
-        ret,
-        body,
-        type_params: vec![],
+fn js_function_decl(src: &[u8], declaration: Node<'_>, strict: bool) -> Option<Decl> {
+    let name = declaration.child_by_field_name("name")?;
+    Some(js_function(
+        src,
+        declared_name(src, name, strict),
+        declaration,
+        strict,
+    ))
+}
+
+/// The node kinds a package function may contain. Everything else, including
+/// a nested function value, keeps the function from being compiled.
+const PACKAGE_SYNTAX: &[&str] = &[
+    "statement_block",
+    "comment",
+    "empty_statement",
+    "expression_statement",
+    "return_statement",
+    "if_statement",
+    "else_clause",
+    "while_statement",
+    "lexical_declaration",
+    "variable_declaration",
+    "variable_declarator",
+    "assignment_expression",
+    "parenthesized_expression",
+    "binary_expression",
+    "unary_expression",
+    "call_expression",
+    "arguments",
+    "identifier",
+    "number",
+    "string",
+    "string_fragment",
+    "true",
+    "false",
+    "template_string",
+    "template_substitution",
+    "escape_sequence",
+];
+// `%` is missing: JavaScript takes the remainder of two doubles, and
+// Inauguration lowers `%` for integers only.
+const PACKAGE_BINARY_OPERATORS: &[&str] = &[
+    "+", "-", "*", "/", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "&&", "||",
+];
+const PACKAGE_UNARY_OPERATORS: &[&str] = &["-", "!"];
+/// A package body is lowered with strict arguments, so an argument that cannot
+/// be lowered refuses the call instead of disappearing from it.
+const PACKAGE_AST: AstShape = AstShape {
+    strict_args: true,
+    ..JS_AST
+};
+
+/// The marker of a function that a statement using the exports object in a
+/// way the front cannot read may have replaced.
+const EXPORTS_OPAQUE: &str = "an assignment to the exports object Inauguration cannot read";
+
+/// A statement the front would otherwise drop, or syntax outside the package
+/// subset. The callee carries the syntax node's name.
+fn refused_body_stmt(kind: &str) -> Stmt {
+    Stmt::Expr(Expr::Call {
+        callee: Box::new(Expr::Ident(format!(
+            "{}{kind}",
+            crate::core_ir::UNSUPPORTED_SYNTAX
+        ))),
+        args: vec![],
     })
 }
 
-fn js_return_type(body: &[Stmt]) -> Typ {
-    if let Some(expr) = find_return_expr(body) {
-        return infer_expr_type(expr);
+/// The first syntax in a package function that Inauguration does not compile.
+fn unsupported_syntax(src: &[u8], fun: Node<'_>) -> Option<String> {
+    if let Some(parameters) = fun.child_by_field_name("parameters") {
+        let other = parameters
+            .named_children(&mut parameters.walk())
+            .find(|parameter| parameter.kind() != "identifier")
+            .map(|parameter| parameter.kind().to_string());
+        if other.is_some() {
+            return other;
+        }
     }
-    Typ::Void
+    let mut tokens = fun.walk();
+    if fun
+        .children(&mut tokens)
+        .any(|token| matches!(token.kind(), "async" | "*"))
+    {
+        return Some("an async or generator function".to_string());
+    }
+    let body = fun.child_by_field_name("body")?;
+    // JavaScript throws when a `const` is assigned. Inauguration would assign.
+    let mut scopes = Vec::new();
+    if let Some(reason) = assigned_constant(src, body, &mut scopes) {
+        return Some(reason);
+    }
+    // A name this function takes as a parameter or declares as a variable is
+    // not one of the package functions. JavaScript throws when it is called,
+    // before the declaration as well as after it.
+    let mut variables = Vec::new();
+    for field in ["parameter", "parameters"] {
+        if let Some(list) = fun.child_by_field_name(field) {
+            collect_kinds(list, &["identifier"], &mut variables);
+        }
+    }
+    let mut declarations = Vec::new();
+    collect_kinds(
+        body,
+        &["lexical_declaration", "variable_declaration"],
+        &mut declarations,
+    );
+    for declaration in declarations {
+        let mut declarators = Vec::new();
+        collect_kinds(declaration, &["variable_declarator"], &mut declarators);
+        for declarator in declarators {
+            if let Some(name) = declarator.child_by_field_name("name")
+                && name.kind() == "identifier"
+            {
+                variables.push(name);
+            }
+        }
+    }
+    // The name of a function expression binds that function alone inside it,
+    // so a call to that name is not a call to a package function.
+    let mut expressions = Vec::new();
+    collect_kinds(fun, &["function_expression"], &mut expressions);
+    variables.extend(
+        expressions
+            .into_iter()
+            .filter_map(|expression| expression.child_by_field_name("name")),
+    );
+    if let Some(name) = called_variable(src, body, &variables) {
+        return Some(format!("a call to the variable `{name}`"));
+    }
+    unsupported_node(src, body)
 }
 
-pub(super) fn js_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
-    let mut statements = ast_body(src, body, JS_AST);
+/// Whether Inauguration reads a number literal with the value JavaScript
+/// gives it. JavaScript reads every number as a double, so the literal must be
+/// a decimal, hexadecimal or binary integer that a double holds exactly, or a
+/// decimal fraction. Other notations are refused.
+fn exact_number(text: &str) -> bool {
+    let text = text.replace('_', "");
+    let radix = if text.starts_with("0x") || text.starts_with("0X") {
+        Some(16)
+    } else if text.starts_with("0b") || text.starts_with("0B") {
+        Some(2)
+    } else {
+        None
+    };
+    if let Some(radix) = radix {
+        let digits = &text[2..];
+        return !digits.is_empty()
+            && digits.chars().all(|digit| digit.is_digit(radix))
+            && i64::from_str_radix(digits, radix)
+                .is_ok_and(|value| (value as f64) as i128 == value as i128);
+    }
+    if !text
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | 'e' | 'E' | '+' | '-'))
+    {
+        return false;
+    }
+    // `1e999` is Infinity in JavaScript. Inauguration has no literal for it
+    // and would drop the expression.
+    if text.contains(['.', 'e', 'E']) {
+        return text.parse::<f64>().is_ok_and(|value| value.is_finite());
+    }
+    // `010` is octal in JavaScript. Inauguration would read it as ten.
+    if text.len() > 1 && text.starts_with('0') {
+        return false;
+    }
+    // The comparison goes through i128: a cast to i64 would saturate and
+    // let i64::MAX pass as exact.
+    text.parse::<i64>()
+        .is_ok_and(|value| (value as f64) as i128 == value as i128)
+}
+
+/// An assignment to a constant, if the body has one. A name belongs to the
+/// innermost block that declares it, so an inner `let x` hides an outer
+/// `const x`.
+fn assigned_constant(
+    src: &[u8],
+    node: Node<'_>,
+    scopes: &mut Vec<HashMap<String, bool>>,
+) -> Option<String> {
+    let block = node.kind() == "statement_block";
+    if block {
+        scopes.push(declarations_of_block(src, node));
+    }
+    let mut assigned = None;
+    if node.kind() == "assignment_expression"
+        && let Some(left) = node.child_by_field_name("left")
+        && left.kind() == "identifier"
+    {
+        let name = node_txt(src, left);
+        if scopes.iter().rev().find_map(|scope| scope.get(name)) == Some(&true) {
+            assigned = Some(name.to_string());
+        }
+    }
+    if assigned.is_none() {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if let Some(name) = assigned_constant(src, child, scopes) {
+                assigned = Some(name);
+                break;
+            }
+        }
+    }
+    if block {
+        scopes.pop();
+    }
+    assigned.map(|name| format!("an assignment to the constant `{name}`"))
+}
+
+/// The names the statements directly inside a block declare, with whether
+/// each one is a `const`.
+fn declarations_of_block(src: &[u8], block: Node<'_>) -> HashMap<String, bool> {
+    let mut names = HashMap::new();
+    let mut cursor = block.walk();
+    for declaration in block
+        .named_children(&mut cursor)
+        .filter(|child| matches!(child.kind(), "lexical_declaration" | "variable_declaration"))
+    {
+        let is_const = declaration
+            .child_by_field_name("kind")
+            .is_some_and(|kind| node_txt(src, kind) == "const");
+        let mut declarators = declaration.walk();
+        for declarator in declaration
+            .named_children(&mut declarators)
+            .filter(|child| child.kind() == "variable_declarator")
+        {
+            if let Some(name) = declarator.child_by_field_name("name")
+                && name.kind() == "identifier"
+            {
+                names.insert(node_txt(src, name).to_string(), is_const);
+            }
+        }
+    }
+    names
+}
+
+/// The name a call calls, with the parentheses around a callee removed.
+fn called_name<'a>(src: &'a [u8], call: Node<'a>) -> Option<&'a str> {
+    let callee = unparenthesized(call.child_by_field_name("function")?);
+    (callee.kind() == "identifier").then(|| node_txt(src, callee))
+}
+
+/// A node with the parentheses around it removed.
+fn unparenthesized(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let inner = u32::try_from(node.named_child_count() - 1)
+            .ok()
+            .and_then(|i| node.named_child(i));
+        let Some(inner) = inner else { break };
+        node = inner;
+    }
+    node
+}
+
+/// A call, anywhere under `node`, to a name in `variables`.
+fn called_variable(src: &[u8], node: Node<'_>, variables: &[Node<'_>]) -> Option<String> {
+    if node.kind() == "call_expression"
+        && let Some(name) = called_name(src, node)
+        && variables
+            .iter()
+            .any(|variable| node_txt(src, *variable) == name)
+    {
+        return Some(name.to_string());
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(name) = called_variable(src, child, variables) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
+    let refused = match node.kind() {
+        // The operator decides nothing on its own: the operands are visited next.
+        "binary_expression" => match node.child_by_field_name("operator") {
+            Some(operator) if !PACKAGE_BINARY_OPERATORS.contains(&node_txt(src, operator)) => {
+                return Some(format!("`{}`", node_txt(src, operator)));
+            }
+            _ => false,
+        },
+        "unary_expression" => match node.child_by_field_name("operator") {
+            Some(operator) if !PACKAGE_UNARY_OPERATORS.contains(&node_txt(src, operator)) => {
+                return Some(format!("`{}`", node_txt(src, operator)));
+            }
+            _ => false,
+        },
+        // The front keeps a string literal as written between its outer quotes
+        // and reads no escape, so both would change the value.
+        "string" => {
+            let text = node_txt(src, node);
+            let inner = text.get(1..text.len().saturating_sub(1)).unwrap_or("");
+            node.named_children(&mut node.walk())
+                .any(|part| part.kind() != "string_fragment")
+                || inner.starts_with(['"', '\''])
+                || inner.ends_with(['"', '\''])
+        }
+        // Inauguration reads a number literal with its JavaScript value only
+        // when a double holds it exactly. `0o10`, `1n` and integers beyond
+        // 2^53 would be dropped or change value.
+        "number" => !exact_number(node_txt(src, node)),
+        // An assignment is a statement. Inside an expression the shared
+        // lowering would keep only its left side.
+        "assignment_expression" => node
+            .parent()
+            .is_none_or(|parent| parent.kind() != "expression_statement"),
+        // A comment between the statements of a block is skipped. Deeper inside
+        // a statement the shared lowering would read it as the statement's expression.
+        "comment" => node
+            .parent()
+            .is_none_or(|parent| parent.kind() != "statement_block"),
+        // Two declarators would lower as one; the other would be lost.
+        "lexical_declaration" | "variable_declaration" => {
+            node.named_children(&mut node.walk())
+                .filter(|child| child.kind() == "variable_declarator")
+                .count()
+                != 1
+        }
+        // A bare `{ … }` statement sits directly inside the body block; the
+        // blocks of `if` and `while` hang below those statements instead.
+        "statement_block" => node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "statement_block"),
+        // A tagged template passes its substitutions inside one object. The
+        // shared lowering would call the function with no argument at all.
+        "call_expression"
+            if !node
+                .named_children(&mut node.walk())
+                .any(|child| child.kind() == "arguments") =>
+        {
+            return Some("a tagged template".to_string());
+        }
+        _ => !PACKAGE_SYNTAX.contains(&node.kind()),
+    };
+    if refused {
+        return Some(node.kind().to_string());
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(kind) = unsupported_node(src, child) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// The type of the first `return`, with the parameters in scope. Parameters the
+/// body has not tied to a string stay `Any` for the language's type pass.
+fn js_return_type(body: &[Stmt], params: &[(String, Typ)]) -> Typ {
+    let Some(expr) = find_return_expr(body) else {
+        return Typ::Void;
+    };
+    let checker = crate::typecheck::TypeChecker::new();
+    let facts = checker.collect_decl_facts(&[]);
+    let env: HashMap<String, Typ> = params.iter().cloned().collect();
+    checker
+        .expr_type(expr, &facts, &env)
+        .unwrap_or_else(|| Typ::Named("Any".into()))
+}
+
+pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
+    // `x => expr` has an expression for a body and returns its value.
+    if body.kind() != "statement_block" {
+        return ast_expr(src, body, if strict { PACKAGE_AST } else { JS_AST })
+            .map(|expr| vec![Stmt::Return(Some(expr))])
+            .unwrap_or_else(|| vec![unsupported_body_stmt()]);
+    }
+    let mut statements = if strict {
+        js_block(src, body)
+    } else {
+        ast_body(src, body, JS_AST)
+    };
     let constructor = body.parent().is_some_and(|parent| {
         parent.kind() == "method_definition"
             && parent
@@ -554,16 +1461,77 @@ pub(super) fn js_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
                 .is_some_and(|name| node_txt(src, name).trim() == "constructor")
     });
     let mut cursor = body.walk();
-    let empty_block = body.kind() == "statement_block"
-        && body
-            .named_children(&mut cursor)
-            .all(|child| matches!(child.kind(), "comment" | "empty_statement"));
+    let empty_block = body
+        .named_children(&mut cursor)
+        .all(|child| matches!(child.kind(), "comment" | "empty_statement"));
     // Only a genuinely empty source block is a Unit definition. Do not turn
     // discarded unsupported syntax into a return, or preempt constructors.
     if empty_block && !constructor && statements.is_empty() {
         statements.push(Stmt::Return(None));
     }
     statements
+}
+
+/// The statements of one block of a package function. A comment between
+/// statements is skipped. Every other statement is lowered on its own, so a
+/// statement the front would drop stays as a refusal.
+fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
+    let mut locals = HashSet::new();
+    let mut cursor = block.walk();
+    let mut statements = Vec::new();
+    for child in block.named_children(&mut cursor) {
+        if matches!(child.kind(), "comment" | "empty_statement") {
+            continue;
+        }
+        statements.push(js_statement(src, child, &mut locals));
+    }
+    statements
+}
+
+fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -> Stmt {
+    // `if` and `while` are lowered here: the shared lowering would also read a
+    // block nested in the body of an `if` as its `else`.
+    match statement.kind() {
+        "if_statement" => {
+            let condition = js_condition(src, statement);
+            let then_body = js_branch(src, statement.child_by_field_name("consequence"), locals);
+            let else_body = js_branch(src, statement.child_by_field_name("alternative"), locals);
+            Stmt::If {
+                cond: condition,
+                then_body,
+                else_body,
+            }
+        }
+        "while_statement" => Stmt::Loop {
+            kind: crate::core_ir::LoopKind::While,
+            cond: Some(js_condition(src, statement)),
+            body: js_branch(src, statement.child_by_field_name("body"), locals),
+        },
+        _ => ast_stmt(src, statement, PACKAGE_AST, locals)
+            .unwrap_or_else(|| refused_body_stmt(statement.kind())),
+    }
+}
+
+fn js_condition(src: &[u8], statement: Node<'_>) -> Expr {
+    statement
+        .child_by_field_name("condition")
+        .and_then(|condition| ast_expr(src, condition, PACKAGE_AST))
+        .unwrap_or_else(|| refused_expr("a condition"))
+}
+
+/// The statements of one branch of an `if` or of a `while` body.
+fn js_branch(src: &[u8], branch: Option<Node<'_>>, locals: &mut HashSet<String>) -> Vec<Stmt> {
+    let Some(mut branch) = branch else {
+        return Vec::new();
+    };
+    if branch.kind() == "else_clause" {
+        branch = last_named(branch).unwrap_or(branch);
+    }
+    if branch.kind() == "statement_block" {
+        js_block(src, branch)
+    } else {
+        vec![js_statement(src, branch, locals)]
+    }
 }
 
 #[cfg(test)]
@@ -595,5 +1563,83 @@ mod empty_definition_tests {
         };
         assert!(methods.iter().any(|decl| matches!(decl,Decl::Function{name,body,..} if name=="constructor" && body.is_empty())));
         assert!(methods.iter().any(|decl| matches!(decl,Decl::Function{name,body,..} if name=="empty" && matches!(body.as_slice(),[Stmt::Return(None)]))));
+    }
+
+    #[test]
+    fn a_raw_line_break_in_a_template_is_a_line_feed() {
+        let decls = parse("exports.lines = () => `a\r\nb\rc`;");
+        let function = decls
+            .iter()
+            .find(|decl| matches!(decl, Decl::Function { name, .. } if name == "lines"))
+            .expect("lines");
+        assert!(
+            matches!(
+                function,
+                Decl::Function { body, .. }
+                    if matches!(body.as_slice(), [Stmt::Return(Some(Expr::StringLit(text)))] if text == "a\nb\nc")
+            ),
+            "{function:?}"
+        );
+    }
+
+    fn returned_expression(name: &str, decls: &[Decl]) -> Expr {
+        let Some(Decl::Function { body, .. }) = decls
+            .iter()
+            .find(|decl| matches!(decl, Decl::Function { name: found, .. } if found == name))
+        else {
+            panic!("{name}: {decls:?}")
+        };
+        let [Stmt::Return(Some(expr))] = body.as_slice() else {
+            panic!("{name}: {body:?}")
+        };
+        expr.clone()
+    }
+
+    #[test]
+    fn a_template_escape_is_decoded_and_an_unknown_one_is_refused() {
+        let decls = parse("exports.esc = () => `a\\nb\\tc`; exports.other = () => `a\\u0041`;");
+        assert_eq!(
+            returned_expression("esc", &decls),
+            Expr::StringLit("a\nb\tc".to_string())
+        );
+        assert!(
+            matches!(
+                returned_expression("other", &decls),
+                Expr::Ident(ref name) if name.starts_with("#unsupported-syntax:")
+            ),
+            "{decls:?}"
+        );
+    }
+
+    #[test]
+    fn commonjs_exports_and_expression_arrows_lower_to_functions() {
+        let decls =
+            parse("module.exports.twice = n => n * 2;\nexports.title = (n) => `Dr ${n}`;\n");
+        let function = |name: &str| {
+            decls
+                .iter()
+                .find(|decl| matches!(decl, Decl::Function { name: found, .. } if found == name))
+                .unwrap_or_else(|| panic!("{name}: {decls:?}"))
+        };
+        assert!(matches!(
+            function("twice"),
+            Decl::Function { params, ret, body, .. }
+                if params == &[("n".to_string(), Typ::Named("Any".into()))]
+                    && *ret == Typ::Int
+                    && matches!(body.as_slice(), [Stmt::Return(Some(Expr::Binary { op, .. }))] if op == "*")
+        ));
+        assert!(matches!(
+            function("title"),
+            Decl::Function { params, ret, body, .. }
+                if params == &[("n".to_string(), Typ::String)]
+                    && *ret == Typ::String
+                    && matches!(
+                        body.as_slice(),
+                        [Stmt::Return(Some(Expr::Binary { op, lhs, rhs, .. }))]
+                            if op == "+"
+                                && matches!(lhs.as_ref(), Expr::StringLit(text) if text == "Dr ")
+                                && matches!(rhs.as_ref(), Expr::Ident(name) if name == "n")
+                    )
+        ));
     }
 }

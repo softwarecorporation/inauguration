@@ -3,7 +3,7 @@
 use super::*;
 use syn::visit::Visit;
 
-mod bounds;
+pub(super) mod bounds;
 
 type Identity = Vec<String>;
 #[derive(Clone)]
@@ -58,7 +58,7 @@ impl Index {
         &self,
         function: &syn::ItemFn,
         frame: &Frame,
-    ) -> Result<Option<Vec<crate::core_ir::rust_generics::TraitObligation>>, Failure> {
+    ) -> Result<Option<bounds::Bounds>, Failure> {
         bounds::obligations(self, function, frame)
     }
 

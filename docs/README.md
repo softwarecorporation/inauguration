@@ -7,7 +7,7 @@ Guides for **inlang** (`.in`), the inauguration compiler, and the docs site.
 | [inlang (.in)](in-language.md) | Syntax, packages, capabilities, Core IR surface |
 | [General compiler](general-compiler.md) | CLI driver, pipeline stages, owned compile |
 | [Multi-front Core IR](multi-frontend-ir.md) | `UnifiedModule`, fronts, lowering |
-| [Language fronts](languages.md) | Live matrix; `in languages --json` |
+| [Language fronts](languages.md) | Live matrix; `in languages --json`; which JavaScript npm packages run |
 | [Parser surface](parser-surface.md) | Extension → `ParserId`, maturity levels |
 | [Native backend](native-backend.md) | MIR, JIT, AArch64 / x86_64 emit |
 | [Emit profiles](emit-profiles.md) | `default` / `harden` / `lean` anti-decomp & inlining |

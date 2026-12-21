@@ -27,7 +27,10 @@ pub struct PackageInvokeSpec {
 pub struct PackageExportBinding {
     pub symbol: String,
     pub returns: String,
-    pub invoke: PackageInvokeSpec,
+    /// The program an adapter runs for this export. Absent when Inauguration
+    /// compiles the package source itself, as it does for npm packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoke: Option<PackageInvokeSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1240,6 +1243,40 @@ mod tests {
         assert!(report.lock_path.is_file());
         let lock = fs::read_to_string(report.lock_path).expect("lock");
         assert!(lock.contains("cargo:demo"));
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn installs_a_local_npm_package_with_its_compiled_functions() {
+        let temp = tempfile_dir("package-install-npm");
+        let vendor = temp.join("vendor/demo");
+        fs::create_dir_all(&vendor).expect("vendor dir");
+        fs::write(
+            vendor.join("package.json"),
+            "{\"name\":\"demo\",\"version\":\"1.0.0\",\"main\":\"index.js\"}",
+        )
+        .expect("package.json");
+        fs::write(
+            vendor.join("index.js"),
+            "exports.greet = name => `hello ${name}`;\n",
+        )
+        .expect("entry");
+        fs::write(
+            temp.join(PACKAGE_MANIFEST_FILE),
+            "name: demo\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+        )
+        .expect("manifest");
+
+        let report =
+            install_dependencies(&temp, InstallOptions { offline: true }).expect("install");
+        assert_eq!(report.installed.len(), 1);
+        let metadata: InstalledPackageMetadata = serde_json::from_str(
+            &fs::read_to_string(vendor.join(INSTALLED_PACKAGE_METADATA)).expect("metadata"),
+        )
+        .expect("json");
+        assert_eq!(metadata.exports, vec!["demo_greet".to_string()]);
+        assert_eq!(metadata.bindings[0].returns, "string");
+        assert!(metadata.bindings[0].invoke.is_none());
         let _ = fs::remove_dir_all(temp);
     }
 

@@ -135,6 +135,16 @@ use my.lib;
 bind my.lib as lib;
 ```
 
+An npm package is compiled by Inauguration itself. Its functions are called as `<package>_<function>`:
+
+```in
+use npm:demo;
+
+fn main() -> String { return demo_greet("Ada"); }
+```
+
+Which JavaScript this runs is listed in [Language fronts](languages.md#npm-packages).
+
 ### Types, constants, variables
 
 ```in
