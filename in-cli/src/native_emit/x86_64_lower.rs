@@ -4561,12 +4561,15 @@ fn lower_call_expr(
         // A vector value is three words on AArch64. This backend has no code
         // that builds one, so refuse rather than return a pointer alone. A
         // function the program defines under this name is called as itself.
-        if target_name == "clap-values"
-            && ctx
-                .functions
-                .get(&target_name)
-                .is_none_or(|function| function.body.is_empty())
-        {
+        let declared = ctx
+            .functions
+            .get(&target_name)
+            .is_none_or(|function| function.body.is_empty());
+        let vector = target_name == "clap-values"
+            || jit_stdlib_wrapper(&target_name)
+                .or_else(|| jit_stdlib_wrapper(&base))
+                .is_some_and(|wrapper| wrapper == "in_clap_values_into");
+        if declared && vector {
             return Err(
                 "x86_64-lower: `clap-values` needs the vector runtime of the AArch64 backend"
                     .into(),
