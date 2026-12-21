@@ -976,6 +976,11 @@ impl Expansion<'_> {
                     "{label} of type `{name}` needs `value_enum`: {reason}"
                 ))
             })?;
+            if values.is_empty() {
+                return Err(unsupported(format!(
+                    "{label} of type `{name}` needs a variant that is not skipped"
+                )));
+            }
             description.variants = values.into_iter().map(|(_, value)| value).collect();
             description.kind = if matches!(shape, Shape::Optional(_)) {
                 Kind::Optional
@@ -1175,18 +1180,25 @@ impl Expansion<'_> {
     /// `positions`, the discriminants of the variants it offers.
     fn enum_value(&self, enum_name: &str, kind: &str, positions: &[usize]) -> Expr {
         let item = self.enums.get(enum_name).copied();
-        let mut value = unreachable();
-        for (index, position) in positions.iter().enumerate().rev() {
-            let variant = match item {
-                Some(item) => match variant_value(item, *position, &[], self.enums) {
-                    Ok(variant) => variant,
-                    Err(_) => break,
-                },
-                // An enum of another file offers unit variants only.
-                None => Expr::StructInit {
-                    name: enum_name.to_string(),
-                    fields: vec![("__discriminant".into(), Expr::IntLit(*position as i64))],
-                },
+        let variant = |position: &usize| match item {
+            Some(item) => variant_value(item, *position, &[], self.enums).ok(),
+            // An enum of another file offers unit variants only.
+            None => Some(Expr::StructInit {
+                name: enum_name.to_string(),
+                fields: vec![("__discriminant".into(), Expr::IntLit(*position as i64))],
+            }),
+        };
+        let Some((last, earlier)) = positions.split_last() else {
+            return unreachable();
+        };
+        // The last variant answers an index outside the variants. Matching
+        // admits only a value of the variants, so a value that was given
+        // always selects its own variant, and every branch has the enum's
+        // type.
+        let mut value = variant(last).unwrap_or_else(unreachable);
+        for (index, position) in earlier.iter().enumerate().rev() {
+            let Some(variant) = variant(position) else {
+                break;
             };
             value = Expr::Conditional {
                 cond: Box::new(equals(Expr::Ident(kind.into()), index as i64)),
@@ -1350,6 +1362,10 @@ mod tests {
             (
                 "#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } enum Mode { Fast } fn main() {}",
                 "derive `clap::Parser` on `Cli`: field `mode` of type `Mode` needs `value_enum`",
+            ),
+            (
+                "#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[derive(ValueEnum)] enum Mode { #[value(skip)] Hidden } fn main() {}",
+                "derive `clap::Parser` on `Cli`: field `mode` of type `Mode` needs a variant that is not skipped",
             ),
         ] {
             let module =

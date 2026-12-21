@@ -209,16 +209,41 @@ fn stopped(spec: &Command, problem: String) -> Stop {
     ))
 }
 
-fn missing_value(arg: &Arg, spec: &Command) -> Stop {
-    let name = match (&arg.long, &arg.short) {
+/// How an argument is written in an error: `--path <PATH>` or `-p <PATH>`.
+fn spelling(arg: &Arg) -> String {
+    match (&arg.long, &arg.short) {
         (Some(long), _) => format!("--{long} <{}>", value_name(arg)),
         (None, Some(short)) => format!("-{short} <{}>", value_name(arg)),
         (None, None) => format!("<{}>", value_name(arg)),
-    };
+    }
+}
+
+fn missing_value(arg: &Arg, spec: &Command) -> Stop {
     stopped(
         spec,
-        format!("error: a value is required for '{name}' but none was supplied"),
+        format!(
+            "error: a value is required for '{}' but none was supplied",
+            spelling(arg)
+        ),
     )
+}
+
+/// Store a value an argument was given. A value outside those an enumerated
+/// argument accepts stops matching with a usage error, as it does in clap.
+fn store_value(matches: &mut Matches, argument: &Arg, value: String) -> Result<(), Stop> {
+    if !argument.variants.is_empty() && !argument.variants.contains(&value) {
+        return Err(Stop::Usage(format!(
+            "error: invalid value '{value}' for '{}'\n  [possible values: {}]\n\nFor more information, try '--help'.",
+            spelling(argument),
+            argument.variants.join(", ")
+        )));
+    }
+    matches
+        .values
+        .entry(argument.id.clone())
+        .or_default()
+        .push(value);
+    Ok(())
 }
 
 /// clap's help text for a command.
@@ -359,11 +384,7 @@ pub(crate) fn parse(spec: Arc<Command>, args: &[String]) -> Result<Matches, Stop
                     None => return Err(missing_value(argument, &spec)),
                 },
             };
-            matches
-                .values
-                .entry(argument.id.clone())
-                .or_default()
-                .push(value);
+            store_value(&mut matches, argument, value)?;
             continue;
         }
         if arg.len() > 1 && arg.starts_with('-') {
@@ -403,11 +424,7 @@ pub(crate) fn parse(spec: Arc<Command>, args: &[String]) -> Result<Matches, Stop
                 } else {
                     rest.to_string()
                 };
-                matches
-                    .values
-                    .entry(argument.id.clone())
-                    .or_default()
-                    .push(value);
+                store_value(&mut matches, argument, value)?;
                 break;
             }
             continue;
@@ -447,11 +464,7 @@ pub(crate) fn parse(spec: Arc<Command>, args: &[String]) -> Result<Matches, Stop
                 format!("error: unexpected argument '{value}' found"),
             ));
         };
-        matches
-            .values
-            .entry(argument.id.clone())
-            .or_default()
-            .push(value);
+        store_value(&mut matches, argument, value)?;
     }
     if spec.subcommand_required && matches.subcommand.is_none() {
         return Err(stopped(
@@ -468,14 +481,12 @@ pub(crate) fn parse(spec: Arc<Command>, args: &[String]) -> Result<Matches, Stop
         .filter(|arg| arg.required && arg.kind != Kind::Flag && !matches.present(&arg.id))
         .collect();
     if let Some(first) = missing.first() {
-        let name = match (&first.long, &first.short) {
-            (Some(long), _) => format!("--{long} <{}>", value_name(first)),
-            (None, Some(short)) => format!("-{short} <{}>", value_name(first)),
-            (None, None) => format!("<{}>", value_name(first)),
-        };
         return Err(stopped(
             &spec,
-            format!("error: the following required arguments were not provided:\n  {name}"),
+            format!(
+                "error: the following required arguments were not provided:\n  {}",
+                spelling(first)
+            ),
         ));
     }
     Ok(matches)
@@ -545,8 +556,10 @@ pub(crate) fn match_arguments(spec: &str, arguments: &[String]) -> i64 {
     let spec = Arc::new(command);
     match parse(spec.clone(), arguments.get(1..).unwrap_or(&[])) {
         Ok(matches) => store(matches),
+        // clap prints help to the standard output and errors to the error
+        // output.
         Err(Stop::Help) => {
-            eprint!("{}", help(&spec));
+            print!("{}", help(&spec));
             -1
         }
         Err(Stop::Version) => {
@@ -720,6 +733,48 @@ mod tests {
             assert!(
                 message.contains("For more information, try '--help'."),
                 "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_outside_an_enumerated_argument_is_a_usage_error() {
+        for arguments in [
+            vec!["--path", "a.in", "--mode=bogus", "build"],
+            vec!["--path", "a.in", "--mode", "bogus", "build"],
+            // The value is refused when it is read, before any later problem.
+            vec!["--mode=bogus"],
+        ] {
+            let Stop::Usage(message) = parse(sample(), &words(&arguments)).unwrap_err() else {
+                panic!("expected a usage error for {arguments:?}");
+            };
+            assert_eq!(
+                message,
+                "error: invalid value 'bogus' for '--mode <mode>'\n  [possible values: fast, slow]\n\nFor more information, try '--help'."
+            );
+        }
+        let matches = parse(
+            sample(),
+            &words(&["--path", "a.in", "--mode=slow", "build"]),
+        )
+        .unwrap();
+        assert_eq!(matches.enum_index("mode"), Some(1));
+        // An optional enumerated argument and a positional one check their
+        // values the same way.
+        let spec = command(
+            r#"{"name":"in","args":[{"id":"mode","long":"mode","kind":"optional","variants":["fast","slow"]},{"id":"other","kind":"enum","positional":0,"variants":["fast","slow"]}],"subcommands":[]}"#,
+        );
+        for (arguments, value, argument) in [
+            (vec!["--mode", ""], "", "--mode <mode>"),
+            (vec!["--mode=bogus"], "bogus", "--mode <mode>"),
+            (vec!["--mode=slow", "bogus"], "bogus", "<other>"),
+        ] {
+            let Stop::Usage(message) = parse(spec.clone(), &words(&arguments)).unwrap_err() else {
+                panic!("expected a usage error for {arguments:?}");
+            };
+            assert!(
+                message.starts_with(&format!("error: invalid value '{value}' for '{argument}'")),
+                "{arguments:?}: {message}"
             );
         }
     }

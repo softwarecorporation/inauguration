@@ -170,8 +170,8 @@ fn clap_derives_parse_arguments_like_clap() {
         return;
     }
     let path = temp_path("clap-derives.rs");
-    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run,List}"#;
-    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
+    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
     let compile = |source: &str, arguments: &[&str]| {
         fs::write(&path, source).unwrap();
         let mut argv = vec!["sample".to_string()];
@@ -195,6 +195,7 @@ fn clap_derives_parse_arguments_like_clap() {
         (&["--path=a.in", "--out=b.out", "list"][..], 41),
         (&["-pa.in", "run"][..], 17),
         (&["run"][..], 16),
+        (&["--path", "a.in", "--mode=slow", "run"][..], 81),
     ] {
         let report = compile(&source, arguments);
         assert!(
@@ -219,27 +220,49 @@ fn clap_derives_parse_arguments_like_clap() {
         assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
     }
     // Ending the process can only be observed from outside it, so a child
-    // process of this test runs the two programs that stop.
+    // process of this test runs the programs that stop. As in clap, a usage
+    // error goes to the error output and help to the standard output.
     if std::env::var_os("IN_CLAP_DERIVE_CHILD").is_none() {
-        for (case, expected) in [("usage", 2), ("help", 0)] {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+        // Each case: its name, its exit code, the text it prints and whether
+        // that text goes to the standard output.
+        let cases = [
+            ("usage", 2, "Usage: sample", false),
+            (
+                "value",
+                2,
+                "error: invalid value 'bogus' for '--mode <MODE>'",
+                false,
+            ),
+            ("help", 0, "Usage: sample", true),
+        ];
+        for (case, expected, text, on_stdout) in cases {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "owned_compile::tests::clap_derives_parse_arguments_like_clap",
                     "--nocapture",
                 ])
                 .env("IN_CLAP_DERIVE_CHILD", case)
-                .status()
+                .output()
                 .unwrap();
-            assert_eq!(status.code(), Some(expected), "{case}");
+            assert_eq!(output.status.code(), Some(expected), "{case}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                (stdout.contains(text), stderr.contains(text)),
+                (on_stdout, !on_stdout),
+                "{case}: {stdout}{stderr}"
+            );
         }
         fs::remove_file(&path).unwrap();
         return;
     }
     let case = std::env::var("IN_CLAP_DERIVE_CHILD").unwrap();
     let report = match case.as_str() {
-        // A usage error stops the program with exit code 2, as clap does.
+        // A usage error, and a value outside an enumerated option, stop the
+        // program with exit code 2, as they do in clap.
         "usage" => compile(&source, &["--other", "x"]),
+        "value" => compile(&source, &["--mode=bogus", "run"]),
         "help" => compile(&source, &["--help"]),
         _ => unreachable!(),
     };
