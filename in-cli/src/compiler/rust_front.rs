@@ -211,6 +211,32 @@ fn lower_file_items_at(
         access,
     } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0)?;
     let module = &mut artifact.semantic;
+    // A standard library function the engine owns is called through its
+    // wrapper, never lowered from the library's source, when a call names it
+    // by its full path and the program declares no function of that path. A
+    // program's own function of that name is called.
+    let declared: HashSet<String> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Function { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        let Expr::Call { callee, .. } = expr else {
+            return;
+        };
+        let Expr::Ident(name) = callee.as_mut() else {
+            return;
+        };
+        if declared.contains(name.as_str()) {
+            return;
+        }
+        if let Some(public) = crate::native_emit::stdlib_wrappers::canonical_surface(name) {
+            *name = public.into();
+        }
+    });
     let references = module
         .decls
         .iter()
@@ -4779,7 +4805,7 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
-            let mut callee = lower_expr_in_position(&c.func, local_types, true, false);
+            let callee = lower_expr_in_position(&c.func, local_types, true, false);
             if !fallible_result
                 && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
             {
@@ -4790,13 +4816,6 @@ fn lower_expr_with_types_inner(
                 .iter()
                 .map(|a| lower_expr_with_types(a, local_types))
                 .collect();
-            // A standard library function the engine owns is called through
-            // its wrapper, never lowered from the library's source.
-            if let Expr::Ident(name) = &callee
-                && let Some(public) = crate::native_emit::stdlib_wrappers::canonical_surface(name)
-            {
-                callee = Expr::Ident(public.into());
-            }
             if let Expr::Ident(name) = &callee {
                 let short = name.rsplit("::").next().unwrap_or(name);
                 if short == "exit"

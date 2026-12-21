@@ -266,8 +266,8 @@ fn standard_library_functions_with_a_wrapper_use_it_instead_of_source() {
         "{report:?}"
     );
     assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
-    // A call keeps the surface name of its wrapper instead of being lowered
-    // from the library's source.
+    // A call to the library's function by its full path keeps the surface
+    // name of its wrapper instead of being lowered from the library's source.
     let parsed = crate::compiler::rust_front::parse_rust_source(
         r#"fn main()->i64{let path=std::env::current_dir().unwrap();path.len() as i64}"#,
     )
@@ -277,6 +277,26 @@ fn standard_library_functions_with_a_wrapper_use_it_instead_of_source() {
         "{:?}",
         parsed.decls
     );
+    // The wrapper is used only for the library's function. A program's own
+    // function of that name, bare or under a path of its own, is called.
+    for source in [
+        r#"fn current_dir()->i64{42}fn main()->i64{current_dir()}"#,
+        r#"mod util{pub fn current_dir()->i64{42}}fn main()->i64{util::current_dir()}"#,
+        r#"mod std{pub mod env{pub fn current_dir()->i64{42}}}fn main()->i64{std::env::current_dir()}"#,
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
     fs::remove_file(&path).unwrap();
 }
 
