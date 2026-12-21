@@ -245,14 +245,14 @@ fn parse_in_module_from_items(
         });
         for import in &surface.semantic_imports {
             std_decls.extend(
-                crate::package_extern::package_import_bindings_for_semantic_import(
+                crate::package_extern::package_import_decls_for_semantic_import(
                     import,
                     &root.root,
                     &manifest,
                     lock.as_ref(),
+                    &module.decls,
                 )
-                .into_iter()
-                .map(|binding| binding_decl(&binding)),
+                .map_err(|error| format!(".in: use {import}: {error}"))?,
             );
         }
     }

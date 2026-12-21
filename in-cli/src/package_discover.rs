@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core_ir::{Decl, Typ};
 use crate::package_install::{InstalledPackageMetadata, PackageExportBinding, PackageInvokeSpec};
 use crate::package_ref::PackageRef;
 
@@ -38,7 +39,7 @@ pub fn discover_installed_package(
             .map(|export| PackageExportBinding {
                 symbol: export.symbol,
                 returns: export.returns,
-                invoke: export.invoke,
+                invoke: Some(export.invoke),
             })
             .collect()
     } else {
@@ -76,22 +77,35 @@ fn discover_npm_package(
     install_path: &Path,
     package_ref: &PackageRef,
 ) -> Result<Vec<PackageExportBinding>, String> {
-    let package_json = install_path.join("package.json");
-    if !package_json.is_file() {
+    if !install_path.join("package.json").is_file() {
         return Ok(vec![fallback_binding(package_ref)]);
     }
-    let symbol = format!("{}_greet", sanitize_symbol_component(&package_ref.name));
-    Ok(vec![PackageExportBinding {
-        symbol,
-        returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
-            program: "node".to_string(),
-            args: vec![
-                "-e".to_string(),
-                "const m=require('./index.js'); process.stdout.write(m.greet());".to_string(),
-            ],
-        },
-    }])
+    // Inauguration lowers the entry file itself, so no program is invoked.
+    let functions = crate::package_js::npm_package_functions(install_path, &package_ref.name, &[])
+        .unwrap_or_default();
+    Ok(functions
+        .iter()
+        .filter_map(|decl| {
+            let Decl::Function { name, ret, .. } = decl else {
+                return None;
+            };
+            Some(PackageExportBinding {
+                symbol: name.clone(),
+                returns: return_label(ret).to_string(),
+                invoke: None,
+            })
+        })
+        .collect())
+}
+
+fn return_label(ret: &Typ) -> &'static str {
+    match ret {
+        Typ::Int => "int",
+        Typ::Float => "float",
+        Typ::Bool => "bool",
+        Typ::String => "string",
+        _ => "void",
+    }
 }
 
 fn discover_pypi_package(
@@ -106,13 +120,13 @@ fn discover_pypi_package(
     Ok(vec![PackageExportBinding {
         symbol,
         returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "python3".to_string(),
             args: vec![
                 "-c".to_string(),
                 "from greet import greet; import sys; sys.stdout.write(greet())".to_string(),
             ],
-        },
+        }),
     }])
 }
 
@@ -128,7 +142,7 @@ fn discover_cargo_package(
     Ok(vec![PackageExportBinding {
         symbol,
         returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "cargo".to_string(),
             args: vec![
                 "run".to_string(),
@@ -136,7 +150,7 @@ fn discover_cargo_package(
                 "--manifest-path".to_string(),
                 manifest.display().to_string(),
             ],
-        },
+        }),
     }])
 }
 
@@ -152,10 +166,10 @@ fn discover_go_package(
     Ok(vec![PackageExportBinding {
         symbol,
         returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "go".to_string(),
             args: vec!["run".to_string(), ".".to_string()],
-        },
+        }),
     }])
 }
 
@@ -163,14 +177,14 @@ fn fallback_binding(package_ref: &PackageRef) -> PackageExportBinding {
     PackageExportBinding {
         symbol: crate::package_install::export_symbol_for(package_ref),
         returns: "void".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "true".to_string(),
             args: Vec::new(),
-        },
+        }),
     }
 }
 
-fn sanitize_symbol_component(name: &str) -> String {
+pub(crate) fn sanitize_symbol_component(name: &str) -> String {
     name.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -331,6 +345,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovers_the_functions_of_an_npm_package_it_compiles_itself() {
+        let temp = std::env::temp_dir().join(format!(
+            "package-discover-npm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).expect("temp");
+        fs::write(
+            temp.join("package.json"),
+            r#"{"name":"demo","main":"index.js"}"#,
+        )
+        .expect("package.json");
+        fs::write(
+            temp.join("index.js"),
+            "exports.greet = name => `hello ${name}`;\nexports.spin = n => { for (;;) {} }\n",
+        )
+        .expect("entry");
+        let package_ref = PackageRef {
+            ecosystem: "npm".to_string(),
+            name: "demo".to_string(),
+        };
+        let metadata =
+            discover_installed_package(&temp, &package_ref, "1.0.0", "path").expect("discover");
+        assert_eq!(metadata.exports, vec!["demo_greet".to_string()]);
+        assert_eq!(metadata.bindings[0].returns, "string");
+        assert!(metadata.bindings[0].invoke.is_none());
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
     fn discovers_adapter_exports() {
         let temp = std::env::temp_dir().join(format!(
             "package-discover-{}-{}",
@@ -353,7 +400,14 @@ mod tests {
         let metadata =
             discover_installed_package(&temp, &package_ref, "1.0.0", "path").expect("discover");
         assert_eq!(metadata.exports, vec!["demo_greet"]);
-        assert_eq!(metadata.bindings[0].invoke.program, "echo");
+        assert_eq!(
+            metadata.bindings[0]
+                .invoke
+                .as_ref()
+                .expect("adapter invoke")
+                .program,
+            "echo"
+        );
         let _ = fs::remove_dir_all(temp);
     }
 }

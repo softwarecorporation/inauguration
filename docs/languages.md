@@ -52,6 +52,38 @@ For details on how language/file extensions map to specific parsers, using the `
 
 Owned path is **JIT / native_emit** on AArch64 and x86_64. External toolchains (`rustc`, `swiftc`, …) are optional parity checks in `in test --external-parity`, not the default execution engine.
 
+## npm packages
+
+A `.in` program imports an npm dependency with `use npm:<package>;` and calls its functions as `<package>_<function>`. Inauguration reads the package entry file (`main` in `package.json`, else `index.js`), lowers it with the JavaScript front above and compiles the functions into the same program. No Node process or JavaScript engine is involved. A package that ships an `inauguration.adapter.json` keeps its declared adapter instead.
+
+**Runs:** a function of the entry file, written as `function f() {}`, `const f = () => {}`, `const f = function() {}`, or published with `exports.f = () => {}` or `module.exports.f = () => {}`, when
+
+- every parameter and the return value is `Int`, `Float`, `Bool` or `String`, or the function returns nothing, and
+- the type of each one can be inferred from how the function uses it: a parameter concatenated with a string is a `String`, one used in arithmetic or compared with a number is a number, one used as a condition or with `!`, `&&` or `||` is a `Bool`, and one passed to another function of the file takes that function's parameter type.
+
+Such a function may use:
+
+- number, boolean and string literals without escape sequences;
+- parameters and local variables declared with `let`, `const` or `var`, one per statement, and assignments to them;
+- `+`, `-` and `*` on numbers, `%` on integers, `/` on `Float` values (JavaScript division is never integer division), the comparisons `==`, `!=`, `===`, `!==`, `<`, `>`, `<=` and `>=`, `&&`, `||`, `!` and unary `-`;
+- `if`/`else`, `while` and `return`;
+- string concatenation with `+` and template literals that substitute strings;
+- calls to other functions of the same entry file that also compile.
+
+**Does not run:** everything else, including classes, objects, arrays, closures, variables defined outside functions, `require` or imports of other files, `for` loops, `try`/`catch`, `switch`, string literals with escape sequences, compound assignments such as `+=`, and any other call, such as `console.log` or a method.
+
+A function that cannot be compiled is not offered. A program that calls it does not compile: `in execute` stops before anything runs, `in build` writes no artifact, and the error names the function and, when a parameter's type cannot be inferred, the parameter. The same package still serves a program that calls only its compiled functions.
+
+```
+package demo.app;
+module demo.app.main;
+use npm:demo;
+
+fn main() -> String { return demo_greet("Ada"); }
+```
+
+With `vendor/demo/index.js` containing `` exports.greet = name => `hello ${name}`; `` and `npm:demo` declared in `inauguration.package`, `in execute --verbose main.in` prints `[jit] Execution completed with result: String("hello Ada")`.
+
 ## What we took from Valen
 
 [Valen](https://github.com/valen-lang/Valen) is a single-language LLVM compiler. Two of its ideas fit this pipeline; the LLVM backend does not.

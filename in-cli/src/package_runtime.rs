@@ -51,12 +51,16 @@ pub fn collect_package_exports_for_manifest(
             continue;
         };
         for binding in metadata.bindings {
+            // A binding without `invoke` is compiled from the package source.
+            let Some(invoke) = binding.invoke else {
+                continue;
+            };
             exports.insert(
                 binding.symbol.clone(),
                 PackageExportRuntime {
                     install_path: install_path.display().to_string(),
                     returns: binding.returns,
-                    invoke: binding.invoke,
+                    invoke,
                 },
             );
         }

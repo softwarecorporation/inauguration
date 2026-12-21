@@ -40,6 +40,15 @@ Two responses are available, and the project owner must choose between them:
    executable ecosystem imports until an execution path exists. This is a
    documentation change; it does not add runtime capability.
 
+Follow-up on 2026-12-21: the project owner chose the first response for npm
+packages. Inauguration now lowers a package entry file with its own JavaScript
+front and compiles its functions into the program that calls them, without an
+adapter command. The functions this covers are listed in
+[Language fronts](../../languages.md#npm-packages). A program that calls a
+function outside that subset fails to compile before it runs. Dependencies
+with an `inauguration.adapter.json`, including the sample's adapters, keep the
+adapter protocol described above.
+
 ## Freestanding SCI arrays require runtime imports
 
 Space reported that its pinned compiler revision `d4a70d23` and a later build

@@ -47,4 +47,6 @@ mod ts;
 mod v_lang;
 mod zig;
 
-pub use extract::{parse_polyglot_file, parse_zig_artifact, parse_zig_artifact_source};
+pub use extract::{
+    parse_javascript_package, parse_polyglot_file, parse_zig_artifact, parse_zig_artifact_source,
+};

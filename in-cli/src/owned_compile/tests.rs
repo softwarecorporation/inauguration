@@ -12845,3 +12845,104 @@ fn test_finalize_report() {
         Some("forbidden external tool invocation(s): rustc")
     );
 }
+
+/// A project with one local npm package and no adapter, laid out as
+/// `in add npm:demo` with a `path:` version leaves it.
+fn npm_project(entry: &str) -> (PathBuf, PathBuf) {
+    let root = temp_path("npm-project");
+    let package = root.join("vendor/demo");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        root.join("inauguration.package"),
+        "name: npm-project\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"1.0.0\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
+    fs::write(package.join("index.js"), entry).unwrap();
+    (root, root.join("main.in"))
+}
+
+fn write_npm_project_main(source: &std::path::Path, body: &str) {
+    fs::write(
+        source,
+        format!("package npm-project;\nmodule npm-project.main;\nuse npm:demo;\n{body}"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn npm_function_runs_in_the_jit_with_the_program_that_calls_it() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project("exports.greet = name => `hello ${name}`;\n");
+    for name in ["Ada", "Lin"] {
+        write_npm_project_main(
+            &source,
+            &format!("fn main() -> String {{ return demo_greet(\"{name}\"); }}\n"),
+        );
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(report.success, "{name}: {report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Str(format!("hello {name}")))
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_call_to_an_npm_function_that_cannot_be_compiled_stops_before_execution() {
+    let (root, source) =
+        npm_project("exports.greet = name => `hello ${name}`;\nexports.id = n => n;\n");
+    write_npm_project_main(&source, "fn main() -> Int { return demo_id(1); }\n");
+
+    // The same check guards `in execute` and `in build`: a native build fails
+    // before it writes an artifact, whether it builds a program or a library.
+    let mut library = default_request(
+        source.clone(),
+        CompileTarget::Native,
+        None,
+        Some(temp_path("npm-project-library")),
+    );
+    library.linkage = NativeLinkage::StaticLib;
+    let mut requests = vec![library];
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        requests.push(default_request(
+            source.clone(),
+            target,
+            Some("main"),
+            Some(temp_path("npm-project-program")),
+        ));
+    }
+    let reports = requests.iter().map(compile_owned).collect::<Vec<_>>();
+    fs::remove_dir_all(&root).unwrap();
+    for (request, report) in requests.iter().zip(&reports) {
+        let label = format!("{:?} {:?}", request.target, request.linkage);
+        assert!(
+            !report.success && !report.execution_started,
+            "{label}: {report:?}"
+        );
+        assert_eq!(report.artifact_path, None, "{label}: {report:?}");
+        assert!(
+            !request.out.as_ref().expect("an output path").exists(),
+            "{label}: {report:?}"
+        );
+        assert!(
+            report.error.as_deref().is_some_and(|error| {
+                error.contains("`main` calls `demo_id`")
+                    && error.contains("the type of parameter `n` cannot be inferred")
+            }),
+            "{label}: {report:?}"
+        );
+    }
+}

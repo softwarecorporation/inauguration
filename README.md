@@ -31,6 +31,28 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
 
 - **JIT execution**: `.in`, `.icore`, and many polyglot samples run through the
   owned JIT on macOS and Linux.
+- **npm functions**: `use npm:<package>;` in a `.in` program calls the package's
+  JavaScript as `<package>_<function>`. Inauguration lowers the package entry
+  file (`main` in `package.json`, else `index.js`) with its own JavaScript
+  front and compiles those functions into the same program. It starts no Node
+  process and embeds no JavaScript engine.
+- **Which JavaScript runs**: a function of that entry file whose parameters and
+  return value are `Int`, `Float`, `Bool` or `String` (or that returns
+  nothing), with types Inauguration infers from how the function uses them.
+  Its body may use number, boolean and string literals without escapes,
+  parameters, local variables, assignments, `+`, `-` and `*` on numbers, `%`
+  on integers, `/` on `Float` values, comparisons, `&&`, `||`, `!`, unary `-`,
+  `if`/`else`, `while`, `return`, string concatenation with `+` and template
+  literals, and calls to other functions of the same file that also compile.
+  Everything else does not run, including classes, objects, arrays, closures,
+  variables defined outside functions, `require` or imports of other files,
+  `for` loops, `try`/`catch`, `switch`, compound assignments such as `+=`,
+  integer division, and any other call, such as `console.log` or a method.
+  A function that cannot be compiled is not offered: a program that calls it
+  does not compile. `in execute` stops before anything runs and `in build`
+  writes no artifact, and the error names the function and, when a parameter's
+  type cannot be inferred, the parameter. See
+  [Language fronts](docs/languages.md#npm-packages).
 - **Native binaries**: Mach-O arm64 executables via `as`+`ld` on macOS; static
   libs / boot images for x86_64 freestanding.
 - **Compiler daemon**: `in daemon start` keeps the compiler resident; repeated
