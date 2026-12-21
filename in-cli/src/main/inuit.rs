@@ -40,28 +40,38 @@ pub enum InuitCommand {
     },
 }
 
-/// The `inuit` program: the one `INUIT_BIN` names, or the first one on `PATH`.
-fn inuit_program() -> Option<std::path::PathBuf> {
-    if let Some(named) = std::env::var_os("INUIT_BIN") {
+/// The `inuit` program: the one `named`, when that file exists, or else the
+/// first file called `inuit` in the directories of `paths`.
+///
+/// The caller reads `INUIT_BIN` and `PATH` and passes them in, so the lookup
+/// itself changes nothing and the tests of this file do not touch the
+/// environment while they run side by side.
+fn inuit_program(
+    named: Option<std::ffi::OsString>,
+    paths: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    if let Some(named) = named {
         let named = std::path::PathBuf::from(named);
         return named.is_file().then_some(named);
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("inuit"))
-            .find(|program| program.is_file())
-    })
+    std::env::split_paths(&paths?)
+        .map(|dir| dir.join("inuit"))
+        .find(|program| program.is_file())
+}
+
+/// The error for a machine that has no `inuit` program.
+fn no_inuit_program() -> InError {
+    InError::Message(
+        "`inuit` was not found. Build Inuit and put its `inuit` program on the PATH, or \
+         name it with INUIT_BIN."
+            .to_string(),
+    )
 }
 
 /// Runs `inuit render` with the flags the command was given.
 pub(crate) fn cmd_inuit(command: InuitCommand) -> Result<()> {
-    let program = inuit_program().ok_or_else(|| {
-        InError::Message(
-            "`inuit` was not found. Build Inuit and put its `inuit` program on the PATH, or \
-             name it with INUIT_BIN."
-                .to_string(),
-        )
-    })?;
+    let program = inuit_program(std::env::var_os("INUIT_BIN"), std::env::var_os("PATH"))
+        .ok_or_else(no_inuit_program)?;
     let InuitCommand::Render {
         path,
         context,
@@ -107,37 +117,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inuit_bin_names_the_program_and_must_exist() {
+    fn a_named_program_is_taken_only_when_it_exists() {
         let missing = std::env::temp_dir().join("inuit-that-is-not-here");
-        // SAFETY: the test runs alone in its process for this variable.
-        unsafe { std::env::set_var("INUIT_BIN", &missing) };
-        assert_eq!(inuit_program(), None);
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("INUIT_BIN") };
+        assert_eq!(inuit_program(Some(missing.into_os_string()), None), None);
+    }
+
+    #[test]
+    fn the_first_inuit_on_the_path_is_taken() {
+        let folder = std::env::temp_dir().join(format!("inuit-lookup-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("inuit");
+        std::fs::write(&program, b"").unwrap();
+        let paths = std::env::join_paths([&folder]).unwrap();
+        let found = inuit_program(None, Some(paths));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found, Some(program));
+        assert_eq!(inuit_program(None, None), None);
     }
 
     #[test]
     fn without_the_program_the_command_says_how_to_get_it() {
-        // SAFETY: the test runs alone in its process for these variables.
-        unsafe {
-            std::env::set_var(
-                "INUIT_BIN",
-                std::env::temp_dir().join("inuit-that-is-not-here"),
-            );
-        }
-        let command = InuitCommand::Render {
-            path: "screen.inui".to_string(),
-            context: None,
-            snap: None,
-            tree: None,
-            font: None,
-            width: 390.0,
-            height: 844.0,
-            scale: 2.0,
-        };
-        let message = cmd_inuit(command).unwrap_err().to_string();
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("INUIT_BIN") };
-        assert!(message.contains("INUIT_BIN"), "{message}");
+        assert!(no_inuit_program().to_string().contains("INUIT_BIN"));
     }
 }
