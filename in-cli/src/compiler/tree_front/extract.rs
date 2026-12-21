@@ -1039,7 +1039,14 @@ pub(super) fn ast_stmt(
 
 pub(super) fn ast_return_expr(src: &[u8], ret: Node<'_>, shape: AstShape) -> Option<Option<Expr>> {
     let mut w = ret.walk();
-    if let Some(ch) = ret.named_children(&mut w).next() {
+    let mut children = ret.named_children(&mut w);
+    // In JavaScript a comment after `return` is not the value returned.
+    let first = if is_javascript(shape) {
+        children.find(|child| !child.is_extra())
+    } else {
+        children.next()
+    };
+    if let Some(ch) = first {
         let expr_node = if ch.kind() == "expression_list" {
             ch.child_by_field_name("value")
                 .or_else(|| ch.named_child(0))
@@ -1085,6 +1092,12 @@ pub(crate) const TEMPLATE_SUBSTITUTION: &str = "#template-substitution";
 /// with a name for what was refused.
 pub(super) fn refused_expr(kind: &str) -> Expr {
     Expr::Ident(format!("{}{kind}", crate::core_ir::UNSUPPORTED_SYNTAX))
+}
+
+/// A statement Inauguration refuses to compile. The callee carries the name
+/// of the syntax that was refused.
+pub(super) fn refused_stmt(kind: &str) -> Stmt {
+    Stmt::Expr(refused_expr(kind))
 }
 
 /// Lower `` `text${value}text` `` to the `+` chain that string concatenation
@@ -1388,7 +1401,7 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
         expr.child_by_field_name("left"),
         expr.child_by_field_name("right"),
     ) else {
-        return unsupported_body_stmt();
+        return refused_stmt(expr.kind());
     };
     let (compound, value) = match expr.kind() {
         "assignment_expression" => (false, ast_expr(src, right, shape)),
@@ -1398,21 +1411,21 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
         _ => (false, None),
     };
     let Some(value) = value else {
-        return unsupported_body_stmt();
+        return refused_stmt(expr.kind());
     };
     match left.kind() {
         "identifier" => Stmt::Assign(node_txt(src, left).trim().to_string(), value),
         "member_expression" => match js_field_target(src, left, shape) {
             Some((base, name)) => Stmt::FieldAssign { base, name, value },
-            None => unsupported_body_stmt(),
+            None => refused_stmt(expr.kind()),
         },
         // A compound assignment reads the element again after it evaluates
         // the right side, so its index must be a name or a literal.
         "subscript_expression" => match js_index_target(src, left, compound, shape) {
             Some((base, index)) => Stmt::IndexAssign { base, index, value },
-            None => unsupported_body_stmt(),
+            None => refused_stmt(expr.kind()),
         },
-        _ => unsupported_body_stmt(),
+        _ => refused_stmt(expr.kind()),
     }
 }
 
@@ -1787,8 +1800,14 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
         let mut items = Vec::new();
         let mut w = expr.walk();
         for ch in expr.named_children(&mut w) {
-            if let Some(e) = ast_expr(src, ch, shape) {
-                items.push(e);
+            if ch.is_extra() {
+                continue;
+            }
+            match ast_expr(src, ch, shape) {
+                Some(e) => items.push(e),
+                // An item the front cannot lower would leave the array shorter.
+                None if is_javascript(shape) => return None,
+                None => {}
             }
         }
         return Some(Expr::ArrayLit(items));
@@ -1802,6 +1821,23 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
             | "member_access_expression"
     ) {
         return ast_member_expr(src, expr, shape);
+    }
+    if is_javascript(shape) {
+        // `x as T`, `x!` and `x satisfies T` change no value: the expression is
+        // its operand, the child that is not a type. Any other syntax the front
+        // does not lower would be read as its first child, which changes the
+        // value. It is refused instead.
+        if matches!(
+            expr.kind(),
+            "as_expression" | "non_null_expression" | "satisfies_expression" | "type_assertion"
+        ) {
+            let mut cursor = expr.walk();
+            return expr
+                .named_children(&mut cursor)
+                .find(|child| !child.is_extra() && child.kind() != "type_arguments")
+                .and_then(|operand| ast_expr(src, operand, shape));
+        }
+        return None;
     }
     expr.named_child(0).and_then(|n| ast_expr(src, n, shape))
 }
@@ -1959,25 +1995,31 @@ fn ast_unary_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
 }
 
 fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
-    let callee = call
-        .child_by_field_name("function")
-        .and_then(|n| ast_expr(src, n, shape))
-        .or_else(|| {
-            call.child_by_field_name("callee")
-                .and_then(|n| ast_expr(src, n, shape))
-        })
-        .or_else(|| {
-            call.child_by_field_name("name")
-                .map(|n| Expr::Ident(node_txt(src, n).trim().to_string()))
-        })
-        .or_else(|| {
-            first_named(call, "identifier")
-                .map(|id| Expr::Ident(node_txt(src, id).trim().to_string()))
-        })
-        .or_else(|| {
-            first_named(call, "simple_identifier")
-                .map(|id| Expr::Ident(node_txt(src, id).trim().to_string()))
-        })?;
+    let callee = if is_javascript(shape) {
+        // A callee the front cannot lower is refused. The shared fallbacks
+        // would call the first name written anywhere in the call.
+        call.child_by_field_name("function")
+            .and_then(|n| ast_expr(src, n, shape))?
+    } else {
+        call.child_by_field_name("function")
+            .and_then(|n| ast_expr(src, n, shape))
+            .or_else(|| {
+                call.child_by_field_name("callee")
+                    .and_then(|n| ast_expr(src, n, shape))
+            })
+            .or_else(|| {
+                call.child_by_field_name("name")
+                    .map(|n| Expr::Ident(node_txt(src, n).trim().to_string()))
+            })
+            .or_else(|| {
+                first_named(call, "identifier")
+                    .map(|id| Expr::Ident(node_txt(src, id).trim().to_string()))
+            })
+            .or_else(|| {
+                first_named(call, "simple_identifier")
+                    .map(|id| Expr::Ident(node_txt(src, id).trim().to_string()))
+            })?
+    };
     let mut args = Vec::new();
     if shape.arg_container_kinds.is_empty() {
         let mut w = call.walk();
@@ -2011,6 +2053,10 @@ fn ast_args(src: &[u8], args: Node<'_>, shape: AstShape) -> Option<Vec<Expr>> {
     let mut out = Vec::new();
     let mut w = args.walk();
     for ch in args.named_children(&mut w) {
+        // A comment between the arguments is not one of them.
+        if ch.is_extra() {
+            continue;
+        }
         // ponytail: Swift call_suffix children are value_argument wrappers
         let target = if ch.kind() == "value_argument" {
             first_named(ch, "simple_identifier")
@@ -4353,10 +4399,12 @@ function main() {}
         .expect("ok")
     }
 
-    fn is_refusal(stmt: &Stmt) -> bool {
-        matches!(stmt, Stmt::Expr(Expr::Call { callee, args })
-            if args.is_empty()
-                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::UNSUPPORTED_DEFINED_BODY))
+    /// The syntax a statement refuses, when it is a refusal.
+    fn refused(stmt: &Stmt) -> Option<&str> {
+        match stmt {
+            Stmt::Expr(Expr::Ident(name)) => name.strip_prefix(crate::core_ir::UNSUPPORTED_SYNTAX),
+            _ => None,
+        }
     }
 
     #[test]
@@ -4390,7 +4438,11 @@ function main() {}
             let body = js_main_body(&format!(
                 "function main() {{ let a = 0; {statement}; return a; }}"
             ));
-            assert!(is_refusal(&body[1]), "{statement}: {body:?}");
+            assert_eq!(
+                refused(&body[1]),
+                Some("augmented_assignment_expression"),
+                "{statement}: {body:?}"
+            );
         }
     }
 
@@ -4483,16 +4535,92 @@ class Counter {
         // A compound assignment would read a computed index a second time.
         let body =
             js_main_body("function main() { const a = [1]; a[a.length] += 1; return a[0]; }");
-        assert!(is_refusal(&body[1]), "{body:?}");
+        assert_eq!(
+            refused(&body[1]),
+            Some("augmented_assignment_expression"),
+            "{body:?}"
+        );
     }
 
     #[test]
     fn js_assignment_the_front_cannot_lower_is_refused_not_dropped() {
         let body = js_main_body("function main() { make().x = 1; [a, b] = pair; return 0; }");
         assert_eq!(
-            body.iter().filter(|stmt| is_refusal(stmt)).count(),
-            2,
+            body.iter().filter_map(refused).collect::<Vec<_>>(),
+            ["assignment_expression", "assignment_expression"],
             "{body:?}"
+        );
+    }
+
+    #[test]
+    fn js_return_with_a_value_the_front_cannot_lower_is_refused() {
+        // A value the front cannot lower must not turn `return value` into
+        // `return`, which made the program exit 0.
+        let body = js_main_body("function main() { return /ab/.test(\"ab\") ? 5 : 6; }");
+        assert_eq!(refused(&body[0]), Some("return_statement"), "{body:?}");
+        // A comment after `return` is not the value returned.
+        let body = js_main_body("function main() { return /* none */ 5; }");
+        assert!(
+            matches!(&body[0], Stmt::Return(Some(Expr::IntLit(5)))),
+            "{body:?}"
+        );
+        let body = js_main_body("function main() { return; }");
+        assert!(matches!(&body[0], Stmt::Return(None)), "{body:?}");
+    }
+
+    #[test]
+    fn js_statement_the_front_cannot_lower_is_refused_by_name() {
+        for (source, syntax) in [
+            // `x++` was read as `x`.
+            (
+                "function main() { let x = 1; x++; return x; }",
+                "expression_statement",
+            ),
+            (
+                "function main() { for (let i = 0; i < 3; i++) {} return 0; }",
+                "for_statement",
+            ),
+            // The sequence `(2, 3)` was read as `2`.
+            (
+                "function main() { g(1, (2, 3)); return 0; }",
+                "expression_statement",
+            ),
+            (
+                "function main() { let a = [1, (2, 3)]; return 0; }",
+                "lexical_declaration",
+            ),
+            (
+                "function main() { const a = [1]; const b = [...a]; return 0; }",
+                "lexical_declaration",
+            ),
+            // The second initializer would never run.
+            (
+                "function main() { const a = 1, b = side(); return a; }",
+                "lexical_declaration",
+            ),
+        ] {
+            let body = js_main_body(source);
+            assert!(
+                body.iter().any(|stmt| refused(stmt) == Some(syntax)),
+                "{source}: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ts_casts_change_no_value_and_are_not_refused() {
+        let module = parse_lang(
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            "function main(): number { const y = 1; const n = y as number; return n!; }",
+            extract_ts_with_classes,
+        )
+        .expect("ok");
+        assert!(
+            !main_body(&module)
+                .iter()
+                .any(|stmt| refused(stmt).is_some()),
+            "{:?}",
+            main_body(&module)
         );
     }
 

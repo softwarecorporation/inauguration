@@ -300,6 +300,33 @@ function main() {
 }
 
 #[test]
+fn javascript_a_statement_the_front_cannot_lower_stops_the_program() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("unlowered.js");
+    // `return value` used to become `return`, and the program exited 0 where
+    // Node returns 5.
+    fs::write(
+        &path,
+        "function main() {\n  return /ab/.test(\"ab\") ? 5 : 6;\n}\n",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(!report.success, "{report:?}");
+    assert!(
+        format!("{report:?}").contains("return_statement"),
+        "{report:?}"
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
