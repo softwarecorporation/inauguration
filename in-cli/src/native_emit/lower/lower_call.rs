@@ -228,7 +228,19 @@ pub(crate) fn lower_call(
     )? {
         return Ok(());
     }
-    if !functions.contains_key(target) {
+    // A function the module only declares has no code of its own. Native code
+    // does not define it: a call refers to the library that defines it, and
+    // passes each argument as the declared signature says.
+    let declared = functions
+        .get(target)
+        .filter(|function| function.body.is_empty());
+    let is_native = TL_NATIVE_MODE.with(|m| *m.borrow());
+    if !functions.contains_key(target) || (is_native && declared.is_some()) {
+        let width = |index: usize| {
+            declared
+                .and_then(|function| function.float_params.get(index).copied())
+                .unwrap_or(0)
+        };
         // Each argument is saved before the next one is evaluated, since that
         // may be a call that overwrites the registers of an earlier argument.
         let count = args.len().min(8);
@@ -241,15 +253,23 @@ pub(crate) fn lower_call(
                 ctx.call_arg_temps[base + index],
             ));
         }
+        let mut register = 0usize;
+        let mut next_float = 0usize;
         for index in 0..count {
-            emitter.emit_u32(aarch64::ldr64(
-                index as u8,
-                aarch64::REG_SP,
-                ctx.call_arg_temps[base + index],
-            ));
+            let slot = ctx.call_arg_temps[base + index];
+            if is_native && width(index) != 0 {
+                emitter.emit_u32(aarch64::ldr64(16, aarch64::REG_SP, slot));
+                emitter.emit_u32(aarch64::fmov_from_gp(next_float as u8, 16));
+                if width(index) == 32 {
+                    emitter.emit_u32(aarch64::fcvt_s_d(next_float as u8, next_float as u8));
+                }
+                next_float += 1;
+            } else {
+                emitter.emit_u32(aarch64::ldr64(register as u8, aarch64::REG_SP, slot));
+                register += 1;
+            }
         }
         ctx.release_call_arg_temps();
-        let is_native = TL_NATIVE_MODE.with(|m| *m.borrow());
         if is_native {
             // Native mode: emit BL 0 + record external symbol reference
             // Map Rust function names to C/mangled linker names
@@ -277,6 +297,13 @@ pub(crate) fn lower_call(
                 kind: super::FunctionReferenceKind::Call,
             });
         }
+        // A float result comes back in a register of floats, as the carrier.
+        if let Some(bits) = declared.and_then(|function| function.float_result) {
+            if bits == 32 {
+                emitter.emit_u32(aarch64::fcvt_d_s(0, 0));
+            }
+            emitter.emit_u32(aarch64::fmov_to_gp(0, 0));
+        }
         if rd != 0 {
             emitter.emit_u32(aarch64::mov_reg64(rd, 0));
         }
@@ -295,8 +322,16 @@ pub(crate) fn lower_call(
     let max_args = args.len().min(target_info.params.len());
 
     let temp_base = ctx.acquire_call_arg_slots(fn_name, abi_arg_count.max(8))?;
+    let c_abi = TL_NATIVE_MODE.with(|mode| *mode.borrow());
     let mut words = 0usize;
-    for (arg, (param_name, typ)) in args.iter().take(max_args).zip(&target_info.params) {
+    // A float argument: its word among the arguments and the width of the float.
+    let mut float_words: Vec<(usize, u8)> = Vec::new();
+    for (index, (arg, (param_name, typ))) in args
+        .iter()
+        .take(max_args)
+        .zip(&target_info.params)
+        .enumerate()
+    {
         if let Typ::Named(name) = typ
             && param_name != "self"
             && ctx.structs.contains_key(base_struct_name(name))
@@ -353,18 +388,46 @@ pub(crate) fn lower_call(
                     ctx.call_arg_temps[temp_base + words + current],
                 ));
             }
+            let width = target_info.float_params.get(index).copied().unwrap_or(0);
+            if count == 1 && c_abi && width != 0 {
+                float_words.push((words, width));
+            }
             words += count;
         }
     }
     // Each argument is saved before a later argument can clobber its registers.
-    for current in 0..words.min(8) {
-        emitter.emit_u32(aarch64::ldr64(
-            current as u8,
-            aarch64::REG_SP,
-            ctx.call_arg_temps[temp_base + current],
+    // A float argument then goes to a register of floats, in the order of the
+    // float parameters, and the others keep the registers of integers.
+    let float_count = float_words.len();
+    let stack_slots = (words - float_count).saturating_sub(8);
+    if float_count > 0 && stack_slots > 0 {
+        return Err(format!(
+            "native-lower: a call with a float argument and more than eight other arguments to `{target}` in `{fn_name}` is not supported"
         ));
     }
-    let stack_slots = words.saturating_sub(8);
+    let mut next_float = 0usize;
+    let mut register = 0usize;
+    for word in 0..words {
+        let slot = ctx.call_arg_temps[temp_base + word];
+        let is_float = float_words
+            .get(next_float)
+            .is_some_and(|(at, _)| *at == word);
+        if is_float {
+            let bits = float_words[next_float].1;
+            next_float += 1;
+            emitter.emit_u32(aarch64::ldr64(16, aarch64::REG_SP, slot));
+            emitter.emit_u32(aarch64::fmov_from_gp((next_float - 1) as u8, 16));
+            if bits == 32 {
+                emitter.emit_u32(aarch64::fcvt_s_d(
+                    (next_float - 1) as u8,
+                    (next_float - 1) as u8,
+                ));
+            }
+        } else if register < 8 {
+            emitter.emit_u32(aarch64::ldr64(register as u8, aarch64::REG_SP, slot));
+            register += 1;
+        }
+    }
     let stack_bytes = (stack_slots * 8).next_multiple_of(16) as u16;
     if stack_slots > 0 {
         emitter.emit_u32(aarch64::sub_imm64(
@@ -388,6 +451,14 @@ pub(crate) fn lower_call(
             aarch64::REG_SP,
             stack_bytes,
         ));
+    }
+    // A float result comes back in a register of floats, as the carrier.
+    if let Some(bits) = target_info.float_result.filter(|_| c_abi) {
+        if bits == 32 {
+            // The low 32 bits of the register hold the float.
+            emitter.emit_u32(aarch64::fcvt_d_s(0, 0));
+        }
+        emitter.emit_u32(aarch64::fmov_to_gp(0, 0));
     }
     pending_calls.push(PendingCall {
         site: call_site,

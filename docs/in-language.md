@@ -295,11 +295,14 @@ capability memory;
 
 extern rust fn alloc(size: Int) -> Int;
 extern c fn free(ptr: Int) -> void requires memory;
+extern c fn sqrtf(value: f32) -> f32;
 
 fn main() -> void {
   return;
 }
 ```
+
+Native code follows the convention of C for floats. An `f32` is a C `float` and a `Float` is a C `double`, as an argument and as a result of a function, so a program in C or in Rust can call a function written in `.in` that takes or gives a float. A function that is only declared, like `sqrtf` above, is not defined by native code: a call to it goes to the library that defines it.
 
 Missing `capability` lines for `requires` show up as `in agent` warnings (`AGENT-MISSING-CAPABILITY`).
 

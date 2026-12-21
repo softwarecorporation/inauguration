@@ -138,18 +138,94 @@ pub(crate) fn unary_result(op: &str) -> Option<Typ> {
 /// without the type is left as it is, and lowering a module again changes
 /// nothing.
 ///
+/// The result names each function that has a float in its signature, with the
+/// width of each. A signature has lost the type by then, and the one who calls
+/// the function still needs the width to pass a float as the convention of C
+/// says.
+///
 /// The compiler runs this for the fronts that give a value the type. The Rust
 /// front gives the floats of Rust their exact meaning in Core IR of its own,
 /// and a module of that front is never given this lowering: its widening casts
 /// leave no trace in Core IR, and reading its values as this type would round
 /// the other operand of a comparison.
-pub(crate) fn lower_module(module: &mut UnifiedModule) -> Result<(), String> {
+/// The floats in the signatures of a module: for each function that has one,
+/// the width in bits of each of its parameters, zero for a parameter that is
+/// not a float, and of its result.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FloatSignatures {
+    functions: HashMap<String, (Vec<u8>, Option<u8>)>,
+}
+
+impl FloatSignatures {
+    /// The widths of the parameters of the function and of its result, for a
+    /// function that has a float in its signature.
+    pub(crate) fn get(&self, name: &str) -> Option<&(Vec<u8>, Option<u8>)> {
+        self.functions.get(name)
+    }
+
+    fn record(&mut self, name: &str, params: &[(String, Typ)], ret: &Typ) {
+        let widths: Vec<u8> = params.iter().map(|(_, typ)| width(typ)).collect();
+        let result = width(ret);
+        if widths.iter().any(|width| *width != 0) || result != 0 {
+            self.functions
+                .insert(name.to_string(), (widths, (result != 0).then_some(result)));
+        }
+    }
+}
+
+/// The width in bits of a float in a signature, and zero for anything else.
+pub(crate) fn width(typ: &Typ) -> u8 {
+    if is_f32(typ) {
+        32
+    } else if *typ == Typ::Float {
+        64
+    } else {
+        0
+    }
+}
+
+thread_local! {
+    /// The floats in the signatures of the module the compiler is lowering to native code.
+    static SIGNATURES: std::cell::RefCell<Option<FloatSignatures>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Lends the signatures to the native lowerer for as long as it lives.
+pub(crate) struct SignatureGuard(Option<FloatSignatures>);
+
+impl SignatureGuard {
+    pub(crate) fn lend(signatures: FloatSignatures) -> Self {
+        Self(SIGNATURES.with(|held| held.replace(Some(signatures))))
+    }
+}
+
+impl Drop for SignatureGuard {
+    fn drop(&mut self) {
+        SIGNATURES.with(|held| *held.borrow_mut() = self.0.take());
+    }
+}
+
+/// The signatures lent to the native lowerer, and none when the compiler
+/// pipeline lent none.
+pub(crate) fn lent_signatures() -> FloatSignatures {
+    SIGNATURES
+        .with(|held| held.borrow().clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn lower_module(module: &mut UnifiedModule) -> Result<FloatSignatures, String> {
     let pass = Pass::new(&module.decls);
+    let mut signatures = FloatSignatures::default();
     for decl in &mut module.decls {
         match decl {
             Decl::Function {
-                params, ret, body, ..
+                name,
+                params,
+                ret,
+                body,
+                ..
             } => {
+                signatures.record(name, params, ret);
                 pass.function(params, ret, body)?;
                 pass.stored(params, ret);
             }
@@ -158,9 +234,14 @@ pub(crate) fn lower_module(module: &mut UnifiedModule) -> Result<(), String> {
             } => {
                 for method in methods.iter_mut() {
                     if let Decl::Function {
-                        params, ret, body, ..
+                        name,
+                        params,
+                        ret,
+                        body,
+                        ..
                     } = method
                     {
+                        signatures.record(name, params, ret);
                         pass.function(params, ret, body)?;
                         pass.stored(params, ret);
                     }
@@ -186,7 +267,7 @@ pub(crate) fn lower_module(module: &mut UnifiedModule) -> Result<(), String> {
             _ => {}
         }
     }
-    Ok(())
+    Ok(signatures)
 }
 
 /// After the lowering every operation on a value of the type is explicit, so

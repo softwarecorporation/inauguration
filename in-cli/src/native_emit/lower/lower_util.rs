@@ -41,7 +41,7 @@ pub(crate) fn emit_failure_return(
         emitter.emit_u32(aarch64::strb(0, 27, 0));
         super::lower_stmt::emit_error_exit(emitter, ctx);
     } else {
-        emit_epilogue(emitter, ctx.prologue_stack_reserve);
+        emit_function_end(emitter, ctx);
     }
     Ok(())
 }
@@ -140,6 +140,18 @@ pub(crate) fn lower_comparison_result(
     let end_offset = emitter.len() as i32 - end_branch as i32;
     emitter.patch_u32(end_branch, aarch64::b(end_offset));
     Ok(())
+}
+
+/// Ends a function. A float result goes to the register of floats that the
+/// convention of C returns it in.
+pub(crate) fn emit_function_end(emitter: &mut CodeEmitter, ctx: &super::LowerCtx<'_>) {
+    if ctx.float_result.is_some() {
+        emitter.emit_u32(aarch64::fmov_from_gp(0, 0));
+        if ctx.float_result == Some(32) {
+            emitter.emit_u32(aarch64::fcvt_s_d(0, 0));
+        }
+    }
+    emit_epilogue(emitter, ctx.prologue_stack_reserve);
 }
 
 pub(crate) fn emit_epilogue(emitter: &mut CodeEmitter, _stack_reserve: u32) {

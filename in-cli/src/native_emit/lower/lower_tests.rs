@@ -1384,6 +1384,111 @@ fn a_call_to_a_function_the_module_does_not_define_keeps_its_arguments() {
     assert_eq!(&target[0..8], &source, "the eight bytes copied to `dst`");
 }
 
+/// Compiles a library written in `.in`, links it with a program in C as Rust
+/// links a test, runs the program and returns what it printed.
+#[cfg(target_os = "macos")]
+fn c_program_calling(source: &str, program: &str) -> String {
+    use crate::native_emit::NativeLinkage;
+    let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+    let signatures = crate::core_ir::float32::lower_module(&mut module).unwrap();
+    let dir = std::env::temp_dir().join(format!("inauguration-c-call-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join("libcalled.a");
+    let outcome = {
+        let _signatures = crate::core_ir::float32::SignatureGuard::lend(signatures);
+        crate::native_emit::compile_native_artifact_with_report(
+            &module,
+            "called",
+            "main",
+            NativeLinkage::StaticLib,
+            &library,
+        )
+        .unwrap()
+    };
+    assert!(
+        outcome.degradations.is_empty(),
+        "{:?}",
+        outcome.degradations
+    );
+    let main = dir.join("main.c");
+    let executable = dir.join("program");
+    std::fs::write(&main, program).unwrap();
+    let link = std::process::Command::new("cc")
+        .args(["-Wl,-dead_strip", "-o"])
+        .arg(&executable)
+        .arg(&main)
+        .arg(&library)
+        .output()
+        .expect("cc");
+    let linked = link.status.success();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&link.stdout),
+        String::from_utf8_lossy(&link.stderr)
+    );
+    if linked {
+        let run = std::process::Command::new(&executable)
+            .output()
+            .expect("run the program");
+        let printed = String::from_utf8_lossy(&run.stdout).to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(run.status.success(), "{printed}");
+        return printed;
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    panic!("the program did not link: {text}");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn floats_pass_between_a_library_and_a_program_in_c() {
+    // A 32-bit float and a 64-bit one as arguments and as results, in the
+    // registers of floats, and a call from the library into the C library.
+    let printed = c_program_calling(
+        "fn scale(value: f32, times: Int) -> f32 {\n  let factor: f32 = times;\n  return value * factor;\n}\nfn widen(value: Float) -> Float { return value * 0.5; }\nfn cover(distance: f32) -> Int {\n  let value: f32 = (0.5 - distance) * 255.0 + 0.5;\n  if value <= 0.0 { return 0; }\n  if value >= 255.0 { return 255; }\n  return value.to_u32();\n}\nfn root_of_c(value: f32) -> f32 { return sqrtf(value); }\nextern c fn sqrtf(value: f32) -> f32;",
+        r#"#include <stdio.h>
+#include <string.h>
+extern float scale(float, long long);
+extern double widen(double);
+extern long long cover(float);
+extern float root_of_c(float);
+static unsigned int bits(float value) { unsigned int result; memcpy(&result, &value, 4); return result; }
+int main(void) {
+    float value;
+    unsigned int bits_of_value = 0x40e17c04;
+    memcpy(&value, &bits_of_value, 4);
+    double widened = widen(0.1);
+    unsigned long long wide;
+    memcpy(&wide, &widened, 8);
+    printf("%08x %016llx %lld %lld %08x %08x\n", bits(scale(value, 3)), wide,
+        cover(0.25f), cover(-3.5f), bits(root_of_c(4.0f)), bits(root_of_c(2.0f)));
+    return 0;
+}"#,
+    );
+    fn cover(distance: f32) -> i64 {
+        let value = (0.5 - distance) * 255.0 + 0.5;
+        if value <= 0.0 {
+            0
+        } else if value >= 255.0 {
+            255
+        } else {
+            i64::from(value as u32)
+        }
+    }
+    let value = f32::from_bits(0x40e1_7c04);
+    let expected = format!(
+        "{:08x} {:016x} {} {} {:08x} {:08x}",
+        (value * 3.0f32).to_bits(),
+        (0.1_f64 * 0.5).to_bits(),
+        cover(0.25),
+        cover(-3.5),
+        4.0f32.sqrt().to_bits(),
+        2.0f32.sqrt().to_bits()
+    );
+    assert_eq!(printed.trim(), expected);
+}
+
 #[test]
 #[cfg(target_arch = "aarch64")]
 fn jit_shares_writable_globals_across_functions() {

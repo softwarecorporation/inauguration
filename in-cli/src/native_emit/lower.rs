@@ -93,7 +93,7 @@ pub(crate) use lower_ctx::{
 pub(crate) use lower_iterator::lower_vec_for;
 pub(crate) use lower_stmt::{lower_stmt, lower_struct_expr_into_regs};
 pub(crate) use lower_util::{
-    base_struct_name, emit_epilogue, emit_failure_return, ensure_return_type, expr_type,
+    base_struct_name, emit_failure_return, emit_function_end, ensure_return_type, expr_type,
     find_field_offset, is_native_scalar_type, lower_comparison_result, native_param_abi_slots,
     native_struct_fields, pick_scratch, reject_unsupported_function,
 };
@@ -593,6 +593,11 @@ pub(crate) struct FunctionInfo {
     pub(crate) ret: Typ,
     pub(crate) body: Vec<Stmt>,
     pub(crate) may_throw: bool,
+    /// The width in bits of each parameter that is a float, and zero for any
+    /// other parameter.
+    pub(crate) float_params: Vec<u8>,
+    /// The width in bits of a result that is a float.
+    pub(crate) float_result: Option<u8>,
 }
 
 fn lower_function_to_buffer(
@@ -722,7 +727,10 @@ pub fn lower_module_with_jobs(
         ErrorSlotMode::Unsupported
     };
     TL_ERROR_SLOT_MODE.with(|mode| *mode.borrow_mut() = slot_mode);
-    let functions = collect_functions(module)?;
+    // The compiler pipeline lends the widths of the floats in signatures,
+    // which a signature carries no longer.
+    let signatures = crate::core_ir::float32::lent_signatures();
+    let functions = collect_functions(module, &signatures)?;
     let structs = collect_structs(module);
     let strings = collect_strings(module);
     let noalias = module.noalias_params();
@@ -787,6 +795,11 @@ pub fn lower_module_with_jobs(
         !name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry
     });
     names.sort();
+    // A function without a body is a declaration. Native code does not define
+    // it: a call refers to the library that defines it.
+    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        names.retain(|name| !functions[name].body.is_empty());
+    }
 
     // Lower each function. Failures are skipped; callers get return-0 stubs.
     // ponytail: graceful degradation for self-hosting — skip stdlib functions
@@ -1105,6 +1118,11 @@ fn lower_function(
         &func.name,
     )?;
     ctx.ret_typ = func.ret.clone();
+    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        // C passes a float in a register of floats and returns one there.
+        ctx.pass_floats_in_float_registers(&func.float_params);
+        ctx.float_result = func.float_result;
+    }
     alloc_declared_locals(&mut ctx, &func.body, &func.name, functions)?;
     for name in crate::core_effects::error_bindings(&func.body) {
         if ctx.locals.contains_key(&name) {
@@ -1201,6 +1219,18 @@ fn lower_function(
     ctx.prologue_stack_reserve = ctx.stack_reserve();
     for (reg, offset) in &ctx.param_stores {
         emitter.emit_u32(aarch64::str64(*reg, aarch64::REG_SP, *offset));
+    }
+    // A float parameter arrives in a register of floats and is stored as the carrier.
+    for (register, offset, bits) in &ctx.float_params {
+        let source = if *bits == 32 {
+            // The low 32 bits of the register hold the float.
+            emitter.emit_u32(aarch64::fcvt_d_s(16, *register as u8));
+            16
+        } else {
+            *register as u8
+        };
+        emitter.emit_u32(aarch64::fmov_to_gp(16, source));
+        emitter.emit_u32(aarch64::str64(16, aarch64::REG_SP, *offset));
     }
     // Load incoming stack words before dereferencing any receiver pointer.
     let stack_base = ctx.stack_reserve() + 16;
@@ -1326,7 +1356,7 @@ fn lower_function(
         if func.ret.canonical() == Typ::Void {
             emitter.emit_insns(&aarch64::load_i64(0, 0));
         }
-        emit_epilogue(emitter, ctx.prologue_stack_reserve);
+        emit_function_end(emitter, &ctx);
     }
 
     pending_globals.append(&mut ctx.pending_globals);

@@ -615,10 +615,12 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     // step reads the types, so that each of them sees the `Float` it expects.
     // The `.in` and JSON fronts give values the type. The Rust front gives the
     // floats of Rust their exact meaning in Core IR of its own.
+    let mut float_signatures = crate::core_ir::float32::FloatSignatures::default();
     if let parser_registry::ResolvedBuildParser::CoreIr(
         parser_registry::ParserId::In | parser_registry::ParserId::Icore,
     ) = resolved
         && let Err(error) = crate::core_ir::float32::lower_module(&mut module)
+            .map(|signatures| float_signatures = signatures)
     {
         report.reason_code = Some("frontend-parse-failed".into());
         report.reason = Some(error.clone());
@@ -858,6 +860,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
 
+    // Native code passes a float as the convention of C says, which needs the
+    // width that a signature no longer carries.
+    let _float_signatures = crate::core_ir::float32::SignatureGuard::lend(float_signatures);
     match request.target {
         CompileTarget::Native => match compile_native(&module, &request.module_id, request) {
             Ok(native_result) => {
