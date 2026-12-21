@@ -280,11 +280,18 @@ fn parse_in_module_from_items(
                     ".in: use {import}: duplicate top-level name: `{name}` is a package function and is declared here too"
                 ));
             }
+            let identity = crate::package_extern::package_identity(
+                import,
+                &root.root,
+                &manifest,
+                lock.as_ref(),
+            )
+            .unwrap_or_else(|| import.to_string());
             package_decls.extend(
                 decls
                     .iter()
                     .filter_map(declaration_name)
-                    .map(|name| (name.to_string(), import.clone())),
+                    .map(|name| (name.to_string(), identity.clone())),
             );
             std_decls.extend(decls);
         }

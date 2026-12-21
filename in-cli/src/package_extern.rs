@@ -84,6 +84,37 @@ fn resolved_dependency<'a>(
     Some((dependency_key, dependency))
 }
 
+/// What a semantic import resolves to: the directory of a package that
+/// Inauguration compiles itself, or else the import as written. Two files that
+/// import the same package name under different manifests get different
+/// identities and cannot share a declaration.
+pub fn package_identity(
+    import: &str,
+    package_root: &Path,
+    manifest: &PackageManifest,
+    lock: Option<&PackageLock>,
+) -> Option<String> {
+    let (dependency_key, dependency) = resolved_dependency(import, manifest)?;
+    let install_path =
+        resolve_dependency_install_path(package_root, &dependency_key, dependency, lock)?;
+    let compiled = crate::package_ref::package_ref_for_dependency(&dependency_key, dependency)
+        .is_some_and(|package_ref| {
+            package_ref.ecosystem == "npm"
+                && !install_path
+                    .join(crate::package_discover::PACKAGE_ADAPTER_FILE)
+                    .is_file()
+        });
+    if compiled {
+        install_path
+            .canonicalize()
+            .ok()
+            .map(|path| path.display().to_string())
+            .or_else(|| Some(install_path.display().to_string()))
+    } else {
+        Some(import.to_string())
+    }
+}
+
 /// The declarations a resolved semantic import adds to an `.in` module whose
 /// own declarations are `caller_decls`.
 ///

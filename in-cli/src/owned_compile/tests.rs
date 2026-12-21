@@ -13013,3 +13013,49 @@ fn npm_numbers_are_javascript_numbers() {
     }
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn two_packages_may_not_offer_the_same_name() {
+    // The same import name means two different packages here: each file
+    // resolves `npm:demo` against the manifest nearest to it.
+    let (root, source) = npm_project("exports.f = () => 1;\n");
+    let sub = root.join("sub");
+    let other = sub.join("vendor/demo");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        sub.join("inauguration.package"),
+        "name: sub-project\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        other.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"1.0.0\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
+    fs::write(other.join("index.js"), "exports.f = () => 2;\n").unwrap();
+    fs::write(
+        sub.join("helper.in"),
+        "package npm-project;\nmodule npm-project.helper;\nuse npm:demo;\n\nfn helper() -> Float { return demo_f(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        &source,
+        "package npm-project;\nmodule npm-project.main;\nimport \"./sub/helper.in\";\nuse npm:demo;\n\nfn main() -> Float { return helper() + demo_f(); }\n",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_dir_all(&root).unwrap();
+    assert!(!report.success && !report.execution_started, "{report:?}");
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("`demo_f` is offered by two packages")),
+        "{report:?}"
+    );
+}

@@ -317,31 +317,46 @@ fn js_exported_function(src: &[u8], statement: Node<'_>, strict: bool) -> Option
     Some(js_function(src, name, value, strict))
 }
 
-/// The property that a top-level `exports.f = …` or `module.exports.f = …`
-/// statement assigns to.
+/// The property that a top-level `exports.f = …`, `exports["f"] = …` or
+/// `module.exports.f = …` statement assigns to.
 fn exported_property(src: &[u8], statement: Node<'_>) -> Option<String> {
     let assignment = statement.named_child(0)?;
     if assignment.kind() != "assignment_expression" {
         return None;
     }
     let target = assignment.child_by_field_name("left")?;
-    if target.kind() != "member_expression" {
-        return None;
+    match target.kind() {
+        "member_expression"
+            if target
+                .child_by_field_name("object")
+                .is_some_and(|object| is_exports_object(src, object)) =>
+        {
+            Some(
+                node_txt(src, target.child_by_field_name("property")?)
+                    .trim()
+                    .to_string(),
+            )
+        }
+        "subscript_expression" => {
+            let object = target.child_by_field_name("object")?;
+            let index = target.child_by_field_name("index")?;
+            if !is_exports_object(src, object) || index.kind() != "string" {
+                return None;
+            }
+            let text = node_txt(src, index);
+            Some(text[1..text.len().saturating_sub(1)].to_string())
+        }
+        _ => None,
     }
-    let object = target.child_by_field_name("object")?;
-    let publishes = match object.kind() {
+}
+
+/// Whether a node is `exports` or `module.exports`.
+fn is_exports_object(src: &[u8], object: Node<'_>) -> bool {
+    match object.kind() {
         "identifier" => node_txt(src, object) == "exports",
         "member_expression" => is_module_exports(src, object),
         _ => false,
-    };
-    if !publishes {
-        return None;
     }
-    Some(
-        node_txt(src, target.child_by_field_name("property")?)
-            .trim()
-            .to_string(),
-    )
 }
 
 fn is_module_exports(src: &[u8], member: Node<'_>) -> bool {
@@ -914,6 +929,12 @@ const PACKAGE_BINARY_OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "&&", "||",
 ];
 const PACKAGE_UNARY_OPERATORS: &[&str] = &["-", "!"];
+/// A package body is lowered with strict arguments, so an argument that cannot
+/// be lowered refuses the call instead of disappearing from it.
+const PACKAGE_AST: AstShape = AstShape {
+    strict_args: true,
+    ..JS_AST
+};
 
 /// A statement the front would otherwise drop, or syntax outside the package
 /// subset. The callee carries the syntax node's name.
@@ -951,6 +972,35 @@ fn unsupported_syntax(src: &[u8], fun: Node<'_>) -> Option<String> {
     if let Some(reason) = assigned_constant(src, body, &mut scopes) {
         return Some(reason);
     }
+    // A name this function takes as a parameter or declares as a variable is
+    // not one of the package functions. JavaScript throws when it is called,
+    // before the declaration as well as after it.
+    let mut variables = Vec::new();
+    for field in ["parameter", "parameters"] {
+        if let Some(list) = fun.child_by_field_name(field) {
+            collect_kinds(list, &["identifier"], &mut variables);
+        }
+    }
+    let mut declarations = Vec::new();
+    collect_kinds(
+        body,
+        &["lexical_declaration", "variable_declaration"],
+        &mut declarations,
+    );
+    for declaration in declarations {
+        let mut declarators = Vec::new();
+        collect_kinds(declaration, &["variable_declarator"], &mut declarators);
+        for declarator in declarators {
+            if let Some(name) = declarator.child_by_field_name("name")
+                && name.kind() == "identifier"
+            {
+                variables.push(name);
+            }
+        }
+    }
+    if let Some(name) = called_variable(src, body, &variables) {
+        return Some(format!("a call to the variable `{name}`"));
+    }
     unsupported_node(src, body)
 }
 
@@ -972,7 +1022,7 @@ fn exact_number(text: &str) -> bool {
         return !digits.is_empty()
             && digits.chars().all(|digit| digit.is_digit(radix))
             && i64::from_str_radix(digits, radix)
-                .is_ok_and(|value| (value as f64) as i64 == value);
+                .is_ok_and(|value| (value as f64) as i128 == value as i128);
     }
     if !text
         .chars()
@@ -980,37 +1030,42 @@ fn exact_number(text: &str) -> bool {
     {
         return false;
     }
+    // `1e999` is Infinity in JavaScript. Inauguration has no literal for it
+    // and would drop the expression.
     if text.contains(['.', 'e', 'E']) {
-        return text.parse::<f64>().is_ok();
+        return text.parse::<f64>().is_ok_and(|value| value.is_finite());
     }
     // `010` is octal in JavaScript. Inauguration would read it as ten.
     if text.len() > 1 && text.starts_with('0') {
         return false;
     }
+    // The comparison goes through i128: a cast to i64 would saturate and
+    // let i64::MAX pass as exact.
     text.parse::<i64>()
-        .is_ok_and(|value| (value as f64) as i64 == value)
+        .is_ok_and(|value| (value as f64) as i128 == value as i128)
 }
 
-/// An assignment to a constant, if the body has one. A constant belongs to
-/// the block that declares it, so the walk keeps one scope for each block.
+/// An assignment to a constant, if the body has one. A name belongs to the
+/// innermost block that declares it, so an inner `let x` hides an outer
+/// `const x`.
 fn assigned_constant(
     src: &[u8],
     node: Node<'_>,
-    scopes: &mut Vec<HashSet<String>>,
+    scopes: &mut Vec<HashMap<String, bool>>,
 ) -> Option<String> {
     let block = node.kind() == "statement_block";
     if block {
-        scopes.push(constants_of_block(src, node));
+        scopes.push(declarations_of_block(src, node));
     }
     let mut assigned = None;
     if node.kind() == "assignment_expression"
         && let Some(left) = node.child_by_field_name("left")
         && left.kind() == "identifier"
-        && scopes
-            .iter()
-            .any(|scope| scope.contains(node_txt(src, left)))
     {
-        assigned = Some(node_txt(src, left).to_string());
+        let name = node_txt(src, left);
+        if scopes.iter().rev().find_map(|scope| scope.get(name)) == Some(&true) {
+            assigned = Some(name.to_string());
+        }
     }
     if assigned.is_none() {
         let mut cursor = node.walk();
@@ -1027,31 +1082,51 @@ fn assigned_constant(
     assigned.map(|name| format!("an assignment to the constant `{name}`"))
 }
 
-/// The names the statements directly inside a block declare `const`.
-fn constants_of_block(src: &[u8], block: Node<'_>) -> HashSet<String> {
-    let mut names = HashSet::new();
+/// The names the statements directly inside a block declare, with whether
+/// each one is a `const`.
+fn declarations_of_block(src: &[u8], block: Node<'_>) -> HashMap<String, bool> {
+    let mut names = HashMap::new();
     let mut cursor = block.walk();
     for declaration in block
         .named_children(&mut cursor)
-        .filter(|child| child.kind() == "lexical_declaration")
+        .filter(|child| matches!(child.kind(), "lexical_declaration" | "variable_declaration"))
     {
         let is_const = declaration
             .child_by_field_name("kind")
             .is_some_and(|kind| node_txt(src, kind) == "const");
-        if !is_const {
-            continue;
-        }
         let mut declarators = declaration.walk();
         for declarator in declaration
             .named_children(&mut declarators)
             .filter(|child| child.kind() == "variable_declarator")
         {
-            if let Some(name) = declarator.child_by_field_name("name") {
-                names.insert(node_txt(src, name).to_string());
+            if let Some(name) = declarator.child_by_field_name("name")
+                && name.kind() == "identifier"
+            {
+                names.insert(node_txt(src, name).to_string(), is_const);
             }
         }
     }
     names
+}
+
+/// A call, anywhere under `node`, to a name in `variables`.
+fn called_variable(src: &[u8], node: Node<'_>, variables: &[Node<'_>]) -> Option<String> {
+    if node.kind() == "call_expression"
+        && let Some(function) = node.child_by_field_name("function")
+        && function.kind() == "identifier"
+        && variables
+            .iter()
+            .any(|name| node_txt(src, *name) == node_txt(src, function))
+    {
+        return Some(node_txt(src, function).to_string());
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(name) = called_variable(src, child, variables) {
+            return Some(name);
+        }
+    }
+    None
 }
 
 fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
@@ -1136,7 +1211,7 @@ fn js_return_type(body: &[Stmt], params: &[(String, Typ)]) -> Typ {
 pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
     // `x => expr` has an expression for a body and returns its value.
     if body.kind() != "statement_block" {
-        return ast_expr(src, body, JS_AST)
+        return ast_expr(src, body, package_shape(strict))
             .map(|expr| vec![Stmt::Return(Some(expr))])
             .unwrap_or_else(|| vec![unsupported_body_stmt()]);
     }
@@ -1179,6 +1254,20 @@ fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
     statements
 }
 
+/// The lowering rules for a body. A package keeps an expression that cannot
+/// be lowered as a refusal, including an argument: the shared lowering would
+/// drop that argument and compile a call to a different function.
+fn package_shape(strict: bool) -> AstShape {
+    if strict {
+        AstShape {
+            strict_args: true,
+            ..JS_AST
+        }
+    } else {
+        JS_AST
+    }
+}
+
 fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -> Stmt {
     // `if` and `while` are lowered here: the shared lowering would also read a
     // block nested in the body of an `if` as its `else`.
@@ -1198,7 +1287,7 @@ fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -
             cond: Some(js_condition(src, statement)),
             body: js_branch(src, statement.child_by_field_name("body"), locals),
         },
-        _ => ast_stmt(src, statement, JS_AST, locals)
+        _ => ast_stmt(src, statement, PACKAGE_AST, locals)
             .unwrap_or_else(|| refused_body_stmt(statement.kind())),
     }
 }
@@ -1206,7 +1295,7 @@ fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -
 fn js_condition(src: &[u8], statement: Node<'_>) -> Expr {
     statement
         .child_by_field_name("condition")
-        .and_then(|condition| ast_expr(src, condition, JS_AST))
+        .and_then(|condition| ast_expr(src, condition, PACKAGE_AST))
         .unwrap_or_else(|| refused_expr("a condition"))
 }
 
@@ -1270,6 +1359,35 @@ mod empty_definition_tests {
                     if matches!(body.as_slice(), [Stmt::Return(Some(Expr::StringLit(text)))] if text == "a\nb\nc")
             ),
             "{function:?}"
+        );
+    }
+
+    fn returned_expression(name: &str, decls: &[Decl]) -> Expr {
+        let Some(Decl::Function { body, .. }) = decls
+            .iter()
+            .find(|decl| matches!(decl, Decl::Function { name: found, .. } if found == name))
+        else {
+            panic!("{name}: {decls:?}")
+        };
+        let [Stmt::Return(Some(expr))] = body.as_slice() else {
+            panic!("{name}: {body:?}")
+        };
+        expr.clone()
+    }
+
+    #[test]
+    fn a_template_escape_is_decoded_and_an_unknown_one_is_refused() {
+        let decls = parse("exports.esc = () => `a\\nb\\tc`; exports.other = () => `a\\u0041`;");
+        assert_eq!(
+            returned_expression("esc", &decls),
+            Expr::StringLit("a\nb\tc".to_string())
+        );
+        assert!(
+            matches!(
+                returned_expression("other", &decls),
+                Expr::Ident(ref name) if name.starts_with("#unsupported-syntax:")
+            ),
+            "{decls:?}"
         );
     }
 

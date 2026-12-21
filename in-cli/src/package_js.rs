@@ -87,13 +87,25 @@ pub fn npm_package_functions(
             break;
         }
     }
-    // A function written before the function it calls was refused without that
-    // function's final reason. Read the reasons once more.
-    for decl in pending {
-        let name = function_name(&decl).unwrap_or_default().to_string();
-        if let Err(reason) = compile_function(&decl, &declared, &refused, &signatures) {
-            refused.insert(name, reason);
+    // A function written before a function it calls, directly or through
+    // other functions, was refused without that function's final reason. Read
+    // the reasons again until they stop changing.
+    for _ in 0..=pending.len() {
+        let mut changed = false;
+        let mut reasons = HashMap::new();
+        for decl in &pending {
+            let name = function_name(decl).unwrap_or_default().to_string();
+            if let Err(reason) = compile_function(decl, &declared, &refused, &signatures)
+                && refused.get(&name) != Some(&reason)
+            {
+                reasons.insert(name, reason);
+                changed = true;
+            }
         }
+        if !changed {
+            break;
+        }
+        refused.extend(reasons);
     }
 
     // Each function is called as `<package>_<function>`, also by its siblings.
@@ -232,6 +244,9 @@ fn compile_function(
     if let Some(marker) = first_marker(body) {
         return Err(
             match marker.strip_prefix(crate::core_ir::UNSUPPORTED_SYNTAX) {
+                Some(kind) if let Some(name) = kind.strip_prefix("a call to the variable ") => {
+                    format!("it calls {name}, which is a variable in that function and not a function")
+                }
                 Some(kind) if kind.starts_with("a second definition") => {
                     "it is defined more than once, and Inauguration cannot tell which definition applies".to_string()
                 }
@@ -249,6 +264,7 @@ fn compile_function(
         ));
     }
 
+    let parameter_names: HashSet<String> = params.iter().map(|(name, _)| name.clone()).collect();
     // The front has already made a parameter that builds strings a String.
     // Every other parameter takes the one type its uses agree on.
     let mut decided: HashMap<String, Typ> = params
@@ -259,6 +275,9 @@ fn compile_function(
     loop {
         let mut usage = Usage {
             constraints: HashMap::new(),
+            aliases: HashMap::new(),
+            parameter_names: &parameter_names,
+            parameters: &decided,
             signatures,
             mismatch: None,
             check: false,
@@ -266,8 +285,8 @@ fn compile_function(
             untyped: None,
             returned: Vec::new(),
         };
-        let mut env = decided.clone();
-        inspect_stmts(body, &mut env, &mut usage);
+        let mut locals: HashMap<String, Option<Typ>> = HashMap::new();
+        inspect_stmts(body, &mut locals, &mut usage);
         if let Some(mismatch) = usage.mismatch {
             return Err(mismatch);
         }
@@ -306,6 +325,9 @@ fn compile_function(
     // scope where each one appears.
     let mut usage = Usage {
         constraints: HashMap::new(),
+        aliases: HashMap::new(),
+        parameter_names: &parameter_names,
+        parameters: &decided,
         signatures,
         mismatch: None,
         check: true,
@@ -313,8 +335,8 @@ fn compile_function(
         untyped: None,
         returned: Vec::new(),
     };
-    let mut env = decided.clone();
-    inspect_stmts(body, &mut env, &mut usage);
+    let mut locals: HashMap<String, Option<Typ>> = HashMap::new();
+    inspect_stmts(body, &mut locals, &mut usage);
     if let Some(mismatch) = usage.mismatch {
         return Err(mismatch);
     }
@@ -379,27 +401,17 @@ fn compile_function(
 
 /// The innermost expression without a type. A call is checked through its
 /// arguments: its callee is a name that has already been resolved.
-fn untyped_expr(
-    expr: &Expr,
-    env: &HashMap<String, Typ>,
-    signatures: &HashMap<String, Signature>,
-) -> Option<Expr> {
+fn untyped_expr(expr: &Expr, types: Types<'_>) -> Option<Expr> {
     if let Expr::Call { args, .. } = expr {
-        return args
-            .iter()
-            .find_map(|arg| untyped_expr(arg, env, signatures));
+        return args.iter().find_map(|arg| untyped_expr(arg, types));
     }
     let mut found = None;
     crate::core_ir::for_each_expr_child(expr, &mut |child| {
         if found.is_none() {
-            found = untyped_expr(child, env, signatures);
+            found = untyped_expr(child, types);
         }
     });
-    found.or_else(|| {
-        type_of(expr, env, signatures)
-            .is_none()
-            .then(|| expr.clone())
-    })
+    found.or_else(|| type_of(expr, types).is_none().then(|| expr.clone()))
 }
 
 /// A short name for an expression, for an error message.
@@ -586,9 +598,27 @@ fn collect_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
     }
 }
 
+/// The names a function binds, with the types known so far: its parameters,
+/// the locals of the statements around an expression, and the compiled functions.
+#[derive(Clone, Copy)]
+struct Types<'a> {
+    /// Every parameter's name, also before its type is decided.
+    parameter_names: &'a HashSet<String>,
+    /// The parameters whose type is decided so far.
+    parameters: &'a HashMap<String, Typ>,
+    /// A local with no type yet is present with `None`, so that it still hides
+    /// a parameter of the same name.
+    locals: &'a HashMap<String, Option<Typ>>,
+    signatures: &'a HashMap<String, Signature>,
+}
+
 /// What a body requires of its parameters, read with the types known so far.
 struct Usage<'a> {
     constraints: HashMap<String, Vec<Typ>>,
+    /// A local initialized straight from a parameter stands for that parameter.
+    aliases: HashMap<String, String>,
+    parameter_names: &'a HashSet<String>,
+    parameters: &'a HashMap<String, Typ>,
     signatures: &'a HashMap<String, Signature>,
     /// The first place the body passes one type where a call expects another.
     mismatch: Option<String>,
@@ -601,25 +631,51 @@ struct Usage<'a> {
     returned: Vec<Option<Typ>>,
 }
 
+impl<'a> Usage<'a> {
+    fn types(&self, locals: &'a HashMap<String, Option<Typ>>) -> Types<'a> {
+        Types {
+            parameter_names: self.parameter_names,
+            parameters: self.parameters,
+            locals,
+            signatures: self.signatures,
+        }
+    }
+}
+
 /// Read every statement in order, so a local has the type of its initializer.
 /// A branch sees the locals of the statements around it, and its own locals
 /// stay inside it, as in JavaScript.
-fn inspect_stmts(stmts: &[Stmt], env: &mut HashMap<String, Typ>, usage: &mut Usage<'_>) {
+fn inspect_stmts(stmts: &[Stmt], locals: &mut HashMap<String, Option<Typ>>, usage: &mut Usage<'_>) {
     for stmt in stmts {
-        let mut scanned = stmt.clone();
-        map_stmt_exprs_mut(&mut scanned, &mut |expr| note(expr, env, usage));
         if usage.check {
-            check_statement(stmt, env, usage);
+            check_statement(stmt, locals, usage);
         }
         match stmt {
             Stmt::Let(name, annotation, init) => {
+                note(init, usage.types(locals), usage);
+                if let Expr::Ident(source) = init
+                    && usage.parameter_names.contains(source)
+                    && !locals.contains_key(source)
+                {
+                    usage.aliases.insert(name.clone(), source.clone());
+                }
                 let typ = annotation
                     .clone()
-                    .or_else(|| type_of(init, env, usage.signatures));
-                if let Some(typ) = typ {
-                    env.insert(name.clone(), typ);
-                } else {
-                    env.remove(name);
+                    .or_else(|| type_of(init, usage.types(locals)));
+                locals.insert(name.clone(), typ);
+            }
+            Stmt::Assign(name, value) => {
+                note(value, usage.types(locals), usage);
+                // An assignment fixes the type of a parameter as a use does.
+                if let Some(target) =
+                    parameter_named(&Expr::Ident(name.clone()), usage.types(locals), usage)
+                    && let Some(typ) = type_of(value, usage.types(locals))
+                {
+                    usage
+                        .constraints
+                        .entry(target.to_string())
+                        .or_default()
+                        .push(typ);
                 }
             }
             Stmt::If {
@@ -628,27 +684,35 @@ fn inspect_stmts(stmts: &[Stmt], env: &mut HashMap<String, Typ>, usage: &mut Usa
                 else_body,
                 ..
             } => {
-                require(cond, Typ::Bool, usage);
-                let mut then_env = env.clone();
-                inspect_stmts(then_body, &mut then_env, usage);
-                let mut else_env = env.clone();
-                inspect_stmts(else_body, &mut else_env, usage);
+                note(cond, usage.types(locals), usage);
+                require(cond, Typ::Bool, usage.types(locals), usage);
+                let mut then_locals = locals.clone();
+                inspect_stmts(then_body, &mut then_locals, usage);
+                let mut else_locals = locals.clone();
+                inspect_stmts(else_body, &mut else_locals, usage);
             }
             Stmt::Loop { cond, body, .. } => {
                 if let Some(cond) = cond {
-                    require(cond, Typ::Bool, usage);
+                    note(cond, usage.types(locals), usage);
+                    require(cond, Typ::Bool, usage.types(locals), usage);
                 }
-                let mut inner = env.clone();
+                let mut inner = locals.clone();
                 inspect_stmts(body, &mut inner, usage);
             }
-            _ => {}
+            other => {
+                let mut scanned = other.clone();
+                map_stmt_exprs_mut(&mut scanned, &mut |expr| {
+                    note(expr, usage.types(locals), usage)
+                });
+            }
         }
     }
 }
 
 /// On the last pass: check every expression of a statement and read the type
 /// of its `return`, with the types in scope there.
-fn check_statement(stmt: &Stmt, env: &HashMap<String, Typ>, usage: &mut Usage<'_>) {
+fn check_statement(stmt: &Stmt, locals: &HashMap<String, Option<Typ>>, usage: &mut Usage<'_>) {
+    let types = usage.types(locals);
     let expressions: Vec<&Expr> = match stmt {
         Stmt::Return(value) => {
             if value.is_none() {
@@ -672,45 +736,51 @@ fn check_statement(stmt: &Stmt, env: &HashMap<String, Typ>, usage: &mut Usage<'_
     };
     for expr in expressions {
         if usage.shadowed.is_none() {
-            usage.shadowed = shadowed_call(expr, env);
+            usage.shadowed = shadowed_call(expr, types);
         }
         if usage.untyped.is_some() {
             break;
         }
-        usage.untyped = untyped_expr(expr, env, usage.signatures);
+        usage.untyped = untyped_expr(expr, types);
+    }
+    if let Some(value) = value_of_return(stmt) {
+        usage.returned.push(type_of(value, types));
     }
     // A variable keeps one type here. JavaScript lets it change, and one
     // Core IR type cannot hold both values.
     if let Stmt::Assign(name, value) = stmt
-        && let (Some(declared), Some(actual)) =
-            (env.get(name), type_of(value, env, usage.signatures))
-        && declared != &actual
+        && let (Some(declared), Some(actual)) = (
+            type_of(&Expr::Ident(name.clone()), types),
+            type_of(value, types),
+        )
+        && declared != actual
         && usage.mismatch.is_none()
     {
         usage.mismatch = Some(format!(
             "it stores {} in `{name}`, which holds {}",
             type_name(&actual),
-            type_name(declared)
+            type_name(&declared)
         ));
-    }
-    if let Some(value) = value_of_return(stmt) {
-        usage.returned.push(type_of(value, env, usage.signatures));
     }
 }
 
 /// A call whose name is a local variable or parameter in scope. JavaScript
 /// would call that value, not the function of the same name.
-fn shadowed_call(expr: &Expr, env: &HashMap<String, Typ>) -> Option<String> {
+fn shadowed_call(expr: &Expr, types: Types<'_>) -> Option<String> {
     match expr {
         Expr::Call { callee, args } => match callee.as_ref() {
-            Expr::Ident(name) if env.contains_key(name) => Some(name.clone()),
-            _ => args.iter().find_map(|arg| shadowed_call(arg, env)),
+            Expr::Ident(name)
+                if types.locals.contains_key(name) || types.parameters.contains_key(name) =>
+            {
+                Some(name.clone())
+            }
+            _ => args.iter().find_map(|arg| shadowed_call(arg, types)),
         },
         _ => {
             let mut found = None;
             crate::core_ir::for_each_expr_child(expr, &mut |child| {
                 if found.is_none() {
-                    found = shadowed_call(child, env);
+                    found = shadowed_call(child, types);
                 }
             });
             found
@@ -725,22 +795,39 @@ fn value_of_return(stmt: &Stmt) -> Option<&Expr> {
     }
 }
 
+/// The parameter a bare name stands for: the name itself, or the parameter a
+/// local was initialized from. A local of any other kind is not a parameter.
+fn parameter_named<'a>(expr: &'a Expr, types: Types<'_>, usage: &'a Usage<'_>) -> Option<&'a str> {
+    let Expr::Ident(name) = expr else {
+        return None;
+    };
+    if types.locals.contains_key(name) {
+        return usage.aliases.get(name).map(String::as_str);
+    }
+    types
+        .parameter_names
+        .contains(name)
+        .then_some(name.as_str())
+}
+
 /// Tie each bare parameter in `expr` to the type the expression needs from it.
-fn note(expr: &Expr, env: &HashMap<String, Typ>, usage: &mut Usage<'_>) {
+fn note(expr: &Expr, types: Types<'_>, usage: &mut Usage<'_>) {
     match expr {
-        Expr::Unary { op, expr: value } if op == "!" => require(value, Typ::Bool, usage),
+        Expr::Unary { op, expr: value } if op == "!" => {
+            require(value, Typ::Bool, types, usage);
+        }
         Expr::Binary { op, lhs, rhs } => {
             for (value, other) in [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())] {
-                let Expr::Ident(name) = value else {
+                let Some(target) = parameter_named(value, types, usage) else {
                     continue;
                 };
-                let Some(other) = type_of(other, env, usage.signatures) else {
+                let Some(other) = type_of(other, types) else {
                     continue;
                 };
                 if let Some(required) = operand_requires(op, &other) {
                     usage
                         .constraints
-                        .entry(name.clone())
+                        .entry(target.to_string())
                         .or_default()
                         .push(required);
                 }
@@ -754,8 +841,8 @@ fn note(expr: &Expr, env: &HashMap<String, Typ>, usage: &mut Usage<'_>) {
                 return;
             };
             for (arg, param) in args.iter().zip(param_types) {
-                let Expr::Ident(name) = arg else {
-                    if let Some(actual) = type_of(arg, env, usage.signatures)
+                let Some(target) = parameter_named(arg, types, usage) else {
+                    if let Some(actual) = type_of(arg, types)
                         && actual != *param
                         && usage.mismatch.is_none()
                     {
@@ -769,7 +856,7 @@ fn note(expr: &Expr, env: &HashMap<String, Typ>, usage: &mut Usage<'_>) {
                 };
                 usage
                     .constraints
-                    .entry(name.clone())
+                    .entry(target.to_string())
                     .or_default()
                     .push(param.clone());
             }
@@ -779,16 +866,16 @@ fn note(expr: &Expr, env: &HashMap<String, Typ>, usage: &mut Usage<'_>) {
 }
 
 /// Record that a bare parameter is used where `typ` is expected.
-fn require(value: &Expr, typ: Typ, usage: &mut Usage<'_>) {
-    if let Expr::Ident(name) = value {
-        usage.constraints.entry(name.clone()).or_default().push(typ);
+fn require(value: &Expr, typ: Typ, types: Types<'_>, usage: &mut Usage<'_>) {
+    if let Some(target) = parameter_named(value, types, usage) {
+        usage
+            .constraints
+            .entry(target.to_string())
+            .or_default()
+            .push(typ);
     }
 }
 
-/// The type a binary operator needs from one operand once the other has a
-/// known type. `+` builds a string beside a string and a number beside a
-/// number; arithmetic and order comparisons need numbers; `&&` and `||`
-/// need booleans.
 fn operand_requires(op: &str, other: &Typ) -> Option<Typ> {
     match op {
         "+" if *other == Typ::String => Some(Typ::String),
@@ -806,33 +893,26 @@ fn operand_requires(op: &str, other: &Typ) -> Option<Typ> {
 /// The type of an expression whose every operand already has one. Every
 /// JavaScript number is a `Float`: an integer type could overflow or round
 /// where a double does not.
-fn type_of(
-    expr: &Expr,
-    env: &HashMap<String, Typ>,
-    signatures: &HashMap<String, Signature>,
-) -> Option<Typ> {
+fn type_of(expr: &Expr, types: Types<'_>) -> Option<Typ> {
     match expr {
         Expr::FloatLit(_) => Some(Typ::Float),
         Expr::BoolLit(_) => Some(Typ::Bool),
         Expr::StringLit(_) => Some(Typ::String),
-        Expr::Ident(name) => env.get(name).cloned(),
+        Expr::Ident(name) => match types.locals.get(name) {
+            Some(typ) => typ.clone(),
+            None => types.parameters.get(name).cloned(),
+        },
         Expr::Unary { op, expr } => match op.as_str() {
-            "!" => type_of(expr, env, signatures)
-                .and_then(|typ| (typ == Typ::Bool).then_some(Typ::Bool)),
-            "-" => type_of(expr, env, signatures)
-                .and_then(|typ| (typ == Typ::Float).then_some(Typ::Float)),
+            "!" => type_of(expr, types).and_then(|typ| (typ == Typ::Bool).then_some(Typ::Bool)),
+            "-" => type_of(expr, types).and_then(|typ| (typ == Typ::Float).then_some(Typ::Float)),
             _ => None,
         },
-        Expr::Binary { op, lhs, rhs } => binary_type(
-            op,
-            type_of(lhs, env, signatures),
-            type_of(rhs, env, signatures),
-        ),
+        Expr::Binary { op, lhs, rhs } => binary_type(op, type_of(lhs, types), type_of(rhs, types)),
         Expr::Call { callee, args } => {
             let Expr::Ident(name) = callee.as_ref() else {
                 return None;
             };
-            let (param_types, ret) = signatures.get(name.as_str())?;
+            let (param_types, ret) = types.signatures.get(name.as_str())?;
             (args.len() == param_types.len()).then(|| ret.clone())
         }
         _ => None,
@@ -863,6 +943,9 @@ fn join(types: &[Typ]) -> Result<Option<Typ>, String> {
     let boolean = types.contains(&Typ::Bool);
     if text && (number || boolean) {
         return Err("String and a number".to_string());
+    }
+    if text {
+        return Ok(Some(Typ::String));
     }
     // A number used as a condition keeps its type; `if (0.5)` is as true in both languages.
     if number {
@@ -1258,6 +1341,30 @@ mod tests {
                 "demo_f",
                 "it calls `h`, which is a variable in that function",
             ),
+            // The declaration comes after the call, and JavaScript still throws.
+            (
+                "function h() { return 1; } function f() { let y = h(); let h = 2; return y; }\n",
+                "demo_f",
+                "it calls `h`, which is a variable in that function",
+            ),
+            // `1e999` is Infinity. Inauguration would drop the argument.
+            (
+                "function h(x) { return x + 1; } function f() { return h(1e999, 2); }\n",
+                "demo_f",
+                "it uses number",
+            ),
+            // A double does not hold this integer exactly.
+            (
+                "function f() { return 9223372036854775807; }\n",
+                "demo_f",
+                "it uses number",
+            ),
+            // A local declared in a branch does not give its type to an unused parameter.
+            (
+                "function f(x, b) { if (b) { let x = 1; return x + 1; } return 0; }\n",
+                "demo_f",
+                "the type of parameter `x` cannot be inferred",
+            ),
             // A variable that changes type cannot hold both values in Core IR.
             (
                 "function f() { let x = 1; x = \"s\"; return x; }\n",
@@ -1296,6 +1403,59 @@ mod tests {
         assert!(
             error.contains(
                 "it calls `id`, which Inauguration cannot compile: the type of parameter `x` cannot be inferred"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_last_export_assignment_wins_and_branch_locals_stay_their_own() {
+        // `exports['f']` is an assignment to the same property.
+        let decls =
+            compile("exports.f = () => 1; exports['f'] = () => 2;\n", &[]).expect("compile");
+        let [Decl::Function { body, .. }] = decls.as_slice() else {
+            panic!("{decls:?}");
+        };
+        assert!(
+            matches!(
+                body.as_slice(),
+                [Stmt::Return(Some(Expr::FloatLit(value)))] if value.0 == 2.0
+            ),
+            "{body:?}"
+        );
+
+        let decls = compile(
+            "function shadow(b) { const x = 0; if (b) { let x = 1; x = 2; } return x; }\n\
+             function g(b) { if (b) { let x = 1; return x + 1; } return 0; }\n\
+             exports.isName = x => x === 'Ada';\n\
+             function helper(n) { return 'hello ' + n; }\n\
+             function forward(m) { return helper(m); }\n\
+             function alias(n) { let m = n; return m + 1.0; }\n",
+            &[],
+        )
+        .expect("compile");
+        let found = signatures(&decls);
+        for expected in [
+            ("demo_shadow".to_string(), vec![Typ::Bool], Typ::Float),
+            ("demo_g".to_string(), vec![Typ::Bool], Typ::Float),
+            ("demo_isName".to_string(), vec![Typ::String], Typ::Bool),
+            ("demo_helper".to_string(), vec![Typ::String], Typ::String),
+            ("demo_forward".to_string(), vec![Typ::String], Typ::String),
+            ("demo_alias".to_string(), vec![Typ::Float], Typ::Float),
+        ] {
+            assert!(found.contains(&expected), "{expected:?} in {found:?}");
+        }
+        assert_eq!(found.len(), 6, "{found:?}");
+    }
+
+    #[test]
+    fn a_reason_reaches_the_start_of_a_chain_of_calls() {
+        let entry = "function a() { return b(); } function b() { return id(1); } function id(x) { return x; }\n";
+        let error = compile(entry, &[calling("demo_a", Expr::IntLit(1))])
+            .expect_err("a call to it must fail");
+        assert!(
+            error.contains(
+                "it calls `b`, which Inauguration cannot compile: it calls `id`, which Inauguration cannot compile: the type of parameter `x` cannot be inferred"
             ),
             "{error}"
         );
