@@ -20,20 +20,26 @@ if [[ -z "$INUIT_BIN" ]]; then
 fi
 
 if [[ -d "$TARGET" ]]; then
+  list=""
+  staged_picture=""
+  staged_tree=""
+  staged_ir=""
+  staged_source=""
+  # The names of the staged files are read when the trap runs. The trap is set
+  # before the first file is made, so a later one that cannot be made, or a
+  # discovery that fails, leaves none behind.
+  # shellcheck disable=SC2064
+  trap 'rm -f -- "${list:+"$list"}" "${staged_picture:+"$staged_picture"}" "${staged_tree:+"$staged_tree"}" "${staged_ir:+"$staged_ir"}" "${staged_source:+"$staged_source"}"' EXIT
   # The list is made before any file is drawn, and a discovery that fails ends
   # the run: a failure inside a process substitution would not be reported.
   list="$(mktemp "${TMPDIR:-/tmp}/inuit-list.XXXXXX")"
   find "$TARGET" -type f -name '*.inui' -print0 | sort -z > "$list"
-  staged_picture=""
-  staged_tree=""
-  staged_ir=""
-  # The names of the staged files are read when the trap runs. The trap is set
-  # before the first file is made, so a later one that cannot be made leaves none behind.
-  # shellcheck disable=SC2064
-  trap 'rm -f -- "${staged_picture:+"$staged_picture"}" "${staged_tree:+"$staged_tree"}" "${staged_ir:+"$staged_ir"}" "$list"' EXIT
   while IFS= read -r -d '' file; do
-    base="$(basename "$file" .inui)"
-    folder="$(dirname "$file")"
+    # The name is taken with parameter expansion, which keeps every byte of
+    # it: a command substitution would strip a newline at the end of a name.
+    base="${file##*/}"
+    base="${base%.inui}"
+    folder="${file%/*}"
     picture="$folder/$base.png"
     tree="$folder/$base.tree.json"
     ir="$folder/$base.view-ir.json"
@@ -42,9 +48,16 @@ if [[ -d "$TARGET" ]]; then
     staged_picture="$(mktemp "$folder/.inuit-picture.XXXXXX")"
     staged_tree="$(mktemp "$folder/.inuit-tree.XXXXXX")"
     staged_ir="$(mktemp "$folder/.inuit-ir.XXXXXX")"
+    # Both programs read one copy of the screen, made once, so the View IR and
+    # the picture show the same version even when the file is edited meanwhile.
+    # The copy stays beside the original, where Inuit looks for its pictures.
+    staged_source="$(mktemp "$folder/.inuit-source.XXXXXX")"
+    mv -f -- "$staged_source" "$staged_source.inui"
+    staged_source="$staged_source.inui"
+    cat -- "$file" > "$staged_source"
     if [[ -n "$CREPUS_BIN" ]]; then
       echo "[inuit] lower $file"
-      if ! "$CREPUS_BIN" native ir "$file" > "$staged_ir"; then
+      if ! "$CREPUS_BIN" native ir "$staged_source" > "$staged_ir"; then
         echo "[inuit] crepus could not lower $file" >&2
         exit 1
       fi
@@ -53,7 +66,7 @@ if [[ -d "$TARGET" ]]; then
       staged_ir=""
     fi
     echo "[inuit] draw $file"
-    if ! "$INUIT_BIN" render "$file" --snap "$staged_picture" --tree "$staged_tree"; then
+    if ! "$INUIT_BIN" render "$staged_source" --snap "$staged_picture" --tree "$staged_tree"; then
       echo "[inuit] could not draw $file" >&2
       exit 1
     fi
@@ -74,6 +87,8 @@ if [[ -d "$TARGET" ]]; then
     for at in "${!staged[@]}"; do
       mv -f -- "${staged[$at]}" "${finals[$at]}"
     done
+    rm -f -- "$staged_source"
+    staged_source=""
   done < "$list"
   trap - EXIT
   rm -f -- "$list"
