@@ -38,6 +38,13 @@ jobs:
         run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-native-linkable-objects.sh
       - name: Install boot test tools
         run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86
+      - name: Render the Inuit fixture through the hosted JIT
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/in-cli/target
+          INUIT_LIB_DIR: ${{ github.workspace }}/in-cli/target/release
+        run: |
+          cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked
+          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --lib inuit_render_draws
       - name: Execute i386 and i686 writable boot data
         run: python3 scripts/check-i386-boot-data.py --compiler in-cli/target/debug/in
 

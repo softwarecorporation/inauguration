@@ -1092,6 +1092,21 @@ pub(crate) fn lower_stdlib_call(
     } else {
         crate::native_emit::stdlib_wrappers::wrapper(&cleaned_kebab)
     };
+    #[cfg(feature = "inuit")]
+    if let Some(wrapper) = selected.filter(|name| name.starts_with("inuit_")) {
+        emit_stdlib_wrapper_call(
+            emitter,
+            ctx,
+            wrapper,
+            target,
+            args,
+            rd,
+            functions,
+            pending_calls,
+            fn_name,
+        )?;
+        return Ok(true);
+    }
     if let Some(wrapper) = selected.filter(|_| cleaned_kebab != "array-len") {
         crate::native_emit::stdlib_wrappers::validate_scalar_call(
             wrapper,

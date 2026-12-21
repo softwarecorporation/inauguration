@@ -732,6 +732,13 @@ impl JitRuntime {
 mod tests {
     use super::*;
 
+    #[cfg(all(
+        feature = "inuit",
+        unix,
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    mod inuit;
+
     #[test]
     #[cfg(unix)]
     fn owned_array_push_grows_and_checks_allocations() {
