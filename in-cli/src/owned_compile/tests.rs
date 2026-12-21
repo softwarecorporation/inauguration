@@ -254,6 +254,52 @@ fn a_path_as_a_result_payload_needs_no_library_source() {
 }
 
 #[test]
+fn javascript_assignments_store_what_the_source_stores() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("counter.js");
+    // A method stores into a field of its object, and a compound assignment
+    // keeps its operator. Neither statement is dropped.
+    let source = r#"class Counter {
+  constructor(start) {
+    this.value = start;
+  }
+  inc() {
+    this.value = this.value + 1;
+    return this.value;
+  }
+}
+function main() {
+  const c = new Counter(41);
+  const first = c.inc();
+  c.inc();
+  let n = 5;
+  n += 2;
+  const a = [1, 2];
+  a[0] = 9;
+  return c.value * 10000 + first * 1000 + n * 10 + a[0];
+}
+"#;
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.eval_result,
+        Some(EvalValue::Int(43 * 10000 + 42 * 1000 + 7 * 10 + 9))
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
