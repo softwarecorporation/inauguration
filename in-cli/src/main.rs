@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
+use crate::inuit::InuitCommand;
 use clap::{Parser, Subcommand, ValueEnum};
 use inauguration::parser_registry::ParserCli;
 use thiserror::Error;
@@ -252,6 +253,12 @@ enum Commands {
         calls: bool,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Draw a screen with Inuit, the renderer of `.inui` files.
+    #[command(about = "Draw a screen with Inuit, the renderer of .inui files")]
+    Inuit {
+        #[command(subcommand)]
+        command: InuitCommand,
     },
     #[command(
         about = "Install package dependencies from registries or local paths",
@@ -539,6 +546,8 @@ pub mod doctor;
 pub mod eval;
 #[path = "main/graph.rs"]
 pub mod graph;
+#[path = "main/inuit.rs"]
+pub mod inuit;
 #[path = "main/pack.rs"]
 pub mod pack;
 #[path = "main/package.rs"]
@@ -570,6 +579,7 @@ impl Commands {
         use crate::doctor::cmd_doctor;
         use crate::eval::cmd_eval_source_or_path;
         use crate::graph::cmd_graph;
+        use crate::inuit::cmd_inuit;
         use crate::pack::cmd_pack;
         use crate::package::{cmd_install, cmd_package, cmd_package_lock};
         use crate::plugin::cmd_plugin;
@@ -652,6 +662,7 @@ impl Commands {
             Commands::Canonicalize { path, check } => {
                 cmd_canonicalize(invocation_cwd, &path, check)
             }
+            Commands::Inuit { command } => cmd_inuit(command),
             Commands::Graph {
                 path,
                 module_id,

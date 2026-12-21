@@ -1997,7 +1997,7 @@ pub(super) fn trait_path_failure(path: &syn::Path) -> Option<Failure> {
 
 pub(super) fn generic_trait_bounds(
     function: &syn::ItemFn,
-) -> Result<Option<Vec<crate::core_ir::rust_generics::TraitObligation>>, Failure> {
+) -> Result<Option<trait_statics::bounds::Bounds>, Failure> {
     let Some(frame) = current() else {
         return Ok(None);
     };

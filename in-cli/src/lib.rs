@@ -72,6 +72,7 @@ pub mod owned_compile;
 pub mod package_discover;
 pub mod package_extern;
 pub mod package_install;
+pub mod package_js;
 pub mod package_lock;
 pub mod package_manifest;
 pub mod package_ref;

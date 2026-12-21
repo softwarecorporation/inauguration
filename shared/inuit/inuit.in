@@ -1,0 +1,25 @@
+// =============================================================================
+// inuit.in — Inuit's C interface for programs written in `.in`
+//
+// Hosted 64-bit macOS/Linux JIT only, with the `inuit` Cargo feature.
+// Arguments are pointers. Each function returns 0 on success.
+//
+// Import:  import "shared/inuit/inuit.in"
+// See README.md for layouts, buffer lifetimes and result codes.
+// =============================================================================
+package inuit
+
+// Draw a screen into the caller's pixel buffer.
+extern c fn inuit-render(request: Int, report: Int) -> Int;
+
+// Export a scene into scratch without painting.
+extern c fn inuit-export-scene(request: Int, scene: Int) -> Int;
+
+// Paint records. Pass zero for count to skip the uint32_t record count.
+extern c fn inuit-paint(request: Int, count: Int) -> Int;
+
+// Apply a keyboard edit to one text field.
+extern c fn inuit-edit(request: Int, report: Int) -> Int;
+
+// Keep the cache and pixel buffer intact between frames.
+extern c fn inuit-render-cached(request: Int, report: Int, cache: Int) -> Int;
