@@ -760,8 +760,10 @@ pub(crate) fn intrinsic_param_types(name: &str) -> Option<&'static [Typ]> {
         "store8" | "store16" | "store32" | "store64" => &[Typ::Int, Typ::Int],
         "inb" | "inw" | "inl" => &[Typ::Int],
         "outb" | "outw" | "outl" => &[Typ::Int, Typ::Int],
-        "read-cr3" | "cr3-read" => &[],
-        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "rdmsr" | "rdrand64" => &[Typ::Int],
+        "read-cr2" | "read-cr3" | "cr3-read" | "hlt" | "cli" | "sti" | "pause" => &[],
+        "write-cr3" | "cr3-write" | "lgdt" | "ltr" | "lidt" | "invlpg" | "rdmsr" | "rdrand64" => {
+            &[Typ::Int]
+        }
         "wrmsr64" => &[Typ::Int, Typ::Int],
         "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => {
             &[Typ::Int, Typ::Int, Typ::Int]
@@ -2947,11 +2949,48 @@ mod tests {
                 "wrmsr" | "cpuid" | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64" => 3,
                 _ => panic!("give `{name}` an expected arity in this test"),
             };
+            let params = intrinsic_param_types(name)
+                .unwrap_or_else(|| panic!("`{name}` has no parameter signature"));
+            assert_eq!(params.len(), arity, "`{name}` parameter signature arity");
             let args = vec!["p"; arity].join(", ");
             let source = format!("fn main(p: Int)->Int{{ {name}({args}); return 0; }}");
             let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
             let report = verify_for_entry(&module, "main");
             assert!(report.ok, "`{source}` rejected: {:?}", report.reason_code);
+            // A signature that exists cannot be checked unless a wrong arity
+            // is refused, so probe one argument on each side of the expected count.
+            let mut wrong_arities = vec![arity + 1];
+            if arity > 0 {
+                wrong_arities.push(arity - 1);
+            }
+            for wrong in wrong_arities {
+                let args = vec!["p"; wrong].join(", ");
+                let source = format!("fn main(p: Int)->Int{{ {name}({args}); return 0; }}");
+                let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
+                let report = verify_for_entry(&module, "main");
+                assert_eq!(
+                    report.reason_code.as_deref(),
+                    Some("call-arity-mismatch"),
+                    "`{source}` was accepted with a wrong arity"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lidt_and_invlpg_check_their_single_int_argument() {
+        for name in ["lidt", "invlpg"] {
+            for (args, reason) in [
+                ("", Some("call-arity-mismatch")),
+                ("p, p", Some("call-arity-mismatch")),
+                ("\"ptr\"", Some("type-mismatch")),
+                ("p", None),
+            ] {
+                let source = format!("fn main(p: Int)->Int{{ {name}({args}); return 0; }}");
+                let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
+                let report = verify_for_entry(&module, "main");
+                assert_eq!(report.reason_code.as_deref(), reason, "{source}");
+            }
         }
     }
 

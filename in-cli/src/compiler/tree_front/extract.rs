@@ -93,6 +93,22 @@ use tree_sitter_scala;
 #[cfg(feature = "parse-extended")]
 use tree_sitter_v;
 
+/// Parse a JavaScript file as an npm package entry. Syntax the front cannot
+/// compile is refused instead of being dropped.
+pub fn parse_javascript_package(path: &Path) -> Result<UnifiedModule, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_lang(
+        try_lang_for(ParserId::JavaScript).ok_or_else(|| {
+            format!(
+                "Parser `{}` unavailable in this build",
+                ParserId::JavaScript.as_str()
+            )
+        })?,
+        &src,
+        super::js::extract_js_package,
+    )
+}
+
 /// Try to resolve a ParserId to a Tree-sitter Language.
 fn try_lang_for(id: ParserId) -> Option<Language> {
     Some(match id {
@@ -1054,11 +1070,101 @@ fn ast_expr_statement(
     ast_expr(src, expr, shape).map(Stmt::Expr)
 }
 
-fn unsupported_body_stmt() -> Stmt {
+pub(super) fn unsupported_body_stmt() -> Stmt {
     Stmt::Expr(Expr::Call {
         callee: Box::new(Expr::Ident(crate::core_ir::UNSUPPORTED_DEFINED_BODY.into())),
         args: vec![],
     })
+}
+
+/// A template substitution keeps this wrapper until the language front has
+/// proved that its value is a String.
+pub(crate) const TEMPLATE_SUBSTITUTION: &str = "#template-substitution";
+
+/// An expression Inauguration refuses to compile. The identifier continues
+/// with a name for what was refused.
+pub(super) fn refused_expr(kind: &str) -> Expr {
+    Expr::Ident(format!("{}{kind}", crate::core_ir::UNSUPPORTED_SYNTAX))
+}
+
+/// Lower `` `text${value}text` `` to the `+` chain that string concatenation
+/// already compiles. Only the JavaScript and TypeScript grammars produce
+/// template strings.
+fn template_string_expr(src: &[u8], template: Node<'_>, shape: AstShape) -> Expr {
+    let mut parts: Vec<Expr> = Vec::new();
+    let mut text = String::new();
+    let mut cursor = template.walk();
+    for part in template.named_children(&mut cursor) {
+        match part.kind() {
+            // A raw line break in a template is a line feed in JavaScript,
+            // whichever line terminator the source file uses.
+            "string_fragment" => text.push_str(
+                &node_txt(src, part)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+            ),
+            "escape_sequence" => match template_escape(node_txt(src, part)) {
+                Some(escaped) => text.push_str(&escaped),
+                None => {
+                    return refused_expr("a template escape sequence Inauguration does not decode");
+                }
+            },
+            "template_substitution" => {
+                if !text.is_empty() {
+                    parts.push(Expr::StringLit(std::mem::take(&mut text)));
+                }
+                let value = part
+                    .named_child(0)
+                    .filter(|inner| inner.kind() != "sequence_expression")
+                    .and_then(|inner| ast_expr(src, inner, shape));
+                match value {
+                    Some(value) => parts.push(Expr::Unary {
+                        op: TEMPLATE_SUBSTITUTION.into(),
+                        expr: Box::new(value),
+                    }),
+                    None => {
+                        return refused_expr("a template substitution whose value is not a string");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !text.is_empty() || parts.is_empty() {
+        parts.push(Expr::StringLit(text));
+    }
+    parts
+        .into_iter()
+        .reduce(|lhs, rhs| Expr::Binary {
+            op: "+".to_string(),
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+        .expect("a template string has at least one part")
+}
+
+/// Decode the template escapes that map exactly onto Core strings. Any other
+/// escape is refused rather than kept as source text.
+fn template_escape(raw: &str) -> Option<String> {
+    let mut chars = raw.chars();
+    if chars.next()? != '\\' {
+        return None;
+    }
+    let decoded = match chars.next()? {
+        'n' => "\n",
+        't' => "\t",
+        'r' => "\r",
+        'b' => "\u{8}",
+        'f' => "\u{c}",
+        'v' => "\u{b}",
+        '\\' => "\\",
+        '`' => "`",
+        '$' => "$",
+        '\r' if chars.next() == Some('\n') => "",
+        '\n' => "",
+        _ => return None,
+    };
+    chars.next().is_none().then(|| decoded.to_string())
 }
 
 fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
@@ -1454,6 +1560,9 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
     }
     if matches!(expr.kind(), "this" | "this_expression") {
         return Some(Expr::Ident("this".to_string()));
+    }
+    if expr.kind() == "template_string" {
+        return Some(template_string_expr(src, expr, shape));
     }
     if matches!(
         expr.kind(),

@@ -980,9 +980,7 @@ fn lower_file_items_at_visited(
                 let callables = callable_bounds::obligations(file, &function).map(|values| {
                     values.map(|values| crate::core_ir::rust_generics::callable_bounds(&values))
                 });
-                let traits = type_aliases::generic_trait_bounds(&function).map(|values| {
-                    values.map(|values| crate::core_ir::rust_generics::trait_bounds(&values))
-                });
+                let traits = type_aliases::generic_trait_bounds(&function);
                 let mut declaration = lower_fn(function);
                 if let (Some(arity), Decl::Function { body, .. }) =
                     (explicit_arity, &mut declaration)
@@ -995,7 +993,7 @@ fn lower_file_items_at_visited(
                         }),
                     );
                 }
-                for obligations in [obligations, callables, traits] {
+                for obligations in [obligations, callables] {
                     match obligations {
                         Ok(Some(obligations)) => {
                             if let Decl::Function { body, .. } = &mut declaration {
@@ -1016,6 +1014,66 @@ fn lower_file_items_at_visited(
                         }
                         Ok(None) => {}
                     }
+                }
+                // Proved bounds replace the catch-all marker as before. Bounds on
+                // traits outside this file's catalog defer to their uses instead
+                // of refusing the function, and travel as a second marker when
+                // both kinds are present.
+                match traits {
+                    Ok(Some(bounds)) => {
+                        if let Decl::Function { body, .. } = &mut declaration
+                            && body.iter().any(|statement| {
+                                matches!(
+                                    statement,
+                                    Stmt::Expr(Expr::Unary { op, expr })
+                                        if *op == crate::core_ir::rust_generics::CONSTRAINTS
+                                            && matches!(expr.as_ref(), Expr::UnitLit)
+                                )
+                            })
+                        {
+                            if !bounds.proved.is_empty() {
+                                let op =
+                                    crate::core_ir::rust_generics::trait_bounds(&bounds.proved);
+                                for statement in body.iter_mut() {
+                                    if let Stmt::Expr(Expr::Unary { op: existing, .. }) = statement
+                                        && *existing == crate::core_ir::rust_generics::CONSTRAINTS
+                                    {
+                                        *existing = op.clone();
+                                    }
+                                }
+                            }
+                            if !bounds.deferred.is_empty() {
+                                let deferred = crate::core_ir::rust_generics::deferred_bounds(
+                                    &bounds.deferred,
+                                );
+                                if bounds.proved.is_empty() {
+                                    for statement in body.iter_mut() {
+                                        if let Stmt::Expr(Expr::Unary { op: existing, .. }) =
+                                            statement
+                                            && *existing
+                                                == crate::core_ir::rust_generics::CONSTRAINTS
+                                        {
+                                            *existing = deferred.clone();
+                                        }
+                                    }
+                                } else {
+                                    body.insert(
+                                        0,
+                                        Stmt::Expr(Expr::Unary {
+                                            op: deferred,
+                                            expr: Box::new(Expr::UnitLit),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(proof) => {
+                        if let Decl::Function { body, .. } = &mut declaration {
+                            body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
+                        }
+                    }
+                    Ok(None) => {}
                 }
                 decls.push(declaration);
             }
@@ -1627,6 +1685,7 @@ fn alias_fn(decls: &mut Vec<Decl>, full: &str, short: &str, file: &syn::File, ro
                         || crate::core_ir::rust_generics::is_neg_bounds(op)
                         || crate::core_ir::rust_generics::is_callable_bounds(op)
                         || crate::core_ir::rust_generics::is_trait_bounds(op)
+                        || crate::core_ir::rust_generics::is_deferred_bounds(op)
                         || crate::core_ir::rust_generics::decode_explicit_arity(op).is_some()
                         || crate::core_ir::rust_callables::is_declaration(op))
                         && matches!(expr.as_ref(), Expr::UnitLit)
@@ -8376,7 +8435,7 @@ mod forwarding_generic_contract_tests {
         let Decl::Function { body, .. } = declaration else {
             panic!("function")
         };
-        body.iter().filter(|stmt|matches!(stmt,Stmt::Expr(Expr::Unary{op,expr})if (op==crate::core_ir::rust_generics::CONSTRAINTS || crate::core_ir::rust_generics::is_neg_bounds(op)) && matches!(expr.as_ref(),Expr::UnitLit))).cloned().collect()
+        body.iter().filter(|stmt|matches!(stmt,Stmt::Expr(Expr::Unary{op,expr})if (op==crate::core_ir::rust_generics::CONSTRAINTS || crate::core_ir::rust_generics::is_neg_bounds(op) || crate::core_ir::rust_generics::is_deferred_bounds(op)) && matches!(expr.as_ref(),Expr::UnitLit))).cloned().collect()
     }
     #[test]
     fn chained_forwarders_preserve_typed_neg_contract_and_source_namespaces() {

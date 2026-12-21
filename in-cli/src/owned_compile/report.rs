@@ -137,8 +137,12 @@ pub fn report_to_json(report: &OwnedCompileReport) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit_profile::EmitProfile;
     use crate::external_guard::ExternalInvocationGuard;
-    use std::path::Path;
+    use crate::native_emit::NativeLinkage;
+    use crate::parser_registry::ParserCli;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     fn dummy_report() -> OwnedCompileReport {
         OwnedCompileReport {
@@ -233,5 +237,107 @@ mod tests {
         let waves = finalized.timing_waves_us.as_ref().unwrap();
         assert_eq!(waves.len(), 2);
         assert_eq!(waves.iter().sum::<u128>(), finalized.timing_micros);
+    }
+
+    #[test]
+    fn test_base_report_native() {
+        let request = OwnedCompileRequest {
+            path: PathBuf::from("test/path/main.in"),
+            module_id: "test_module".to_string(),
+            parser: ParserCli::In,
+            target: CompileTarget::Native,
+            entry: Some("main".to_string()),
+            out: None,
+            linkage: NativeLinkage::Executable,
+            target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
+            jobs: 4,
+            debug: true,
+            profile: EmitProfile::Default,
+            emit: None,
+            base: None,
+        };
+        let started = Instant::now() - Duration::from_micros(100);
+        let report = base_report(&request, 2, started);
+
+        assert_eq!(report.schema_version, 1);
+        assert!(report.owned);
+        assert_eq!(report.path, "test/path/main.in");
+        assert_eq!(report.module_id, "test_module");
+        assert_eq!(report.target, "native");
+        assert_eq!(
+            report.target_triple.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(report.entry.as_deref(), Some("main"));
+        assert_eq!(report.linkage, "executable");
+        assert_eq!(report.backend_level, "contract-only");
+        assert_eq!(report.runtime_level, "none");
+        assert_eq!(report.jobs, 2);
+        assert!(report.timing_micros >= 100);
+        assert!(!report.success);
+    }
+
+    #[test]
+    fn test_base_report_jit() {
+        let request = OwnedCompileRequest {
+            path: PathBuf::from("jit_test.in"),
+            module_id: "jit_module".to_string(),
+            parser: ParserCli::Auto,
+            target: CompileTarget::Jit,
+            entry: None,
+            out: None,
+            linkage: NativeLinkage::Dylib,
+            target_triple: None,
+            jobs: 1,
+            debug: false,
+            profile: EmitProfile::Lean,
+            emit: None,
+            base: None,
+        };
+        let started = Instant::now();
+        let report = base_report(&request, 1, started);
+
+        assert_eq!(report.target, "jit");
+        assert_eq!(report.linkage, "dylib");
+        assert_eq!(report.backend_level, "owned-native-subset");
+        assert_eq!(report.runtime_level, "inrt-jit");
+    }
+
+    #[test]
+    fn test_base_report() {
+        let request = OwnedCompileRequest {
+            path: PathBuf::from("test/path.rs"),
+            module_id: "test_module".to_string(),
+            parser: ParserCli::In,
+            target: CompileTarget::Native,
+            entry: Some("main".to_string()),
+            out: None,
+            linkage: NativeLinkage::Executable,
+            target_triple: None,
+            jobs: 4,
+            debug: false,
+            profile: EmitProfile::Default,
+            emit: None,
+            base: None,
+        };
+        let started = Instant::now();
+        let report = base_report(&request, 4, started);
+
+        assert_eq!(report.schema_version, 1);
+        assert!(report.owned);
+        assert_eq!(report.path, "test/path.rs");
+        assert_eq!(report.module_id, "test_module");
+        assert_eq!(report.module_identity, None);
+        assert_eq!(report.package_name, None);
+        assert_eq!(report.target, "native");
+        assert_eq!(report.target_triple, None);
+        assert_eq!(report.entry, Some("main".to_string()));
+        assert_eq!(report.linkage, "executable");
+        assert_eq!(report.frontend_level, "unsupported");
+        assert_eq!(report.semantic_level, "failed");
+        assert_eq!(report.backend_level, "contract-only");
+        assert_eq!(report.runtime_level, "none");
+        assert_eq!(report.jobs, 4);
+        assert!(!report.success);
     }
 }

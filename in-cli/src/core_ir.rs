@@ -20,6 +20,9 @@ pub(crate) const MODIFY_VALUE_FIRST: &str = "#modify-value-first";
 pub(crate) const ARRAY_REPEAT: &str = "#array-repeat";
 pub(crate) const FIELD_MODIFY_PLACE_FIRST: &str = "#field-modify-place-first";
 pub(crate) const UNSUPPORTED_DEFINED_BODY: &str = "#unsupported-defined-body";
+/// JavaScript a package function holds that Inauguration does not compile. The
+/// identifier continues with a name for the syntax.
+pub(crate) const UNSUPPORTED_SYNTAX: &str = "#unsupported-syntax:";
 pub(crate) const RUST_EXPRESSION_DEPTH: &str = "#unsupported-rust-expression-depth";
 pub(crate) const RUST_ASSIGNMENT_TARGET: &str = "#unsupported-rust-assignment-target";
 pub(crate) const RUST_COMPOUND_ASSIGNMENT_TARGET: &str =

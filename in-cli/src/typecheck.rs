@@ -138,6 +138,10 @@ pub(crate) struct Facts {
     bound_trait_methods: Vec<crate::core_ir::rust_generics::TraitObligation>,
     callable_alias_origins: HashMap<String, Option<String>>,
     neg_implementations: Vec<(String, crate::core_ir::rust_generics::NegImplementation)>,
+    /// Functions that take `self`, indexed by the nominal type of that
+    /// parameter and then by method name. An unresolved method call resolves
+    /// through exactly one of them.
+    implementations: HashMap<String, HashMap<String, Vec<String>>>,
     structs: HashMap<String, Vec<(String, Typ)>>,
     closures: HashMap<String, String>,
     closure_environments: std::collections::HashSet<String>,
@@ -180,6 +184,15 @@ impl Facts {
         let (params, ret) = self.functions.get(target)?;
         (resolved_closure_type(ret) && params.iter().all(|(_, typ)| resolved_closure_type(typ)))
             .then_some(target.as_str())
+    }
+
+    /// The functions that provide `method` with a `self` parameter of the
+    /// nominal type `owner`.
+    fn implementations_of<'a>(&'a self, owner: &str, method: &str) -> &'a [String] {
+        self.implementations
+            .get(owner)
+            .and_then(|methods| methods.get(method))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn value_receiver_index(&self, function: &str) -> Option<usize> {
@@ -2307,6 +2320,42 @@ impl TypeChecker {
                 });
             }
         }
+        // A method that no rule above claimed resolves through the
+        // implementations in the module: the functions whose `self` parameter
+        // has the receiver's type. Exactly one of them may provide it.
+        if let Expr::Call { callee, args } = expr
+            && facts.unary_methods.is_none()
+            && let Expr::Ident(name) = callee.as_mut()
+            && let Some(method) = name.strip_prefix(crate::core_ir::METHOD_PREFIX)
+            && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
+            && let Some(owner) = crate::core_ir::rust_references::receiver_identity(&receiver)
+            && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+            && facts.structs.contains_key(owner)
+        {
+            let providers = facts.implementations_of(owner, method);
+            let failure = match providers {
+                [] => Some(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    format!(
+                        "no implementation in this module provides method `{method}` for type `{owner}`"
+                    ),
+                )),
+                [only] => {
+                    **callee = Expr::Ident(only.clone());
+                    None
+                }
+                _ => {
+                    let names = providers.join("`, `");
+                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        format!(
+                            "several implementations provide method `{method}` for type `{owner}`: `{names}`"
+                        ),
+                    ))
+                }
+            };
+            if let Some(failure) = failure {
+                **callee = Expr::Ident(failure.symbol());
+            }
+        }
         if let Expr::Call { callee, args } = expr {
             let captures = match callee.as_ref() {
                 Expr::Ident(local) if !crate::core_ir::is_compiler_callee(local) => {
@@ -3118,6 +3167,7 @@ impl TypeChecker {
         let mut callable_signatures = HashMap::new();
         let mut callable_alias_origins = HashMap::new();
         let mut neg_implementations = Vec::new();
+        let mut implementations: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
 
         for decl in decls {
             match decl {
@@ -3165,6 +3215,23 @@ impl TypeChecker {
                     }
                     generic_parameters.insert(name.clone(), type_params.clone());
                     functions.insert(name.clone(), (params.clone(), ret.clone()));
+                    if let Some((parameter, receiver)) = params.first()
+                        && parameter == "self"
+                        && let Some(owner) =
+                            crate::core_ir::rust_references::receiver_identity(receiver)
+                        && let Some(owner) =
+                            crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+                        && let Some(method) = name.rsplit("::").next()
+                    {
+                        let providers = implementations
+                            .entry(owner.to_owned())
+                            .or_default()
+                            .entry(method.to_owned())
+                            .or_default();
+                        if !providers.contains(name) {
+                            providers.push(name.clone());
+                        }
+                    }
                 }
                 Decl::Class {
                     name,
@@ -3207,6 +3274,7 @@ impl TypeChecker {
             bound_trait_methods: vec![],
             callable_alias_origins,
             neg_implementations,
+            implementations,
             structs,
             closures: HashMap::new(),
             closure_environments: Default::default(),

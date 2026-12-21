@@ -71,6 +71,13 @@ const WRAPPERS: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn wrapper(name: &str) -> Option<&'static str> {
+    #[cfg(feature = "inuit")]
+    if let Some(&(_, symbol, _, _)) = super::native_link::INUIT
+        .iter()
+        .find(|entry| entry.0 == name)
+    {
+        return Some(symbol);
+    }
     WRAPPERS
         .iter()
         .find_map(|(surface, wrapper)| (*surface == name).then_some(*wrapper))
@@ -107,6 +114,19 @@ pub(crate) fn validate_scalar_call(
     declared: Option<(&[(String, Typ)], &Typ)>,
     actual: impl ExactSizeIterator<Item = Option<Typ>>,
 ) -> Result<(), AbiMismatch> {
+    #[cfg(feature = "inuit")]
+    if let Some(&(_, _, _, count)) = super::native_link::INUIT
+        .iter()
+        .find(|entry| entry.1 == wrapper)
+    {
+        return validate_catalog_call(
+            Some(&[Typ::Int, Typ::Int, Typ::Int][..count]),
+            Some(&Typ::Int),
+            declared,
+            actual,
+            false,
+        );
+    }
     let intrinsic = WRAPPERS
         .iter()
         .find_map(|(name, candidate)| (*candidate == wrapper).then_some(*name));
@@ -372,14 +392,14 @@ mod inline_length_tests {
     fn selected_length_contract_preserves_sequence_element_types() {
         let array = Typ::Array(Box::new(Typ::Int));
         let vector = Typ::Vector(Box::new(Typ::Bool));
-        for typ in [array.clone(), vector] {
+        for typ in [&array, &vector] {
             let params = vec![("items".into(), typ.clone())];
             assert_eq!(
                 validate_length_call(
                     "array-len",
                     Some((&params, &Typ::Int)),
                     &[Expr::Ident("items".into())],
-                    [Some(typ)].into_iter()
+                    [Some(typ.clone())].into_iter()
                 ),
                 Ok(())
             );
