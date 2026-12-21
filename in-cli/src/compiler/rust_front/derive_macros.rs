@@ -212,6 +212,12 @@ fn enum_items(items: &[syn::Item]) -> HashMap<String, &syn::ItemEnum> {
 /// The enums a file declares, including those inside its inline modules.
 fn collect_enums<'a>(items: &'a [syn::Item], enums: &mut HashMap<String, &'a syn::ItemEnum>) {
     for item in items {
+        // An enum that is not compiled is not declared. One whose presence
+        // depends on a predicate the front end cannot decide is kept, and
+        // the expansion refuses it when a field asks for it.
+        if type_aliases::item_presence(item) == type_aliases::Presence::Inactive {
+            continue;
+        }
         match item {
             syn::Item::Enum(item) => {
                 enums.entry(item.ident.to_string()).or_insert(item);
@@ -530,11 +536,17 @@ fn package_version(base_dir: &Path) -> Option<String> {
         .lines()
         .take_while(|line| !line.starts_with("[dependencies]") && !line.starts_with("[lib]"))
         .find_map(|line| {
+            let value = line
+                .trim()
+                .strip_prefix("version")?
+                .trim()
+                .strip_prefix('=')?
+                .trim();
             Some(
-                line.trim()
-                    .strip_prefix("version")?
-                    .trim()
-                    .strip_prefix('=')?
+                value
+                    .split(" #")
+                    .next()
+                    .unwrap_or(value)
                     .trim()
                     .trim_matches('"'),
             )
@@ -543,11 +555,25 @@ fn package_version(base_dir: &Path) -> Option<String> {
 }
 
 /// Whether a field carries `#[command(subcommand)]`.
-fn subcommand_field(field: &syn::Field) -> bool {
-    keys(&field.attrs, "command").is_ok_and(|keys| {
-        keys.iter()
-            .any(|(key, value)| key == "subcommand" && value.is_none())
-    })
+/// Whether a field carries `#[command(subcommand)]`. Any other key of that
+/// attribute, or a malformed one, is refused where the item is defined.
+fn subcommand_field(
+    field: &syn::Field,
+    refuse: &impl Fn(String) -> String,
+) -> Result<bool, String> {
+    let keys = keys(&field.attrs, "command").map_err(refuse)?;
+    let mut subcommand = false;
+    for (key, value) in keys {
+        if key == "subcommand" && value.is_none() {
+            subcommand = true;
+        } else {
+            return Err(refuse(format!(
+                "`{key}` on field `{}` is not supported",
+                field_name(field)
+            )));
+        }
+    }
+    Ok(subcommand)
 }
 
 /// Whether a type is `Option<T>`, and `T` if it is.
@@ -740,7 +766,7 @@ impl Expansion<'_> {
         };
         let mut positional = 0;
         for field in &fields.named {
-            if subcommand_field(field) {
+            if subcommand_field(field, &unsupported)? {
                 if !description.subcommands.is_empty() {
                     return Err(unsupported("only one field may carry `subcommand`".into()));
                 }
@@ -803,6 +829,13 @@ impl Expansion<'_> {
                 "the enum must be declared in the same file",
             )
         })?;
+        if type_aliases::attrs_presence(&item.attrs) == type_aliases::Presence::Conditional {
+            return Err(Self::refuse(
+                "clap::Subcommand",
+                &name,
+                "the enum depends on cfg predicates that are not decided",
+            ));
+        }
         if !owned(&item.attrs)
             .iter()
             .any(|macro_| macro_.path == "clap::Subcommand")
@@ -872,7 +905,7 @@ impl Expansion<'_> {
             syn::Fields::Named(fields) => {
                 let mut positional = 0;
                 for field in &fields.named {
-                    if subcommand_field(field) {
+                    if subcommand_field(field, &unsupported)? {
                         if !description.subcommands.is_empty() {
                             return Err(unsupported(
                                 "only one field may carry `subcommand`".into(),
@@ -1102,6 +1135,16 @@ impl Expansion<'_> {
     fn enum_values(&self, name: &str) -> Result<Vec<(usize, String)>, String> {
         match self.enums.get(name).copied() {
             Some(item)
+                if type_aliases::attrs_presence(&item.attrs)
+                    == type_aliases::Presence::Conditional =>
+            {
+                Err(Self::refuse(
+                    "clap::ValueEnum",
+                    name,
+                    "the enum depends on cfg predicates that are not decided",
+                ))
+            }
+            Some(item)
                 if owned(&item.attrs)
                     .iter()
                     .any(|macro_| macro_.path == "clap::ValueEnum") =>
@@ -1123,10 +1166,11 @@ impl Expansion<'_> {
         own: &str,
         body: &mut Vec<Stmt>,
     ) -> Result<Vec<(String, Expr)>, String> {
+        let unsupported = |reason: String| Self::refuse("clap::Parser", owner, reason);
         let mut values = Vec::new();
         let mut positional = 0;
         for field in fields {
-            if subcommand_field(field) {
+            if subcommand_field(field, &unsupported)? {
                 values.push((field_name(field), self.subcommand_value(field, own, body)?));
                 continue;
             }
@@ -1608,6 +1652,76 @@ mod tests {
         ] {
             assert_eq!(kebab(name), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn an_enum_that_is_not_compiled_does_not_hide_one_that_is() {
+        let module = crate::compiler::rust_front::parse_rust_artifact_source(
+            r#"#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[cfg(any())] enum Mode { Hidden } #[derive(ValueEnum)] enum Mode { Fast, Slow } fn main() {}"#,
+            "shadowed",
+        )
+        .unwrap();
+        let functions = functions(&module.semantic);
+        let parse = functions
+            .iter()
+            .find(|(name, _)| name == "Cli::parse")
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(!parse.contains("unsupported:derive `"), "{parse}");
+        assert!(
+            parse.contains(r#"\"variants\":[\"fast\",\"slow\"]"#),
+            "{parse}"
+        );
+    }
+
+    #[test]
+    fn an_enum_whose_presence_is_not_decided_is_refused_when_a_field_asks_for_it() {
+        for (source, expected) in [
+            (
+                r#"#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[cfg(feature = "maybe")] enum Mode { Fast } fn main() {}"#,
+                "field `mode` of type `Mode` needs `value_enum`: derive `clap::ValueEnum` on `Mode`: the enum depends on cfg predicates that are not decided",
+            ),
+            (
+                r#"#[derive(Parser)] struct Cli { #[command(subcommand)] action: Action } #[cfg(feature = "maybe")] #[derive(Subcommand)] enum Action { Run } fn main() {}"#,
+                "the enum depends on cfg predicates that are not decided",
+            ),
+        ] {
+            let module =
+                crate::compiler::rust_front::parse_rust_artifact_source(source, "undecided")
+                    .unwrap();
+            let functions = functions(&module.semantic);
+            assert!(
+                functions.iter().any(|(_, body)| body.contains(expected)),
+                "{source}: {functions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_with_a_comment_and_an_unsupported_subcommand_setting() {
+        // A comment may follow the version in the manifest.
+        let directory =
+            std::env::temp_dir().join(format!("inauguration-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"1.2.3\" # release\n",
+        )
+        .unwrap();
+        assert_eq!(package_version(&directory).as_deref(), Some("1.2.3"));
+        std::fs::remove_dir_all(&directory).unwrap();
+        // Every setting beside `subcommand` on a field is checked.
+        let module = crate::compiler::rust_front::parse_rust_artifact_source(
+            r#"#[derive(Parser)] struct Cli { #[command(subcommand, arg_required_else_help = true)] action: Action } #[derive(Subcommand)] enum Action { Run } fn main() {}"#,
+            "setting",
+        )
+        .unwrap();
+        let functions = functions(&module.semantic);
+        assert!(
+            functions.iter().any(|(_, body)| body
+                .contains("`arg_required_else_help` on field `action` is not supported")),
+            "{functions:?}"
+        );
     }
 
     #[test]
