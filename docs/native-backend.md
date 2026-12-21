@@ -48,6 +48,37 @@ The target registry also carries checked-in In target equivalents for the Rust t
 
 The object backends include `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, and `wasm32-unknown-unknown`. x86_64 ELF objects contain real function bodies, writable `.data`, external call relocations, and section-relative references to globals, strings and function addresses. The freestanding `i386-unknown-none`, `i686-unknown-none` and `x86_64-unknown-none` object paths preserve these sections and export every function. Hosted x86_64 objects export the requested entry while keeping sibling bodies local. The linker chooses final section addresses independently of `--base`; Harden preserves library export and external names. `scripts/check-freestanding-object-data.py` verifies i386 and x86_64 linking and execution in QEMU across all profiles, including separate code/data placement. `aarch64-unknown-linux-gnu` and `aarch64-unknown-none` emit ELF64 AArch64 objects containing real function bodies, including parameters, internal calls, and every exported function at its actual code offset. External calls and writable globals are rejected until ELF relocations support them. The emitted AArch64 bodies are tested on the host; Linux runtime execution remains unverified. ARMv7 objects and WebAssembly modules still cover const-evaluable scalar entry functions.
 
+### x86-64 SCI array runtime
+
+SCI emission retains all defined functions, including functions that the entry
+does not reach. It rejects generated heap array allocation because target
+allocator and failure-handler declarations are not yet supported. Explicit
+source-authored external calls remain SCI imports.
+
+Older compiler versions emitted `malloc` and `abort` for generated allocation
+and could also emit `memcpy` for array copies. The proposed replacement uses
+explicitly namespaced, versioned services rather than libc names. Symbol names
+alone do not prove a provider's signature, provenance, or authority. See the
+[proposed target contract](internal/reviews/verification-and-self-host-2026-11-05.md).
+
+### Differential result channel
+
+On Linux x86-64, `in execute --result-channel` writes the JIT entry result to
+file descriptor 3. `in build --result-channel --out <path>` emits an executable
+that writes its entry result to descriptor 3 after it runs. Both accept Int,
+Bool, Void and Float results; the instrumented native executable refuses other types.
+Without the flag, execution and emitted executables do not use the channel.
+
+Each record contains `INR1`, a one-byte type tag (1 for Int, 2 for Bool, 3 for
+Void, 4 for Float), and an eight-byte little-endian value. Bool values are 0 or
+1; Void has a zero payload; Float uses its exact IEEE-754 bits. A failed
+execution or write must not be treated as a result.
+The differential deliberately treats positive and negative zero, and NaNs with
+different payloads, as disagreements. These are representation differences to
+investigate, not proof that every source program can observe a semantic difference.
+The differential checker also compares stdout and checks process termination;
+it rejects missing or malformed records.
+
 `in compile --target native --target-triple aarch64-apple-darwin --linkage static-lib --entry answer --out target/libanswer.a` emits an `ar` archive containing a Mach-O ARM64 object member with an exported `_answer` symbol. The archive contains real Core IR function bodies, a linker index, and external call relocations. Integer parameters, multiple exports, and libc calls are verified by linking and running C callers. Writable-global references and degraded exports are rejected until the object writer can represent them.
 
 `in compile --target native --target-triple x86_64-unknown-linux-gnu --linkage executable --entry answer --out target/answer` emits a minimal ELF64 Linux executable that exits with the const-evaluated scalar value through the Linux `exit` syscall. This is not general x86_64 native lowering: it has no linker, libc, dynamic loader, relocations, argv/envp contract, heap, imports, or general function ABI support.

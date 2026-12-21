@@ -55,13 +55,39 @@ pub fn compile_native(
         .out
         .as_ref()
         .ok_or_else(|| "native compile requires --out executable path".to_string())?;
+    if matches!(request.emit, Some(super::OwnedEmit::ResultChannel)) {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || request.linkage != NativeLinkage::Executable
+            || request
+                .target_triple
+                .as_deref()
+                .is_some_and(|triple| triple != "x86_64-unknown-linux-gnu")
+        {
+            return Err("result channel requires a Linux x86-64 executable".into());
+        }
+        let bytes =
+            native_emit::elf::lower_x86_executable_with_result_channel(&native_module, entry)?;
+        native_emit::write_executable_file(out_path, &bytes)
+            .map_err(|err| format!("write native ELF `{}`: {err}", out_path.display()))?;
+        set_native_artifact_permissions(out_path, request.linkage)?;
+        return Ok(NativeCompileResult {
+            artifact_path: out_path.display().to_string(),
+            eval_exit_code: eval_exit,
+            eval_result: None,
+            abi_path: None,
+            backend_level: "owned-native-subset-x86_64".into(),
+            runtime_level: "linux-syscall-result-channel".into(),
+            reason_code: "native-x86_64-linux-result-channel".into(),
+            reason: "Linux executable emits its typed entry result on descriptor 3".into(),
+            degradations: Vec::new(),
+        });
+    }
     if let Some(target_triple) = request.target_triple.as_deref() {
         // ponytail: these executable writers emit only an exit stub until they lower bodies.
         let exit = if request.linkage == NativeLinkage::Executable
             && matches!(
                 target_triple,
-                "x86_64-unknown-linux-gnu"
-                    | "aarch64-unknown-linux-gnu"
+                "aarch64-unknown-linux-gnu"
                     | "armv7-unknown-linux-gnueabihf"
                     | "x86_64-pc-windows-msvc"
             ) {
@@ -98,6 +124,8 @@ pub fn compile_native(
             && target_triple == "x86_64-unknown-linux-gnu"
             && path_extension_is(out_path, "AppDir")
         {
+            let exit = pure_entry_exit_code(&native_module, entry)
+                .ok_or("AppDir emission requires a pure scalar exit entry")?;
             emit_linux_appdir(exit, out_path)?;
             return Ok(NativeCompileResult {
                 artifact_path: out_path.display().to_string(),
@@ -116,7 +144,7 @@ pub fn compile_native(
             linkage: request.linkage,
             entry,
             exit_code: exit,
-            module,
+            module: &native_module,
             module_id,
             base: request.base,
         };
@@ -127,8 +155,12 @@ pub fn compile_native(
             )
         })?;
         if let Some(artifact) = artifact {
-            fs::write(out_path, artifact.bytes)
-                .map_err(|err| format!("native object write `{}`: {err}", out_path.display()))?;
+            if request.linkage == NativeLinkage::Executable {
+                native_emit::write_executable_file(out_path, &artifact.bytes)
+            } else {
+                fs::write(out_path, artifact.bytes)
+            }
+            .map_err(|err| format!("native object write `{}`: {err}", out_path.display()))?;
             set_native_artifact_permissions(out_path, request.linkage)?;
             let abi_path = if let Some(manifest) = artifact.abi_manifest {
                 let abi_path = out_path.with_extension("abi.json");
@@ -143,7 +175,7 @@ pub fn compile_native(
             return Ok(NativeCompileResult {
                 artifact_path: out_path.display().to_string(),
                 eval_exit_code: if request.linkage == NativeLinkage::Executable {
-                    Some(exit)
+                    eval_exit
                 } else {
                     None
                 },
@@ -386,20 +418,21 @@ pub fn native_entry_module(module: &UnifiedModule, entry: &str) -> UnifiedModule
         }
         reachable = next;
     }
-    UnifiedModule::new(
-        module
-            .decls
-            .iter()
-            .filter(|decl| match decl {
-                Decl::Function { name, .. } => {
-                    reachable.contains(name)
-                        || reachable.iter().any(|r| r.ends_with(&format!("::{name}")))
-                }
-                _ => true,
-            })
-            .cloned()
-            .collect(),
-    )
+    let mut retained = module.clone();
+    retained.decls = module
+        .decls
+        .iter()
+        .filter(|decl| match decl {
+            Decl::Function { name, .. } => {
+                reachable.contains(name)
+                    || reachable.iter().any(|r| r.ends_with(&format!("::{name}")))
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    crate::core_opt::remove_unused_constants(&mut retained.decls);
+    retained
 }
 
 pub fn emit_macos_app_bundle(
@@ -442,7 +475,7 @@ pub fn emit_linux_appdir(exit: u8, out_path: &Path) -> Result<(), String> {
     };
     let mut bytes = Vec::new();
     native_emit::write_elf_executable(&exe, &mut bytes);
-    fs::write(&app_run, bytes)
+    native_emit::write_executable_file(&app_run, &bytes)
         .map_err(|err| format!("write AppRun `{}`: {err}", app_run.display()))?;
     set_native_artifact_permissions(&app_run, NativeLinkage::Executable)?;
     fs::write(
@@ -499,6 +532,7 @@ mod tests {
     fn reference_entry_uses_zero_exit_code_without_jit_execution() {
         let module = UnifiedModule {
             identity: Default::default(),
+            regions: vec![],
             decls: vec![Decl::Function {
                 name: "main".to_string(),
                 params: vec![],

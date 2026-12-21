@@ -1,13 +1,21 @@
-//! Transient Rust reference provenance, erased after operator dispatch.
-//! The proof identity and the preexisting owned representation are deliberately
-//! distinct; this does not introduce a native reference ABI.
+//! Rust reference provenance and the owned aggregate address ABI.
+//! Scalar views keep their existing representation; aggregate borrows retain
+//! their reference identity through native lowering instead of copying storage.
 use super::{Expr, Typ};
 use serde::{Deserialize, Serialize};
 
 const TYPE_PREFIX: &str = "#rust-reference-type:";
+const ADDRESS_PREFIX: &str = "#rust-reference-address:";
 pub(crate) const NEGATE_VALUE: &str = "#rust-negate";
+pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
 pub(crate) const SHARED_VALUE: &str = "#rust-reference-shared";
 pub(crate) const MUTABLE_VALUE: &str = "#rust-reference-mutable";
+pub(crate) const ITER_SHARED: &str = "#rust-iterate-shared";
+pub(crate) const ITER_MUTABLE: &str = "#rust-iterate-mutable";
+const SHARED_ADDRESS: &str = "#rust-address-shared";
+const MUTABLE_ADDRESS: &str = "#rust-address-mutable";
+const ITER_SHARED_ADDRESS: &str = "#rust-iterate-address-shared";
+const ITER_MUTABLE_ADDRESS: &str = "#rust-iterate-address-mutable";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReferenceType {
@@ -17,7 +25,11 @@ pub(crate) struct ReferenceType {
 }
 
 pub(crate) fn decode(name: &str) -> Option<ReferenceType> {
-    serde_json::from_str(name.strip_prefix(TYPE_PREFIX)?).ok()
+    serde_json::from_str(
+        name.strip_prefix(TYPE_PREFIX)
+            .or_else(|| name.strip_prefix(ADDRESS_PREFIX))?,
+    )
+    .ok()
 }
 
 pub(crate) fn typ(reference: ReferenceType) -> Typ {
@@ -27,10 +39,52 @@ pub(crate) fn typ(reference: ReferenceType) -> Typ {
     ))
 }
 
+pub(crate) fn rebuild(name: &str, reference: ReferenceType) -> Typ {
+    if name.starts_with(ADDRESS_PREFIX) {
+        address_type(reference)
+    } else {
+        typ(reference)
+    }
+}
+
+fn address_type(reference: ReferenceType) -> Typ {
+    Typ::Named(format!(
+        "{ADDRESS_PREFIX}{}",
+        serde_json::to_string(&reference).expect("reference type serializes")
+    ))
+}
+
+pub(crate) fn aggregate_referent(value: &Typ) -> Option<Typ> {
+    let Typ::Named(name) = value else { return None };
+    if let Some(payload) = super::rust_boxes::address_payload(name) {
+        let referent = payload.canonical();
+        return matches!(referent, Typ::Named(_)).then_some(referent);
+    }
+    let reference = decode(name)?;
+    let runtime = reference.runtime.canonical();
+    (matches!(runtime, Typ::Named(_)) && crate::core_atomic::Kind::from_type(&runtime).is_none())
+        .then_some(runtime)
+}
+
+pub(crate) fn dereferenced(value: &Typ) -> Typ {
+    aggregate_referent(value).unwrap_or_else(|| value.canonical())
+}
+
+/// Scalar views carry their value; Box views already address the Box record.
+/// Read one source reference, without loading or consuming the Box allocation.
+pub(crate) fn view_read_type(value: &Typ) -> Option<Typ> {
+    let Typ::Named(name) = value else { return None };
+    let reference = decode(name)?;
+    let runtime = reference.runtime.canonical();
+    (matches!(runtime, Typ::Int | Typ::Bool | Typ::Float)
+        || matches!(&runtime, Typ::Named(name) if super::rust_boxes::payload(name).is_some()))
+    .then_some(reference.referent)
+}
+
 pub(crate) fn value_kind(op: &str) -> Option<bool> {
     match op {
-        SHARED_VALUE => Some(false),
-        MUTABLE_VALUE => Some(true),
+        SHARED_VALUE | SHARED_ADDRESS => Some(false),
+        MUTABLE_VALUE | MUTABLE_ADDRESS => Some(true),
         _ => None,
     }
 }
@@ -38,11 +92,55 @@ pub(crate) fn value_kind(op: &str) -> Option<bool> {
 pub(crate) fn value_type(op: &str, referent: Typ) -> Option<Typ> {
     let mutable = value_kind(op)?;
     let runtime = erase_type(referent.clone());
+    if matches!(op, SHARED_ADDRESS | MUTABLE_ADDRESS) {
+        return Some(erase_type(typ(ReferenceType {
+            mutable,
+            referent,
+            runtime,
+        })));
+    }
     Some(typ(ReferenceType {
         mutable,
         referent,
         runtime,
     }))
+}
+
+pub(crate) fn iteration_reference(op: &str) -> Option<&'static str> {
+    match op {
+        ITER_SHARED => Some(SHARED_VALUE),
+        ITER_MUTABLE => Some(MUTABLE_VALUE),
+        ITER_SHARED_ADDRESS => Some(SHARED_ADDRESS),
+        ITER_MUTABLE_ADDRESS => Some(MUTABLE_ADDRESS),
+        _ => None,
+    }
+}
+
+/// Borrowed iteration yields addresses of elements, not copies of their values.
+pub(crate) fn iteration_type(op: &str, source: Typ) -> Option<Typ> {
+    let reference_op = iteration_reference(op)?;
+    let source = if let Typ::Named(name) = &source
+        && let Some(reference) = decode(name)
+    {
+        if value_kind(reference_op)? && !reference.mutable {
+            return None;
+        }
+        reference.referent
+    } else {
+        source
+    };
+    match source {
+        Typ::Array(element) => Some(Typ::Array(Box::new(value_type(reference_op, *element)?))),
+        Typ::Vector(element) => Some(Typ::Vector(Box::new(value_type(reference_op, *element)?))),
+        Typ::Named(name) => {
+            let array = super::rust_arrays::decode(&name)?;
+            Some(Typ::Array(Box::new(value_type(
+                reference_op,
+                array.element,
+            )?)))
+        }
+        _ => None,
+    }
 }
 
 /// Exact proof identity. Generic referents stay deferred instead of guessing a
@@ -129,6 +227,13 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
     match value {
         Typ::Named(name) => {
             if let Some(reference) = decode(&name) {
+                if aggregate_referent(&Typ::Named(name.clone())).is_some() {
+                    return address_type(ReferenceType {
+                        mutable: reference.mutable,
+                        referent: erase_type(reference.referent),
+                        runtime: erase_type(reference.runtime),
+                    });
+                }
                 return erase_type(reference.runtime);
             }
             if let Some(fields) = super::tuples::fields(&name) {
@@ -148,16 +253,25 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
 }
 
 pub(crate) fn erase_value(value: &mut Expr) {
-    if let Expr::Unary { op, .. } = value
-        && op == NEGATE_VALUE
-    {
-        *op = "-".into();
-        return;
-    }
-    if let Expr::Unary { op, expr } = value
-        && value_kind(op).is_some()
-    {
-        *value = expr.as_ref().clone();
+    if let Expr::Unary { op, expr } = value {
+        if op == VIEW_READ {
+            *value = std::mem::replace(expr.as_mut(), Expr::UnitLit);
+            return;
+        }
+        // A string literal already carries the borrowed string value. Its
+        // source annotation does not take the address of a temporary slot.
+        if op == SHARED_VALUE && matches!(expr.as_ref(), Expr::StringLit(_)) {
+            *value = std::mem::replace(expr.as_mut(), Expr::UnitLit);
+            return;
+        }
+        match op.as_str() {
+            NEGATE_VALUE => *op = "-".into(),
+            SHARED_VALUE => *op = SHARED_ADDRESS.into(),
+            MUTABLE_VALUE => *op = MUTABLE_ADDRESS.into(),
+            ITER_SHARED => *op = ITER_SHARED_ADDRESS.into(),
+            ITER_MUTABLE => *op = ITER_MUTABLE_ADDRESS.into(),
+            _ => {}
+        }
     }
 }
 
@@ -191,7 +305,7 @@ pub(crate) fn qualify_receiver_identity(
 pub(crate) fn erase_declarations(decls: &mut Vec<super::Decl>) {
     super::tuples::project_declarations(decls, |decls| {
         crate::core_bindings::rewrite_named_types(decls, &|name| {
-            decode(name).map(|reference| erase_type(reference.runtime))
+            decode(name).map(|_| erase_type(Typ::Named(name.into())))
         });
         crate::core_opt::map_decl_exprs_mut(decls, &mut erase_value);
     });
@@ -251,12 +365,14 @@ mod tests {
         let tuple =
             super::super::tuples::typ(&[reference.clone(), Typ::Array(Box::new(reference))]);
         let erased = erase_type(tuple);
+        let address = address_type(ReferenceType {
+            mutable: false,
+            referent: Typ::Named("Row".into()),
+            runtime: Typ::Named("Row".into()),
+        });
         assert_eq!(
             erased,
-            super::super::tuples::typ(&[
-                Typ::Named("Row".into()),
-                Typ::Array(Box::new(Typ::Named("Row".into())))
-            ])
+            super::super::tuples::typ(&[address.clone(), Typ::Array(Box::new(address))])
         );
     }
     #[test]
@@ -311,6 +427,19 @@ mod tests {
         });
         assert_ne!(decorated, original);
         erase_declarations(&mut decorated);
+        let once = decorated.clone();
+        erase_declarations(&mut decorated);
+        assert_eq!(decorated, once);
+        crate::core_bindings::rewrite_named_types(&mut decorated, &|name| {
+            decode(name).map(|reference| reference.runtime)
+        });
+        crate::core_opt::map_decl_exprs_mut(&mut decorated, &mut |value| {
+            if let Expr::Unary { op, expr } = value
+                && matches!(op.as_str(), SHARED_ADDRESS | MUTABLE_ADDRESS)
+            {
+                *value = (**expr).clone();
+            }
+        });
         assert_eq!(decorated, original);
     }
 }

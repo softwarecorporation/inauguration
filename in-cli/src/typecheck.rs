@@ -4,6 +4,7 @@ mod rust_callables;
 mod rust_floats;
 mod rust_generics;
 pub(crate) mod rust_integers;
+mod rust_trait_methods;
 mod type_proofs;
 #[path = "typecheck/vector_inference.rs"]
 mod vector_inference;
@@ -105,6 +106,7 @@ enum ResolvePolicy {
     RustFloatValidate,
     RustFloatLower,
     RustGenericArguments,
+    RustTraitMethods,
     RustCallables { lower: bool, word64: bool },
 }
 impl ResolvePolicy {
@@ -132,6 +134,8 @@ pub(crate) struct Facts {
     functions: HashMap<String, (Vec<(String, Typ)>, Typ)>,
     generic_parameters: HashMap<String, Vec<String>>,
     callable_signatures: HashMap<String, crate::core_ir::rust_callables::Signature>,
+    rigid_callables: HashMap<String, crate::core_ir::rust_callables::Signature>,
+    bound_trait_methods: Vec<crate::core_ir::rust_generics::TraitObligation>,
     callable_alias_origins: HashMap<String, Option<String>>,
     neg_implementations: Vec<(String, crate::core_ir::rust_generics::NegImplementation)>,
     structs: HashMap<String, Vec<(String, Typ)>>,
@@ -153,6 +157,18 @@ impl Facts {
 
     pub(crate) fn pattern_fields(&self, name: &str) -> Option<&[(String, Typ)]> {
         self.structs.get(name).map(Vec::as_slice)
+    }
+
+    // Audit-only bounds permit invocation without making the opaque receiver
+    // a Copy function pointer or equating it with a particular function item.
+    fn rigid_callable(&self, typ: &Typ) -> Option<crate::core_ir::rust_callables::Signature> {
+        let Typ::Named(name) = typ else { return None };
+        if let Some(reference) = crate::core_ir::rust_references::decode(name) {
+            return reference
+                .mutable
+                .then(|| self.rigid_callable(&reference.referent))?;
+        }
+        self.rigid_callables.get(name).cloned()
     }
 
     fn closure_target(&self, captures: &str) -> Option<&str> {
@@ -184,11 +200,14 @@ impl Facts {
 enum ValueContext<'a> {
     Expression(Option<&'a Typ>),
     Destination(Option<&'a Typ>),
+    // A receiver projection or explicit borrow uses storage without moving it.
+    Place,
 }
 impl<'a> ValueContext<'a> {
     fn expected(self) -> Option<&'a Typ> {
         match self {
             Self::Expression(value) | Self::Destination(value) => value,
+            Self::Place => None,
         }
     }
     fn destination(self) -> bool {
@@ -507,9 +526,14 @@ impl TypeChecker {
                                 })
                         {
                             if proof.is_invalid() {
+                                if crate::config::env_config().debug {
+                                    eprintln!("[rust-source] in `{name}`: {}", proof.message());
+                                }
                                 float_invalid = crate::core_ir::type_proofs::prefer_failure(
                                     float_invalid,
-                                    Some(proof.clone()),
+                                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                        format!("in `{name}`: {}", proof.message()),
+                                    )),
                                 );
                             }
                             body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
@@ -537,6 +561,7 @@ impl TypeChecker {
                         }
                     }
                     Decl::Global {
+                        name,
                         typ,
                         init: Some(expr),
                         ..
@@ -610,7 +635,9 @@ impl TypeChecker {
                             if proof.is_invalid() {
                                 float_invalid = crate::core_ir::type_proofs::prefer_failure(
                                     float_invalid,
-                                    Some(proof.clone()),
+                                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                        format!("in `{name}`: {}", proof.message()),
+                                    )),
                                 );
                             }
                             **expr = Expr::Ident(proof.symbol());
@@ -1069,6 +1096,31 @@ impl TypeChecker {
         )
         .c_kind
     }
+    fn borrowed_place(&self, expr: &Expr, facts: &Facts, env: &HashMap<String, Typ>) -> bool {
+        if self
+            .expr_type(expr, facts, env)
+            .as_ref()
+            .is_some_and(crate::core_ir::rust_references::has_reference_proof)
+        {
+            return true;
+        }
+        match expr {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.borrowed_place(base, facts, env)
+            }
+            Expr::Unary { op, expr }
+                if matches!(
+                    op.as_str(),
+                    "*" | crate::core_ir::rust_boxes::DEREF
+                        | crate::core_ir::rust_references::VIEW_READ
+                ) =>
+            {
+                self.borrowed_place(expr, facts, env)
+            }
+            _ => false,
+        }
+    }
+
     fn resolve_typed_expr_context(
         &self,
         expr: &mut Expr,
@@ -1083,6 +1135,63 @@ impl TypeChecker {
         } = scope;
         let mut value_type = None;
         let expected = context.expected();
+        if let Expr::Unary { op, expr: inner } = expr
+            && op == "*"
+            && self
+                .expr_type(inner, facts, env)
+                .as_ref()
+                .and_then(crate::core_ir::rust_references::view_read_type)
+                .is_some()
+        {
+            *op = crate::core_ir::rust_references::VIEW_READ.into();
+        }
+        if !matches!(context, ValueContext::Place)
+            && matches!(self.expr_type(expr, facts, env), Some(Typ::Named(name)) if crate::core_ir::rust_boxes::payload(&name).is_some())
+            && self.borrowed_place(expr, facts, env)
+        {
+            let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                "cannot move a Box through a borrowed reference".into(),
+            );
+            *expr = Expr::Ident(failure.symbol());
+            return ResolvedValue {
+                typ: Some(failure.typ()),
+                c_kind: None,
+                values: None,
+            };
+        }
+        if let Expr::Unary { op, expr: inner } = expr
+            && op == "*"
+            && self
+                .expr_type(inner, facts, env)
+                .as_ref()
+                .and_then(crate::core_ir::rust_boxes::pointee)
+                .is_some()
+        {
+            *expr = crate::core_ir::rust_boxes::dereference(*std::mem::replace(
+                inner,
+                Box::new(Expr::UnitLit),
+            ));
+        }
+        if let Expr::Field { base, name } = expr
+            && name != crate::core_ir::rust_boxes::DATA
+        {
+            while self
+                .expr_type(base, facts, env)
+                .as_ref()
+                .and_then(crate::core_ir::rust_boxes::pointee)
+                .is_some()
+            {
+                **base = crate::core_ir::rust_boxes::dereference(std::mem::replace(
+                    base.as_mut(),
+                    Expr::UnitLit,
+                ));
+            }
+        }
+        if let Some(expected) = expected
+            && let Some(actual) = self.expr_type(expr, facts, env)
+        {
+            crate::core_ir::rust_boxes::coerce(expr, expected, &actual);
+        }
         let mut scoped_result = None;
         let mut resolved_arguments = None;
         let mut resolved_callee = None;
@@ -1143,6 +1252,11 @@ impl TypeChecker {
             let typ = scrutinee_value.typ;
             let mut types = Vec::with_capacity(arms.len());
             for arm in arms.iter_mut() {
+                if let Some(typ) = &typ {
+                    crate::core_ir::rust_options::pattern(&mut arm.pattern, typ, &|name| {
+                        facts.structs.get(name).cloned()
+                    });
+                }
                 let inner = typ
                     .as_ref()
                     .and_then(|typ| self.pattern_environment(&arm.pattern, typ, facts, env));
@@ -1321,7 +1435,18 @@ impl TypeChecker {
                 }
             }
         } else if let Expr::Unary { op, expr } = expr {
-            let operand = if let Some(typ) = operand_context.as_ref() {
+            let operand = if crate::core_ir::rust_references::value_kind(op).is_some()
+                || matches!(
+                    op.as_str(),
+                    "*" | crate::core_ir::rust_boxes::DEREF
+                        | crate::core_ir::rust_boxes::SHARED
+                        | crate::core_ir::rust_boxes::MUTABLE
+                )
+                || (op == crate::core_ir::rust_references::VIEW_READ
+                    && matches!(context, ValueContext::Place))
+            {
+                ValueContext::Place
+            } else if let Some(typ) = operand_context.as_ref() {
                 ValueContext::Destination(Some(typ))
             } else if crate::core_ir::rust_arrays::value_length(op).is_some() {
                 ValueContext::Expression(expected)
@@ -1410,6 +1535,29 @@ impl TypeChecker {
         } else if let Expr::Call { callee, args } = expr {
             let inline_const = matches!(callee.as_ref(),Expr::Ident(name)if name==crate::core_ir::INLINE_CONST)
                 && args.len() == 1;
+            let borrow =
+                matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW);
+            let option_payload = if matches!(callee.as_ref(),Expr::Ident(name)if crate::core_ir::rust_boxes::is_constructor(name))
+            {
+                let explicit = match callee.as_ref() {
+                    Expr::Ident(name) => crate::core_ir::rust_boxes::constructor_payload(name),
+                    _ => None,
+                };
+                explicit.or_else(|| {
+                    expected.and_then(|typ| match typ {
+                        Typ::Named(name) => crate::core_ir::rust_boxes::payload(name),
+                        _ => None,
+                    })
+                })
+            } else if matches!(callee.as_ref(),Expr::Ident(name)if name==crate::core_ir::rust_options::SOME)
+            {
+                expected.and_then(|typ| match typ {
+                    Typ::Named(name) => crate::core_ir::rust_options::payload(name),
+                    _ => None,
+                })
+            } else {
+                None
+            };
             let tuple_context = if matches!(callee.as_ref(),Expr::Ident(name)if name==crate::core_ir::tuples::VALUE)
             {
                 expected.and_then(|typ| match typ {
@@ -1463,6 +1611,11 @@ impl TypeChecker {
                         _ => None,
                     }
                 };
+            let params = params.or_else(|| match callee.as_ref() {
+                Expr::Ident(name) => crate::core_ir::rust_boxes::allocation_payload(name)
+                    .map(|payload| vec![("value".into(), payload)]),
+                _ => None,
+            });
             let callee_value = self.resolve_typed_expr_context(
                 callee,
                 facts,
@@ -1489,10 +1642,14 @@ impl TypeChecker {
                         .and_then(|params| params.get(index))
                         .map(|(_, typ)| typ.clone())
                 };
-                let destination = tuple_context
-                    .as_ref()
-                    .and_then(|fields| fields.get(index))
-                    .map(|(_, typ)| typ.clone())
+                let destination = option_payload
+                    .clone()
+                    .or_else(|| {
+                        tuple_context
+                            .as_ref()
+                            .and_then(|fields| fields.get(index))
+                            .map(|(_, typ)| typ.clone())
+                    })
                     .or_else(|| {
                         if repeat && index == 0 {
                             repeat_element.clone()
@@ -1501,7 +1658,9 @@ impl TypeChecker {
                         }
                     })
                     .or(destination);
-                let context = if inline_const {
+                let context = if borrow {
+                    ValueContext::Place
+                } else if inline_const {
                     // Compile-time payloads are not runtime transfer edges.
                     // Copy the resulting value outside the foldable boundary.
                     if policy == ResolvePolicy::RustFixedArrays {
@@ -1618,14 +1777,88 @@ impl TypeChecker {
                     .unwrap_or(Typ::Generic("_".into())),
             ))));
             resolved_values = Some(values);
+        } else if let Expr::Field { base, .. } = expr {
+            self.resolve_typed_expr_context(
+                base,
+                facts,
+                env,
+                policy,
+                ValueScope {
+                    return_type,
+                    context: ValueContext::Place,
+                },
+            );
+        } else if let Expr::Index { base, index } = expr {
+            self.resolve_typed_expr_context(
+                base,
+                facts,
+                env,
+                policy,
+                ValueScope {
+                    return_type,
+                    context: ValueContext::Place,
+                },
+            );
+            self.resolve_typed_expr(index, facts, env, policy, return_type);
         } else {
             crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
                 self.resolve_typed_expr(child, facts, env, policy, return_type);
             });
         }
+        if policy == ResolvePolicy::RustTraitMethods
+            && let Some(typ) = rust_trait_methods::bind_call(
+                expr,
+                resolved_arguments.as_deref(),
+                context.destination().then_some(expected).flatten(),
+                facts,
+            )
+        {
+            return ResolvedValue {
+                typ: Some(typ),
+                c_kind,
+                values: resolved_values,
+            };
+        }
         let resolved_call_type = resolved_arguments.as_ref().and_then(|types| {
             rust_floats::call_type_with_arguments(self, expr, expected, facts, env, types).map(Some)
         });
+        if let Some(typ) = resolved_arguments.as_deref().and_then(|arguments| {
+            crate::core_ir::rust_boxes::constructor(expr, expected, arguments).or_else(|| {
+                crate::core_ir::rust_options::constructor(expr, expected, arguments, &|name| {
+                    facts.structs.get(name).cloned()
+                })
+            })
+        }) {
+            return ResolvedValue {
+                typ: Some(typ),
+                c_kind,
+                values: None,
+            };
+        }
+        if let Expr::Unary { op, .. } = expr
+            && let Some(actual) = resolved_operands
+                .as_ref()
+                .and_then(|types| types.first())
+                .and_then(Option::as_ref)
+            && let Some(typ) = crate::core_ir::rust_boxes::value_type(op, actual)
+        {
+            return ResolvedValue {
+                typ: Some(typ),
+                c_kind,
+                values: None,
+            };
+        }
+        if let Expr::Call { callee, args } = expr
+            && args.len() == 1
+            && let Expr::Ident(name) = callee.as_ref()
+            && let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name)
+        {
+            return ResolvedValue {
+                typ: Some(crate::core_ir::rust_boxes::address(payload)),
+                c_kind,
+                values: None,
+            };
+        }
         if let ResolvePolicy::RustCallables { lower, word64 } = policy {
             let typ = rust_callables::finish(
                 self,
@@ -1702,7 +1935,7 @@ impl TypeChecker {
                 Some(Ok((arguments, result))) => {
                     if let Expr::Call { callee, .. } = expr {
                         **callee = Expr::Unary {
-                            op: crate::core_ir::rust_generics::arguments(&arguments),
+                            op: crate::core_ir::rust_generics::inferred_arguments(&arguments),
                             expr: Box::new(std::mem::replace(callee.as_mut(), Expr::UnitLit)),
                         };
                     }
@@ -1960,6 +2193,7 @@ impl TypeChecker {
             } else {
                 None
             };
+            let receiver = receiver.canonical();
             if let Some(target) = target {
                 **callee = Expr::Ident(target);
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
@@ -2023,6 +2257,32 @@ impl TypeChecker {
                     }),
                     rhs: Box::new(Expr::IntLit(0)),
                 };
+            } else if matches!(method, "iter" | "iter_mut")
+                && matches!(receiver, Typ::Array(_) | Typ::Vector(_))
+            {
+                let op = if method == "iter_mut" {
+                    crate::core_ir::rust_references::ITER_MUTABLE
+                } else {
+                    crate::core_ir::rust_references::ITER_SHARED
+                };
+                if args.len() == 1
+                    && self.expr_type(&args[0], facts, env).is_some_and(|typ| {
+                        crate::core_ir::rust_references::iteration_type(op, typ).is_some()
+                    })
+                {
+                    *expr = Expr::Unary {
+                        op: op.into(),
+                        expr: Box::new(args[0].clone()),
+                    };
+                } else {
+                    *expr = Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            "sequence iteration requires zero arguments and a compatible borrow"
+                                .into(),
+                        )
+                        .symbol(),
+                    );
+                }
             } else if method == "clone"
                 && matches!(&receiver, Typ::Vector(item) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
             {
@@ -2638,6 +2898,17 @@ impl TypeChecker {
                     }
                 }
                 Stmt::FieldAssign { base, name, value } => {
+                    while self
+                        .expr_type(base, facts, env)
+                        .as_ref()
+                        .and_then(crate::core_ir::rust_boxes::pointee)
+                        .is_some()
+                    {
+                        *base = crate::core_ir::rust_boxes::dereference(std::mem::replace(
+                            base,
+                            Expr::UnitLit,
+                        ));
+                    }
                     if let Some(expected) = self.expr_type(
                         &Expr::Field {
                             base: Box::new(base.clone()),
@@ -2706,21 +2977,54 @@ impl TypeChecker {
                         policy,
                     );
                 }
-                Stmt::Loop { cond, body, .. } => {
+                Stmt::Loop { kind, cond, body } => {
                     if let Some(cond) = cond {
                         self.resolve_typed_expr(cond, facts, env, policy, return_type);
-                        if policy == ResolvePolicy::CValues {
+                        if policy == ResolvePolicy::CValues
+                            && !matches!(kind, crate::core_ir::LoopKind::For { .. })
+                        {
                             self.resolve_c_value(cond, &Typ::Bool, facts, env);
                         }
                     }
-                    self.resolve_typed_body(body, facts, &mut env.clone(), return_type, policy);
+                    let mut inner = env.clone();
+                    if let crate::core_ir::LoopKind::For { binding } = kind {
+                        if let Some(iterator) = cond.as_mut()
+                            && let Some(source @ Typ::Named(_)) =
+                                self.expr_type(iterator, facts, env)
+                            && let Typ::Named(name) = &source
+                            && let Some(reference) = crate::core_ir::rust_references::decode(name)
+                        {
+                            let op = if reference.mutable {
+                                crate::core_ir::rust_references::ITER_MUTABLE
+                            } else {
+                                crate::core_ir::rust_references::ITER_SHARED
+                            };
+                            if crate::core_ir::rust_references::iteration_type(op, source).is_some()
+                            {
+                                *iterator = Expr::Unary {
+                                    op: op.into(),
+                                    expr: Box::new(std::mem::replace(iterator, Expr::UnitLit)),
+                                };
+                            }
+                        }
+                        let element = cond
+                            .as_ref()
+                            .and_then(|value| self.expr_type(value, facts, env))
+                            .and_then(for_element_type)
+                            .unwrap_or_else(|| Typ::Generic("_".into()));
+                        inner.insert(binding.clone(), element);
+                    }
+                    self.resolve_typed_body(body, facts, &mut inner, return_type, policy);
                 }
                 Stmt::Match { scrutinee, arms } => {
                     self.resolve_typed_expr(scrutinee, facts, env, policy, return_type);
                     let typ = self
                         .expr_type(scrutinee, facts, env)
-                        .unwrap_or(Typ::Named("Any".into()));
+                        .unwrap_or(Typ::Generic("_".into()));
                     for arm in arms {
+                        crate::core_ir::rust_options::pattern(&mut arm.pattern, &typ, &|name| {
+                            facts.structs.get(name).cloned()
+                        });
                         let mut inner = self
                             .pattern_environment(&arm.pattern, &typ, facts, env)
                             .unwrap_or_else(|| env.clone());
@@ -2899,6 +3203,8 @@ impl TypeChecker {
             functions,
             generic_parameters,
             callable_signatures,
+            rigid_callables: HashMap::new(),
+            bound_trait_methods: vec![],
             callable_alias_origins,
             neg_implementations,
             structs,
@@ -3183,10 +3489,25 @@ impl TypeChecker {
                 let mut env_else = env.clone();
                 self.check_stmts(fn_name, fn_ret, else_body, facts, &mut env_else, errors);
             }
-            Stmt::Loop { cond, body, .. } => {
+            Stmt::Loop { kind, cond, body } => {
+                let mut env_body = env.clone();
                 if let Some(cond) = cond {
                     self.check_expr(fn_name, cond, facts, env, errors);
-                    if let Some(cond_typ) = self.expr_type(cond, facts, env)
+                    if let crate::core_ir::LoopKind::For { binding } = kind {
+                        let element = self
+                            .expr_type(cond, facts, env)
+                            .and_then(|typ| {
+                                let element = for_element_type(typ.clone());
+                                if element.is_none() && is_concrete(&typ) {
+                                    errors.push(TypeError::NotArray {
+                                        expr: format!("for iterator in `{fn_name}`"),
+                                    });
+                                }
+                                element
+                            })
+                            .unwrap_or_else(|| Typ::Generic("_".into()));
+                        env_body.insert(binding.clone(), element);
+                    } else if let Some(cond_typ) = self.expr_type(cond, facts, env)
                         && cond_typ != Typ::Bool
                         && is_concrete(&cond_typ)
                     {
@@ -3197,7 +3518,6 @@ impl TypeChecker {
                         });
                     }
                 }
-                let mut env_body = env.clone();
                 self.check_stmts(fn_name, fn_ret, body, facts, &mut env_body, errors);
             }
             Stmt::Match {
@@ -3309,6 +3629,22 @@ impl TypeChecker {
             }
         }
         if let Expr::Call { callee, args } = expr {
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) {
+                // Place preparation is an identity operation, not a source call.
+                // Generic audits retain it until concrete storage is known.
+                if args.len() != 1 {
+                    errors.push(TypeError::ArityMismatch {
+                        caller: fn_name.into(),
+                        fn_name: crate::core_ir::BORROW.into(),
+                        expected: 1,
+                        got: args.len(),
+                    });
+                }
+                for arg in args {
+                    self.check_expr(fn_name, arg, facts, env, errors);
+                }
+                return;
+            }
             if matches!(callee.as_ref(),Expr::Ident(name) if name==crate::core_ir::INDEX_ASSIGN_VALUE_FIRST || (name=="index-assign-value-first" && !facts.functions.contains_key(name) && !env.contains_key(name)))
             {
                 let [base, index, value] = args.as_slice() else {
@@ -3784,7 +4120,9 @@ impl TypeChecker {
                     });
                     return;
                 }
-                if let Some(base_typ) = self.expr_type(base, facts, env).map(|typ| typ.canonical())
+                if let Some(base_typ) = self
+                    .expr_type(base, facts, env)
+                    .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
                     && let Typ::Named(struct_name) = &base_typ
                     && let Some(schema) = facts.structs.get(struct_name)
                     && !schema.iter().any(|(f, _)| f == name)
@@ -3858,6 +4196,33 @@ impl TypeChecker {
             }
             Expr::Call { callee, args, .. } => {
                 if let Expr::Ident(callee_name) = callee.as_ref() {
+                    if let Some(signature) = env
+                        .get(callee_name)
+                        .and_then(|typ| facts.rigid_callable(typ))
+                    {
+                        if signature.parameters.len() != args.len() {
+                            errors.push(TypeError::ArityMismatch {
+                                caller: fn_name.into(),
+                                fn_name: callee_name.clone(),
+                                expected: signature.parameters.len(),
+                                got: args.len(),
+                            });
+                        }
+                        for (index, arg) in args.iter().enumerate() {
+                            self.check_expr(fn_name, arg, facts, env, errors);
+                            if let Some(expected) = signature.parameters.get(index)
+                                && let Some(actual) = self.expr_type(arg, facts, env)
+                                && !is_compatible(expected, &actual)
+                            {
+                                errors.push(TypeError::TypeMismatch {
+                                    context: format!("bounded callable argument in `{fn_name}`"),
+                                    expected: expected.clone(),
+                                    got: actual,
+                                });
+                            }
+                        }
+                        return;
+                    }
                     if let Some(actual) = env.get(callee_name)
                         && crate::core_ir_verifier::invoke_param_types(callee_name).is_some()
                     {
@@ -3985,6 +4350,9 @@ impl TypeChecker {
         facts: &Facts,
         env: &HashMap<String, Typ>,
     ) -> Option<Typ> {
+        if let Some(typ) = rust_trait_methods::callee_type(expr) {
+            return Some(typ);
+        }
         match expr {
             Expr::MatchValue { scrutinee, arms } => {
                 let typ = self.expr_type(scrutinee, facts, env)?;
@@ -4070,7 +4438,9 @@ impl TypeChecker {
                 {
                     return Some(Typ::Int);
                 }
-                if let Some(base_typ) = self.expr_type(base, facts, env).map(|typ| typ.canonical())
+                if let Some(base_typ) = self
+                    .expr_type(base, facts, env)
+                    .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
                     && let Typ::Named(struct_name) = &base_typ
                     && let Some(schema) = facts.structs.get(struct_name)
                 {
@@ -4094,13 +4464,24 @@ impl TypeChecker {
                     .find_map(|item| self.expr_type(item, facts, env));
                 Some(Typ::Array(Box::new(item_typ.unwrap_or(Typ::Void))))
             }
-            Expr::Index { base, .. } => match self.expr_type(base, facts, env)? {
-                Typ::Array(item) | Typ::Vector(item) => Some(*item),
-                Typ::Named(name) => {
-                    crate::core_ir::rust_arrays::decode(&name).map(|array| array.element)
+            Expr::Index { base, .. } => {
+                let mut base = self.expr_type(base, facts, env)?;
+                // Auto-deref the sequence receiver without erasing source facts
+                // from its elements (for example, the &str in &[&str]).
+                while let Typ::Named(name) = &base {
+                    let Some(reference) = crate::core_ir::rust_references::decode(name) else {
+                        break;
+                    };
+                    base = reference.referent;
                 }
-                _ => None,
-            },
+                match base {
+                    Typ::Array(item) | Typ::Vector(item) => Some(*item),
+                    Typ::Named(name) => {
+                        crate::core_ir::rust_arrays::decode(&name).map(|array| array.element)
+                    }
+                    _ => None,
+                }
+            }
             Expr::Unary { op, expr } if crate::core_ir::rust_arrays::value_length(op).is_some() => {
                 let length = crate::core_ir::rust_arrays::value_length(op)?;
                 let element = match expr.as_ref() {
@@ -4124,6 +4505,34 @@ impl TypeChecker {
                 if crate::core_ir::rust_references::value_kind(op).is_some() =>
             {
                 crate::core_ir::rust_references::value_type(op, self.expr_type(expr, facts, env)?)
+            }
+            Expr::Unary { op, expr }
+                if crate::core_ir::rust_references::iteration_reference(op).is_some() =>
+            {
+                crate::core_ir::rust_references::iteration_type(
+                    op,
+                    self.expr_type(expr, facts, env)?,
+                )
+            }
+            Expr::Unary { op, expr } if op == crate::core_ir::rust_references::VIEW_READ => {
+                crate::core_ir::rust_references::view_read_type(&self.expr_type(expr, facts, env)?)
+            }
+            Expr::Unary { op, expr }
+                if matches!(
+                    op.as_str(),
+                    "*" | crate::core_ir::rust_boxes::DEREF
+                        | crate::core_ir::rust_boxes::SHARED
+                        | crate::core_ir::rust_boxes::MUTABLE
+                ) =>
+            {
+                let operand = self.expr_type(expr, facts, env)?;
+                if op == "*" {
+                    crate::core_ir::rust_references::view_read_type(&operand)
+                        .or_else(|| crate::core_ir::rust_boxes::pointee(&operand))
+                        .or(Some(operand))
+                } else {
+                    crate::core_ir::rust_boxes::value_type(op, &operand)
+                }
             }
             Expr::Unary { op, .. } if crate::core_ir::rust_callables::is_cast(op) => {
                 crate::core_ir::rust_callables::decode_cast(op)
@@ -4312,6 +4721,22 @@ impl TypeChecker {
                     {
                         return self.expr_type(value, facts, env);
                     }
+                    if let [value] = args.as_slice() {
+                        if crate::core_ir::rust_boxes::is_constructor(name) {
+                            if let Some(payload) =
+                                crate::core_ir::rust_boxes::constructor_payload(name)
+                            {
+                                return Some(crate::core_ir::rust_boxes::typ(payload));
+                            }
+                            return self
+                                .expr_type(value, facts, env)
+                                .map(crate::core_ir::rust_boxes::typ);
+                        }
+                        if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name)
+                        {
+                            return Some(crate::core_ir::rust_boxes::address(payload));
+                        }
+                    }
                     if matches!(
                         name.as_str(),
                         "std::hint::black_box" | "core::hint::black_box"
@@ -4322,7 +4747,10 @@ impl TypeChecker {
                         return self.expr_type(value, facts, env);
                     }
                     if let Some(local) = env.get(name) {
-                        return rust_callables::signature(local).map(|signature| signature.result);
+                        return facts
+                            .rigid_callable(local)
+                            .or_else(|| rust_callables::signature(local))
+                            .map(|signature| signature.result);
                     }
                     if let Some(signature) = facts.callable_signatures.get(name)
                         && rust_callables::signature(&signature.result).is_some()
@@ -4399,6 +4827,25 @@ impl TypeChecker {
     }
 }
 
+fn for_element_type(typ: Typ) -> Option<Typ> {
+    match typ {
+        Typ::Array(element) | Typ::Vector(element) => Some(*element),
+        Typ::Named(name) => {
+            if let Some(reference) = crate::core_ir::rust_references::decode(&name) {
+                let op = if reference.mutable {
+                    crate::core_ir::rust_references::ITER_MUTABLE
+                } else {
+                    crate::core_ir::rust_references::ITER_SHARED
+                };
+                return crate::core_ir::rust_references::iteration_type(op, Typ::Named(name))
+                    .and_then(for_element_type);
+            }
+            crate::core_ir::rust_arrays::decode(&name).map(|array| array.element)
+        }
+        _ => None,
+    }
+}
+
 fn is_concrete(typ: &Typ) -> bool {
     crate::core_ir::rust_generics::is_rigid_type(typ)
         || !matches!(typ, Typ::Named(_) | Typ::Generic(_))
@@ -4461,7 +4908,9 @@ fn is_builtin_fn(name: &str) -> bool {
             | "load8" | "load16" | "load32" | "load64"
             | "store8" | "store16" | "store32" | "store64"
             | "hlt" | "cli" | "sti" | "pause"
-            | "lidt" | "invlpg" | "read-cr2" | "read-cr3"
+            | "lidt" | "lgdt" | "ltr" | "invlpg" | "read-cr2" | "read-cr3" | "cr3-read"
+            | "write-cr3" | "cr3-write" | "rdmsr" | "wrmsr" | "wrmsr64" | "cpuid" | "rdrand64"
+            | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64"
             | "invoke" | "invoke1" | "invoke2" | "invoke-native" | "invoke-native1" | "invoke-native2" | "invoke_native" | "invoke_native1" | "invoke_native2"
     )
 }
@@ -4473,9 +4922,10 @@ fn builtin_return_type(name: &str) -> Typ {
     match name {
         "len" | "str-len" | "array-len" | "array_len" | "vector-capacity" | "bool-to-int"
         | "to-int" | "str-to-int" | "str-index-of" | "str-table-get-int" | "inb" | "inw"
-        | "inl" | "load8" | "load16" | "load32" | "load64" | "read-cr2" | "read-cr3" | "invoke"
-        | "invoke1" | "invoke2" | "invoke-native" | "invoke-native1" | "invoke-native2"
-        | "invoke_native" | "invoke_native1" | "invoke_native2" => Typ::Int,
+        | "inl" | "load8" | "load16" | "load32" | "load64" | "read-cr2" | "read-cr3"
+        | "cr3-read" | "rdmsr" | "rdrand64" | "invoke" | "invoke1" | "invoke2"
+        | "invoke-native" | "invoke-native1" | "invoke-native2" | "invoke_native"
+        | "invoke_native1" | "invoke_native2" => Typ::Int,
         "str-eq" | "str-contains" | "str-starts-with" | "str-is-int" | "str-table-has"
         | "int-to-bool" => Typ::Bool,
         "str-concat" | "str-trim" | "str-slice" | "to-string" => Typ::String,
@@ -4719,6 +5169,7 @@ pub fn normalize_module_with_semantics(
         .map(|decl| normalize_decl(parser_id, decl))
         .collect();
     let mut normalized = UnifiedModule::with_identity(decls, module.identity.clone());
+    normalized.regions.clone_from(&module.regions);
     if parser_id == ParserId::Lua {
         crate::core_opt::map_decl_exprs_mut(&mut normalized.decls, &mut |expr| {
             match expr {
@@ -4797,19 +5248,24 @@ pub fn normalize_module_with_semantics(
 
 fn erase_rust_callable_metadata(module: &mut UnifiedModule) {
     use crate::core_ir::{rust_callables as source, type_proofs::ResolutionFailure};
-    crate::core_bindings::rewrite_named_types(&mut module.decls, &|name| {
-        if !source::is_encoded(name) {
-            return None;
-        }
-        let value = Typ::Named(name.into());
-        if let Some(failure) = crate::core_ir::type_proofs::failure_in_type(&value) {
-            return Some(failure.typ());
-        }
-        if source::signature_of(&value).is_some() {
-            Some(Typ::Int)
-        } else {
-            Some(ResolutionFailure::Unsupported("malformed Rust callable signature".into()).typ())
-        }
+    crate::core_ir::tuples::project_declarations(&mut module.decls, |decls| {
+        crate::core_bindings::rewrite_named_types(decls, &|name| {
+            if !source::is_encoded(name) {
+                return None;
+            }
+            let value = Typ::Named(name.into());
+            if let Some(failure) = crate::core_ir::type_proofs::failure_in_type(&value) {
+                return Some(failure.typ());
+            }
+            if source::signature_of(&value).is_some() {
+                Some(Typ::Int)
+            } else {
+                Some(
+                    ResolutionFailure::Unsupported("malformed Rust callable signature".into())
+                        .typ(),
+                )
+            }
+        });
     });
     for decl in &mut module.decls {
         if let Decl::Function { body, .. } = decl {
@@ -5365,6 +5821,31 @@ fn normalize_parser_type(parser_id: ParserId, typ: &Typ) -> Typ {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn option_schemas_coalesce_only_after_metadata_erasure() {
+        for source in [
+            "fn first(x:Option<fn(i64)->i64>)->Option<fn(i64)->i64>{x}fn second(x:Option<fn(bool)->bool>)->Option<fn(bool)->bool>{x}fn main()->i64{42}",
+            "fn first(x:Option<[i64;2]>)->Option<[i64;2]>{x}fn second(x:Option<[i64;3]>)->Option<[i64;3]>{x}fn main()->i64{42}",
+        ] {
+            let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+            let result = |wanted| {
+                parsed
+                    .decls
+                    .iter()
+                    .find_map(|decl| match decl {
+                        Decl::Function { name, ret, .. } if name == wanted => Some(ret),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_ne!(result("first"), result("second"), "source types differ");
+            let normalized =
+                super::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+            let report = crate::core_ir_verifier::verify_for_entry(&normalized, "main");
+            assert!(report.ok, "{report:?}");
+        }
+    }
+
     #[test]
     fn numeric_cast_type_projects_destination_before_value_spills() {
         let checker = TypeChecker::new();
@@ -6483,6 +6964,34 @@ mod tests {
             err.contains("missing main function"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn recursive_unowned_projection_inference_terminates_without_guessing_widths() {
+        for (source, supported) in [
+            (
+                "fn inspect(choose:bool)->i64{let mut node=external();while choose{if choose{node=node.left;}else{node=node.right;}}node.value+1}",
+                false,
+            ),
+            (
+                "struct Node{value:i64}fn inspect()->i64{let root=Node{value:41};let next=root;next.value+1}",
+                true,
+            ),
+        ] {
+            let source = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+            let normalized = normalize_module(crate::parser_registry::ParserId::Rust, &source);
+            let report = crate::core_ir_verifier::verify_for_entry(&normalized, "inspect");
+            assert_eq!(report.ok, supported, "{report:?}");
+            if !supported {
+                assert!(
+                    report
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("aggregate source dependency")),
+                    "{report:?}"
+                );
+            }
+        }
     }
 
     #[test]

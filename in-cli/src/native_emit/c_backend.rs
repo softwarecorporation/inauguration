@@ -1436,10 +1436,75 @@ impl Ctx {
                 "__extension__({{ __asm__ volatile(\"lidt (%0)\" : : \"r\"({}) : \"memory\"); }})",
                 a(0)
             ),
-            "read_cr2" => {
+            "lgdt" => format!(
+                "__extension__({{ __asm__ volatile(\"lgdt (%0)\" : : \"r\"({}) : \"memory\"); }})",
+                a(0)
+            ),
+            "ltr" => format!(
+                "__extension__({{ uint16_t _s = (uint16_t)({}); __asm__ volatile(\"ltr %0\" : : \"r\"(_s) : \"memory\"); }})",
+                a(0)
+            ),
+            "read_cr2" | "read-cr2" => {
                 "__extension__({ uint64_t _v; __asm__ volatile(\"mov %%cr2, %0\" : \"=r\"(_v)); _v; })"
                     .into()
             }
+            "read_cr3" | "read-cr3" | "cr3_read" | "cr3-read" => {
+                "__extension__({ uint64_t _v; __asm__ volatile(\"mov %%cr3, %0\" : \"=r\"(_v)); _v; })"
+                    .into()
+            }
+            "write_cr3" | "write-cr3" | "cr3_write" | "cr3-write" => format!(
+                "__extension__({{ uint64_t _v = (uint64_t)({}); __asm__ volatile(\"mov %0, %%cr3\" : : \"r\"(_v) : \"memory\"); }})",
+                a(0)
+            ),
+            "rdmsr" => format!(
+                "__extension__({{ uint32_t _lo, _hi; __asm__ volatile(\"rdmsr\" : \"=a\"(_lo), \"=d\"(_hi) : \"c\"((uint32_t)({}))); ((uint64_t)_hi << 32) | _lo; }})",
+                a(0)
+            ),
+            "wrmsr64" => format!(
+                "__extension__({{ uint64_t _v = (uint64_t)({}); __asm__ volatile(\"wrmsr\" : : \"c\"((uint32_t)({})), \"a\"((uint32_t)_v), \"d\"((uint32_t)(_v >> 32)) : \"memory\"); }})",
+                a(1),
+                a(0)
+            ),
+            "wrmsr" => format!(
+                "__extension__({{ __asm__ volatile(\"wrmsr\" : : \"c\"((uint32_t)({})), \"a\"((uint32_t)({})), \"d\"((uint32_t)({})) : \"memory\"); }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
+            "cpuid" => format!(
+                "__extension__({{ uint32_t _leaf = (uint32_t)({}); uint32_t _sub = (uint32_t)({}); volatile uint32_t *_o = (volatile uint32_t*)({}); uint32_t _a, _b, _c, _d; __asm__ volatile(\"cpuid\" : \"=a\"(_a), \"=b\"(_b), \"=c\"(_c), \"=d\"(_d) : \"a\"(_leaf), \"c\"(_sub) : \"memory\"); _o[0] = _a; _o[1] = _b; _o[2] = _c; _o[3] = _d; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
+            "rdrand64" => format!(
+                "__extension__({{ volatile uint64_t *_o = (volatile uint64_t*)({}); uint64_t _v = 0; unsigned char _ok = 0; __asm__ volatile(\"rdrand %0; setc %1\" : \"=r\"(_v), \"=qm\"(_ok) : : \"cc\"); if (_ok) *_o = _v; (int64_t)_ok; }})",
+                a(0)
+            ),
+            "mem_fill8" | "mem-fill8" => format!(
+                "__extension__({{ volatile uint8_t *_d = (volatile uint8_t*)({}); uint8_t _v = (uint8_t)({}); int64_t _n = (int64_t)({}); for (int64_t _i = 0; _i < _n; _i++) _d[_i] = _v; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
+            "mem_copy8" | "mem-copy8" => format!(
+                "__extension__({{ volatile uint8_t *_d = (volatile uint8_t*)({}); const volatile uint8_t *_s = (const volatile uint8_t*)({}); int64_t _n = (int64_t)({}); for (int64_t _i = 0; _i < _n; _i++) _d[_i] = _s[_i]; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
+            "mem_fill64" | "mem-fill64" => format!(
+                "__extension__({{ volatile uint64_t *_d = (volatile uint64_t*)({}); uint64_t _v = (uint64_t)({}); int64_t _n = (int64_t)({}); for (int64_t _i = 0; _i < _n; _i++) _d[_i] = _v; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
+            "mem_copy64" | "mem-copy64" => format!(
+                "__extension__({{ volatile uint64_t *_d = (volatile uint64_t*)({}); const volatile uint64_t *_s = (const volatile uint64_t*)({}); int64_t _n = (int64_t)({}); for (int64_t _i = 0; _i < _n; _i++) _d[_i] = _s[_i]; }})",
+                a(0),
+                a(1),
+                a(2)
+            ),
             "load8" => format!("(*(volatile uint8_t*)({}))", a(0)),
             "load16" => format!("(*(volatile uint16_t*)({}))", a(0)),
             "load32" => format!("(*(volatile uint32_t*)({}))", a(0)),

@@ -15,8 +15,13 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use syn::parse::Parser;
 
+mod callable_bounds;
+mod collections;
+mod enums;
 mod function_access;
 mod imports;
+pub(crate) mod integer_parse;
+mod item_macros;
 mod type_aliases;
 mod unary_methods;
 
@@ -28,6 +33,14 @@ pub fn parse_rust_file(path: &Path) -> Result<UnifiedModule, String> {
 
 pub fn parse_rust_artifact(path: &Path) -> Result<CompileArtifact, String> {
     parse_rust_path_artifact(path, true)
+}
+
+pub(crate) fn parse_rust_artifact_with_cargo_cfg(
+    path: &Path,
+    features: &[String],
+    target_cfg: Option<&[String]>,
+) -> Result<CompileArtifact, String> {
+    type_aliases::with_cargo_cfg(features, target_cfg, || parse_rust_artifact(path))
 }
 
 /// Parse a lazily discovered module without claiming that its source file owns `crate::`.
@@ -72,7 +85,11 @@ fn parse_rust_source_unit(
     base_dir: &Path,
     owns_crate_root: bool,
 ) -> Result<CompileArtifact, String> {
-    let file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
+    let mut file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
+    // Build one source catalog before lowering any module. Parsing external files
+    // as independent roots loses crate/super imports, visibility and alias proofs.
+    load_source_modules(&mut file.items, base_dir, base_dir, &mut HashSet::new(), 0)?;
+    item_macros::expand(&mut file)?;
     let catalog = if owns_crate_root {
         type_aliases::Catalog::new(&file)
     } else {
@@ -83,8 +100,82 @@ fn parse_rust_source_unit(
     let _aliases = frame.enter();
     let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root)?;
     retain_alias_declaration_failures(&mut artifact, failures);
+    integer_parse::retain_helpers(&mut artifact.semantic)?;
+    collections::retain_helpers(&mut artifact.semantic);
     artifact.boundary = extract_boundary_module(&file, module_id);
     Ok(artifact)
+}
+
+fn load_source_modules(
+    items: &mut [syn::Item],
+    directory: &Path,
+    path_directory: &Path,
+    active: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth >= 6 {
+        return Ok(());
+    }
+    for item in items {
+        if type_aliases::item_presence(item) == type_aliases::Presence::Inactive {
+            continue;
+        }
+        let syn::Item::Mod(module) = item else {
+            continue;
+        };
+        let name = module.ident.to_string();
+        if let Some((_, items)) = &mut module.content {
+            let nested = directory.join(&name);
+            load_source_modules(items, &nested, &nested, active, depth + 1)?;
+            continue;
+        }
+        let explicit = module.attrs.iter().find_map(|attribute| {
+            if !attribute.path().is_ident("path") {
+                return None;
+            }
+            let syn::Meta::NameValue(value) = &attribute.meta else {
+                return None;
+            };
+            let syn::Expr::Lit(literal) = &value.value else {
+                return None;
+            };
+            let syn::Lit::Str(path) = &literal.lit else {
+                return None;
+            };
+            // Unlike default child modules, #[path] in foo.rs is relative to
+            // foo.rs's directory, not its implicit foo/ child-module directory.
+            Some(path_directory.join(path.value()))
+        });
+        let path = explicit.or_else(|| {
+            [
+                directory.join(format!("{name}.rs")),
+                directory.join(&name).join("mod.rs"),
+            ]
+            .into_iter()
+            .find(|path| path.is_file())
+        });
+        let Some(path) = path else { continue };
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !active.insert(canonical.clone()) {
+            return Err(format!("cyclic Rust source module: {}", path.display()));
+        }
+        let source = std::fs::read_to_string(&path)
+            .map_err(|error| format!("read Rust module {}: {error}", path.display()))?;
+        let mut file = syn::parse_file(&source)
+            .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
+        let parent = path.parent().unwrap_or(directory);
+        let child_directory = if path.file_name().is_some_and(|name| name == "mod.rs") {
+            parent.to_path_buf()
+        } else {
+            parent.join(path.file_stem().unwrap_or_default())
+        };
+        load_source_modules(&mut file.items, &child_directory, parent, active, depth + 1)?;
+        module.attrs.extend(file.attrs);
+        module.content = Some((syn::token::Brace::default(), file.items));
+        module.semi = None;
+        active.remove(&canonical);
+    }
+    Ok(())
 }
 
 fn retain_alias_declaration_failures(
@@ -639,26 +730,41 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
         }
         Ok(())
     };
-    fn nested_blocks(mut cursor: syn::buffer::Cursor<'_>) -> Result<(), String> {
-        while !cursor.eof() {
-            if let Some((inside, _, _, after)) = cursor.any_group() {
-                let tokens = inside.token_stream();
-                if let Ok(block) = syn::parse2::<syn::Block>(quote::quote!({ #tokens })) {
-                    for statement in &block.stmts {
-                        if let syn::Stmt::Item(item) = statement {
-                            reject_integer_primitive_shadowing(std::slice::from_ref(item))?;
-                        }
-                    }
-                }
-                nested_blocks(inside)?;
-                cursor = after;
-            } else if let Some((_, after)) = cursor.token_tree() {
-                cursor = after;
-            } else {
-                break;
+    struct NestedItems(Result<(), String>);
+    impl<'ast> syn::visit::Visit<'ast> for NestedItems {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            // Modules are checked by their owning invocation below. Inactive
+            // items and unexpanded macro tokens must not introduce bindings.
+            if self.0.is_ok()
+                && !matches!(item, syn::Item::Mod(_))
+                && type_aliases::item_presence(item) != type_aliases::Presence::Inactive
+            {
+                syn::visit::visit_item(self, item);
             }
         }
-        Ok(())
+
+        fn visit_stmt(&mut self, statement: &'ast syn::Stmt) {
+            if self.0.is_err() {
+                return;
+            }
+            if let syn::Stmt::Item(item) = statement {
+                self.0 = reject_integer_primitive_shadowing(std::slice::from_ref(item));
+            } else {
+                syn::visit::visit_stmt(self, statement);
+            }
+        }
+
+        fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+            if type_aliases::attrs_presence(&method.attrs) != type_aliases::Presence::Inactive {
+                syn::visit::visit_impl_item_fn(self, method);
+            }
+        }
+
+        fn visit_trait_item_fn(&mut self, method: &'ast syn::TraitItemFn) {
+            if type_aliases::attrs_presence(&method.attrs) != type_aliases::Presence::Inactive {
+                syn::visit::visit_trait_item_fn(self, method);
+            }
+        }
     }
     for item in items {
         if type_aliases::item_presence(item) == type_aliases::Presence::Inactive {
@@ -733,11 +839,6 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
             }
             syn::Item::Fn(value) => {
                 check_generics(&value.sig.generics)?;
-                for statement in &value.block.stmts {
-                    if let syn::Stmt::Item(item) = statement {
-                        reject_integer_primitive_shadowing(std::slice::from_ref(item))?;
-                    }
-                }
             }
             syn::Item::Mod(value) => {
                 if let Some((_, items)) = &value.content {
@@ -748,8 +849,18 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
                 check_generics(&value.generics)?;
                 for item in &value.items {
                     match item {
-                        syn::ImplItem::Fn(value) => check_generics(&value.sig.generics)?,
-                        syn::ImplItem::Type(value) => check_name(&value.ident)?,
+                        syn::ImplItem::Fn(value)
+                            if type_aliases::attrs_presence(&value.attrs)
+                                != type_aliases::Presence::Inactive =>
+                        {
+                            check_generics(&value.sig.generics)?
+                        }
+                        syn::ImplItem::Type(value)
+                            if type_aliases::attrs_presence(&value.attrs)
+                                != type_aliases::Presence::Inactive =>
+                        {
+                            check_name(&value.ident)?
+                        }
                         _ => {}
                     }
                 }
@@ -759,8 +870,18 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
                 check_generics(&value.generics)?;
                 for item in &value.items {
                     match item {
-                        syn::TraitItem::Fn(value) => check_generics(&value.sig.generics)?,
-                        syn::TraitItem::Type(value) => check_name(&value.ident)?,
+                        syn::TraitItem::Fn(value)
+                            if type_aliases::attrs_presence(&value.attrs)
+                                != type_aliases::Presence::Inactive =>
+                        {
+                            check_generics(&value.sig.generics)?
+                        }
+                        syn::TraitItem::Type(value)
+                            if type_aliases::attrs_presence(&value.attrs)
+                                != type_aliases::Presence::Inactive =>
+                        {
+                            check_name(&value.ident)?
+                        }
                         _ => {}
                     }
                 }
@@ -768,10 +889,11 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
             _ => {}
         }
     }
-    let tokens =
-        syn::buffer::TokenBuffer::new2(items.iter().map(ToTokens::to_token_stream).collect());
-    nested_blocks(tokens.begin())?;
-    Ok(())
+    let mut nested = NestedItems(Ok(()));
+    for item in items {
+        syn::visit::Visit::visit_item(&mut nested, item);
+    }
+    nested.0
 }
 
 struct LoweredRustArtifact {
@@ -821,27 +943,51 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Fn(f) => {
-                let obligations = unary_methods::generic_neg_obligations(file, f);
-                let mut declaration = lower_fn(f.clone());
-                match obligations {
-                    Ok(Some(obligations)) => {
-                        if let Decl::Function { body, .. } = &mut declaration {
-                            for statement in body {
-                                if let Stmt::Expr(Expr::Unary { op, expr }) = statement
-                                    && op == crate::core_ir::rust_generics::CONSTRAINTS
-                                    && matches!(expr.as_ref(), Expr::UnitLit)
-                                {
-                                    *op = crate::core_ir::rust_generics::neg_bounds(&obligations);
+                let mut function = f.clone();
+                let explicit_arity = callable_bounds::desugar_arguments(&mut function);
+                let obligations =
+                    unary_methods::generic_neg_obligations(file, &function).map(|values| {
+                        values.map(|values| crate::core_ir::rust_generics::neg_bounds(&values))
+                    });
+                let callables = callable_bounds::obligations(file, &function).map(|values| {
+                    values.map(|values| crate::core_ir::rust_generics::callable_bounds(&values))
+                });
+                let traits = type_aliases::generic_trait_bounds(&function).map(|values| {
+                    values.map(|values| crate::core_ir::rust_generics::trait_bounds(&values))
+                });
+                let mut declaration = lower_fn(function);
+                if let (Some(arity), Decl::Function { body, .. }) =
+                    (explicit_arity, &mut declaration)
+                {
+                    body.insert(
+                        0,
+                        Stmt::Expr(Expr::Unary {
+                            op: crate::core_ir::rust_generics::explicit_arity(arity),
+                            expr: Box::new(Expr::UnitLit),
+                        }),
+                    );
+                }
+                for obligations in [obligations, callables, traits] {
+                    match obligations {
+                        Ok(Some(obligations)) => {
+                            if let Decl::Function { body, .. } = &mut declaration {
+                                for statement in body {
+                                    if let Stmt::Expr(Expr::Unary { op, expr }) = statement
+                                        && op == crate::core_ir::rust_generics::CONSTRAINTS
+                                        && matches!(expr.as_ref(), Expr::UnitLit)
+                                    {
+                                        *op = obligations.clone();
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(proof) => {
-                        if let Decl::Function { body, .. } = &mut declaration {
-                            body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
+                        Err(proof) => {
+                            if let Decl::Function { body, .. } = &mut declaration {
+                                body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
+                            }
                         }
+                        Ok(None) => {}
                     }
-                    Ok(None) => {}
                 }
                 decls.push(declaration);
             }
@@ -864,7 +1010,9 @@ fn lower_file_items_at_visited(
                 }
             }
             syn::Item::Enum(e) => {
-                if let Some(decl) = lower_enum(e) {
+                if let Some(owned) = enums::declarations(e) {
+                    decls.extend(owned);
+                } else if let Some(decl) = lower_enum(e) {
                     decls.push(decl);
                 }
             }
@@ -901,6 +1049,11 @@ fn lower_file_items_at_visited(
             syn::Item::ForeignMod(fm) => {
                 for item in &fm.items {
                     if let syn::ForeignItem::Fn(f) = item {
+                        if type_aliases::attrs_presence(&f.attrs)
+                            == type_aliases::Presence::Inactive
+                        {
+                            continue;
+                        }
                         decls.push(Decl::Function {
                             name: f.sig.ident.to_string(),
                             params: f
@@ -932,6 +1085,11 @@ fn lower_file_items_at_visited(
                     PrimitiveRootScope::new(primitive_root_generics(&tr.generics), true);
                 for item in &tr.items {
                     if let syn::TraitItem::Fn(method) = item {
+                        if type_aliases::attrs_presence(&method.attrs)
+                            == type_aliases::Presence::Inactive
+                        {
+                            continue;
+                        }
                         if let Some(block) = &method.default {
                             let f = syn::ItemFn {
                                 attrs: method.attrs.clone(),
@@ -939,7 +1097,12 @@ fn lower_file_items_at_visited(
                                 sig: method.sig.clone(),
                                 block: Box::new(block.clone()),
                             };
-                            decls.push(lower_fn(f));
+                            let mut declaration = lower_fn(f);
+                            if let Decl::Function { name, .. } = &mut declaration {
+                                // A default body belongs to its trait, never the free-function namespace.
+                                *name = format!("{}::{name}", tr.ident);
+                            }
+                            decls.push(declaration);
                         }
                     }
                 }
@@ -1433,6 +1596,9 @@ fn alias_fn(decls: &mut Vec<Decl>, full: &str, short: &str, file: &syn::File, ro
                 Stmt::Expr(Expr::Unary { op, expr })
                     if (op == crate::core_ir::rust_generics::CONSTRAINTS
                         || crate::core_ir::rust_generics::is_neg_bounds(op)
+                        || crate::core_ir::rust_generics::is_callable_bounds(op)
+                        || crate::core_ir::rust_generics::is_trait_bounds(op)
+                        || crate::core_ir::rust_generics::decode_explicit_arity(op).is_some()
                         || crate::core_ir::rust_callables::is_declaration(op))
                         && matches!(expr.as_ref(), Expr::UnitLit)
             )).cloned().collect::<Vec<_>>();
@@ -2100,10 +2266,9 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                                 },
                             )
                         } else if let Typ::Named(name) = &proof
-                            && let Some(mut reference) =
-                                crate::core_ir::rust_references::decode(name)
+                            && let Some(reference) = crate::core_ir::rust_references::decode(name)
                         {
-                            reference.runtime = runtime;
+                            // A by-value reference receiver already names its pointee layout.
                             crate::core_ir::rust_references::typ(reference)
                         } else {
                             runtime
@@ -2152,13 +2317,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             decls.push(declaration);
         }
     }
-    let mut self_proof = map_type(&i.self_ty);
-    if let Typ::Named(name) = &self_proof
-        && let Some(mut reference) = crate::core_ir::rust_references::decode(name)
-    {
-        reference.runtime = Typ::Named(self_type.clone());
-        self_proof = crate::core_ir::rust_references::typ(reference);
-    }
+    let self_proof = map_type(&i.self_ty);
     crate::core_bindings::rewrite_type_annotations(&mut decls, &|name| {
         (name == "Self" || name.starts_with("Self::")).then(|| {
             resolve_impl_type(Typ::Named(name.into()), &self_proof, i)
@@ -2437,10 +2596,14 @@ fn err_pattern_binding(pat: &syn::Pat) -> Option<String> {
     let syn::Pat::TupleStruct(tuple) = pat else {
         return None;
     };
-    (tuple.path.segments.last()?.ident == "Err")
-        .then(|| tuple.elems.first())
-        .flatten()
-        .and_then(pattern_name)
+    (tuple.path.segments.last()?.ident == "Err"
+        && type_aliases::enum_variant(&tuple.path).is_none())
+    .then(|| tuple.elems.first())
+    .flatten()
+    .and_then(|pattern| match pattern {
+        syn::Pat::Wild(_) => Some("_".into()),
+        pattern => pattern_name(pattern),
+    })
 }
 
 fn nominal_path_name(path: &syn::Path) -> String {
@@ -2642,6 +2805,13 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
         && matches!(member.arguments, syn::PathArguments::None)
         && crate::typecheck::rust_integers::wrapping_operator(&member.ident.to_string()).is_some();
     let owner_type = type_aliases::resolve_value_owner(&owner);
+    if call_target
+        && matches!(member.arguments, syn::PathArguments::None)
+        && let Ok(Some(typ)) = &owner_type
+        && let Some(target) = collections::member(typ, &member.ident.to_string())
+    {
+        return Some(target);
+    }
     let resolved = match owner_type {
         Ok(Some(Typ::Named(name))) => Some(name),
         Ok(Some(Typ::Generic(_))) => {
@@ -2677,6 +2847,13 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
         );
     }
 
+    if call_target
+        && kind == "u64"
+        && member.ident == "from_str_radix"
+        && matches!(member.arguments, syn::PathArguments::None)
+    {
+        return Some(integer_parse::U64_PARSE.into());
+    }
     if !known_constant && !known_wrapping {
         return Some(
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
@@ -2880,7 +3057,22 @@ fn map_type(ty: &syn::Type) -> Typ {
                         last.as_deref().unwrap_or_default()
                     ))
                 }
-                Some("String" | "str") => Typ::String,
+                Some("String" | "str") => {
+                    // A nominal named String/str is not a standard string.
+                    // Keep its owner for method dispatch before ABI erasure.
+                    let standard = if last.as_deref() == Some("str") {
+                        syn::parse_quote!(::core::primitive::str)
+                    } else {
+                        syn::parse_quote!(::std::string::String)
+                    };
+                    match (
+                        type_aliases::source_signature_type(ty),
+                        type_aliases::source_signature_type(&standard),
+                    ) {
+                        (Ok(source), Ok(standard)) if source == standard => Typ::String,
+                        _ => Typ::Named(nominal_path_name(&tp.path)),
+                    }
+                }
                 Some("bool") => Typ::Bool,
                 Some("f32" | "f64") if type_aliases::current().is_none() => {
                     rust_float_path(&tp.path)
@@ -2927,14 +3119,27 @@ fn map_type(ty: &syn::Type) -> Typ {
         }
         syn::Type::Infer(_) => Typ::Generic("_".into()),
         syn::Type::Reference(r) => {
-            let typ = map_type(&r.elem);
+            // Borrowed slices use the owned runtime's length-bearing sequence
+            // header, not rustc's external fat-pointer ABI. A bare unsized slice
+            // still has no by-value representation.
+            let typ = if let syn::Type::Slice(slice) = r.elem.as_ref() {
+                Typ::Array(Box::new(map_type(&slice.elem)))
+            } else {
+                map_type(&r.elem)
+            };
             if matches!(&typ, Typ::Vector(_)) {
                 // shortcut: vector borrows need an address ABI before header mutations can be shared.
-                Typ::Named("#unsupported-borrowed-vector".into())
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "borrowed Rust vectors require shared header storage".into(),
+                )
+                .typ()
             } else if matches!(&typ, Typ::Named(name) if crate::core_ir::tuples::fields(name).is_some())
             {
                 // shortcut: tuple borrows need reference types and an address ABI before native execution.
-                Typ::Named("#unsupported-borrowed-tuple".into())
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "borrowed Rust tuples require shared aggregate storage".into(),
+                )
+                .typ()
             } else {
                 let runtime = crate::core_ir::rust_references::erase_type(typ.clone());
                 crate::core_ir::rust_references::typ(
@@ -3542,6 +3747,76 @@ fn lower_tuple_let_bindings(pattern: &syn::Pat, value: Expr, out: &mut Vec<Stmt>
     }
 }
 
+/// Match-bound names are scoped to an arm in Core IR. Return them as a tuple
+/// before introducing the surrounding let bindings, preserving the old scope
+/// for both the initializer and the diverging else branch.
+fn lower_let_else(
+    local: &syn::Local,
+    local_types: &mut HashMap<String, String>,
+) -> Option<Vec<Stmt>> {
+    let init = local.init.as_ref()?;
+    let (_, otherwise) = init.diverge.as_ref()?;
+    let pattern = &local.pat;
+    if matches!(pattern, syn::Pat::Type(_)) {
+        return None;
+    }
+    struct Bindings {
+        names: Vec<syn::Ident>,
+        unsupported: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Bindings {
+        fn visit_pat_ident(&mut self, binding: &'ast syn::PatIdent) {
+            self.unsupported |= binding.by_ref.is_some() || binding.subpat.is_some();
+            if type_aliases::enum_variant(&syn::Path::from(binding.ident.clone())).is_none() {
+                self.names.push(binding.ident.clone());
+            }
+        }
+
+        fn visit_pat_tuple_struct(&mut self, pattern: &'ast syn::PatTupleStruct) {
+            // An unowned Result/Option constructor has no proven discriminant
+            // or payload projection. Keep its opaque initialized binders.
+            self.unsupported |= type_aliases::enum_variant(&pattern.path).is_none();
+            syn::visit::visit_pat_tuple_struct(self, pattern);
+        }
+
+        fn visit_pat(&mut self, pattern: &'ast syn::Pat) {
+            if let syn::Pat::Path(pattern) = pattern {
+                self.unsupported |= type_aliases::enum_variant(&pattern.path).is_none();
+            }
+            syn::visit::visit_pat(self, pattern);
+        }
+    }
+    let mut bindings = Bindings {
+        names: Vec::new(),
+        unsupported: false,
+    };
+    syn::visit::Visit::visit_pat(&mut bindings, pattern);
+    if bindings.unsupported {
+        return None;
+    }
+    let otherwise_value = lower_expr_with_types(otherwise, &mut local_types.clone());
+    if !crate::core_ir::expr_diverges(&otherwise_value) {
+        return Some(vec![Stmt::Expr(Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "let-else requires a proven diverging else branch".into(),
+            )
+            .symbol(),
+        ))]);
+    }
+    let names = &bindings.names;
+    let value = &init.expr;
+    let block: syn::Block = syn::parse_quote!({
+        let (#(#names,)*) = match #value {
+            #pattern => (#(#names,)*),
+            _ => #otherwise,
+        };
+    });
+    Some(lower_block_no_implicit_return_with_types(
+        &block,
+        local_types,
+    ))
+}
+
 fn lower_block_inner_with_types_go(
     block: &syn::Block,
     wrap_implicit_return: bool,
@@ -3552,6 +3827,19 @@ fn lower_block_inner_with_types_go(
         match stmt {
             syn::Stmt::Local(local) => {
                 if let Some(init) = &local.init {
+                    if init.diverge.is_some() {
+                        if let Some(body) = lower_let_else(local, local_types) {
+                            out.extend(body);
+                        } else {
+                            lower_unsupported_local_pattern(
+                                &local.pat,
+                                &init.expr,
+                                local_types,
+                                &mut out,
+                            );
+                        }
+                        continue;
+                    }
                     if tuple_let_pattern(&local.pat) {
                         let mut names = HashSet::new();
                         if !tuple_let_names(&local.pat, &mut names)
@@ -3635,7 +3923,7 @@ fn lower_block_inner_with_types_go(
                     }
                     if let syn::Expr::Try(try_expr) = init.expr.as_ref() {
                         let typ = local_decl_type(&local.pat, local_types);
-                        let value = lower_expr_with_types(&try_expr.expr, local_types);
+                        let value = lower_fallible_expr(&try_expr.expr, local_types);
                         local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
                         out.push(Stmt::Let(name, typ, value));
                         out.push(Stmt::Propagate);
@@ -3806,7 +4094,7 @@ fn lower_match_with_types(
             }
             MatchArm {
                 guard,
-                pattern: arm.pat.to_token_stream().to_string(),
+                pattern: enums::pattern(&arm.pat),
                 body,
             }
         })
@@ -3826,10 +4114,7 @@ fn lower_if_with_types(
             && let Some(binding) = err_pattern_binding(&expr_let.pat)
         {
             out.push(Stmt::Try {
-                body: vec![Stmt::Expr(lower_expr_with_types(
-                    &expr_let.expr,
-                    local_types,
-                ))],
+                body: vec![Stmt::Expr(lower_fallible_expr(&expr_let.expr, local_types))],
                 catches: vec![CatchArm {
                     pattern: binding,
                     body: lower_block_no_implicit_return_with_types(&eif.then_branch, local_types),
@@ -3853,7 +4138,7 @@ fn lower_if_with_types(
         let arms = vec![
             MatchArm {
                 guard: None,
-                pattern: expr_let.pat.to_token_stream().to_string(),
+                pattern: enums::pattern(&expr_let.pat),
                 body: then_body,
             },
             MatchArm {
@@ -3892,10 +4177,7 @@ fn lower_expr_stmt(
         syn::Expr::Break(_) => out.push(Stmt::Break),
         syn::Expr::Continue(_) => out.push(Stmt::Continue),
         syn::Expr::Try(try_expr) => {
-            out.push(Stmt::Expr(lower_expr_with_types(
-                &try_expr.expr,
-                local_types,
-            )));
+            out.push(Stmt::Expr(lower_fallible_expr(&try_expr.expr, local_types)));
             out.push(Stmt::Propagate);
         }
         syn::Expr::If(eif) => lower_if_with_types(eif, false, out, local_types),
@@ -3976,13 +4258,19 @@ fn lower_return_expr(
         return;
     }
     let syn::Expr::Call(call) = expr else {
-        out.push(Stmt::Return(Some(lower_expr_with_types(expr, local_types))));
+        out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types))));
         return;
     };
     let Some(name) = rust_path_name(&call.func) else {
-        out.push(Stmt::Return(Some(lower_expr_with_types(expr, local_types))));
+        out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types))));
         return;
     };
+    if let syn::Expr::Path(path) = call.func.as_ref()
+        && type_aliases::enum_variant(&path.path).is_some()
+    {
+        out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types))));
+        return;
+    }
     match (name.as_str(), call.args.len()) {
         ("Ok", 1) => out.push(Stmt::Return(Some(lower_expr_with_types(
             call.args.first().expect("one Ok argument"),
@@ -3994,7 +4282,7 @@ fn lower_return_expr(
                 local_types,
             )));
         }
-        _ => out.push(Stmt::Return(Some(lower_expr_with_types(expr, local_types)))),
+        _ => out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types)))),
     }
 }
 
@@ -4067,13 +4355,18 @@ thread_local! {
 }
 
 fn lower_expr_with_types(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
-    lower_expr_in_position(expr, local_types, false)
+    lower_expr_in_position(expr, local_types, false, false)
+}
+
+fn lower_fallible_expr(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
+    lower_expr_in_position(expr, local_types, false, true)
 }
 
 fn lower_expr_in_position(
     expr: &syn::Expr,
     local_types: &mut HashMap<String, String>,
     call_target: bool,
+    fallible_result: bool,
 ) -> Expr {
     let _length_shadows = LengthShadowScope::new(local_types);
     // Transparent syntax wrappers do not consume structural recursion budget.
@@ -4097,7 +4390,7 @@ fn lower_expr_in_position(
             args: Vec::new(),
         };
     }
-    let out = lower_expr_with_types_inner(expr, local_types, call_target);
+    let out = lower_expr_with_types_inner(expr, local_types, call_target, fallible_result);
     EXPR_DEPTH.with(|d| d.set(depth));
     out
 }
@@ -4150,6 +4443,7 @@ fn lower_expr_with_types_inner(
     expr: &syn::Expr,
     local_types: &mut HashMap<String, String>,
     call_target: bool,
+    fallible_result: bool,
 ) -> Expr {
     match expr {
         syn::Expr::Lit(l) => match &l.lit {
@@ -4217,10 +4511,41 @@ fn lower_expr_with_types_inner(
                 )
             }
             syn::Lit::Bool(b) => Expr::BoolLit(b.value),
-            syn::Lit::Str(s) => Expr::StringLit(s.value()),
+            // Rust literals are borrowed str values, not owned String values.
+            // Preserve that source identity until reference ABI erasure.
+            syn::Lit::Str(s) => Expr::Unary {
+                op: crate::core_ir::rust_references::SHARED_VALUE.into(),
+                expr: Box::new(Expr::StringLit(s.value())),
+            },
             _ => Expr::Ident(l.lit.to_token_stream().to_string()),
         },
         syn::Expr::Path(p) => {
+            if call_target
+                && p.qself.is_none()
+                && p.path
+                    .segments
+                    .last()
+                    .is_some_and(|part| part.ident == "new")
+            {
+                let mut owner = p.path.clone();
+                owner.segments.pop();
+                if !owner.segments.is_empty()
+                    && let Some(constructor) = type_aliases::box_constructor(&owner)
+                {
+                    if !matches!(
+                        p.path.segments.last().unwrap().arguments,
+                        syn::PathArguments::None
+                    ) {
+                        return Expr::Ident(
+                            crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                "Box::new requires zero method type arguments".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
+                    return Expr::Ident(constructor);
+                }
+            }
             let scoped_path = match scoped_vector_path(&p.path) {
                 Ok(path) => path,
                 Err(proof) => return Expr::Ident(proof.symbol()),
@@ -4259,10 +4584,14 @@ fn lower_expr_with_types_inner(
             } else {
                 if call_target && let Some(resolved) = type_aliases::resolve_trait_static(&p.path) {
                     resolved.unwrap_or_else(|proof| proof.symbol())
+                } else if let Some(target) = rust_integer_constant(&p.path, call_target)
+                    .or_else(|| rust_float_member(&p.path, call_target))
+                {
+                    target
+                } else if let Some(value) = enums::path_value(&scoped_path, call_target) {
+                    return value;
                 } else {
-                    rust_integer_constant(&p.path, call_target)
-                        .or_else(|| rust_float_member(&p.path, call_target))
-                        .unwrap_or(path)
+                    path
                 }
             })
         }
@@ -4389,25 +4718,53 @@ fn lower_expr_with_types_inner(
         syn::Expr::Macro(mac) => opaque_macro_dependencies(&mac.mac, local_types),
         syn::Expr::Closure(closure) => {
             let mut closure_types = local_types.clone();
+            let mut body = Vec::new();
             let params = closure
                 .inputs
                 .iter()
-                .map(|input| {
-                    let name = pattern_name(input).unwrap_or_else(|| "_".to_string());
+                .enumerate()
+                .map(|(index, input)| {
+                    let simple = simple_local_pattern(input);
+                    let name = if simple {
+                        pattern_name(input).unwrap_or_else(|| "_".to_string())
+                    } else {
+                        format!("#closure-parameter-{index}")
+                    };
                     let typ = local_decl_type(input, &closure_types)
                         .unwrap_or_else(|| Typ::Generic("_".to_string()));
                     closure_types.insert(name.clone(), type_to_string(&typ));
                     closure_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                    if !simple {
+                        let mut names = HashSet::new();
+                        if tuple_let_pattern(input)
+                            && tuple_bindings_supported(input)
+                            && tuple_let_names(input, &mut names)
+                        {
+                            for name in names {
+                                closure_types.remove(&name);
+                                closure_types
+                                    .insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                            }
+                            lower_tuple_let_bindings(input, Expr::Ident(name.clone()), &mut body);
+                        } else {
+                            unsupported_pattern_shadows(
+                                input,
+                                &name,
+                                &mut closure_types,
+                                &mut body,
+                            );
+                        }
+                    }
                     (name, typ)
                 })
                 .collect();
-            let body = match closure.body.as_ref() {
+            body.extend(match closure.body.as_ref() {
                 syn::Expr::Block(block) => lower_block_with_types(&block.block, &mut closure_types),
                 body => vec![Stmt::Return(Some(lower_expr_with_types(
                     body,
                     &mut closure_types,
                 )))],
-            };
+            });
             Expr::Closure {
                 params,
                 ret: match &closure.output {
@@ -4419,7 +4776,12 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
-            let callee = lower_expr_in_position(&c.func, local_types, true);
+            let callee = lower_expr_in_position(&c.func, local_types, true, false);
+            if !fallible_result
+                && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
+            {
+                return integer_parse::unmaterialized_result();
+            }
             let args: Vec<Expr> = c
                 .args
                 .iter()
@@ -4449,6 +4811,15 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::MethodCall(m) => {
+            if let Some(call) = integer_parse::decimal_call(m, local_types)
+                .or_else(|| integer_parse::map_error(m, local_types))
+            {
+                return if fallible_result {
+                    call
+                } else {
+                    integer_parse::unmaterialized_result()
+                };
+            }
             let mut args = Vec::with_capacity(m.args.len() + 1);
             args.push(lower_expr_with_types(&m.receiver, local_types));
             args.extend(m.args.iter().map(|a| lower_expr_with_types(a, local_types)));
@@ -4516,10 +4887,34 @@ fn lower_expr_with_types_inner(
                 _ => ef.member.to_token_stream().to_string(),
             },
         },
-        syn::Expr::Index(index) => Expr::Index {
-            base: Box::new(lower_expr_with_types(&index.expr, local_types)),
-            index: Box::new(lower_expr_with_types(&index.index, local_types)),
-        },
+        syn::Expr::Index(index) => {
+            let base = lower_expr_with_types(&index.expr, local_types);
+            let index_value = lower_expr_with_types(&index.index, local_types);
+            if matches!(&index_value, Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Ident(name)
+                    if matches!(name.as_str(), "range-exclusive" | "range-inclusive" | "range-from" | "range-to" | "range-to-inclusive" | "range-full")))
+            {
+                // Range indexing produces a borrowed view, not one element.
+                // Its offset/length and aliasing need an owned slice ABI before
+                // either type inference or native scalar indexing can use it.
+                Expr::Block {
+                    // Retain source obligations in both operands even though
+                    // the view itself cannot yet be executed.
+                    body: vec![Stmt::Expr(base), Stmt::Expr(index_value)],
+                    result: Some(Box::new(Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                            "Rust range indexing requires source-owned slice views".into(),
+                        )
+                        .symbol(),
+                    ))),
+                }
+            } else {
+                Expr::Index {
+                    base: Box::new(base),
+                    index: Box::new(index_value),
+                }
+            }
+        }
         syn::Expr::Cast(cast) => {
             let target_type = map_type(&cast.ty);
             if let Some(failure) = crate::core_ir::type_proofs::failure_in_type(&target_type) {
@@ -4569,7 +4964,22 @@ fn lower_expr_with_types_inner(
                 }
             }
         }
-        syn::Expr::Try(t) => lower_expr_with_types(&t.expr, local_types),
+        syn::Expr::Try(t) => {
+            // A nested `?` must propagate before its enclosing expression can
+            // consume the success payload, just like a statement-level `?`.
+            let value = "#rust-result-value".to_string();
+            Expr::Block {
+                body: vec![
+                    Stmt::Let(
+                        value.clone(),
+                        None,
+                        lower_fallible_expr(&t.expr, local_types),
+                    ),
+                    Stmt::Propagate,
+                ],
+                result: Some(Box::new(Expr::Ident(value))),
+            }
+        }
         syn::Expr::Await(a) => lower_expr_with_types(&a.base, local_types),
         syn::Expr::Async(a) => Expr::Closure {
             params: vec![],
@@ -4600,7 +5010,7 @@ fn lower_expr_with_types_inner(
                 scrutinee: Box::new(lower_expr_with_types(&binding.expr, local_types)),
                 arms: vec![
                     MatchValueArm {
-                        pattern: binding.pat.to_token_stream().to_string(),
+                        pattern: enums::pattern(&binding.pat),
                         guard: None,
                         value: lower_block_value(&value.then_branch, local_types),
                     },
@@ -4681,7 +5091,7 @@ fn lower_expr_with_types_inner(
                 .map(|arm| {
                     let mut inner = length_pattern_locals(&arm.pat, local_types);
                     MatchValueArm {
-                        pattern: arm.pat.to_token_stream().to_string(),
+                        pattern: enums::pattern(&arm.pat),
                         guard: arm
                             .guard
                             .as_ref()
@@ -4744,22 +5154,30 @@ fn lower_expr_with_types_inner(
             }],
             captures: vec![],
         },
-        syn::Expr::Struct(s) => Expr::StructInit {
-            name: nominal_path_name(&s.path),
-            fields: s
-                .fields
-                .iter()
-                .map(|f| {
-                    (
-                        match &f.member {
-                            syn::Member::Unnamed(idx) => format!("_{}", idx.index),
-                            _ => f.member.to_token_stream().to_string(),
-                        },
-                        lower_expr_with_types(&f.expr, local_types),
-                    )
-                })
-                .collect(),
-        },
+        syn::Expr::Struct(s) => {
+            enums::record_value(s, local_types).unwrap_or_else(|| Expr::StructInit {
+                name: match map_type(&syn::Type::Path(syn::TypePath {
+                    qself: s.qself.clone(),
+                    path: s.path.clone(),
+                })) {
+                    Typ::Named(name) => name,
+                    _ => nominal_path_name(&s.path),
+                },
+                fields: s
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            match &f.member {
+                                syn::Member::Unnamed(idx) => format!("_{}", idx.index),
+                                _ => f.member.to_token_stream().to_string(),
+                            },
+                            lower_expr_with_types(&f.expr, local_types),
+                        )
+                    })
+                    .collect(),
+            })
+        }
         other => {
             if let syn::Expr::Verbatim(ts) = other {
                 let text: String = ts
@@ -4784,6 +5202,30 @@ mod tests {
     use super::*;
     use crate::boundary_ir::{BoundaryRepr, BoundaryTransfer};
     use crate::core_ir::FloatVal;
+
+    #[test]
+    fn ordinary_compilation_excludes_test_items_before_module_and_type_resolution() {
+        for source in [
+            "#[cfg(test)]mod tests{static TEMP_COUNTER:NoSuchType=missing();}fn main()->i64{42}",
+            "#[cfg(test)]mod missing;fn main()->i64{42}",
+            "#[cfg(test)]mod tests{fn unused(){struct u8;}}fn main()->i64{42}",
+            "struct Row;impl Row{#[cfg(test)]fn unused<u8>(){struct u16;}}fn main()->i64{42}",
+            "#[cfg_attr(not(test),cfg(test))]mod missing;fn main()->i64{42}",
+            "#[cfg(all(test,feature=\"unknown\"))]type A=A;fn main()->i64{42}",
+            "#[cfg(not(test))]type Byte=u8;#[cfg(test)]type Byte=Byte;fn main()->Byte{42u8}",
+            "struct Row;impl Row{#[cfg(test)]fn value()->Missing{missing()}#[cfg(not(test))]fn value()->i64{42}}fn main()->i64{Row::value()}",
+            "trait Row{#[cfg(test)]fn test_only()->Missing{missing()}}fn main()->i64{42}",
+            "unsafe extern \"C\"{#[cfg(test)]fn test_only()->Missing;}fn main()->i64{42}",
+        ] {
+            let artifact = parse_rust_artifact_source(source, "ordinary").unwrap();
+            crate::core_ir_verifier::check_execution_contracts(&artifact.semantic)
+                .unwrap_or_else(|error| panic!("{source}: {error}"));
+            assert!(!artifact.semantic.decls.iter().any(|decl| {
+                matches!(decl, Decl::Global { name, .. } if name.contains("TEMP_COUNTER"))
+                    || matches!(decl, Decl::Function { name, .. } if name == "test_only")
+            }));
+        }
+    }
 
     #[test]
     fn unused_alias_declaration_failures_survive_source_artifact_assembly() {
@@ -4811,33 +5253,25 @@ mod tests {
     }
 
     #[test]
-    fn unused_alias_declaration_failures_survive_parallel_external_modules() {
+    fn unused_alias_declaration_failures_survive_external_modules() {
         let directory =
             std::env::temp_dir().join(format!("in-unused-alias-proof-{}", std::process::id()));
         std::fs::create_dir_all(directory.join("nested")).unwrap();
         std::fs::write(directory.join("bad.rs"), "type A=B;type B=A;").unwrap();
         std::fs::write(directory.join("nested/mod.rs"), "pub mod child;").unwrap();
         std::fs::write(directory.join("nested/child.rs"), "fn unused(){type A=A;}").unwrap();
-        let artifact = parse_rust_artifact_source_with_dir(
+        for source in [
+            "mod bad;fn main()->i64{42}",
+            "mod nested;fn main()->i64{42}",
             "mod bad;mod nested;fn main()->i64{42}",
-            "aliases",
-            &directory,
-        )
-        .unwrap();
-        let proofs =
-            crate::typecheck::TypeChecker::new().typed_proof_nodes(&artifact.semantic.decls);
-        assert!(
-            proofs
-                .get("bad::#rust-source-alias-validation")
-                .is_some_and(crate::core_ir::type_proofs::ResolutionFailure::is_invalid),
-            "{proofs:?}"
-        );
-        assert!(
-            proofs
-                .get("nested::child::#rust-source-alias-validation")
-                .is_some_and(crate::core_ir::type_proofs::ResolutionFailure::is_invalid),
-            "{proofs:?}"
-        );
+        ] {
+            let artifact =
+                parse_rust_artifact_source_with_dir(source, "aliases", &directory).unwrap();
+            assert!(
+                crate::owned_compile::reject_invalid_type_proofs(&artifact.semantic).is_err(),
+                "{source}"
+            );
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -5161,7 +5595,12 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("in-alias-module-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("algorithm.rs"), "pub struct Algorithm;").unwrap();
+        std::fs::write(
+            directory.join("algorithm.rs"),
+            "#[path=\"implementation.rs\"]mod inner;pub use inner::Algorithm;",
+        )
+        .unwrap();
+        std::fs::write(directory.join("implementation.rs"), "pub struct Algorithm;").unwrap();
         let consumer = "use crate::Algorithm;pub fn from(value:Algorithm)->i64{42}";
         let consumer_path = directory.join("consumer.rs");
         std::fs::write(&consumer_path, consumer).unwrap();
@@ -5169,11 +5608,7 @@ mod tests {
         let artifact = parse_rust_artifact_source_with_dir(root, "root", &directory).unwrap();
         let proofs =
             crate::typecheck::TypeChecker::new().typed_proof_nodes(&artifact.semantic.decls);
-        assert!(!proofs.is_empty());
-        assert!(
-            proofs.values().all(|proof| !proof.is_invalid()),
-            "{proofs:?}"
-        );
+        assert!(proofs.is_empty(), "rooted external module: {proofs:?}");
         let isolated = parse_rust_module_artifact(&consumer_path).unwrap();
         let isolated_proofs =
             crate::typecheck::TypeChecker::new().typed_proof_nodes(&isolated.semantic.decls);
@@ -6871,7 +7306,10 @@ mod retained_unary_artifact_tests {
         else {
             unreachable!()
         };
-        assert_eq!(params[0].1, Typ::Named("Row".into()));
+        assert_eq!(
+            rust_references::aggregate_referent(&params[0].1),
+            Some(Typ::Named("Row".into()))
+        );
         assert!(
             matches!(&body[0],Stmt::Return(Some(Expr::Call{callee,..}))if matches!(callee.as_ref(),Expr::Ident(name)if name=="&Row::std::ops::Neg::neg"))
         );
@@ -7945,7 +8383,7 @@ mod forwarding_generic_contract_tests {
             };
             assert_eq!(type_params, &["T"]);
             assert_eq!(params[0].1, Typ::Generic("T".into()));
-            assert_eq!(ret, &Typ::Named("crate::child::Output".into()));
+            assert_eq!(ret, &Typ::Named("child::Output".into()));
             assert_eq!(
                 body.iter()
                     .filter(|stmt| matches!(stmt, Stmt::Return(Some(Expr::Call { .. }))))

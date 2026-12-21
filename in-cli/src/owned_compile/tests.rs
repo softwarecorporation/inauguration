@@ -41,6 +41,921 @@ fn default_request(
 }
 
 #[test]
+fn rust_ordinary_compilation_selects_runtime_not_documentation_items() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("ordinary-source-mode.rs");
+    let source = r#"
+        #[cfg(any(test, doc, doctest))] mod missing;
+        #[cfg(any(test, doc, doctest))] type Word = Missing;
+        #[cfg(not(any(test, doc, doctest)))] type Word = u8;
+        #[cfg(doc)] fn selected() -> Word { 7 }
+        #[cfg(doctest)] fn selected() -> Word { 13 }
+        #[cfg(not(any(doc, doctest)))] fn selected() -> Word { 42 }
+        fn main() -> i64 { selected() as i64 }
+    "#;
+    fs::write(&path, source).unwrap();
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        let out = temp_path("ordinary-source-mode-native");
+        let report = compile_owned(&default_request(
+            path.clone(),
+            target,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{report:?}"
+        );
+        if target == CompileTarget::Jit {
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+        } else {
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(42)
+            );
+            fs::remove_file(out).unwrap();
+        }
+    }
+    fs::write(
+        &path,
+        "#[cfg(docsrs)]fn selected()->i64{7}#[cfg(not(docsrs))]fn selected()->i64{42}fn main()->i64{selected()}",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(!report.success && !report.execution_started, "{report:?}");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_source_trait_bounds_require_exact_owned_implementations() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("source-trait-bounds.rs");
+    for source in [
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T>(row:T)->T where T:Mark{row}fn main()->i64{choose::<Row>(Row{value:42}).value}",
+        "trait Mark{}trait Other{}struct Row{value:i64}impl Mark for Row{}impl Other for Row{}fn choose<T:Mark+Other>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose(row:impl Mark)->i64{42}fn main()->i64{choose(Row{value:7})}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:&T)->&T{row}fn main()->i64{let row=Row{value:42};choose(&row).value}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose(row:&impl Mark)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}type Alias=Row;fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose::<Alias>(Row{value:42}).value}",
+        "mod defs{pub trait Mark{}pub struct Row{pub value:i64}impl Mark for Row{}pub fn choose<T:Mark>(row:T)->T{row}}use defs::choose as select;fn main()->i64{select(defs::Row{value:42}).value}",
+        "mod defs{pub trait Mark{}pub struct Row{pub value:i64}impl Mark for Row{}}use defs::Mark as Bound;fn choose<T:Bound>(row:T)->T{row}fn main()->i64{choose(defs::Row{value:42}).value}",
+        "trait Make{fn make()->f32;}struct Row{value:i64}impl Make for Row{fn make()->f32{7.0}}fn choose<T:Make>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(&self)->f32;}struct Row{value:i64}impl Read for Row{fn read(&self)->f32{7.0}}fn choose<T:Read>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Write{fn write(&mut self,value:i64);}struct Row{value:i64}impl Write for Row{fn write(&mut self,value:i64){self.value=value;}}fn choose<T:Write>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Consume{fn consume(self)->i64;}struct Row{value:i64}impl Consume for Row{fn consume(mut self)->i64{self.value}}fn choose<T:Consume>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}impl Row{fn read(self)->i64{7}}fn choose<T:Read>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(self,left:i64,right:i64)->i64;}struct Row{value:i64}impl Read for Row{fn read(self,left:i64,right:i64)->i64{self.value+left*2-right}}fn choose<T:Read>(row:T)->i64{row.read(19,4)}fn main()->i64{choose(Row{value:8})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}impl Row{fn read(self)->i64{11}}fn choose<T:Read>(row:T,other:Row)->i64{row.read()+other.read()}fn main()->i64{choose(Row{value:31},Row{value:7})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}struct Other{value:i64}impl Read for Row{fn read(self)->i64{self.value}}impl Read for Other{fn read(self)->i64{self.value}}fn choose<T:Read>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:19})+choose(Other{value:23})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}fn choose(row:impl Read)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}fn choose<T:Read>(row:T)->i64 where T:Read{let selected=row;selected.read()}fn main()->i64{choose(Row{value:42})}",
+        "mod defs{pub trait Read{fn read(self)->i64;}pub struct Row{pub value:i64}impl Read for Row{fn read(self)->i64{self.value}}pub fn choose<T:Read>(row:T)->i64{row.read()}}use defs::choose as select;fn main()->i64{select(defs::Row{value:42})}",
+        "mod defs{pub trait Read{fn read(self)->i64;}pub struct Row{pub value:i64}impl Read for Row{fn read(self)->i64{self.value}}}use defs::Read as Bound;fn choose<T:Bound>(row:T)->i64{row.read()}fn main()->i64{choose(defs::Row{value:42})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}struct Other;impl Read for Row{fn read(self)->i64{self.value}}impl Read for Other{fn read(self)->i64{i64::from_str_radix(\"2a\",16).unwrap()}}fn choose<T:Read>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(self,value:u8)->i64;}struct Row{value:i64}impl Read for Row{fn read(self,value:u8)->i64{self.value+value as i64}}fn choose<T:Read>(row:T)->i64{row.read(7)}fn main()->i64{choose(Row{value:35})}",
+        "trait Read{fn read(self,value:bool)->bool;}struct Row{value:i64}impl Read for Row{fn read(self,value:bool)->bool{value}}fn choose<T:Read>(row:T)->i64{if row.read(true){42}else{7}}fn main()->i64{choose(Row{value:35})}",
+        "trait Read{fn read(self,value:f32)->f32;}struct Row{value:i64}impl Read for Row{fn read(self,value:f32)->f32{self.value as f32+value}}fn choose<T:Read>(row:T)->i64{(row.read(4.0)*2.0) as i64}fn main()->i64{choose(Row{value:17})}",
+        "trait Read{fn read(&self)->i64;}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}impl Row{fn read(&self)->i64{7}}fn choose<T:Read>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(&self)->i64;}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}impl Row{fn read(&self)->i64{7}}fn choose<T:Read>(row:&T)->i64{row.read()+row.read()}fn main()->i64{let row=Row{value:21};choose(&row)}",
+        "trait Read{fn read(&self)->i64;}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}fn choose<T:Read>(row:T)->i64{row.read()+row.read()}fn main()->i64{choose(Row{value:21})}",
+        "trait Read{fn read(&self,value:f32)->f32;}struct Row{value:i64}impl Read for Row{fn read(&self,value:f32)->f32{self.value as f32+value}}fn choose<T:Read>(row:&T)->i64{(row.read(4.0)*2.0) as i64}fn main()->i64{let row=Row{value:17};choose(&row)}",
+        "trait Read{fn read(&self)->i64;}struct Row{left:i64,right:i64}impl Read for Row{fn read(&self)->i64{let mut total=self.left;for i in 0..2{total+=self.right;}total}}fn choose<T:Read>(row:&T)->i64{row.read()+row.read()}fn main()->i64{let row=Row{left:3,right:9};choose(&row)}",
+        "trait Take{fn read(self)->i64;}trait Peek{fn read(&self)->i64;}struct Row{value:i64}impl Take for Row{fn read(self)->i64{self.value}}impl Peek for Row{fn read(&self)->i64{self.value+2}}fn take<T:Peek+Take>(row:T)->i64{row.read()}fn peek<T:Take+Peek>(row:&T)->i64{row.read()}fn main()->i64{let row=Row{value:21};take(Row{value:19})+peek(&row)}",
+        "trait Take{fn read(self)->i64;}trait Peek{fn read(&self)->i64;}trait Other{fn read(&self)->i64;}struct Row{value:i64}impl Take for Row{fn read(self)->i64{self.value}}impl Peek for Row{fn read(&self)->i64{7}}impl Other for Row{fn read(&self)->i64{11}}fn choose<T:Peek+Other+Take>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Take{fn read(self)->i64;}trait Peek{fn read(&self)->Row;}struct Row{value:i64}impl Take for Row{fn read(self)->i64{self.value}}impl Peek for Row{fn read(&self)->Row{Row{value:7}}}fn choose<T:Peek+Take>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Take{fn read(self)->Row;}trait Peek{fn read(&self)->i64;}struct Row{value:i64}impl Take for Row{fn read(self)->Row{self}}impl Peek for Row{fn read(&self)->i64{self.value}}fn choose<T:Take+Peek>(row:&T)->i64{row.read()}fn main()->i64{let row=Row{value:42};choose(&row)}",
+    ] {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("source-trait-bounds-out");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                report.success && report.degradations.is_empty(),
+                "{source}: {report:?}"
+            );
+            assert!(report.external_invocations.is_empty());
+            if target == CompileTarget::Jit {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("source-trait-bounds-refusal.rs");
+    for source in [
+        "trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}struct Row{value:i64}fn choose(row:&impl Mark)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}impl Mark for Row{}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}struct Row{value:i64}#[cfg(feature=\"maybe\")]impl Mark for Row{}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}struct Row{value:i64}#[cfg(any())]impl Mark for Row{}fn choose<T:Mark>(row:T)->i64{42}fn main()->i64{let unused=choose(Row{value:7});42}",
+        "mod left{pub trait Mark{}}mod right{pub trait Mark{}}struct Row{value:i64}impl right::Mark for Row{}fn choose<T:left::Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->T{Row{value:42}}fn main()->i64{choose(Row{value:7}).value}",
+        "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->T{let a=row;row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Make{fn make()->bool;}struct Row{value:i64}impl Make for Row{fn make()->i64{42}}fn choose<T:Make>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Make{fn make()->i64;}struct Row{value:i64}impl Make for Row{}fn choose<T:Make>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(&self)->i64;}struct Row{value:i64}impl Read for Row{fn read(&mut self)->i64{42}}fn choose<T:Read>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(&self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{42}}fn choose<T:Read>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(&self)->f32;}struct Row{value:i64}impl Read for Row{fn read(&self)->f64{42.0}}fn choose<T:Read>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(&self,value:&str)->i64;}struct Row{value:i64}impl Read for Row{fn read(&self,value:&'static str)->i64{42}}fn choose<T:Read>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}mod left{pub struct Row{pub value:i64}}mod right{pub struct Row{pub value:i64}}impl Mark for left::Row{}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(right::Row{value:42}).value}",
+        "trait Mark:Missing{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Mark{}struct Row{value:i64}impl<T> Mark for T{}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "type Mark=i64;struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}fn choose<T:Read>(row:T)->i64{row.read()+row.read()}fn main()->i64{choose(Row{value:21})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}fn choose<T:Read>(row:T)->T{row.read()}fn main()->i64{choose(Row{value:42}).value}",
+        "trait Read{fn read(self,value:i64)->i64;}struct Row{value:i64}impl Read for Row{fn read(self,value:i64)->i64{self.value+value}}fn choose<T:Read>(row:T)->i64{row.read(true)}fn main()->i64{choose(Row{value:41})}",
+        "trait Read{fn read(self,value:i64)->i64;}struct Row{value:i64}impl Read for Row{fn read(self,value:i64)->i64{self.value+value}}fn choose<T:Read>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(self)->i64;}trait Other{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}impl Other for Row{fn read(self)->i64{7}}fn choose<T:Read+Other>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Row{fn read(self)->i64{self.value}}fn choose<T:Read>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}fn choose<T>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Read{fn read(self,value:i64)->i64;}struct Row{value:i64}impl Read for Row{fn read(self,value:i64)->i64{self.value+value}}fn choose<T:Read,U>(row:T,value:U)->i64{row.read(value)}fn main()->i64{choose(Row{value:1},41i64)}",
+        "trait Read{fn read(self,value:i64)->i64;}struct Row{value:i64}impl Read for Row{fn read(self,value:i64)->i64{self.value+value}}fn choose<T:Read>(row:T)->i64{let unused=row.read(41u64);42}fn main()->i64{choose(Row{value:1})}",
+        "trait Read{fn read(self,value:u8)->i64;}struct Row{value:i64}impl Read for Row{fn read(self,value:u8)->i64{self.value+value as i64}}fn choose<T:Read>(row:T)->i64{row.read(256)}fn main()->i64{choose(Row{value:1})}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}fn choose<T:Read>(row:T)->bool{row.read()}fn main()->i64{if choose(Row{value:42}){42}else{7}}",
+        "trait Read{fn read(self)->i64;}struct Row{value:i64}impl Read for Row{fn read(self)->i64{self.value}}fn choose<T:Read>(row:&T)->i64{row.read()}fn main()->i64{let row=Row{value:42};choose(&row)}",
+        "trait Read{fn read(&'static self)->i64;}struct Row{value:i64}impl Read for Row{fn read(&'static self)->i64{self.value}}fn choose<T:Read>(row:&T)->i64{row.read()}fn main()->i64{let row=Row{value:42};choose(&row)}",
+        "trait Take{fn read(self)->i64;}trait Other{fn read(self)->Row;}struct Row{value:i64}impl Take for Row{fn read(self)->i64{self.value}}impl Other for Row{fn read(self)->Row{self}}fn choose<T:Take+Other>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Take{fn read(self)->Row;}trait Peek{fn read(&self)->i64;}struct Row{value:i64}impl Take for Row{fn read(self)->Row{self}}impl Peek for Row{fn read(&self)->i64{self.value}}fn choose<T:Take+Peek>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Peek{fn read(&self)->i64;}trait Other{fn read(&self)->Row;}struct Row{value:i64}impl Peek for Row{fn read(&self)->i64{self.value}}impl Other for Row{fn read(&self)->Row{Row{value:7}}}fn choose<T:Peek+Other>(row:&T)->i64{row.read()}fn main()->i64{let row=Row{value:42};choose(&row)}",
+        "trait Take{fn read(self,value:i64)->i64;}trait Peek{fn read(&self)->i64;}struct Row{value:i64}impl Take for Row{fn read(self,value:i64)->i64{self.value+value}}impl Peek for Row{fn read(&self)->i64{self.value}}fn choose<T:Take+Peek>(row:T)->i64{row.read()}fn main()->i64{choose(Row{value:42})}",
+        "trait Write{fn read(&mut self)->i64;}trait Peek{fn read(&self)->i64;}struct Row{value:i64}impl Write for Row{fn read(&mut self)->i64{7}}impl Peek for Row{fn read(&self)->i64{self.value}}fn choose<T:Write+Peek>(row:&mut T)->i64{row.read()}fn main()->i64{let mut row=Row{value:42};choose(&mut row)}",
+    ] {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("source-trait-bounds-refusal-out");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                !report.success && !report.execution_started,
+                "{source}: {report:?}"
+            );
+            assert_eq!(report.eval_result, None);
+            assert_eq!(report.artifact_path, None);
+            assert!(report.external_invocations.is_empty());
+            assert!(!out.exists());
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_item_macros_own_generated_layouts_and_preserve_contexts() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("item-macros.rs");
+    for source in [
+        r#"
+            macro_rules! keyword { (pub pub) => {}; (struct struct) => {}; }
+            macro_rules! record {
+                ($(#[$attr:meta])* $pub:ident $struct:ident $name:ident $body:tt) => {
+                    keyword!(pub $pub); keyword!(struct $struct);
+                    $(#[$attr])* $pub $struct $name $body
+                    impl $name {
+                        fn summary(&self) -> String {
+                            let label = "row";
+                            format!("{label }")
+                        }
+                    }
+                };
+            }
+            record! { #[repr(C)] pub struct Row { pub left: i64, pub right: i64 } }
+            fn read(row: &Row) -> i64 { row.left * 2 + row.right }
+            fn main() -> i64 { read(&Row { left: 17, right: 8 }) }
+        "#,
+        r#"
+            macro_rules! function {
+                ($name:ident $body:tt) => {
+                    fn $name() -> i64 { let local = 19; $body; local + 23 }
+                };
+            }
+            function!(answer { let local = 7; let _ = local; });
+            fn main() -> i64 { answer() }
+        "#,
+        r#"
+            fn local() -> i64 { 42 }
+            macro_rules! function {
+                () => { fn answer() -> i64 { let local = local(); { let local = 7; let _ = local; } local } };
+            }
+            function!();
+            fn main() -> i64 { answer() }
+        "#,
+        r#"
+            macro_rules! method {
+                ($args:tt, $body:tt) => {
+                    struct Row { field: i64 }
+                    impl Row { fn read$args -> i64 { $body } }
+                };
+            }
+            method!((&self), { self.field });
+            fn main() -> i64 { Row { field: 42 }.read() }
+        "#,
+        r#"
+            #[macro_use] mod definitions {
+                macro_rules! rows {
+                    ($($name:ident($($field:ident),*));*) => {
+                        $(struct $name { $($field: i64),* })*
+                    };
+                }
+            }
+            rows!(Empty(); Row(left, right); Last());
+            fn main() -> i64 { let row = Row { left: 19, right: 23 }; row.left + row.right }
+        "#,
+        r#"
+            macro_rules! inner {
+                (repr(C)) => { struct Wrong; };
+                ($attr:meta) => { #[$attr] struct Row { value: i64 } };
+            }
+            macro_rules! outer { ($attr:meta) => { inner!($attr); }; }
+            outer!(repr(C));
+            fn main() -> i64 { Row { value: 42 }.value }
+        "#,
+        r#"
+            macro_rules! compile_error { () => { struct Row { value: i64 } }; }
+            macro_rules! outer { () => { compile_error!(); }; }
+            outer!();
+            fn main() -> i64 { Row { value: 42 }.value }
+        "#,
+    ] {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("item-macros-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(report.success, "{source}: {report:?}");
+            assert!(report.external_invocations.is_empty(), "{report:?}");
+            if target == CompileTarget::Jit {
+                assert_eq!(
+                    report.eval_result,
+                    Some(EvalValue::Int(42)),
+                    "{source}: {report:?}"
+                );
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_item_macros_refuse_ambiguity_and_receiver_capture() {
+    let path = temp_path("invalid-item-macros.rs");
+    for source in [
+        "macro_rules! m { ($($x:ident)* last) => {}; } m!(last); fn main()->i64{42}",
+        "macro_rules! m { ($(($x:ident))* (last)) => {}; } m!((last)); fn main()->i64{42}",
+        "macro_rules! m { ($($($x:ident)*)*) => {}; } m!(); fn main()->i64{42}",
+        "macro_rules! m { ($body:tt) => {struct Row{value:i64}impl Row{fn read(&self)->i64{$body}}}; } m!({self.value}); fn main()->i64{42}",
+        "macro_rules! m { ($arg:tt) => {struct Row{value:i64}impl Row{fn read(&self)->i64{let _=format!(\"{}\",$arg);42}}}; } m!(self); fn main()->i64{42}",
+        "macro_rules! m { ($body:tt) => {struct Row{value:i64}impl Row{fn read(&self)->Vec<i64>{$body}}}; } m!({vec![self.value;1]}); fn main()->i64{42}",
+        "macro_rules! m { ($body:tt) => {struct Row{value:i64}impl Row{fn read(&self)->String{$body}}}; } m!({format!(\"{self}\")}); fn main()->i64{42}",
+        "fn local()->i64{42} macro_rules! m { () => {fn answer()->i64{let local=7;fn inner()->i64{local()}inner()}}; } m!(); fn main()->i64{answer()}",
+        "macro_rules! m { () => {compile_error!(\"invalid declaration\");}; } m!(); fn main()->i64{42}",
+    ] {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("invalid-item-macros-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                !report.success && !report.execution_started,
+                "{source}: {report:?}"
+            );
+            assert!(report.external_invocations.is_empty(), "{report:?}");
+            assert!(!out.exists(), "{report:?}");
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_borrowed_record_parameters_preserve_caller_storage() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("borrowed-record.rs");
+    for body in [
+        "fn main()->i64{let mut rows=[Row{left:3,right:7},Row{left:11,right:17}];for row in &mut rows{update(row);}rows[0].right+rows[1].right+4}",
+        "fn main()->i64{let mut rows=[Row{left:3,right:7},Row{left:11,right:17}];for row in rows.iter_mut(){update(row);}rows[0].right+rows[1].right+4}",
+        "fn read(row:&Row)->i64{row.left+row.right}fn main()->i64{let rows=[Row{left:3,right:7},Row{left:11,right:17}];let mut sum=4;for row in rows.iter(){sum+=read(row);}sum}",
+        "fn main()->i64{let mut rows=[Row{left:3,right:7},Row{left:11,right:17},Row{left:5,right:13}];for row in &mut rows{if row.left==3{continue;}update(row);break;}rows[0].right+rows[1].right+rows[2].right-6}",
+        "fn apply(rows:&mut[Row;2]){for row in rows{update(row);}}fn main()->i64{let mut rows=[Row{left:3,right:7},Row{left:11,right:17}];apply(&mut rows);rows[0].right+rows[1].right+4}",
+        "fn read(row:&Row)->i64{row.left+row.right}fn sum(rows:&[Row;2])->i64{let mut result=4;for row in rows{result+=read(row);}result}fn main()->i64{let rows=[Row{left:3,right:7},Row{left:11,right:17}];sum(&rows)}",
+        "fn make()->Box<Row>{Box::new(Row{left:19,right:23})}fn main()->i64{let mut value=make();update(&mut value);value.right}",
+        "fn apply<T>(value:&mut Row,unused:T){value.right+=value.left;}fn make()->Box<Row>{Box::new(Row{left:19,right:23})}fn main()->i64{let mut value=make();apply(&mut value,7u8);value.right}",
+        "fn make(left:i64,right:i64)->Box<Row>{Box::new(Row{left,right})}fn read(value:&Row)->i64{value.right}fn main()->i64{let mut value=make(19,23);let guard=make(3,7);update(&mut value);read(&value)+guard.right-7}",
+        "fn main()->i64{let mut value=Box::<Row>::new(Row{left:19,right:3});value.right=23;update(&mut value);value.right}",
+        "type Owned=Box<Row>;fn main()->i64{let mut value=Owned::new(Row{left:19,right:23});update(&mut value);let result=*value;result.right}",
+        "fn main()->i64{let row=Row{left:19,right:23};let value=Box::<&Row>::new(&row);value.left+value.right}",
+        "fn main()->i64{let mut row=Row{left:19,right:23};let mut value=Box::<&mut Row>::new(&mut row);value.right+=value.left;row.right}",
+        "fn read(value:&&Row)->i64{value.left+value.right}fn main()->i64{let row=Row{left:19,right:23};let value=Box::<&Row>::new(&row);read(&value)}",
+        "fn apply(value:&mut&mut Row){value.right+=value.left;}fn main()->i64{let mut row=Row{left:19,right:23};let mut value=Box::<&mut Row>::new(&mut row);apply(&mut value);row.right}",
+        "fn main()->i64{let mut value=Box::new(Box::new(Row{left:19,right:23}));value.right+=value.left;value.right}",
+        "struct Node{value:i64,next:Option<Box<Node>>}fn make()->Box<Node>{Box::new(Node{value:19,next:Some(Box::new(Node{value:23,next:None}))})}fn main()->i64{let node=make();match node.next{Some(tail)=>node.value+tail.value,None=>9}}",
+        "fn main()->i64{let value:Option<Box<Row>>=None;match value{Some(row)=>row.left,None=>42}}",
+        "static mut CALLS:i64=0;fn make()->Box<Row>{unsafe{CALLS+=1;}Box::new(Row{left:19,right:22})}fn main()->i64{let row=*make();row.left+row.right+unsafe{CALLS}}",
+        "fn main()->i64{let value=Box::<i64>::new(42);*value}",
+        "fn read(value:&Box<i64>)->i64{**value}fn main()->i64{let value=Box::new(42i64);read(&value)}",
+        "fn read(value:&&Box<i64>)->i64{***value}fn main()->i64{let value=Box::new(40i64);let reference=&value;read(&reference)+2}",
+        "fn read(value:&Box<Box<Row>>)->i64{(***value).left+(***value).right}fn main()->i64{let value=Box::new(Box::new(Row{left:19,right:23}));read(&value)}",
+        "fn take(value:Box<Box<Row>>)->Box<Row>{*value}fn main()->i64{let value=take(Box::new(Box::new(Row{left:19,right:23})));value.left+value.right}",
+        "fn read(value:&Box<Row>)->i64{(**value).left+(**value).right}fn main()->i64{let value=Box::new(Row{left:19,right:23});read(&value)}",
+        "fn apply(value:&mut Box<Row>){(**value).right+=(**value).left;}fn main()->i64{let mut value=Box::new(Row{left:19,right:23});apply(&mut value);value.right}",
+        "static mut CALLS:i64=0;fn reference(value:&Box<Row>)->&Box<Row>{unsafe{CALLS+=1;}value}fn main()->i64{let value=Box::new(Row{left:19,right:40});let result=(&**reference(&value)).right;result+unsafe{CALLS}+1}",
+        "fn boxed<T>(value:T)->Box<T>{Box::new(value)}fn main()->i64{let mut value=boxed(Row{left:19,right:23});update(&mut value);value.right}",
+        "use std::boxed::Box as Heap;fn main()->i64{let mut value=Heap::new(Row{left:19,right:23});update(&mut value);value.right}",
+        "fn main()->i64{let mut value=Row{left:19,right:23};update(&mut value);value.right}",
+        "struct Bag{items:Vec<i64>}fn apply(bag:&mut Bag){bag.items[0]+=bag.items[1];}fn main()->i64{let mut bag=Bag{items:vec![19,23]};apply(&mut bag);bag.items[0]}",
+        "fn main()->i64{let mut value=Row{left:19,right:23};let alias=&mut value;update(alias);value.right}",
+        "struct Outer{guard:i64,row:Row}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:19,right:23}};update(&mut outer.row);outer.row.right+outer.guard-7}",
+        "struct Outer{guard:i64,row:Row}fn relay(outer:&mut Outer){update(&mut outer.row);}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:19,right:23}};relay(&mut outer);outer.row.right+outer.guard-7}",
+        "fn copy(mut value:Row){value.right=0;}fn read(value:&Row)->i64{value.right}fn main()->i64{let mut value=Row{left:19,right:23};update(&mut value);copy(value);read(&value)}",
+        "struct Holder<'a>{guard:i64,row:&'a mut Row}fn relay(holder:&mut Holder){update(holder.row);}fn main()->i64{let mut value=Row{left:19,right:23};let mut holder=Holder{guard:7,row:&mut value};relay(&mut holder);holder.row.right+holder.guard-7}",
+        "struct Holder<'a>{guard:i64,row:&'a mut Row}fn main()->i64{let mut value=Row{left:19,right:23};let holder=Holder{guard:7,row:&mut value};let guard=holder.guard;holder.row.right+=holder.row.left;value.right+guard-7}",
+        "struct Outer{guard:i64,row:Row}fn replace(outer:&mut Outer){outer.row=Row{left:19,right:23};}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:3,right:5}};replace(&mut outer);outer.row.left+outer.row.right+outer.guard-7}",
+        "struct Outer{guard:i64,row:Row}struct Wrap<'a>{outer:&'a mut Outer}fn replace(wrapper:&mut Wrap){wrapper.outer.row=Row{left:19,right:23};}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:3,right:5}};let mut wrapper=Wrap{outer:&mut outer};replace(&mut wrapper);outer.row.left+outer.row.right+outer.guard-7}",
+        "fn relay(value:&mut Row)->&mut Row{while value.left<19{value.left+=1;}value}fn main()->i64{let mut value=Row{left:17,right:23};let alias=relay(&mut value);update(alias);value.right}",
+        "struct Outer{guard:i64,row:Row}fn project(outer:&mut Outer)->&mut Row{while outer.row.left<19{outer.row.left+=1;}&mut outer.row}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:17,right:23}};let alias=project(&mut outer);update(alias);outer.row.right+outer.guard-7}",
+        "struct Outer{guard:i64,row:Row}fn apply<T>(row:&mut Row,unused:T){row.right=row.right+row.left;}fn relay(outer:&mut Outer){match outer{Outer{row,guard:_}=>apply(row,7u8)}}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:19,right:23}};relay(&mut outer);outer.row.right+outer.guard-7}",
+        "struct Outer{guard:i64,row:Row}fn apply<T>(row:&mut Row,unused:T){row.right=row.right+row.left;}fn relay(outer:&mut Outer){match outer{Outer{row,guard:_}if row.left==19=>apply(row,7u8),_=>()}}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:19,right:23}};relay(&mut outer);outer.row.right+outer.guard-7}",
+        "struct Outer{guard:i64,row:Row}struct Wrap<'a>{outer:&'a mut Outer}fn apply<T>(row:&mut Row,unused:T){row.right=row.right+row.left;}fn relay(wrapper:&mut Wrap){match wrapper{Wrap{outer:Outer{row,guard:_}}=>apply(row,7u8)}}fn main()->i64{let mut outer=Outer{guard:7,row:Row{left:19,right:23}};let mut wrapper=Wrap{outer:&mut outer};relay(&mut wrapper);outer.row.right+outer.guard-7}",
+        "fn read(value:&i64)->i64{*value}fn main()->i64{let row=Row{left:40,right:7};read(&row.left)+2}",
+        "fn read(value:&&i64)->i64{**value}fn main()->i64{let value=40i64;let reference=&value;read(&reference)+2}",
+        "fn read(value:&bool)->bool{*value}fn main()->i64{let value=true;if read(&value){42}else{7}}",
+        "fn read(value:&f64)->f64{*value}fn main()->i64{let value=40.5f64;if read(&value)+1.5f64==42.0f64{42}else{7}}",
+        "static mut CALLS:i64=0;fn reference(value:&i64)->&i64{unsafe{CALLS+=1;}value}fn main()->i64{let value=40i64;let result=*reference(&value);result+unsafe{CALLS}+1}",
+        "enum Cell{Number{value:i64},Empty}fn read(cell:&Cell)->i64{match cell{Cell::Number{value}=>*value,Cell::Empty=>7,_=>9}}fn main()->i64{read(&Cell::Number{value:42})}",
+    ] {
+        let source = format!(
+            "#[derive(Clone,Copy)]struct Row{{left:i64,right:i64}}fn update(value:&mut Row){{value.right+=value.left;}}{body}"
+        );
+        fs::write(&path, &source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("borrowed-record-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(report.success, "{source}: {report:?}");
+            if target == CompileTarget::Jit {
+                assert_eq!(
+                    report.eval_result,
+                    Some(EvalValue::Int(42)),
+                    "{source}: {report:?}"
+                );
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+    }
+    for source in [
+        "struct Row{left:i64,right:i64}fn apply<T>(row:&mut Row,tag:T){row.right=42;}fn main()->i64{let rows=[Row{left:3,right:7}];for row in &rows{apply(row,7u8);}42}",
+        "struct Row{left:i64,right:i64}fn apply(rows:&[Row;1]){for row in rows.iter_mut(){row.right=42;}}fn main()->i64{42}",
+        "struct Row{left:i64,right:i64}fn main()->i64{let rows=[Row{left:3,right:7}];for row in rows.iter(7){row.right;}42}",
+        "struct Row{left:i64,right:i64}fn apply(value:&mut Row){value.right=42;}fn main()->i64{let value=Box::new(Row{left:19,right:23});apply(&value);42}",
+        "struct Row{left:i64,right:i64}fn main()->i64{let value:Box<Row>=Box::new(&Row{left:19,right:23});42}",
+        "struct Row{left:i64,right:i64}fn main()->i64{let value:Box<u32>=Box::<i64>::new(42);42}",
+        "struct Row{left:i64,right:i64}fn main()->i64{let value=Box::<Row>::new(42);42}",
+        "fn main()->i64{let value=Box::<&i64>::new(42);42}",
+        "fn main()->i64{let value=Box::<&mut f64>::new(42.0);42}",
+        "struct Row{left:i64,right:i64}fn main()->i64{let value=Box::new::<Row>(Row{left:19,right:23});42}",
+        "fn duplicate<T>(value:Box<T>)->(Box<T>,Box<T>){(value,value)}fn main()->i64{let values=duplicate(Box::new(42i64));42}",
+        "fn invalid<T>(value:T)->Box<T>{Box::new(1)}fn main()->i64{let value=invalid(true);42}",
+        "fn invalid(value:&i64)->Box<&i64>{Box::<&i64>::new(42)}fn main()->i64{42}",
+        "fn main()->i64{let value:Option<i64>=None;match value{Some(x)if x>0=>x,None=>42}}",
+        "fn main()->i64{let value:Option<i64>=Some(7);match value{Some(0)=>42,None=>9}}",
+        "struct Row{left:i64,right:i64}struct Outer{row:Row}fn apply<T>(row:&mut Row,unused:T){row.right=row.right+row.left;}fn relay(outer:&Outer){match outer{Outer{row}=>apply(row,7u8)}}fn main()->i64{let outer=Outer{row:Row{left:19,right:23}};relay(&outer);42}",
+        "struct Row{left:i64,right:i64}struct Outer{row:Row}struct Wrap<'a>{outer:&'a mut Outer}fn apply<T>(row:&mut Row,unused:T){row.right=row.right+row.left;}fn relay(wrapper:&Wrap){match wrapper{Wrap{outer:Outer{row}}=>apply(row,7u8)}}fn main()->i64{let mut outer=Outer{row:Row{left:19,right:23}};let wrapper=Wrap{outer:&mut outer};relay(&wrapper);42}",
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            !report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for source in [
+        "struct Pair{x:i64,y:i64}fn main()->i64{let Pair{x,y}=(Pair{x:20,y:22})else{return 9;};x+y}",
+        "struct Row{tag:i64,value:i64}fn main()->i64{let Row{tag:0,value}=(Row{tag:1,value:9})else{return 42;};value}",
+        "fn main()->i64{let value=41;let (0,value)=(1,9)else{return value+1;};value}",
+        "static mut CALLS:i64=0;fn read()->(i64,i64){unsafe{CALLS+=1;}(0,41)}fn main()->i64{let(0,value)=read()else{return 9;};value+unsafe{CALLS}}",
+        "fn main()->i64{let mut n=0;while n<2{n+=1;let(0,value)=(n,9)else{continue;};return value;}42}",
+        "enum Node{Number(i64),Ident(String),End}fn read(node:&Node)->i64{let Node::Ident(text)=node else{return 9;};text.len()as i64+40}fn main()->i64{read(&Node::Ident(\"2a\".to_string()))}",
+        "enum Node{Number(i64),Ident(String),End}fn read(node:Node)->i64{let Node::Number(value)=node else{return 42;};value}fn main()->i64{read(Node::End)}",
+        "enum Node{Data{x:i64,y:i64},End}static mut N:i64=0;fn step()->i64{unsafe{N+=1;N}}fn main()->i64{let Node::Data{x,y}=(Node::Data{y:step(),x:step()})else{return 9;};x*20+y+1}",
+        "enum State{Cold=-7,Hot=9}fn main()->i64{match State::Hot{State::Cold=>9,State::Hot=>42,_=>0}}",
+        "enum State{Cold=-7,Hot=9}use State::*;fn main()->i64{match State::Hot{Cold=>9,Hot=>42,_=>0}}",
+        "enum State{Cold=-7,Hot=9}use State::{Cold,Hot};fn main()->i64{match Hot{Cold=>9,Hot=>42,_=>0}}",
+        "enum State{Cold=-7,Hot=9}use State as Mode;fn main()->i64{match Mode::Hot{Mode::Cold=>9,Mode::Hot=>42,_=>0}}",
+        "mod states{pub enum State{Cold,Hot}pub use State::*;}use states::*;fn main()->i64{match Hot{Cold=>9,Hot=>42,_=>0}}",
+        "enum State{Cold,Hot}use State::Hot as Warm;fn main()->i64{let Warm=State::Cold else{return 42;};9}",
+        "enum First{Tag}enum Second{Tag}use First::*;fn main()->i64{use Second::Tag;match Second::Tag{Tag=>42,_=>9}}",
+        "enum Outcome{Ok(i64),Err(i64)}use Outcome::*;fn read()->Outcome{Ok(42)}fn main()->i64{match read(){Ok(value)=>value,Err(_)=>9,_=>0}}",
+        "enum Outcome{Ok(i64),Err(i64)}use Outcome::*;fn read()->Outcome{Err(42)}fn main()->i64{match read(){Ok(_)=>9,Err(value)=>value,_=>0}}",
+        "enum Outcome{Ok(i64),Err(i64)}use Outcome::*;fn main()->i64{let mut result=9;if let Err(value)=Err(42){result=value;}result}",
+        "fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
+        "fn read()->Option<u32>{None}fn main()->i64{let Some(value)=read()else{return 42;};value as i64}",
+        "fn read()->Option<u32>{Some(0)}fn main()->i64{match read(){None=>9,Some(value)=>value as i64+42,_=>0}}",
+        "use core::option::Option::{Some as Present,None as Empty};type Maybe=Option<u32>;fn read()->Maybe{Present(42)}fn main()->i64{match read(){Empty=>9,Present(value)=>value as i64,_=>0}}",
+        "fn read()->Option<Option<u32>>{Some(Some(42))}fn main()->i64{match read(){Some(Some(value))=>value as i64,_=>9}}",
+        "fn id<T>(value:Option<T>)->Option<T>{value}fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=id(read())else{return 9;};value as i64}",
+        "fn read(value:Option<u32>)->i64{match value{Some(value)=>value as i64,_=>9}}fn main()->i64{read(Some(42))}",
+        "use core::option::Option::*;fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
+        "mod mir{pub type VReg=u32;}use mir::*;fn read()->Result<Option<VReg>,String>{Ok(Some(42))}fn main()->Result<i64,String>{let Some(value)=read()?else{return Ok(9);};Ok(value as i64)}",
+        "fn read()->Option<&'static str>{Some(\"2a\")}fn main()->i64{let Some(value)=read()else{return 9;};value.len()as i64+40}",
+        "fn read()->Option<&'static str>{None}fn main()->i64{let Some(value)=read()else{return 42;};value.len()as i64}",
+        "fn read<'a>(value:&'a str)->Option<&'a str>{Some(value)}fn main()->i64{let Some(value)=read(\"2a\")else{return 9;};value.len()as i64+40}",
+        "struct Row{left:i64,right:i64}fn read<'a>(row:&'a Row)->Option<&'a Row>{Some(row)}fn main()->i64{let row=Row{left:19,right:23};let Some(value)=read(&row)else{return 9;};value.left+value.right}",
+        "struct Row{left:i64,right:i64}fn read<'a>(row:&'a Row)->Option<&'a Row>{None}fn main()->i64{let row=Row{left:19,right:23};let Some(value)=read(&row)else{return row.left+row.right;};value.right}",
+        "struct Row{left:i64,right:i64}fn read<'a>(row:&'a mut Row)->Option<&'a mut Row>{while row.left<19{row.left+=1;}Some(row)}fn main()->i64{let mut row=Row{left:17,right:23};let Some(value)=read(&mut row)else{return 9;};value.right+=value.left;row.right}",
+        "mod data{pub struct Row{pub left:i64,pub right:i64}}type Pair=data::Row;fn read<'a>(row:&'a mut Pair)->Option<&'a Pair>{Some(row)}fn main()->i64{let mut row=Pair{left:19,right:23};let Some(value)=read(&mut row)else{return 9;};value.left+value.right}",
+        "mod data{pub struct Row{pub x:i64,pub y:i64}}use data::Row as Pair;fn read()->Option<Pair>{Some(data::Row{x:19,y:23})}fn main()->i64{let Some(value)=read()else{return 9;};value.x+value.y}",
+        "struct Pair{x:i64,y:i64}fn read()->Option<Pair>{None}fn main()->i64{let Some(value)=read()else{return 42;};value.x+value.y}",
+        "struct Row{name:String,items:Vec<i64>}fn read()->Option<Row>{None}fn main()->i64{let Some(value)=read()else{return 42;};value.name.len()as i64+value.items.len()as i64}",
+    ] {
+        let path = temp_path("owned-let-else.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("owned-let-else-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(report.success, "{source}: {report:?}");
+            if target == CompileTarget::Jit {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42)
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+    for source in [
+        "fn main()->i64{let (0,value)=(1,9)else{(0,42)};value}",
+        "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{match First::Tag{Tag=>9,_=>42}}",
+        "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{if false{match First::Tag{Tag=>9,_=>42};}42}",
+        "fn read()->Option<u32>{Some(42u64)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
+        "fn main()->i64{match (true,42u32){Some(value)=>value as i64,_=>9}}",
+        "fn read()->Option<&'missing str>{Some(\"x\")}fn main()->i64{let Some(value)=read()else{return 9;};value.len()as i64}",
+        "struct Pair{x:i64,y:i64}struct Other{x:i64,y:i64}fn read()->Option<Pair>{Some(Other{x:19,y:23})}fn main()->i64{let Some(value)=read()else{return 9;};value.x+value.y}",
+        "struct Row{left:i64,right:i64}struct Other{left:i64,right:i64}fn read<'a>(row:&'a Other)->Option<&'a Row>{Some(row)}fn main()->i64{let row=Other{left:19,right:23};let Some(value)=read(&row)else{return 9;};value.left+value.right}",
+        "struct Row{left:i64,right:i64}fn read<'a>(row:&'a Row)->Option<&'a mut Row>{Some(row)}fn main()->i64{let row=Row{left:19,right:23};let Some(value)=read(&row)else{return 9;};value.left+value.right}",
+        "struct Row{left:i64,right:i64}fn read<'a>(row:&'a Row)->Option<Row>{Some(row)}fn main()->i64{let row=Row{left:19,right:23};let Some(value)=read(&row)else{return 9;};value.left+value.right}",
+        "struct Row{left:i64,right:i64}fn read<'a>(row:Row)->Option<&'a Row>{Some(row)}fn main()->i64{let row=Row{left:19,right:23};let Some(value)=read(row)else{return 9;};value.left+value.right}",
+        "struct Row{left:i64,right:i64}fn read<'a>(row:&'a Row)->Option<&'a mut Row>{Some(row)}fn main()->i64{42}",
+        "struct Node{next:Node}fn read()->Option<Node>{None}fn main()->i64{let Some(value)=read()else{return 42;};9}",
+    ] {
+        let path = temp_path("owned-let-else-invalid.rs");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            !report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_ordered_map_aliases_construct_owned_empty_storage() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for source in [
+        "type Bindings=std::collections::BTreeMap<(String,String),Result<String,String>>;fn main()->i64{let map=Bindings::new();if map.is_empty() && map.len()==0usize{42}else{9}}",
+        "use std::collections::BTreeMap as Ordered;type Bindings<T>=Ordered<(String,String),Result<T,String>>;fn main()->i64{let map=Bindings::<String>::new();if map.is_empty(){42}else{9}}",
+        "fn main()->i64{let map=std::collections::BTreeMap::<u64,bool>::new();if map.len()==0usize{42}else{9}}",
+        "mod types{pub struct Other;}use crate::types::*;type Bindings=std::collections::BTreeMap<String,Result<String,String>>;fn main()->i64{let map=Bindings::new();if map.is_empty(){42}else{9}}",
+        "mod std{pub mod collections{pub struct BTreeMap;}}type Bindings=::std::collections::BTreeMap<String,bool>;fn main()->i64{let map=Bindings::new();if map.is_empty(){42}else{9}}",
+    ] {
+        let path = temp_path("owned-map.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("owned-map-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(report.success, "{source}: {report:?}");
+            if target == CompileTarget::Jit {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42)
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_owned_u64_parsing_preserves_values_errors_and_mapping_effects() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (text, radix) in [
+        ("2a", 16),
+        ("+2A", 16),
+        ("0", 10),
+        ("101010", 2),
+        ("16", 36),
+        ("18446744073709551615", 10),
+        ("ffffffffffffffff", 16),
+        ("18446744073709551616", 10),
+        ("10000000000000000", 16),
+        ("2", 2),
+        ("-1", 10),
+        ("", 10),
+        ("+", 10),
+        (" 42", 10),
+        ("42 ", 10),
+        ("0x2a", 16),
+        ("42\0", 10),
+        ("٤٢", 10),
+    ] {
+        let main = match u64::from_str_radix(text, radix) {
+            Ok(expected) => format!(
+                "let value=read({text:?},{radix})?;Ok(if value=={expected}u64 && unsafe{{COUNT}}==0 {{42}}else{{9}})"
+            ),
+            Err(_) => format!(
+                "if let Err(_)=read({text:?},{radix}){{return Ok(unsafe{{COUNT}}+41);}}Ok(9)"
+            ),
+        };
+        let source = format!(
+            "static mut COUNT:i64=0;fn mapped()->i64{{unsafe{{COUNT+=1;}}91}}fn read(text:&str,radix:u32)->Result<u64,i64>{{if radix==10{{text.parse::<u64>().map_err(|_|mapped())}}else{{Ok(u64::from_str_radix(text,radix).map_err(|_|mapped())?+0u64)}}}}fn main()->Result<i64,i64>{{{main}}}"
+        );
+        let path = temp_path("owned-u64-parse.rs");
+        fs::write(&path, &source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("owned-u64-parse-native");
+            let request = default_request(path.clone(), target, Some("main"), Some(out.clone()));
+            let report = compile_owned(&request);
+            assert!(report.success, "{text:?}/{radix}: {report:?}");
+            if target == CompileTarget::Jit {
+                assert!(report.execution_started, "{report:?}");
+                assert_eq!(
+                    report.eval_result,
+                    Some(EvalValue::Int(42)),
+                    "{text:?}/{radix}"
+                );
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{text:?}/{radix}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+    for source in [
+        "fn main()->Result<u64,i64>{u64::from_str_radix(42,16).map_err(|_|91)}",
+        "fn main()->Result<u64,i64>{u64::from_str_radix(\"2a\",16u64).map_err(|_|91)}",
+        "fn main()->Result<u64,i64>{u64::from_str_radix(\"2a\").map_err(|_|91)}",
+        "fn main()->Result<u64,i64>{u64::from_str_radix(\"bad\",10).map_err(|error|error)}",
+        "fn main()->Result<u64,i64>{u64::from_str_radix(\"bad\",10).map_err(|_|{return 91;})}",
+        "fn main()->Result<i64,i64>{let first=u64::from_str_radix(\"bad\",10).map_err(|_|91);let second=u64::from_str_radix(\"42\",10).map_err(|_|92);if let Err(_)=first{return Ok(42);}Ok(9)}",
+        "fn main()->Result<i64,i64>{u64::from_str_radix(\"bad\",10).map_err(|_|91);Ok(42)}",
+        "struct str{value:i64}impl str{fn parse<T>(&self)->Result<u64,i64>{Ok(self.value as u64)}}fn read(text:&str)->Result<u64,i64>{text.parse::<u64>().map_err(|_|91)}fn main()->Result<u64,i64>{read(&str{value:7})}",
+        "mod own{pub struct String{pub value:i64}impl String{pub fn parse<T>(&self)->Result<u64,i64>{Ok(self.value as u64)}}}fn read(text:&own::String)->Result<u64,i64>{text.parse::<u64>().map_err(|_|91)}fn main()->Result<u64,i64>{read(&own::String{value:7})}",
+    ] {
+        let path = temp_path("owned-u64-parse-unsupported.rs");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            !report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+        fs::remove_file(path).unwrap();
+    }
+    for radix in [1, 37] {
+        let path = temp_path("owned-u64-invalid-radix.rs");
+        let source = format!(
+            "fn main()->Result<u64,i64>{{u64::from_str_radix(\"42\",{radix}).map_err(|_|91)}}"
+        );
+        fs::write(&path, &source).unwrap();
+        let out = temp_path("owned-u64-invalid-radix-native");
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert!(report.success, "{report:?}");
+        assert!(
+            std::process::Command::new(&out)
+                .status()
+                .unwrap()
+                .code()
+                .is_none(),
+            "out-of-range radix must panic, not map to an error"
+        );
+        fs::remove_file(out).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_borrowed_slices_preserve_lengths_and_element_values() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for source in [
+        "const NAMES:&[&str]=&[\"four\",\"π\"];fn main()->i64{(NAMES[0].len()*10+NAMES[1].len())as i64}",
+        "fn sum(items:&[i64])->i64{items[0]+items[1]}fn main()->i64{sum(&[20,22])}",
+        "fn put(items:&mut[i64]){items[0]=40;}fn main()->i64{let mut items=[20,2];put(&mut items);items[0]+items[1]}",
+    ] {
+        let path = temp_path("borrowed-slice.rs");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            let mut request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+            request.profile = profile;
+            let report = compile_owned(&request);
+            assert!(
+                report.success && report.execution_started,
+                "{source}: {report:?}"
+            );
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+            let out = temp_path("borrowed-slice-native");
+            request.target = CompileTarget::Native;
+            request.out = Some(out.clone());
+            let report = compile_owned(&request);
+            assert!(
+                report.success && report.degradations.is_empty(),
+                "{source}: {report:?}"
+            );
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(42),
+                "{source}"
+            );
+            fs::remove_file(out).unwrap();
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (source, expected) in [
+        (
+            "enum Error{Bad}type Result<T>=std::result::Result<T,Error>;fn check(value:&std::result::Result<i64,bool>)->bool{std::result::Result::is_ok(value)}fn value()->Result<i64>{Ok(42)}fn main()->Result<i64>{value()}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "use core::result::Result as Outcome;type Result<T,E>=Outcome<T,E>;fn value()->Result<i64,bool>{Ok(42)}fn main()->Result<i64,bool>{value()}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "mod std{pub mod result{pub type Result=bool;}}type Answer=std::result::Result;fn main()->Answer{true}",
+            Some(EvalValue::Bool(true)),
+        ),
+        (
+            "type Answer=std::result::Result<i64>;fn main()->Answer{42}",
+            None,
+        ),
+        (
+            "type Answer=std::result::Result<i64,Missing>;fn main()->Answer{42}",
+            None,
+        ),
+        (
+            "const Error:i64=7;type Answer=std::result::Result<i64,Error>;fn main()->Answer{42}",
+            None,
+        ),
+    ] {
+        let path = temp_path("result-alias.rs");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            let mut request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+            request.profile = profile;
+            let report = compile_owned(&request);
+            assert_eq!(report.success, expected.is_some(), "{source}: {report:?}");
+            assert_eq!(report.eval_result, expected, "{source}: {report:?}");
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_unused_constants_do_not_require_runtime_contracts() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (source, executes) in [
+        (
+            "#[cfg(unknown)]mod optional{pub const UNUSED:i64=7;}fn main()->i64{42}",
+            true,
+        ),
+        (
+            "#[cfg(unknown)]mod optional{pub const VALUE:i64=7;}fn main()->i64{optional::VALUE+35}",
+            false,
+        ),
+        (
+            "#[cfg(unknown)]mod optional{pub static UNUSED:i64=7;}fn main()->i64{42}",
+            false,
+        ),
+        ("const UNUSED:i64=missing();fn main()->i64{42}", false),
+        ("const BAD:u8=256;fn main()->i64{42}", false),
+        (
+            "const UNUSED:i64=7;fn main()->i64{let UNUSED=42;UNUSED}",
+            true,
+        ),
+    ] {
+        let path = temp_path("unused-constant.rs");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            let mut request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+            request.profile = profile;
+            let report = compile_owned(&request);
+            assert_eq!(
+                report.success && report.execution_started,
+                executes,
+                "{source} {profile:?}: {report:?}"
+            );
+            if executes {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_native_executables_execute_bodies_and_error_paths() {
+    for (source, status) in [
+        (
+            "var value:Int=19;fn add(x:Int)->Int{return x+23;}fn main()->Int{value=add(value);return value;}",
+            42,
+        ),
+        ("fn main()->void{return;}", 0),
+        ("fn main()->Bool{return true;}", 1),
+        ("fn main()->Int{return 298;}", 42),
+        (
+            "fn fail()->Int{throw 9;}fn main()->Int{try{fail();return 7;}catch 9{return 42;}return 8;}",
+            42,
+        ),
+        ("fn fail()->Int{throw 9;}fn main()->Int{return fail();}", 1),
+        (
+            "fn values()->[Int]{return [20,22];}fn main()->Int{let items=values();return items[0]+items[1];}",
+            42,
+        ),
+    ] {
+        let path = temp_path("linux-native-runtime.in");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            for target_triple in [None, Some("x86_64-unknown-linux-gnu")] {
+                let out = temp_path("linux-native-runtime");
+                let mut request = default_request(
+                    path.clone(),
+                    CompileTarget::Native,
+                    Some("main"),
+                    Some(out.clone()),
+                );
+                request.profile = profile;
+                request.target_triple = target_triple.map(str::to_owned);
+                let report = compile_owned(&request);
+                assert!(
+                    report.success && report.degradations.is_empty(),
+                    "{source} {profile:?} {target_triple:?}: {report:?}"
+                );
+                assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF");
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(status),
+                    "{source} {profile:?} {target_triple:?}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn base_report_populates_fields_correctly() {
+    let request = default_request(
+        PathBuf::from("test.in"),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    );
+    let started = std::time::Instant::now();
+    let jobs = 4;
+    let report = base_report(&request, jobs, started);
+    assert_eq!(report.schema_version, 1);
+    assert!(report.owned);
+    assert_eq!(report.path, "test.in");
+    assert_eq!(report.module_id, "App");
+    assert_eq!(report.target, "jit");
+    assert_eq!(report.entry.as_deref(), Some("main"));
+    assert_eq!(report.linkage, "executable");
+    assert_eq!(report.frontend_level, "unsupported");
+    assert_eq!(report.semantic_level, "failed");
+    assert_eq!(report.backend_level, "owned-native-subset");
+    assert_eq!(report.runtime_level, "inrt-jit");
+    assert_eq!(report.jobs, 4);
+    assert!(!report.success);
+
+    let request_native =
+        default_request(PathBuf::from("test2.in"), CompileTarget::Native, None, None);
+    let report_native = base_report(&request_native, 1, started);
+    assert_eq!(report_native.backend_level, "contract-only");
+    assert_eq!(report_native.runtime_level, "none");
+}
+
+#[test]
 fn unknown_statements_refuse_before_execution_across_profiles() {
     let statement = crate::core_ir::UNSUPPORTED_DEFINED_BODY;
     for (extension, text, marker) in [
@@ -1092,6 +2007,7 @@ fn owned_compile_rejects_unknown_field_write_before_execution() {
 fn rust_jit_executes_explicit_scalar_vector_constructors() {
     for text in [
         "fn main()->i64{let mut items=vec![20];items.extend(vec![22]);items[0]+items[1]}",
+        "struct Bag{tag:i64,items:Vec<i64>}fn make()->Bag{Bag{tag:7,items:vec![13,22]}}fn take(bag:Bag)->i64{bag.tag+bag.items[0]+bag.items[1]}fn main()->i64{take(make())}",
         "mod Vec{pub fn with_capacity(value:i64)->i64{value}} fn main()->i64{Vec::with_capacity(42)}",
         "struct Reader{value:i64} impl Reader{fn take(&self,items:Vec<i64>)->i64{if items.capacity()>=10{self.value}else{0}}} fn main()->i64{let reader=Reader{value:42};reader.take(Vec::with_capacity(10))}",
         "struct Bag{items:Vec<i64>} fn main()->i64{let mut bag=Bag{items:Vec::new()};bag.items=Vec::with_capacity(10);if bag.items.capacity()>=10{42}else{0}}",
@@ -2185,6 +3101,45 @@ fn report_to_json_roundtrip_fields() {
 }
 
 #[test]
+fn report_to_json_serialization_format() {
+    let started = std::time::Instant::now();
+    let request = OwnedCompileRequest {
+        path: std::path::PathBuf::from("/fake/path"),
+        module_id: "test_module".to_string(),
+        parser: crate::parser_registry::ParserCli::In,
+        target: CompileTarget::Native,
+        entry: None,
+        out: None,
+        linkage: crate::native_emit::NativeLinkage::Executable,
+        target_triple: None,
+        jobs: 1,
+        debug: false,
+        profile: crate::emit_profile::EmitProfile::Default,
+        emit: None,
+        base: None,
+    };
+
+    let mut report = crate::owned_compile::report::base_report(&request, 1, started);
+    report.timing_micros = 12345;
+    report.timing_waves_us = Some(vec![12345]);
+
+    let json = crate::owned_compile::report_to_json(&report).expect("Failed to serialize report");
+
+    assert!(json.contains("\"schema_version\": 1"));
+    assert!(json.contains("\"owned\": true"));
+    assert!(json.contains("\"path\": \"/fake/path\""));
+    assert!(json.contains("\"module_id\": \"test_module\""));
+    assert!(json.contains("\"target\": \"native\""));
+    assert!(json.contains("\"linkage\": \"executable\""));
+    assert!(json.contains("\"frontend_level\": \"unsupported\""));
+    assert!(json.contains("\"semantic_level\": \"failed\""));
+    assert!(json.contains("\"backend_level\": \"contract-only\""));
+    assert!(json.contains("\"runtime_level\": \"none\""));
+    assert!(json.contains("\"success\": false"));
+    assert!(json.contains("\"timing_micros\": 12345"));
+}
+
+#[test]
 fn report_carries_core_identity_metadata() {
     if !native_backend::native_subset_host_available() {
         return;
@@ -2415,9 +3370,16 @@ fn cross_target_exit_stubs_reject_observable_entry_bodies() {
         );
         request.target_triple = Some(target.into());
         let result = super::native::compile_native(&module, "App", &request);
+        let expected = if target == "x86_64-unknown-linux-gnu" {
+            // This backend lowers bodies now, but cannot link JIT-only print wrappers.
+            "native ELF unresolved runtime import `print`"
+        } else {
+            "pure scalar exit entry"
+        };
         assert!(
-            matches!(result, Err(ref error) if error.contains("pure scalar exit entry")),
-            "{target}"
+            matches!(result, Err(ref error) if error.contains(expected)),
+            "{target}: {:?}",
+            result.err()
         );
         assert!(!out.exists(), "{target} wrote an incomplete artifact");
     }
@@ -3563,6 +4525,12 @@ fn owned_rust_integer_inference_keeps_valid_selfhost_compile_only() {
         let report = compile_owned(&request);
         assert!(report.success, "{profile:?}: {report:?}");
         assert_eq!(report.reason_code.as_deref(), Some("jit-compiled-only"));
+        assert!(
+            report.degradations.iter().any(|degradation| {
+                degradation.code == "IN3001" && !degradation.reason.is_empty()
+            }),
+            "{profile:?}: {report:?}"
+        );
         assert!(!report.execution_started);
         assert_eq!(report.eval_exit_code, None);
         assert_eq!(report.eval_result, None);
@@ -4357,6 +5325,14 @@ fn owned_rust_array_repeats_preserve_count() {
         (
             "const COUNT: usize = 3; fn main() -> i64 { let mut sum = 0; for value in [7; COUNT] { sum = sum + value; } let COUNT = 0; return sum + COUNT; }",
             21,
+        ),
+        (
+            "struct Row{value:i64}fn choose<T>(a:T,b:T)->T{a}fn step()->i64{2}fn read(row:Row)->i64{match row{Row{value}=>{return choose(value,[step();1][0]);}}}fn main()->i64{read(Row{value:42})}",
+            42,
+        ),
+        (
+            "struct Data{value:i64}struct Row{data:Data}fn choose<T>(data:&Data,unused:T)->i64{data.value}fn step()->i64{2}fn read(row:&Row)->i64{match row{Row{data}=>{return choose(data,[step();1][0]);}}}fn main()->i64{read(&Row{data:Data{value:42}})}",
+            42,
         ),
     ] {
         let path = temp_path("rust-array-repeat.rs");
@@ -7636,6 +8612,41 @@ fn owned_declared_word_io_names_preserve_function_overrides() {
 }
 
 #[test]
+fn sci_generated_services_fail_before_writing_output() {
+    let source = temp_path("sci-array.in");
+    fs::write(&source, "fn main()->[Int]{return [1,2];}").unwrap();
+    for existing in [false, true] {
+        let artifact = temp_path("array.sci");
+        if existing {
+            fs::write(&artifact, b"sentinel").unwrap();
+        }
+        let mut request = default_request(
+            source.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(artifact.clone()),
+        );
+        request.target_triple = Some("x86_64-unknown-none".into());
+        request.emit = Some(OwnedEmit::Sci { base: 0x100000 });
+        let report = compile_owned(&request);
+        assert!(!report.success, "{report:?}");
+        assert_eq!(report.reason_code.as_deref(), Some("sci-lowering-failed"));
+        let error = report.error.as_deref().unwrap();
+        assert!(
+            error.contains("allocator") && error.contains("failure handler"),
+            "{error}"
+        );
+        if existing {
+            assert_eq!(fs::read(&artifact).unwrap(), b"sentinel");
+            fs::remove_file(artifact).unwrap();
+        } else {
+            assert!(!artifact.exists());
+        }
+    }
+    fs::remove_file(source).unwrap();
+}
+
+#[test]
 fn sci_components_preserve_canonical_metadata_and_clear_stale_sidecars() {
     let original = r#"component Services {
  target "x86_64-unknown-none"
@@ -8998,6 +10009,42 @@ fn rust_retained_neg_dispatch_executes_generic_owned_shared_mutable_and_field_pr
             88,
         ),
         (
+            "retained-borrowed-fields",
+            r#"
+            struct Row { left:i64, right:i64 }
+            impl std::ops::Neg for &Row {
+                type Output=i64;
+                fn neg(self)->i64 {
+                    let mut value=self.right;
+                    while value>self.left { value-=1; }
+                    value+self.right
+                }
+            }
+            fn main()->i64 { let row=Row{left:19,right:23}; -(&row) }
+        "#,
+            42,
+        ),
+        (
+            "retained-reference-self-return",
+            r#"
+            struct Row { left:i64, right:i64 }
+            impl<'a> std::ops::Neg for &'a Row {
+                type Output=Self;
+                fn neg(self)->Self {
+                    let mut value=self.right;
+                    while value>self.left { value-=1; }
+                    self
+                }
+            }
+            fn main()->i64 {
+                let row=Row{left:19,right:23};
+                let returned=-(&row);
+                returned.left+returned.right
+            }
+        "#,
+            42,
+        ),
+        (
             "two-forwarding-aliases",
             r#"
             struct Row{x:i64}
@@ -9020,14 +10067,130 @@ fn rust_retained_neg_dispatch_executes_generic_owned_shared_mutable_and_field_pr
         let path = temp_path(&format!("retained-neg-{name}.rs"));
         fs::write(&path, source).unwrap();
         for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
-            let mut request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
-            request.profile = profile;
-            let report = compile_owned(&request);
-            assert!(report.success, "{name} {profile:?}: {report:?}");
-            assert_eq!(
-                report.eval_result,
-                Some(EvalValue::Int(expected)),
-                "{name} {profile:?}: {report:?}"
+            for target in [CompileTarget::Jit, CompileTarget::Native] {
+                let out = temp_path("retained-neg-native");
+                let mut request =
+                    default_request(path.clone(), target, Some("main"), Some(out.clone()));
+                request.profile = profile;
+                let report = compile_owned(&request);
+                assert!(report.success, "{name} {target:?} {profile:?}: {report:?}");
+                if target == CompileTarget::Jit {
+                    assert_eq!(
+                        report.eval_result,
+                        Some(EvalValue::Int(expected)),
+                        "{name} {profile:?}: {report:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        std::process::Command::new(&out).status().unwrap().code(),
+                        Some((expected & 255) as i32),
+                        "{name} {profile:?}"
+                    );
+                    fs::remove_file(out).unwrap();
+                }
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn rust_callable_bounds_execute_exact_function_items_and_anonymous_parameters() {
+    for source in [
+        "fn apply<F:FnMut(i64)->i64>(value:i64,mut f:F)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(40i64,plus)}",
+        "fn apply(value:i64,mut f:impl FnMut(i64)->i64)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(40i64,plus)}",
+        "use std::ops::FnMut as Callback;fn apply<F>(value:i64,mut f:F)->i64 where F:Callback(i64)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(40i64,plus)}",
+        "mod nested{pub fn apply(value:i64,mut f:impl FnMut(i64)->i64)->i64{f(value)}}use nested::apply as run;fn plus(value:i64)->i64{value+2}fn main()->i64{run(40i64,plus)}",
+        "fn apply<T>(value:T,mut f:impl FnMut(T)->i64)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(40i64,plus)}",
+        "struct __in_impl_trait_0{value:i64}fn apply(mut f:impl FnMut(i64)->i64)->__in_impl_trait_0{__in_impl_trait_0{value:f(40i64)}}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus).value}",
+        "fn apply<F:FnMut(i64)->i64>(value:i64,f:&mut F)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{let mut f=plus;apply(40i64,&mut f)}",
+        "fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{f(17i64)+f(21i64)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{let mut sum=0i64;for value in [17i64,21i64]{sum+=f(value);}sum}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply(mut f:impl FnMut(i64,i64)->i64,mut g:impl FnMut()->i64)->i64{f(17i64,g())}fn plus(a:i64,b:i64)->i64{a+b+2}fn seed()->i64{23}fn main()->i64{apply(plus,seed)}",
+        "fn tagged<T>(name:&str,value:T,other:T)->T{if name==\"signal\"{value}else{other}}fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{f(40i64)}fn plus(value:i64)->i64{value+2}fn main()->i64{tagged(\"signal\",apply(plus),7i64)}",
+    ] {
+        let path = temp_path("callable-bound.rs");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            for target in [CompileTarget::Jit, CompileTarget::Native] {
+                let out = temp_path("callable-bound-native");
+                let mut request =
+                    default_request(path.clone(), target, Some("main"), Some(out.clone()));
+                request.profile = profile;
+                let report = compile_owned(&request);
+                assert!(
+                    report.success && report.degradations.is_empty(),
+                    "{source} {target:?} {profile:?}: {report:?}"
+                );
+                if target == CompileTarget::Jit {
+                    assert_eq!(
+                        report.eval_result,
+                        Some(EvalValue::Int(42)),
+                        "{source}: {report:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        std::process::Command::new(&out).status().unwrap().code(),
+                        Some(42),
+                        "{source}"
+                    );
+                    fs::remove_file(out).unwrap();
+                }
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn rust_callable_bounds_refuse_unproved_signatures_traits_and_explicit_anonymous_slots() {
+    for source in [
+        "fn apply<F:FnMut(u64)->i64>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply<F:FnMut(i64)->u64>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply<F:FnMut(i64)->i64+Unknown>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "trait FnMut{}fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply(mut f:impl FnMut(i64)->i64)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply::<fn(i64)->i64>(plus)}",
+        "mod nested{pub fn apply(mut f:impl FnMut(i64)->i64)->i64{42}}use nested::apply as run;fn plus(value:i64)->i64{value+2}fn main()->i64{run::<fn(i64)->i64>(plus)}",
+        "fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{42}unsafe fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{42}extern \"C\" fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "#![no_implicit_prelude] mod nested{pub fn apply(mut f:impl FnMut(i64)->i64)->i64{42}}fn plus(value:i64)->i64{value+2}fn main()->i64{nested::apply(plus)}",
+        "trait FnMut{}mod nested{use super::FnMut;pub fn apply(mut f:impl FnMut(i64)->i64)->i64{42}}fn plus(value:i64)->i64{value+2}fn main()->i64{nested::apply(plus)}",
+        "fn apply(mut f:impl FnMut(i64)->i64)->i64{42}fn main()->i64{let unused=apply::<fn(i64)->i64>;42}",
+        "type A=A;fn apply<F:FnMut(A)->i64>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply<T>(value:T,mut f:impl FnMut(i64)->i64)->T{40i64}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(42i64,plus)}",
+        "fn apply<F:FnMut(i64)->i64>(mut f:F)->F{plus}fn plus(value:i64)->i64{value+2}fn main()->i64{let f=apply(plus);f(40i64)}",
+        "fn apply<T>(value:T,mut f:impl FnMut(T)->i64)->i64{f(40i64)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(42i64,plus)}",
+        "fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{let first=f;let second=f;42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "mod nested{pub fn apply<T>(value:T,mut f:impl FnMut(i64)->i64)->T{40i64}}use nested::apply as run;fn plus(value:i64)->i64{value+2}fn main()->i64{run(42i64,plus)}",
+        "fn apply<T>(values:Vec<T>,mut f:impl FnMut(i64)->i64)->i64{for value in values{let first=value;let second=value;}42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(vec![1i64],plus)}",
+        "fn apply<F:FnMut(i64)->i64>(f:F)->i64{f(40i64)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply<F:FnMut(i64)->i64>(mut f:F)->i64{let g=f;g(40i64)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
+        "fn apply<F:FnMut(i64)->i64>(name:String,mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(\"borrowed\",plus)}",
+    ] {
+        let path = temp_path("callable-bound-unproved.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("callable-bound-unproved-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                !report.success
+                    && !report.execution_started
+                    && report.artifact_path.is_none()
+                    && !out.exists(),
+                "{source}: {report:?}"
             );
         }
         fs::remove_file(path).unwrap();
@@ -9555,9 +10718,13 @@ fn rust_integer_source_errors_refuse_all_profiles_without_artifacts() {
         "fn main()->i64{if false{let value:i8=u64::BITS;}42}",
         "fn main()->i64{let value=u64::MAX;if false{value();}42}",
         "fn main()->i64{if false{({u64::MAX})();}42}",
+        "fn choose<T>(a:T,b:T)->T{a}fn main()->i64{let value=42u64;let result=choose(*&value,7i64);42}",
     ] {
         let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
-        assert!(crate::native_emit::c_backend::emit_c_module(&parsed).is_err());
+        assert!(
+            crate::native_emit::c_backend::emit_c_module(&parsed).is_err(),
+            "{source}"
+        );
         let path = temp_path("integer-source-invalid.rs");
         fs::write(&path, source).unwrap();
         for target in [CompileTarget::Jit, CompileTarget::Native] {
@@ -9718,6 +10885,18 @@ fn rust_concrete_aliases_and_scoped_imports_preserve_values() {
             "type A=B;type B=i64;fn main()->i64{let value:A;value=42;value}",
         ),
         (
+            "owned-glob-in-result",
+            "mod owned{pub type Word=u64;}use owned::*;fn answer()->Result<Word,i64>{Ok(42)}fn main()->Result<Word,i64>{answer()}",
+        ),
+        (
+            "owned-glob-inner-scope",
+            "type Word=u8;mod owned{pub type Word=u64;}fn main()->i64{use owned::*;let value:Word=4294967296;((value>>32)+41)as i64}",
+        ),
+        (
+            "owned-glob-private-reexport-back-edge",
+            "pub use common::*;mod common{pub use inner::*;mod inner{pub use path::*;pub use iter::*;mod path{pub type Word=u64;}mod iter{use crate::Word;pub type Selected=Word;}}}fn main()->i64{let value:Selected=4294967296;((value>>32)+41)as i64}",
+        ),
+        (
             "block-import-chain",
             "mod values{pub fn answer()->i64{42}}fn main()->i64{use values::answer as First;use First as Second;Second()}",
         ),
@@ -9740,6 +10919,10 @@ fn rust_concrete_aliases_and_scoped_imports_preserve_values() {
         (
             "separate-type-and-value-namespaces",
             "type Result=i64;fn Result(value:i64)->i64{if value==0{return 42;}Result(value-1)}fn main()->i64{Result(2)}",
+        ),
+        (
+            "module-and-imported-value-share-name",
+            "mod answer{pub fn answer()->i64{21}}use answer::answer;fn main()->i64{answer()+answer::answer()}",
         ),
         (
             "alias-cfg-control-0",
@@ -9909,6 +11092,11 @@ fn rust_explicit_generic_calls_preserve_concrete_kinds_and_scopes() {
         "mod values{pub fn choose<T>(value:T)->T{value}}use values::choose;fn main()->i64{choose::<u16>(42u16) as i64}",
         "fn choose<T>(value:T)->T{value}fn main()->i64{let pick=choose::<i64>;pick(42)}",
         "fn choose<T>(value:T)->T{value}fn main()->i64{let pick=choose::<u8>;let next=pick;next(42u8) as i64}",
+        "struct Any{value:i64}fn choose<T>(value:T)->T{value}fn main()->i64{let first=choose(Any{value:17});let second=choose::<Any>(Any{value:25});first.value+second.value}",
+        "enum Cell{Number{value:i64},Empty}fn choose<T>(a:T,b:T)->T{a}fn step()->i64{2}fn read(cell:&Cell)->i64{match cell{Cell::Number{value}=>{return choose(*value,[step();1][0]);},Cell::Empty=>7,_=>9}}fn main()->i64{read(&Cell::Number{value:42})}",
+        "fn choose<T>(a:T,b:T)->T{a}fn read(value:&u64)->u64{choose(*value,7u64)}fn main()->i64{let value=42u64;read(&value) as i64}",
+        "struct Row{left:i64,right:i64}fn choose<T>(a:&T,b:&T)->i64{42}fn main()->i64{let value=Box::new(Row{left:19,right:23});let reference=&value;choose(&*reference,&value)}",
+        "struct Row{left:i64,right:i64}fn relay<T>(value:&Box<T>)->&Box<T>{&*value}fn main()->i64{let value=Box::new(Row{left:19,right:23});let reference=relay(&value);reference.left+reference.right}",
     ] {
         let path = temp_path("rust-explicit-generic.rs");
         fs::write(&path, source).unwrap();
@@ -9957,6 +11145,14 @@ fn rust_explicit_generic_type_errors_cannot_disappear_in_cold_branches() {
         "fn choose<T>(value:&T)->T{*value}fn main()->i64{choose::<u8>(&42u8) as i64}",
         "type A=A;struct Row{value:A}fn choose<T>()->i64{42}fn main()->i64{choose::<Row>()}",
         "fn choose<T>(value:&T)->T{*value}fn main()->i64{if false{choose::<u8>(&42u8);}42}",
+        "fn steal<T>(value:&Box<T>)->Box<T>{*value}fn main()->i64{let value=Box::new(42i64);let stolen=steal(&value);*stolen}",
+        "fn steal<T>(value:&Box<T>)->Box<T>{*value}fn main()->i64{if false{let value=Box::new(42i64);let stolen=steal(&value);}42}",
+        "fn steal(value:&Box<i64>)->Box<i64>{*value}fn main()->i64{let value=Box::new(42i64);let stolen=steal(&value);*stolen}",
+        "fn steal(value:&mut Box<i64>)->Box<i64>{*value}fn main()->i64{let mut value=Box::new(42i64);let stolen=steal(&mut value);*stolen}",
+        "fn main()->i64{if false{let value=Box::new(42i64);let reference=&value;*reference;}42}",
+        "fn steal(value:&Box<Box<i64>>)->Box<i64>{**value}fn main()->i64{let value=Box::new(Box::new(42i64));let stolen=steal(&value);*stolen}",
+        "struct Holder{value:Box<i64>}fn steal(holder:&Holder)->Box<i64>{holder.value}fn main()->i64{let holder=Holder{value:Box::new(42i64)};let stolen=steal(&holder);*stolen}",
+        "fn relay<T>(value:&Box<T>)->&Box<T>{&*missing}fn main()->i64{let value=Box::new(42i64);let reference=relay(&value);**reference}",
         "fn choose<T>(value:T)->T{value}fn main()->i64{choose::<u8>(42u16) as i64}",
         "fn bad()->i64 where i64:Iterator{42}fn main()->i64{bad()}",
     ] {
@@ -11323,6 +12519,10 @@ fn rust_ieee_trait_static_calls_preserve_owned_scope_and_dispatch_priority() {
         return;
     }
     for source in [
+        r#"fn value()->i64{42}trait First{fn value()->i64{7}}trait Second{fn value()->i64{9}}fn main()->i64{value()}"#,
+        r#"fn main()->i64{42}trait Decoy{fn main()->i64{7}}"#,
+        r#"mod left{pub fn value()->i64{17}pub trait Make{fn value()->i64{7}}}mod right{pub fn value()->i64{25}pub trait Make{fn value()->i64{9}}}fn main()->i64{left::value()+right::value()}"#,
+        r#"mod source{pub fn value()->i64{42}pub trait Make{fn value()->i64{7}}}use source::value;fn main()->i64{value()}"#,
         r#"mod defs{pub trait Make{fn value()->f32;}pub struct Row;impl Make for Row{fn value()->f32{42.0}}}type Make=u8;fn main()->i64{{use defs::Make;if defs::Row::value()==42.0f32{42}else{7}}}"#,
         r#"mod m{pub trait Make{fn value()->i64;}pub struct Hidden;impl Make for Hidden{fn value()->i64{42}}pub type Alias=Hidden;}use m::Make;fn main()->i64{m::Alias::value()}"#,
         r#"#[derive(Default)]struct Item;trait Make{fn default()->i64;}impl Make for Item{fn default()->i64{7}}impl Item{fn default()->i64{42}}fn main()->i64{Item::default()}"#,
@@ -11610,4 +12810,38 @@ fn rust_nested_function_qualification_preserves_privacy_and_conditional_refusal(
         }
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn test_finalize_report() {
+    let mut request = default_request(PathBuf::from("test.rs"), CompileTarget::Native, None, None);
+    request.jobs = 2;
+    let started = Instant::now();
+    let mut base = base_report(&request, request.jobs, started);
+    base.success = true;
+
+    // Test success case
+    let cwd = std::path::Path::new(".");
+    let report_success = finalize_report(base.clone(), started, cwd, "hash1");
+    assert!(report_success.success);
+    assert!(report_success.timing_waves_us.is_some());
+    assert_eq!(report_success.timing_waves_us.as_ref().unwrap().len(), 2);
+
+    // Test forbidden invocation case
+    let _token = crate::external_guard::ExternalInvocationGuard::enter();
+    crate::external_guard::ExternalInvocationGuard::record("rustc");
+    let report_failure = finalize_report(base.clone(), started, cwd, "hash2");
+    assert!(!report_failure.success);
+    assert_eq!(
+        report_failure.reason_code.as_deref(),
+        Some("external-tool-invoked")
+    );
+    assert_eq!(
+        report_failure.reason.as_deref(),
+        Some("forbidden external tool invocation(s): rustc")
+    );
+    assert_eq!(
+        report_failure.error.as_deref(),
+        Some("forbidden external tool invocation(s): rustc")
+    );
 }
