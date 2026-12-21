@@ -111,6 +111,19 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
             .entry(node_txt(src, name).trim().to_string())
             .or_default() += 1;
     }
+    // A name the top level binds may hide `exports`, `module`, `require` or `Object`.
+    let mut shadowing: HashSet<String> = bound.keys().cloned().collect();
+    for statement in root.named_children(&mut root.walk()) {
+        let declaration = match statement.kind() {
+            "export_statement" => statement.child_by_field_name("declaration"),
+            _ => Some(statement),
+        };
+        if let Some(class) = declaration.filter(|node| node.kind() == "class_declaration")
+            && let Some(name) = class.child_by_field_name("name")
+        {
+            shadowing.insert(node_txt(src, name).trim().to_string());
+        }
+    }
     for f in func_nodes {
         if let Some(d) = js_function_decl(src, f, strict) {
             decls.push(d);
@@ -144,19 +157,28 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
         // assignment to a property decides what the package offers.
         let mut assignments: Vec<(String, Option<Decl>)> = Vec::new();
         let mut last: HashMap<String, usize> = HashMap::new();
+        let mut marker = false;
+        let mut marker_property = false;
         // The statements are read once, in order. One Inauguration cannot
         // follow may change any function of the package.
         for statement in root.named_children(&mut root.walk()) {
-            match followed(src, statement, &functions) {
+            match followed(src, statement, &functions, &shadowing) {
                 Followed::Export(property, function) => {
+                    marker_property |= property == "__esModule";
                     last.insert(property.clone(), assignments.len());
                     assignments.push((property, function));
                 }
+                Followed::Marker => marker = true,
                 Followed::Declaration => {}
                 Followed::Not(kind) => {
                     unfollowed.get_or_insert(kind);
                 }
             }
+        }
+        // The marker makes its property read-only, so a later assignment to
+        // that property changes nothing. Inauguration reads neither then.
+        if marker && marker_property {
+            unfollowed.get_or_insert("expression_statement".to_string());
         }
         for position in 0..assignments.len() {
             let property = assignments[position].0.clone();
@@ -389,16 +411,33 @@ enum Followed {
     /// An assignment to one exported property whose value has no effect, with
     /// the function it assigns when the value is one.
     Export(String, Option<Decl>),
+    /// `Object.defineProperty(exports, "__esModule", { value: true });`,
+    /// which makes no function of the package change.
+    Marker,
     /// A statement with an effect Inauguration does not follow, by its kind.
     Not(String),
 }
 
-fn followed(src: &[u8], statement: Node<'_>, functions: &HashSet<String>) -> Followed {
+/// A name written without a Unicode escape. `\u0066` is `f` in JavaScript, and
+/// Inauguration compares names as written.
+fn plain_identifier(src: &[u8], name: Node<'_>) -> bool {
+    name.kind() == "identifier" && !node_txt(src, name).contains('\\')
+}
+
+fn followed(
+    src: &[u8],
+    statement: Node<'_>,
+    functions: &HashSet<String>,
+    shadowing: &HashSet<String>,
+) -> Followed {
     let kind = statement.kind();
     match kind {
         "comment" | "empty_statement" => Followed::Declaration,
         "function_declaration" | "generator_function_declaration"
-            if statement.child_by_field_name("decorator").is_none() =>
+            if statement.child_by_field_name("decorator").is_none()
+                && statement
+                    .child_by_field_name("name")
+                    .is_some_and(|name| plain_identifier(src, name)) =>
         {
             Followed::Declaration
         }
@@ -410,10 +449,10 @@ fn followed(src: &[u8], statement: Node<'_>, functions: &HashSet<String>) -> Fol
                     declarator.kind() == "variable_declarator"
                         && declarator
                             .child_by_field_name("name")
-                            .is_some_and(|name| name.kind() == "identifier")
+                            .is_some_and(|name| plain_identifier(src, name))
                         && declarator
                             .child_by_field_name("value")
-                            .is_none_or(|value| inert_value(src, value, functions))
+                            .is_none_or(|value| inert_value(src, value, functions, shadowing))
                 });
             if declarators {
                 Followed::Declaration
@@ -423,7 +462,10 @@ fn followed(src: &[u8], statement: Node<'_>, functions: &HashSet<String>) -> Fol
         }
         "export_statement" => match statement.child_by_field_name("declaration") {
             Some(declaration)
-                if !matches!(followed(src, declaration, functions), Followed::Declaration) =>
+                if !matches!(
+                    followed(src, declaration, functions, shadowing),
+                    Followed::Declaration
+                ) =>
             {
                 Followed::Not(kind.to_string())
             }
@@ -439,10 +481,16 @@ fn followed(src: &[u8], statement: Node<'_>, functions: &HashSet<String>) -> Fol
                     "string" | "number" | "true" | "false" | "null"
                 )
             });
-            match (!literal, export_write(src, statement, functions)) {
+            let marker = statement
+                .named_child(0)
+                .is_some_and(|expression| esmodule_marker(src, expression, shadowing));
+            match (!literal, marker) {
                 (false, _) => Followed::Declaration,
-                (_, Some((property, function))) => Followed::Export(property, function),
-                (_, None) => Followed::Not(kind.to_string()),
+                (_, true) => Followed::Marker,
+                (_, false) => match export_write(src, statement, functions, shadowing) {
+                    Some((property, function)) => Followed::Export(property, function),
+                    None => Followed::Not(kind.to_string()),
+                },
             }
         }
         _ => Followed::Not(kind.to_string()),
@@ -452,7 +500,12 @@ fn followed(src: &[u8], statement: Node<'_>, functions: &HashSet<String>) -> Fol
 /// A value that has no effect while the package loads: a function, whose body
 /// runs when it is called, a literal, the name of a declared function, an
 /// operator on such a value, or a call to `require` with a string.
-fn inert_value(src: &[u8], value: Node<'_>, functions: &HashSet<String>) -> bool {
+fn inert_value(
+    src: &[u8],
+    value: Node<'_>,
+    functions: &HashSet<String>,
+    shadowing: &HashSet<String>,
+) -> bool {
     match value.kind() {
         "arrow_function" | "function_expression" => true,
         "number" | "string" | "true" | "false" | "null" => true,
@@ -467,11 +520,13 @@ fn inert_value(src: &[u8], value: Node<'_>, functions: &HashSet<String>) -> bool
             operator
                 && value
                     .child_by_field_name("argument")
-                    .is_some_and(|argument| inert_value(src, argument, functions))
+                    .is_some_and(|argument| inert_value(src, argument, functions, shadowing))
         }
         "call_expression" => {
+            // A function of the package named `require` is not the one that loads a module.
             let callee = unparenthesized(value.child_by_field_name("function").unwrap_or(value));
-            callee.kind() == "identifier"
+            !shadowing.contains("require")
+                && plain_identifier(src, callee)
                 && node_txt(src, callee) == "require"
                 && value
                     .child_by_field_name("arguments")
@@ -489,17 +544,16 @@ fn inert_value(src: &[u8], value: Node<'_>, functions: &HashSet<String>) -> bool
 }
 
 /// An assignment to one exported property whose value has no effect, with the
-/// function it assigns when the value is one. `Object.defineProperty(exports,
-/// "key", …)` counts as an assignment of a value that is not a function.
+/// function it assigns when the value is one. The property is not read when a
+/// name of the top level hides `exports`, or when the property is written with
+/// an escape.
 fn export_write(
     src: &[u8],
     statement: Node<'_>,
     functions: &HashSet<String>,
+    shadowing: &HashSet<String>,
 ) -> Option<(String, Option<Decl>)> {
     let assignment = statement.named_child(0)?;
-    if assignment.kind() == "call_expression" {
-        return defined_property(src, assignment).map(|key| (key, None));
-    }
     // `exports.f ||= …` and `exports.f += …` are assignments of another meaning.
     let plain = assignment.kind() == "assignment_expression"
         && assignment
@@ -508,63 +562,77 @@ fn export_write(
             .all(|token| token.kind() == "=")
         && assignment
             .child_by_field_name("right")
-            .is_some_and(|value| inert_value(src, value, functions));
-    if !plain {
+            .is_some_and(|value| inert_value(src, value, functions, shadowing));
+    if !plain || shadowing.contains("exports") || shadowing.contains("module") {
         return None;
     }
     let property = exported_property(src, statement)?;
-    Some((property.clone(), js_exported_function(src, statement, true)))
+    // `exports.\u0066` is the property `f`.
+    (!property.contains('\\'))
+        .then(|| (property.clone(), js_exported_function(src, statement, true)))
 }
 
-/// The key of `Object.defineProperty(exports, "key", …)`, which TypeScript
-/// writes before the functions it exports.
-fn defined_property(src: &[u8], call: Node<'_>) -> Option<String> {
-    let callee = call.child_by_field_name("function")?;
+/// Whether an expression is `Object.defineProperty(exports, "__esModule", {
+/// value: true });`, which TypeScript writes before the functions it exports.
+/// It is the only call to `Object.defineProperty` that Inauguration follows:
+/// another descriptor may hold a setter or make a function read-only.
+fn esmodule_marker(src: &[u8], expression: Node<'_>, shadowing: &HashSet<String>) -> bool {
+    let named = |node: Node<'_>, name: &str| {
+        matches!(node.kind(), "identifier" | "property_identifier")
+            && !node_txt(src, node).contains('\\')
+            && node_txt(src, node).trim() == name
+    };
+    if expression.kind() != "call_expression"
+        || shadowing.contains("Object")
+        || shadowing.contains("exports")
+    {
+        return false;
+    }
+    let Some(callee) = expression.child_by_field_name("function") else {
+        return false;
+    };
     let defines = callee.kind() == "member_expression"
         && callee
             .child_by_field_name("object")
-            .is_some_and(|object| node_txt(src, object) == "Object")
+            .is_some_and(|object| named(object, "Object"))
         && callee
             .child_by_field_name("property")
-            .is_some_and(|property| node_txt(src, property) == "defineProperty");
-    let arguments = call.child_by_field_name("arguments").filter(|_| defines)?;
-    let mut cursor = arguments.walk();
-    let mut arguments = arguments.named_children(&mut cursor);
-    let exports = arguments.next()?;
-    let key = arguments.next()?;
-    let descriptor = arguments.next()?;
-    if exports.kind() != "identifier"
-        || node_txt(src, exports) != "exports"
+            .is_some_and(|property| named(property, "defineProperty"));
+    let Some(arguments) = expression
+        .child_by_field_name("arguments")
+        .filter(|_| defines)
+    else {
+        return false;
+    };
+    let members: Vec<Node> = arguments
+        .named_children(&mut arguments.walk())
+        .filter(|argument| argument.kind() != "comment")
+        .collect();
+    let [exports, key, descriptor] = members.as_slice() else {
+        return false;
+    };
+    if !named(*exports, "exports")
         || key.kind() != "string"
-        || arguments.next().is_some()
-        || !inert_descriptor(descriptor)
+        || node_txt(src, *key) != "\"__esModule\""
     {
-        return None;
+        return false;
     }
-    let text = node_txt(src, key);
-    let inner = text.get(1..text.len().saturating_sub(1))?;
-    (!inner.contains('\\')).then(|| inner.to_string())
-}
-
-/// Whether the descriptor given to `Object.defineProperty` holds values only.
-/// A method of it runs when the property is read, and nothing else may run
-/// while the package loads.
-fn inert_descriptor(node: Node<'_>) -> bool {
-    match node.kind() {
-        "arrow_function" | "function_expression" => true,
-        "object"
-        | "pair"
-        | "property_identifier"
-        | "string"
-        | "number"
-        | "true"
-        | "false"
-        | "null"
-        | "comment" => node
-            .named_children(&mut node.walk())
-            .all(|child| inert_descriptor(child)),
-        _ => false,
-    }
+    // The descriptor is exactly `{ value: true }`.
+    let pairs: Vec<Node> = descriptor
+        .named_children(&mut descriptor.walk())
+        .filter(|pair| pair.kind() != "comment")
+        .collect();
+    let [pair] = pairs.as_slice() else {
+        return false;
+    };
+    descriptor.kind() == "object"
+        && pair.kind() == "pair"
+        && pair
+            .child_by_field_name("key")
+            .is_some_and(|key| named(key, "value"))
+        && pair
+            .child_by_field_name("value")
+            .is_some_and(|value| value.kind() == "true")
 }
 
 /// Whether a class declaration runs no code while the package loads: it has
@@ -574,7 +642,10 @@ fn class_runs_nothing(class: Node<'_>) -> bool {
     let Some(body) = class.child_by_field_name("body") else {
         return false;
     };
-    for member in body.named_children(&mut body.walk()) {
+    for member in body
+        .named_children(&mut body.walk())
+        .filter(|member| member.kind() != "comment")
+    {
         // A field initializer, a static block or a computed name runs code.
         if member.kind() != "method_definition"
             || member.child_by_field_name("decorator").is_some()

@@ -1893,6 +1893,41 @@ mod tests {
             // A name is read safely only when it is a declared function. Any
             // other name may not be initialized yet.
             ("const g = () => 2;\nexports.f = g;\n", "demo_g", UNFOLLOWED),
+            // A descriptor may make a property read-only.
+            (
+                "Object.defineProperty(exports, \"f\", { value: 42 });\nexports.f = () => 1;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // The marker makes its property read-only, so a later write to it changes nothing.
+            (
+                "exports.f = () => 1;\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.__esModule = () => 2;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // A function of the package named `require` is not the module loader.
+            (
+                "exports.f = () => 1;\nfunction require(s) { exports.f = () => 2; }\nconst x = require(\"fs\");\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // `Object` is not the global one when the package declares a class of that name.
+            (
+                "exports.f = () => 1;\nclass Object { static defineProperty() { exports.f = () => 2; } }\nObject.defineProperty(exports, \"__esModule\", { value: true });\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // A name written with an escape is the same name.
+            (
+                "exports.f = () => 1;\nexports.\\u0066 = () => 2;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            (
+                "function f() { return 1; }\nvar \\u0066 = 42;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
             // A logical or compound assignment keeps the first function.
             (
                 "exports.f = () => 1;\nexports.f ||= () => 2;\n",
@@ -2016,6 +2051,38 @@ mod tests {
         assert_eq!(
             signatures(&decls),
             vec![("demo_greet".to_string(), vec![Typ::String], Typ::String)]
+        );
+        // A name of the top level that hides `exports` leaves no function to offer.
+        let error = compile("const exports = {};\nexports.f = () => 1;\n", &[])
+            .expect_err("no function is offered");
+        assert!(error.contains("declares no function"), "{error}");
+        // The marker leaves every other property alone, a property assigned from
+        // a declared function is not offered under that name, and a comment
+        // between the methods of a class runs nothing.
+        for (entry, name) in [
+            (
+                "Object.defineProperty(exports, \"__esModule\", { value: true });\nexports.f = () => 1;\n",
+                "demo_f",
+            ),
+            (
+                "class Point { /* coordinate */ x() { return 1; } }\nexports.f = () => 1;\n",
+                "demo_f",
+            ),
+        ] {
+            let decls = compile(entry, &[]).expect("compile");
+            assert_eq!(
+                signatures(&decls),
+                vec![(name.to_string(), vec![], Typ::Float)]
+            );
+        }
+        let decls = compile(
+            "function greet() { return 1; }\nexports.alias = greet;\n",
+            &[],
+        )
+        .expect("compile");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_greet".to_string(), vec![], Typ::Float)]
         );
         // A call to anything else runs code while the package loads.
         let error = compile(
