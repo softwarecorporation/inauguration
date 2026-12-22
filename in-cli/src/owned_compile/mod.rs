@@ -619,8 +619,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     // The `.in` and JSON fronts give values the type. The Rust front gives the
     // floats of Rust their exact meaning in Core IR of its own.
     let mut float_signatures = crate::core_ir::float32::FloatSignatures::default();
-    // Rust's rounding of a float that is not a number follows the processor:
-    // it leaves the float quiet on AArch64 and with its bits on x86_64.
+    // Rust's floor, ceil and trunc of a float that is not a number follow the
+    // processor: they leave the float quiet on AArch64 and with its bits on
+    // x86_64.
     let quiet_nan = request.target_triple.as_deref().map_or_else(
         || cfg!(target_arch = "aarch64"),
         |triple| triple.starts_with("aarch64") || triple.starts_with("arm64"),

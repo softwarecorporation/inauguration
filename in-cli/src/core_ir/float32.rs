@@ -306,7 +306,9 @@ fn expand(name: &str, mut args: Vec<Expr>, id: u32, quiet_nan: bool) -> Expr {
         )),
         "#float32-floor" => whole_number(Whole::Floor, receiver(), id, quiet_nan),
         "#float32-ceil" => whole_number(Whole::Ceil, receiver(), id, quiet_nan),
-        "#float32-round" => whole_number(Whole::Round, receiver(), id, quiet_nan),
+        // Rust's `round` comes from the library on every processor and gives
+        // a float that is not a number back quiet.
+        "#float32-round" => whole_number(Whole::Round, receiver(), id, true),
         "#float32-trunc" => whole_number(Whole::Trunc, receiver(), id, quiet_nan),
         "#float32-min" => smaller_or_larger(true, receiver(), take(&mut args[1]), id),
         "#float32-max" => smaller_or_larger(false, receiver(), take(&mut args[1]), id),
@@ -424,10 +426,10 @@ fn whole_number(kind: Whole, original: Expr, id: u32, quiet_nan: bool) -> Expr {
         )],
         result,
     );
-    // A float that is not a number is its own answer. On AArch64 Rust's
-    // rounding leaves it quiet, as the instruction of the processor does, and
-    // adding it to itself does the same. On x86_64 Rust returns it with the
-    // bits it came with.
+    // A float that is not a number is its own answer. Rust's rounding follows
+    // the processor: on AArch64 it leaves the float quiet, as the instruction
+    // of the processor does and as adding it to itself does, and on x86_64 it
+    // returns the float with the bits it came with.
     let unchanged = if quiet_nan {
         conditional(
             binary("!=", ident(value), ident(value)),
