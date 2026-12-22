@@ -710,20 +710,19 @@ pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]
             .iter()
             .zip(params)
             .filter_map(|(input, (_, typ))| {
-                let syn::FnArg::Typed(input) = input else {
-                    return None;
+                let source = match input {
+                    syn::FnArg::Typed(input) => input.ty.as_ref(),
+                    syn::FnArg::Receiver(_) => return None,
                 };
-                let (source, lowered) = match (input.ty.as_ref(), typ) {
+                let (source, lowered) = match (source, typ) {
                     (syn::Type::Reference(reference), Typ::Named(name)) => (
                         reference.elem.as_ref(),
                         crate::core_ir::rust_references::decode(name)?.referent,
                     ),
                     (source, typ) => (source, typ.clone()),
                 };
-                let syn::Type::Path(source) = source else {
-                    return None;
-                };
-                (source.qself.is_none()
+                if let syn::Type::Path(source) = source
+                    && source.qself.is_none()
                     && source.path.leading_colon.is_none()
                     && source.path.segments.len() == 2
                     && source
@@ -731,8 +730,12 @@ pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]
                         .segments
                         .iter()
                         .all(|part| matches!(part.arguments, syn::PathArguments::None))
-                    && lowered == Typ::Named(super::nominal_path_name(&source.path)))
-                .then_some(lowered)
+                    && lowered == Typ::Named(super::nominal_path_name(&source.path))
+                {
+                    Some(lowered)
+                } else {
+                    None
+                }
             })
             .collect();
         return Some(frame.enter());
