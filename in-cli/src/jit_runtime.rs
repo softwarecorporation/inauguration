@@ -2805,6 +2805,38 @@ fn main()->Int{#print(argument());#print_int(7);#print("\n");return print("ignor
 
     #[test]
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn a_64_bit_float_goes_to_its_bits_and_back() {
+        use crate::emit_profile::EmitProfile;
+        let source = r#"
+fn probe_to(value: Float) -> Int {
+    return value.to_bits();
+}
+
+fn probe_from(bits: Int) -> Float {
+    return f64_from_bits(bits);
+}
+
+fn main(op: Int) -> Int {
+    if op == 0 { return probe_to(1.5); }
+    return probe_from(4609434218613702656).to_bits();
+}
+"#;
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            let module = crate::in_lang_parse::parse_in_source(source).unwrap();
+            let runtime = runtime_for_module(&module, profile);
+            let expected = [1.5_f64.to_bits() as i64, 1.5_f64.to_bits() as i64];
+            for (op, expected) in expected.iter().enumerate() {
+                assert_eq!(
+                    unsafe { runtime.invoke("main", &[op as i64]) }.unwrap(),
+                    *expected,
+                    "{profile:?}: op {op}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn f32_operations_give_the_bits_rust_gives() {
         use crate::emit_profile::EmitProfile;
         let source = r#"

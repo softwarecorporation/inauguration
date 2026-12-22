@@ -588,6 +588,30 @@ pub(crate) fn desugar_method_calls_in_expr(
                 **callee = Expr::Ident("#float32-from-bits".to_string());
                 return;
             }
+            // The bits of a 64-bit float are the value itself in Core IR, and
+            // each of these is one operation the backends already have.
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == "__method__to_bits"
+                && args.len() == 1
+                && infer_in_expr_type(&args[0], env, structs, fn_rets) == Some(Typ::Float)
+            {
+                *expr = Expr::Unary {
+                    op: "float-to-bits-f64".into(),
+                    expr: Box::new(args[0].clone()),
+                };
+                return;
+            }
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == "f64_from_bits"
+                && !fn_rets.contains_key(name)
+                && args.len() == 1
+            {
+                *expr = Expr::Unary {
+                    op: "bits-to-float-f64".into(),
+                    expr: Box::new(args[0].clone()),
+                };
+                return;
+            }
             if let Expr::Ident(name) = callee.as_ref()
                 && let Some(method) = name.strip_prefix("__method__")
                 && let Some(base) = args.first()
@@ -731,6 +755,13 @@ fn infer_in_expr_type_scoped(
         }
         // A literal that keeps its digits is a float of either width.
         Expr::Unary { op, .. } if op == crate::core_ir::float32::LITERAL => Some(Typ::Float),
+        // The bits of a float and the float with given bits.
+        Expr::Unary { op, .. } if crate::core_ir::bits_to_float_width(op).is_some() => {
+            Some(Typ::Float)
+        }
+        Expr::Unary { op, .. } if crate::core_ir::float_to_bits_width(op).is_some() => {
+            Some(Typ::Int)
+        }
         Expr::Unary { op, expr, .. } => match op.as_str() {
             "-" => {
                 let typ = infer_in_expr_type_scoped(expr, env, structs, fn_rets, shadowed)?;

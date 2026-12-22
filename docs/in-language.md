@@ -182,6 +182,8 @@ fn reach(px: f32, py: f32, w: f32, h: f32) -> f32 {
 | `value.round()` | the nearest whole number; halfway goes away from zero |
 | `value.to_int()`, `value.to_i32()`, `value.to_u32()` | the whole number toward zero, stopping at the limits of the width; zero for a float that is not a number |
 
+A `Float` has `value.to_bits()` and `f64_from_bits(bits)` in the same way, for its 64 bits.
+
 - In `.in` a literal is read in the width of the type it is given to. `let value: f32 = 0.1;` is the `f32` nearest to 0.1, as it is in Rust. The JSON front carries a literal as a 64-bit float, so a program in `.icore` rounds it to 32 bits.
 - An `Int` becomes the nearest `f32` where an `f32` is expected.
 - Beside a value of type `Float`, a step is computed in 64 bits. A result that is then given to an `f32` is rounded to 32 bits there.
