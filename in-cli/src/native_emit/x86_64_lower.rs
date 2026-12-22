@@ -9188,7 +9188,7 @@ mod software_float_tests {
             0x41df_ffff_ffff_ffff,
             0xc1e0_0000_0000_0000_u64 as i64,
             0x41f0_0000_0000_0000,
-            0x3e7a_d7f2_9a_bc_a9,
+            0x003e_7ad7_f29a_bca9,
             0x4009_21fb_5444_2d18,
         ];
         let mut pairs: Vec<(i64, i64)> = edges
