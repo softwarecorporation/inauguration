@@ -11,27 +11,38 @@ pub(super) fn import_leaves(
     absolute: bool,
     out: &mut HashMap<String, Import>,
 ) -> bool {
-    let mut insert = |alias: String, path: Vec<String>| {
+    import_leaves_matching_glob(tree, prefix, absolute, out, &[])
+}
+
+/// Record every explicit leaf. An empty filter accepts any glob prefix.
+pub(super) fn import_leaves_matching_glob(
+    tree: &syn::UseTree,
+    prefix: &[String],
+    absolute: bool,
+    out: &mut HashMap<String, Import>,
+    glob_prefix: &[String],
+) -> bool {
+    fn insert(out: &mut HashMap<String, Import>, alias: String, path: Vec<String>, absolute: bool) {
         out.entry(alias)
             .and_modify(|value| *value = None)
             .or_insert(Some((path, absolute)));
-    };
+    }
     match tree {
         syn::UseTree::Path(value) => {
             let mut path = prefix.to_vec();
             path.push(value.ident.to_string());
-            import_leaves(&value.tree, &path, absolute, out)
+            import_leaves_matching_glob(&value.tree, &path, absolute, out, glob_prefix)
         }
         syn::UseTree::Name(value) if value.ident == "self" => {
             if let Some(alias) = prefix.last() {
-                insert(alias.clone(), prefix.to_vec());
+                insert(out, alias.clone(), prefix.to_vec(), absolute);
             }
             false
         }
         syn::UseTree::Name(value) => {
             let mut path = prefix.to_vec();
             path.push(value.ident.to_string());
-            insert(value.ident.to_string(), path);
+            insert(out, value.ident.to_string(), path, absolute);
             false
         }
         syn::UseTree::Rename(value) => {
@@ -39,18 +50,18 @@ pub(super) fn import_leaves(
             if value.ident != "self" {
                 path.push(value.ident.to_string());
             }
-            insert(value.rename.to_string(), path);
+            insert(out, value.rename.to_string(), path, absolute);
             false
         }
         syn::UseTree::Group(value) => {
             let mut glob = false;
             for item in &value.items {
                 // Do not short-circuit: later explicit leaves still matter.
-                glob |= import_leaves(item, prefix, absolute, out);
+                glob |= import_leaves_matching_glob(item, prefix, absolute, out, glob_prefix);
             }
             glob
         }
-        syn::UseTree::Glob(_) => true,
+        syn::UseTree::Glob(_) => glob_prefix.is_empty() || prefix == glob_prefix,
     }
 }
 

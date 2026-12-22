@@ -1532,6 +1532,25 @@ fn rewrite_global_references(
     }
 }
 
+/// A loop in the position of a value runs for its effect where it stands and
+/// has no value. A block keeps it in place: a closure there would have to
+/// capture what the loop assigns.
+fn void_loop_expression(body: Vec<Stmt>) -> Expr {
+    Expr::Block { body, result: None }
+}
+
+/// A `break` or `continue` with a label names an outer loop. A loop carries no
+/// label in the intermediate code, so such a jump is refused: without its
+/// label it would leave the innermost loop.
+fn labelled_jump(kind: &str) -> Expr {
+    Expr::Ident(
+        crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+            "labelled `{kind}` is not supported"
+        ))
+        .symbol(),
+    )
+}
+
 fn lower_initializer(expr: &syn::Expr, typ: &Typ, locals: &mut HashMap<String, String>) -> Expr {
     if let syn::Expr::Block(block) = expr {
         return Expr::Call {
@@ -3283,7 +3302,9 @@ fn length_pattern_locals(
     fn add(pattern: &syn::Pat, locals: &mut HashMap<String, String>) {
         match pattern {
             syn::Pat::Ident(value) => {
-                locals.insert(format!("{LENGTH_LOCAL}{}", value.ident), String::new());
+                let name = value.ident.to_string();
+                locals.remove(&name);
+                locals.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
                 if let Some((_, pattern)) = &value.subpat {
                     add(pattern, locals);
                 }
@@ -4266,6 +4287,25 @@ fn lower_tail_expr_with_types(
     }
 }
 
+fn match_locals(
+    pattern: &syn::Pat,
+    scrutinee: &syn::Expr,
+    locals: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut inner = length_pattern_locals(pattern, locals);
+    // A direct binder receives the whole scrutinee. A nested binder receives
+    // only a component, whose type cannot be inferred from the outer name.
+    if let syn::Pat::Ident(binding) = pattern
+        && binding.by_ref.is_none()
+        && let syn::Expr::Path(source) = scrutinee
+        && let Some(name) = source.path.get_ident()
+        && let Some(hint) = locals.get(&name.to_string())
+    {
+        inner.insert(binding.ident.to_string(), hint.clone());
+    }
+    inner
+}
+
 fn lower_match_with_types(
     value: &syn::ExprMatch,
     tail: bool,
@@ -4278,7 +4318,7 @@ fn lower_match_with_types(
         .iter()
         .map(|arm| {
             let mut body = Vec::new();
-            let mut inner = length_pattern_locals(&arm.pat, local_types);
+            let mut inner = match_locals(&arm.pat, &value.expr, local_types);
             let guard = arm
                 .guard
                 .as_ref()
@@ -4306,7 +4346,7 @@ fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, 
         let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
         let body = lower_block_no_implicit_return_with_types(
             &w.body,
-            &mut length_pattern_locals(&expr_let.pat, local_types),
+            &mut match_locals(&expr_let.pat, &expr_let.expr, local_types),
         );
         return Stmt::Loop {
             kind: LoopKind::Infinite,
@@ -4361,7 +4401,7 @@ fn lower_if_with_types(
         let then_body = lower_block_inner_with_types(
             &eif.then_branch,
             tail,
-            &mut length_pattern_locals(&expr_let.pat, local_types),
+            &mut match_locals(&expr_let.pat, &expr_let.expr, local_types),
         );
         let else_body = eif
             .else_branch
@@ -4407,6 +4447,12 @@ fn lower_expr_stmt(
         syn::Expr::Paren(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Group(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Return(ret) => lower_return_expr(ret.expr.as_deref(), out, local_types),
+        syn::Expr::Break(value) if value.label.is_some() => {
+            out.push(Stmt::Expr(labelled_jump("break")))
+        }
+        syn::Expr::Continue(value) if value.label.is_some() => {
+            out.push(Stmt::Expr(labelled_jump("continue")))
+        }
         syn::Expr::Break(_) => out.push(Stmt::Break),
         syn::Expr::Continue(_) => out.push(Stmt::Continue),
         syn::Expr::Try(try_expr) => {
@@ -5321,7 +5367,7 @@ fn lower_expr_with_types_inner(
                 .arms
                 .iter()
                 .map(|arm| {
-                    let mut inner = length_pattern_locals(&arm.pat, local_types);
+                    let mut inner = match_locals(&arm.pat, &value.expr, local_types);
                     MatchValueArm {
                         pattern: enums::pattern(&arm.pat),
                         guard: arm
@@ -5344,44 +5390,31 @@ fn lower_expr_with_types_inner(
             .map(|inner| lower_expr_with_types(inner, local_types))
             .unwrap_or(Expr::IntLit(0)),
         syn::Expr::Assign(_) => assignment::expression(expr, local_types),
-        syn::Expr::Break(b) => b
+        syn::Expr::Break(value) if value.label.is_some() => labelled_jump("break"),
+        syn::Expr::Continue(value) if value.label.is_some() => labelled_jump("continue"),
+        syn::Expr::Break(value) => value
             .expr
             .as_ref()
             .map(|inner| lower_expr_with_types(inner, local_types))
             .unwrap_or(Expr::IntLit(0)),
         syn::Expr::Continue(_) | syn::Expr::Infer(_) | syn::Expr::Yield(_) => Expr::IntLit(0),
-        syn::Expr::ForLoop(f) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::For {
-                    binding: match f.pat.as_ref() {
-                        syn::Pat::Ident(pattern) => pattern.ident.to_string(),
-                        pattern => pattern.to_token_stream().to_string(),
-                    },
+        syn::Expr::ForLoop(f) => void_loop_expression(vec![Stmt::Loop {
+            kind: LoopKind::For {
+                binding: match f.pat.as_ref() {
+                    syn::Pat::Ident(pattern) => pattern.ident.to_string(),
+                    pattern => pattern.to_token_stream().to_string(),
                 },
-                cond: Some(lower_expr_with_types(&f.expr, local_types)),
-                body: lower_block_no_implicit_return_with_types(&f.body, local_types),
-            }],
-            captures: vec![],
-        },
-        syn::Expr::Loop(l) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::Infinite,
-                cond: None,
-                body: lower_block_no_implicit_return_with_types(&l.body, local_types),
-            }],
-            captures: vec![],
-        },
+            },
+            cond: Some(lower_expr_with_types(&f.expr, local_types)),
+            body: lower_block_no_implicit_return_with_types(&f.body, local_types),
+        }]),
+        syn::Expr::Loop(l) => void_loop_expression(vec![Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: lower_block_no_implicit_return_with_types(&l.body, local_types),
+        }]),
         syn::Expr::Let(l) => lower_expr_with_types(&l.expr, local_types),
-        syn::Expr::While(w) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![lower_while_with_types(w, local_types)],
-            captures: vec![],
-        },
+        syn::Expr::While(w) => void_loop_expression(vec![lower_while_with_types(w, local_types)]),
         syn::Expr::Struct(s) => {
             enums::record_value(s, local_types).unwrap_or_else(|| Expr::StructInit {
                 name: match map_type(&syn::Type::Path(syn::TypePath {
@@ -6343,6 +6376,66 @@ fn main() {
             .expect("main");
         let src = format!("{body:?}");
         assert!(src.contains("Break"), "expected Stmt::Break: {src}");
+    }
+
+    #[test]
+    fn while_let_binding_shadows_receiver_hint_but_preserves_length_marker_and_outer_scope() {
+        let file = syn::parse_file("").unwrap();
+        let _aliases = type_aliases::Frame::root(type_aliases::Catalog::new(&file)).enter();
+        let mut locals = HashMap::from([("value".into(), "String".into())]);
+        let outer = locals.clone();
+        let parse: syn::Expr = syn::parse_str("value.parse::<u64>()").unwrap();
+        let owned_parse = Expr::Call {
+            callee: Box::new(Expr::Ident(integer_parse::U64_PARSE.into())),
+            args: vec![Expr::Ident("value".into()), rust_integer_literal(10, "u32")],
+        };
+        assert_eq!(lower_fallible_expr(&parse, &mut locals), owned_parse);
+
+        let loop_expr: syn::ExprWhile = syn::parse_str(
+            "while let Some(value) = next(value) { opaque!(value); value.parse::<u64>(); }",
+        )
+        .unwrap();
+        let lowered = lower_while_with_types(&loop_expr, &mut locals);
+        assert_eq!(locals, outer, "the pattern must not change the outer scope");
+        assert_eq!(lower_fallible_expr(&parse, &mut locals), owned_parse);
+
+        let Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body,
+        } = lowered
+        else {
+            panic!("expected a while-let loop");
+        };
+        let [Stmt::Match { scrutinee, arms }] = body.as_slice() else {
+            panic!("expected the loop's pattern match: {body:?}");
+        };
+        assert_eq!(
+            scrutinee,
+            &Expr::Call {
+                callee: Box::new(Expr::Ident("next".into())),
+                args: vec![Expr::Ident("value".into())],
+            }
+        );
+        assert_eq!(
+            arms[0].body[0],
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(crate::core_ir::UNSUPPORTED_DEFINED_BODY.into())),
+                args: vec![Expr::Ident("value".into())],
+            }),
+            "the length-local marker must retain the pattern binder as a macro dependency"
+        );
+        assert_eq!(
+            arms[0].body[1],
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(format!(
+                    "{}parse",
+                    crate::core_ir::METHOD_PREFIX
+                ))),
+                args: vec![Expr::Ident("value".into())],
+            }),
+            "the pattern binder must not inherit the outer String receiver hint"
+        );
     }
 
     #[test]
