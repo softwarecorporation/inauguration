@@ -577,6 +577,84 @@ fn while_let_loops_while_the_value_matches() {
 }
 
 #[test]
+fn a_loop_in_the_position_of_a_value_runs_its_body() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("loop-values.rs");
+    for (statement, expected) in [
+        ("let _ = while n < 3 { n += 1; };", 3),
+        ("let _ = for index in 0..3 { n += 1; };", 3),
+        ("let _ = loop { n += 1; if n >= 3 { break; } };", 3),
+    ] {
+        // A loop has no value. Used as one, it still runs for its effect.
+        fs::write(
+            &path,
+            format!("fn main() -> i64 {{ let mut n = 0; {statement} n }}"),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{statement}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{statement}"
+        );
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_labelled_jump_is_refused_instead_of_leaving_the_innermost_loop() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("labelled-jump.rs");
+    // A loop carries no label in the intermediate code, so the jump is
+    // refused where the entry reaches it.
+    fs::write(
+        &path,
+        "fn main() -> i64 { 'outer: loop { loop { break 'outer; } } 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    let error = format!("{:?}", report.reason);
+    assert!(!report.success, "{report:?}");
+    assert!(
+        error.contains("labelled `break` is not supported"),
+        "{error}"
+    );
+    // Where the entry cannot reach it, the jump is information only.
+    fs::write(
+        &path,
+        "fn dead() -> i64 { 'outer: loop { loop { continue 'outer; } } 42 } fn main() -> i64 { 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn a_call_through_a_function_value_is_refused_not_declared_invalid() {
     if !super::jit::host_supports_jit() {
         return;

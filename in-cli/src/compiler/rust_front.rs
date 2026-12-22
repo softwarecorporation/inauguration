@@ -1532,6 +1532,27 @@ fn rewrite_global_references(
     }
 }
 
+/// A loop in the position of a value runs for its effect where it stands and
+/// has no value. A block keeps it in place: a closure there would have to
+/// capture what the loop assigns.
+fn void_loop_expression(body: Vec<Stmt>) -> Expr {
+    Expr::Block { body, result: None }
+}
+
+/// A `break` or `continue` with a label names an outer loop. A loop carries no
+/// label in the intermediate code, so such a jump is refused: without its
+/// label it would leave the innermost loop.
+fn labelled_jump(label: Option<&syn::Lifetime>, kind: &str) -> Option<Expr> {
+    label.map(|_| {
+        Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                "labelled `{kind}` is not supported"
+            ))
+            .symbol(),
+        )
+    })
+}
+
 fn lower_initializer(expr: &syn::Expr, typ: &Typ, locals: &mut HashMap<String, String>) -> Expr {
     if let syn::Expr::Block(block) = expr {
         return Expr::Call {
@@ -4299,8 +4320,14 @@ fn lower_expr_stmt(
         syn::Expr::Paren(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Group(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Return(ret) => lower_return_expr(ret.expr.as_deref(), out, local_types),
-        syn::Expr::Break(_) => out.push(Stmt::Break),
-        syn::Expr::Continue(_) => out.push(Stmt::Continue),
+        syn::Expr::Break(value) => match labelled_jump(value.label.as_ref(), "break") {
+            Some(refusal) => out.push(Stmt::Expr(refusal)),
+            None => out.push(Stmt::Break),
+        },
+        syn::Expr::Continue(value) => match labelled_jump(value.label.as_ref(), "continue") {
+            Some(refusal) => out.push(Stmt::Expr(refusal)),
+            None => out.push(Stmt::Continue),
+        },
         syn::Expr::Try(try_expr) => {
             out.push(Stmt::Expr(lower_fallible_expr(&try_expr.expr, local_types)));
             out.push(Stmt::Propagate);
@@ -5231,44 +5258,36 @@ fn lower_expr_with_types_inner(
             .map(|inner| lower_expr_with_types(inner, local_types))
             .unwrap_or(Expr::IntLit(0)),
         syn::Expr::Assign(_) => assignment::expression(expr, local_types),
-        syn::Expr::Break(b) => b
-            .expr
-            .as_ref()
-            .map(|inner| lower_expr_with_types(inner, local_types))
-            .unwrap_or(Expr::IntLit(0)),
-        syn::Expr::Continue(_) | syn::Expr::Infer(_) | syn::Expr::Yield(_) => Expr::IntLit(0),
-        syn::Expr::ForLoop(f) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::For {
-                    binding: match f.pat.as_ref() {
-                        syn::Pat::Ident(pattern) => pattern.ident.to_string(),
-                        pattern => pattern.to_token_stream().to_string(),
-                    },
+        syn::Expr::Break(value) => {
+            labelled_jump(value.label.as_ref(), "break").unwrap_or_else(|| {
+                value
+                    .expr
+                    .as_ref()
+                    .map(|inner| lower_expr_with_types(inner, local_types))
+                    .unwrap_or(Expr::IntLit(0))
+            })
+        }
+        syn::Expr::Continue(value) => {
+            labelled_jump(value.label.as_ref(), "continue").unwrap_or(Expr::IntLit(0))
+        }
+        syn::Expr::Infer(_) | syn::Expr::Yield(_) => Expr::IntLit(0),
+        syn::Expr::ForLoop(f) => void_loop_expression(vec![Stmt::Loop {
+            kind: LoopKind::For {
+                binding: match f.pat.as_ref() {
+                    syn::Pat::Ident(pattern) => pattern.ident.to_string(),
+                    pattern => pattern.to_token_stream().to_string(),
                 },
-                cond: Some(lower_expr_with_types(&f.expr, local_types)),
-                body: lower_block_no_implicit_return_with_types(&f.body, local_types),
-            }],
-            captures: vec![],
-        },
-        syn::Expr::Loop(l) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::Infinite,
-                cond: None,
-                body: lower_block_no_implicit_return_with_types(&l.body, local_types),
-            }],
-            captures: vec![],
-        },
+            },
+            cond: Some(lower_expr_with_types(&f.expr, local_types)),
+            body: lower_block_no_implicit_return_with_types(&f.body, local_types),
+        }]),
+        syn::Expr::Loop(l) => void_loop_expression(vec![Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: lower_block_no_implicit_return_with_types(&l.body, local_types),
+        }]),
         syn::Expr::Let(l) => lower_expr_with_types(&l.expr, local_types),
-        syn::Expr::While(w) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![lower_while_with_types(w, local_types)],
-            captures: vec![],
-        },
+        syn::Expr::While(w) => void_loop_expression(vec![lower_while_with_types(w, local_types)]),
         syn::Expr::Struct(s) => {
             enums::record_value(s, local_types).unwrap_or_else(|| Expr::StructInit {
                 name: match map_type(&syn::Type::Path(syn::TypePath {
