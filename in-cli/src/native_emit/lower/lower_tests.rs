@@ -1499,6 +1499,35 @@ fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
+fn native_f32_nested_calls_preserve_operands_and_branch_assignments() {
+    let source = r#"
+fn difference(a: f32, b: f32) -> f32 { return a - b; }
+fn unpack(word: Int) -> f32 { return f32_from_bits(word); }
+fn choose(a: f32, b: f32, words: Int) -> f32 {
+  let value = a;
+  if a < b {
+    value = unpack(words[1]);
+  } else {
+    value = unpack(words[2]);
+  }
+  return difference(a, b) + difference(value, difference(b, a));
+}
+"#;
+    let output = c_program_calling(
+        source,
+        r#"
+#include <stdio.h>
+extern float choose(float, float, const long *);
+int main(void) {
+    long words[] = {0, 0x3f000000, 0xc0800000};
+    printf("%a %a\n", choose(1, 3, words), choose(5, 2, words));
+}"#,
+    );
+    assert_eq!(output.trim(), "-0x1.cp+1 0x1p+1");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
 fn native_f32_branches_compare_unordered_values_and_preserve_selected_bits() {
     let mut source = String::from(
         "fn flip(a: f32) -> f32 { return f32_from_bits(a.to_bits() ^ 2147483648); }\n",
