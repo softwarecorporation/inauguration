@@ -173,7 +173,10 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
     // `Read` is imported from another crate, so no catalog of this source lists
     // the trait or its implementations. Each bound is proved where it is used.
     let implementation = "struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}";
+    // Like the compiler's own nested impls, this makes the file catalog incomplete.
+    let nested = "fn unrelated(){struct Local;impl Local{fn helper(){}}}";
     for source in [
+        format!("{nested}use other::Read;fn show(row:&impl Read)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         format!("use other::Read;fn show(row:&impl Read)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         format!("use other::Read;fn show<T:Read>(row:&T)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         // A bound that the body never uses is accepted without a check.
@@ -199,6 +202,7 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
     }
     for source in [
         // No implementation provides the method for the concrete type.
+        format!("{nested}use other::Read;fn show(row:&impl Read)->i64{{row.read()}}struct Row{{value:i64}}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         "use other::Read;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
         // Two traits provide the method for the concrete type. Neither is picked.
         "use other::Read;use other::Peek;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}impl Peek for Row{fn read(&self)->i64{7}}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
@@ -808,6 +812,8 @@ fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     }
     let path = temp_path("source-trait-bounds-refusal.rs");
     for source in [
+        "fn unrelated(){struct Local;impl Local{}}#[cfg(feature=\"maybe\")]trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "fn unrelated(){struct Local;impl Local{}}use other::Read;trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Read+Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose(row:&impl Mark)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
         "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
