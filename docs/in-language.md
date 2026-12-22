@@ -204,18 +204,21 @@ extern c fn adder_add(a: Int, b: Int) -> Int;
 fn main() -> Int { return adder_add(19, 23); }
 ```
 
-`./demo` exits with 42. Match the order and the width of the arguments and the
-lifetime of each pointer yourself, and keep the values and the panics of Rust
-behind the C interface. On these 64-bit targets an `Int` carries an `i64` or an
-address. A function that no crate exports fails when the program is linked.
+`./demo` exits with 42. Match the order and the width of the arguments to the
+Rust export. On every target a crate function takes at most eight arguments.
+Each argument and the result must be an `Int`, which carries an `i64` or an
+address on these 64-bit targets. This package calling convention does not pass
+floats in floating-point registers, so a crate function must neither take nor
+return a float. Keep pointers valid for the duration of the call and prevent
+Rust panics from crossing the C interface. A missing export fails at link time.
 
 The program is compiled to a native object, which `cc` links with the library.
 No JIT runs it and none of the runtime that `in execute` lends a program is
 linked into it, so it can call its own functions and the C functions that it
 declares, such as those of the C library, and nothing else.
-[One fixture](../fixtures/rust-package/README.md) draws a screen of Inuit this
-way; `scripts/check-rust-package-inuit.sh` builds it and compares its picture
-with the one that `inuit render` writes.
+The [package test](../fixtures/rust-package/README.md) uses a field survey
+screen written for the test. `scripts/check-rust-package-inuit.sh` builds the
+program and compares its output with the picture that `inuit render` writes.
 
 `in build` builds these packages on Apple Silicon macOS and on x86-64 Linux, and
 needs Cargo and `cc`. Without `--out` the program is written to `.build/rust/app`.

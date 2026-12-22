@@ -455,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn a_program_without_a_rust_dependency_builds_as_before() {
+    fn discovery_returns_none_for_a_package_without_rust_dependencies() {
         let folder = Folder::new();
         fs::write(
             folder.0.join("inauguration.package"),

@@ -136,4 +136,27 @@ grep -Eq 'Undefined symbols|undefined reference' "$tmp/path/unlinked.log" ||
     fail "the linker did not name the missing function"
 echo "link: a function that no crate exports fails the link"
 
+# Both symbols exist, so a linker error cannot stand in for an ABI diagnostic.
+cat >> "$tmp/path-crate/src/lib.rs" <<'EOF'
+#[no_mangle]
+pub extern "C" fn eighth(_: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, n: i64) -> i64 { n }
+#[no_mangle]
+pub extern "C" fn ninth(_: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, n: i64) -> i64 { n }
+EOF
+cat > "$tmp/path/main.in" <<'EOF'
+extern c fn eighth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int;
+fn main() -> Int { return eighth(1, 2, 3, 4, 5, 6, 7, 42); }
+EOF
+"$IN" build --path "$tmp/path"
+exits "$tmp/path/.build/rust/app" 42
+cat > "$tmp/path/main.in" <<'EOF'
+extern c fn ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int;
+fn main() -> Int { return ninth(1, 2, 3, 4, 5, 6, 7, 8, 42); }
+EOF
+if "$IN" build --path "$tmp/path" > "$tmp/arity.log" 2>&1; then
+    fail "accepted nine arguments to ninth"
+fi
+grep -q 'ninth.*at most eight arguments' "$tmp/arity.log" || fail "missing arity diagnostic for ninth"
+echo "ABI: eighth returned 42 and ninth was refused"
+
 echo "rust packages: a crate by path, by crates.io and by a revision each returns 42"

@@ -34,6 +34,24 @@ pub fn compile_native(
         .as_deref()
         .filter(|name| !name.is_empty())
         .unwrap_or("main");
+    // Check the portable crate ABI before the Mach-O path drops extern signatures.
+    if request.linkage == NativeLinkage::StaticLib
+        && crate::package_rust::depends_on_rust(&request.path)
+    {
+        for decl in &module.decls {
+            if let Decl::Function {
+                name, params, body, ..
+            } = decl
+                && body.is_empty()
+                && params.len() > 8
+            {
+                return Err(format!(
+                    "external function `{name}` takes at most eight arguments in a Rust package, got {}",
+                    params.len()
+                ));
+            }
+        }
+    }
     // For a static library every function is a potential export — callers may
     // resolve them from the object (e.g. assembly capsules calling `.in`
     // handlers). Do not drop functions that are unreachable from `entry`.
