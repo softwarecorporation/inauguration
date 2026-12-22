@@ -531,7 +531,11 @@ pub fn parse_in_library_source(source: &str) -> Result<UnifiedModule, String> {
 
 pub(crate) fn local_in_import_path(base: &Path, raw: &str) -> Option<PathBuf> {
     let import = normalize_import_path(raw);
-    if !(import.ends_with(".in") || import.starts_with("./") || import.starts_with("../")) {
+    if !(import.ends_with(".in")
+        || import.ends_with(".h")
+        || import.starts_with("./")
+        || import.starts_with("../"))
+    {
         return None;
     }
     let path = Path::new(import);
@@ -554,9 +558,21 @@ fn parse_in_file_inner(
     if !seen.insert(key.clone()) {
         return Ok(Vec::new());
     }
-    let source = normalize_human_in_source(
-        &fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
-    );
+    let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if path.extension().is_some_and(|ext| ext == "h") {
+        let module = crate::compiler::tree_front::parse_c_header(&source)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(vec![(
+            key,
+            ParsedInModule {
+                module,
+                pending_globals: HashSet::new(),
+                empty_brace_fns: HashSet::new(),
+                package_decls: HashMap::new(),
+            },
+        )]);
+    }
+    let source = normalize_human_in_source(&source);
     let surface = parse_in_surface_info(&source)?;
     let mut files = Vec::new();
     let mut emitted = HashSet::new();

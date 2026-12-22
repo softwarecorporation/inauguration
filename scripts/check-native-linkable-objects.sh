@@ -91,6 +91,37 @@ PYREPORT
   fi
 done
 
+cat > "$TMP/graphics.h" <<'SRC'
+#pragma once
+typedef struct { long width, height; } Surface;
+const Surface *current_surface(void);
+long pixel_index(const Surface *surface, long x, long y);
+SRC
+cat > "$TMP/graphics.in" <<'SRC'
+import "./graphics.h";
+fn sample() -> Int { return pixel_index(current_surface(), 7, 3); }
+fn main() -> void { return; }
+SRC
+cat > "$TMP/graphics.c" <<'SRC'
+#include "graphics.h"
+static const Surface frame = { 13, 5 };
+const Surface *current_surface(void) { return &frame; }
+long pixel_index(const Surface *surface, long x, long y) {
+    if (surface != &frame || y >= surface->height) return -1;
+    return y * surface->width + x;
+}
+extern long sample(void);
+int main(void) { return sample() == 46 ? 0 : 1; }
+SRC
+env in compile --path "$TMP/graphics.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry sample --out "$TMP/graphics.o" --json > "$TMP/graphics.json"
+python3 - "$TMP/graphics.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert report.get("success") and not report.get("degradations"), report
+PY
+cc -no-pie "$TMP/graphics.c" "$TMP/graphics.o" -o "$TMP/graphics"
+"$TMP/graphics"
+
 # The guest x86_64-unknown-none has no vector registers. Its floats are
 # computed in software and give the bits that the registers of this machine
 # give.

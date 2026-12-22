@@ -3,6 +3,7 @@
 
 mod c_family;
 pub(crate) use c_family::c_typ_from_decl_specifier_text as normalize_c_type;
+pub(crate) use c_family::parse_c_header;
 mod crystal;
 #[cfg(feature = "parse-extended")]
 mod csharp;

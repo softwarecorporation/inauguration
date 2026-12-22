@@ -4,6 +4,111 @@ use super::extract::{
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
+// A header supplies external signatures, never definitions or storage. Structs
+// stay opaque: only their addresses cross the word-based native boundary.
+pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModule, String> {
+    super::extract::parse_lang(tree_sitter_c::LANGUAGE.into(), source, |src, root| {
+        if root.has_error() {
+            return Err("invalid C header syntax".into());
+        }
+        let mut decls = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        let mut cursor = root.walk();
+        for node in root.named_children(&mut cursor) {
+            match node.kind() {
+                "comment" | "struct_specifier" | "type_definition" | "preproc_include" => continue,
+                "preproc_call" if node_txt(src, node).trim() == "#pragma once" => continue,
+                "declaration" => {}
+                kind => return Err(format!("unsupported C header item: {kind}")),
+            }
+            let mut children = node.walk();
+            let mut declarators = node.children_by_field_name("declarator", &mut children);
+            let Some(declarator) = declarators.next() else {
+                return Err("expected a C function prototype".into());
+            };
+            if declarators.next().is_some()
+                || node
+                    .named_children(&mut node.walk())
+                    .any(|n| n.kind() == "storage_class_specifier" && node_txt(src, n) != "extern")
+            {
+                return Err("expected a single external C prototype".into());
+            }
+            let spine = c_declarator_spine(declarator);
+            let [prefix @ .., function, id] = spine.as_slice() else {
+                return Err("expected a C function prototype".into());
+            };
+            if function.kind() != "function_declarator"
+                || id.kind() != "identifier"
+                || prefix.iter().any(|n| n.kind() != "pointer_declarator")
+            {
+                return Err("expected a C function prototype".into());
+            }
+            let name = node_txt(src, *id);
+            if !names.insert(name) {
+                return Err(format!("duplicate C prototype `{name}`"));
+            }
+            let parameters = function
+                .child_by_field_name("parameters")
+                .ok_or_else(|| format!("missing C parameters for `{name}`"))?;
+            let mut parameter_cursor = parameters.walk();
+            let mut arguments = parameters
+                .named_children(&mut parameter_cursor)
+                .filter(|n| n.kind() == "parameter_declaration")
+                .peekable();
+            if arguments.peek().is_none() {
+                return Err(format!(
+                    "use (void) for a zero-argument C prototype `{name}`"
+                ));
+            }
+            validate_c_definition_parameters(src, node)?;
+            // The general C front also approximates narrow scalars as Int.
+            // Do not promise that ABI for calls to separately compiled code.
+            let word = |n: Node<'_>| {
+                n.child_by_field_name("type").is_some_and(|t| {
+                    matches!(
+                        node_txt(src, t),
+                        "long" | "unsigned long" | "size_t" | "ssize_t" | "void"
+                    )
+                })
+            };
+            if (prefix.is_empty() && !word(node))
+                || arguments.any(|arg| {
+                    !word(arg)
+                        && !arg
+                            .child_by_field_name("declarator")
+                            .is_some_and(|d| d.kind() == "pointer_declarator")
+                })
+            {
+                return Err(format!("unsupported C header ABI for `{name}`"));
+            }
+            decls.push(decl_fn(
+                name.into(),
+                c_parameter_list(src, node),
+                c_coarse_return_typ(src, node),
+            ));
+        }
+        Ok(decls)
+    })
+}
+
+#[test]
+fn c_header_rejects_non_prototypes_and_unsupported_abis() {
+    for source in [
+        "long (*handler)(long);",
+        "long draw(long), clear(void);",
+        "static long draw(void);",
+        "long draw();",
+        "long draw(long x, ...);",
+        "long draw(struct Surface surface);",
+        "char draw(long x);",
+        "long draw(double scale);",
+        "long draw(void); long draw(long x);",
+        "long draw(void); long broken(;",
+    ] {
+        assert!(parse_c_header(source).is_err(), "accepted {source}");
+    }
+}
+
 pub(super) fn extract_c(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = c_globals(src, root)?;
     let mut functions = Vec::new();
