@@ -77,11 +77,18 @@ pub(super) fn identity(value: &Resolved, frame: &Frame) -> Option<Vec<String>> {
         .then_some(path)
 }
 
-pub(super) fn resolve(path: &syn::Path) -> Result<Option<Variant>, Failure> {
+pub(super) fn resolve(path: &syn::Path, usage: VariantUse) -> Result<Option<Variant>, Failure> {
     let Some(frame) = current() else {
         return Ok(None);
     };
-    lookup(path, &frame, &frame.module, &mut HashSet::new(), true)
+    lookup(
+        path,
+        &frame,
+        &frame.module,
+        &mut HashSet::new(),
+        true,
+        usage,
+    )
 }
 
 fn lookup(
@@ -90,6 +97,7 @@ fn lookup(
     access: &[String],
     active: &mut HashSet<Key>,
     prelude: bool,
+    usage: VariantUse,
 ) -> Result<Option<Variant>, Failure> {
     let _guard = frame.enter();
     if path.segments.len() > 1 {
@@ -111,7 +119,14 @@ fn lookup(
                 module,
                 locals: vec![],
             };
-            return lookup(&syn::parse_quote!(#name), &declaring, access, active, false);
+            return lookup(
+                &syn::parse_quote!(#name),
+                &declaring,
+                access,
+                active,
+                false,
+                usage,
+            );
         }
         return Ok(None);
     }
@@ -137,7 +152,29 @@ fn lookup(
             };
             let _scope = declaring.enter();
             // Ordinary declarations and explicit imports outrank glob imports.
-            if scope.values.contains_key(&name) {
+            if matches!(usage, VariantUse::StructPattern) {
+                if scope.bindings.contains_key(&name) {
+                    return Ok(None);
+                }
+            } else if let Some(value) = scope.values.get(&name) {
+                // In a pattern, falling back to the spelling of a constant
+                // creates an unconditional binder instead of an equality test.
+                if matches!(usage, VariantUse::ValuePattern) {
+                    let Binding::Visible(binding, visibility) = value else {
+                        return Err(unsupported("ambiguous value pattern"));
+                    };
+                    if visibility_extent(visibility, &frame.module)?.permits(access) {
+                        match binding.as_ref() {
+                            Binding::Constant(_) => {
+                                return Err(unsupported("constant value pattern"));
+                            }
+                            Binding::Conditional => {
+                                return Err(unsupported("ambiguous value pattern"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 return Ok(None);
             }
             if let Some(imports) = scope.imports.get(&name) {
@@ -157,7 +194,7 @@ fn lookup(
                     let target = syn::parse_str(&source)
                         .map_err(|_| unsupported("enum variant import path"))?;
                     if let Some(variant) =
-                        lookup(&target, &declaring, &frame.module, active, false)?
+                        lookup(&target, &declaring, &frame.module, active, false, usage)?
                     {
                         variants.push(variant)
                     }
@@ -175,7 +212,9 @@ fn lookup(
                 let source = format!("{}{}", if *absolute { "::" } else { "" }, parts.join("::"));
                 let target: syn::Path = syn::parse_str(&format!("{source}::{name}"))
                     .map_err(|_| unsupported("enum glob variant path"))?;
-                if let Some(variant) = lookup(&target, &declaring, &frame.module, active, false)? {
+                if let Some(variant) =
+                    lookup(&target, &declaring, &frame.module, active, false, usage)?
+                {
                     variants.push(variant)
                 }
             }

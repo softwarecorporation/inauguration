@@ -3094,9 +3094,18 @@ impl TypeChecker {
                         crate::core_ir::rust_options::pattern(&mut arm.pattern, &typ, &|name| {
                             facts.structs.get(name).cloned()
                         });
-                        let mut inner = self
-                            .pattern_environment(&arm.pattern, &typ, facts, env)
-                            .unwrap_or_else(|| env.clone());
+                        let mut inner =
+                            match self.pattern_environment(&arm.pattern, &typ, facts, env) {
+                                Some(inner) => inner,
+                                // An opaque pattern can hide an outer argument or callee.
+                                // Only parsed binders were renamed by core_bindings.
+                                None if policy == ResolvePolicy::RustGenericArguments
+                                    && MatchPattern::parse(&arm.pattern).is_err() =>
+                                {
+                                    continue;
+                                }
+                                None => env.clone(),
+                            };
                         if let Some(guard) = &mut arm.guard {
                             self.resolve_typed_expr(guard, facts, &inner, policy, return_type);
                         }
