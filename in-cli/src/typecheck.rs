@@ -2312,8 +2312,11 @@ impl TypeChecker {
                 *expr = args[0].clone();
             } else if matches!(method, "is_some" | "is_none")
                 && args.len() == 1
-                && let Typ::Named(name) = crate::core_ir::rust_references::dereferenced(&receiver)
-                && crate::core_ir::rust_options::payload(&name).is_some()
+                && let Typ::Named(name) =
+                    crate::core_ir::rust_references::aggregate_referent(&receiver)
+                        .as_ref()
+                        .unwrap_or(&receiver)
+                && crate::core_ir::rust_options::payload(name).is_some()
             {
                 let tag = Expr::Field {
                     base: Box::new(args.remove(0)),

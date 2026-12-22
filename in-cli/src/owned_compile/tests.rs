@@ -1055,6 +1055,7 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "fn read()->Option<u32>{None}fn main()->i64{let Some(value)=read()else{return 42;};value as i64}",
         "fn read()->Option<u32>{Some(0)}fn main()->i64{match read(){None=>9,Some(value)=>value as i64+42,_=>0}}",
         "fn read()->Option<i64>{Some(0)}fn main()->i64{let x=read();if x.is_some(){if x.is_none(){9}else{42}}else{0}}",
+        "fn check(x:&Option<i64>)->i64{if x.is_none(){4}else{2}}fn main()->i64{let a:Option<i64>=None;let b:Option<i64>=Some(0);check(&a)*10+check(&b)}",
         "static mut CALLS:i64=0;fn read()->Option<i64>{unsafe{CALLS+=1;}None}fn main()->i64{if read().is_none(){41+unsafe{CALLS}}else{9}}",
         "struct Row{error:Option<i64>}fn check(row:&Row)->i64{if row.error.is_some(){2}else{4}}fn main()->i64{check(&Row{error:None})*10+check(&Row{error:Some(0)})}",
         "struct Part{value:i64}fn read()->Option<Part>{Some(Part{value:42})}fn main()->i64{let x=read();if x.is_none(){return 9;}let Some(part)=x else{return 3;};part.value}",
