@@ -4,6 +4,38 @@ use crate::core_ir::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
+fn borrowed_dependency_field(
+    arg: &Expr,
+    facts: &super::Facts,
+    env: &HashMap<String, Typ>,
+) -> Option<Typ> {
+    use crate::core_ir::rust_references as refs;
+    let Expr::Unary { op, expr } = arg else {
+        return None;
+    };
+    let Expr::Call { callee, args } = expr.as_ref() else {
+        return None;
+    };
+    if op != refs::SHARED_VALUE
+        || !matches!(callee.as_ref(), Expr::Ident(n) if n == crate::core_ir::BORROW)
+    {
+        return None;
+    }
+    let [Expr::Field { base, name }] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Ident(local) = base.as_ref() else {
+        return None;
+    };
+    let Typ::Named(owner) = refs::dereferenced(env.get(local)?) else {
+        return None;
+    };
+    if facts.structs.contains_key(&owner) {
+        return None;
+    }
+    refs::value_type(op, crate::cargo_linker::dependency_field(&owner, name)?)
+}
+
 /// Infer only complete source-owned substitutions. An absent result means the
 /// existing unresolved call remains unchanged; no runtime carrier invents a
 /// Rust primitive width. The normal instantiator still validates templates.
@@ -14,7 +46,7 @@ pub(super) fn infer_call(
     facts: &super::Facts,
     env: &HashMap<String, Typ>,
 ) -> Option<Result<(Vec<Typ>, Typ), ResolutionFailure>> {
-    let Expr::Call { callee, .. } = expr else {
+    let Expr::Call { callee, args } = expr else {
         return None;
     };
     if let Some(failure) = explicit_call_failure(callee, arguments, expected, facts, env) {
@@ -36,6 +68,15 @@ pub(super) fn infer_call(
             "generic call `{target}` has incompatible argument count"
         ))));
     }
+    let mut evidence = std::borrow::Cow::Borrowed(arguments);
+    for (index, (arg, actual)) in args.iter().zip(arguments).enumerate() {
+        if actual.is_none()
+            && let Some(typ) = borrowed_dependency_field(arg, facts, env)
+        {
+            evidence.to_mut()[index] = Some(typ);
+        }
+    }
+    let arguments = evidence.as_ref();
     let names = parameters.iter().cloned().collect::<HashSet<_>>();
     let mut bindings = HashMap::new();
     let mut failures = None;
@@ -1535,6 +1576,50 @@ mod implicit_argument_tests {
         // Source-identity checks must precede the semantic-only API's erasure.
         crate::compiler::rust_front::parse_rust_artifact_source(source, "implicit-generics")
             .map(|artifact| artifact.semantic)
+    }
+    #[test]
+    fn borrowed_dependency_field_specializes_only_with_source_evidence() {
+        let source = r#"
+            use quote::ToTokens;
+            fn compact_rust_tokens(value: &impl ToTokens) -> String {
+                value.to_token_stream().to_string().chars().filter(|c| !c.is_whitespace()).collect()
+            }
+            fn caller(i: &syn::ItemImpl) -> String { compact_rust_tokens(&i.self_ty) }
+        "#;
+        let check = || {
+            let mut module = source_module(source).unwrap();
+            normalize(&mut module);
+            let expected = rust_generics::arguments(&[crate::core_ir::rust_boxes::typ(
+                Typ::Named("syn::Type".into()),
+            )]);
+            assert!(
+                !module
+                    .decls
+                    .iter()
+                    .any(|decl| matches!(decl, Decl::Struct {name,..} if name == "syn::ItemImpl"))
+            );
+            let target = Expr::Ident(format!(
+                "#rust-specialization:compact_rust_tokens:{expected}"
+            ));
+            let body = module
+                .decls
+                .iter()
+                .find_map(|decl| match decl {
+                    Decl::Function { name, body, .. } if name == "caller" => Some(body),
+                    _ => None,
+                })
+                .unwrap();
+            matches!(body.last(), Some(crate::core_ir::Stmt::Return(Some(Expr::Call {callee,..}))) if callee.as_ref() == &target)
+        };
+        assert!(!check());
+        {
+            let _fields = crate::cargo_linker::dependency_field_scope(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+                None,
+            );
+            assert!(check());
+        }
+        assert!(!check());
     }
     fn infer(
         source: &str,

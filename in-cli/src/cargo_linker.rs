@@ -7,6 +7,95 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+struct DependencyFields {
+    metadata: Arc<serde_json::Value>,
+    target: Option<Vec<String>>,
+    remaining: usize,
+    owners: HashMap<String, HashMap<String, crate::core_ir::Typ>>,
+}
+
+thread_local! {
+    static FIELDS: std::cell::RefCell<Option<DependencyFields>> = const { std::cell::RefCell::new(None) };
+}
+
+#[must_use]
+pub(crate) struct FieldScope(
+    Option<DependencyFields>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
+
+impl Drop for FieldScope {
+    fn drop(&mut self) {
+        FIELDS.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
+pub(crate) fn dependency_field_scope(project: &Path, target: Option<&str>) -> FieldScope {
+    let fields = get_cargo_metadata(project).map(|metadata| DependencyFields {
+        metadata,
+        target: rust_target_cfg(target),
+        remaining: 2 * 1024 * 1024,
+        owners: HashMap::new(),
+    });
+    FieldScope(
+        FIELDS.with(|slot| slot.replace(fields)),
+        std::marker::PhantomData,
+    )
+}
+
+pub(crate) fn dependency_field(owner: &str, field: &str) -> Option<crate::core_ir::Typ> {
+    let (alias, name) = owner.split_once("::")?;
+    if name.contains("::") {
+        return None;
+    }
+    FIELDS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let fields = slot.as_mut()?;
+        if !fields.owners.contains_key(owner) {
+            let schema = fields.load(alias, name).unwrap_or_default();
+            fields.owners.insert(owner.to_owned(), schema);
+        }
+        fields.owners.get(owner)?.get(field).cloned()
+    })
+}
+
+impl DependencyFields {
+    fn load(&mut self, alias: &str, name: &str) -> Option<HashMap<String, crate::core_ir::Typ>> {
+        let resolve = &self.metadata["resolve"];
+        let nodes = resolve["nodes"].as_array()?;
+        let root = nodes.iter().find(|node| node["id"] == resolve["root"])?;
+        let mut edges = root["deps"]
+            .as_array()?
+            .iter()
+            .filter(|dep| dep["name"] == alias);
+        let edge = edges.next()?;
+        if edges.next().is_some()
+            || !edge["dep_kinds"]
+                .as_array()?
+                .iter()
+                .any(|kind| kind["kind"].is_null() && kind["target"].is_null())
+        {
+            return None;
+        }
+        let package = self.metadata["packages"]
+            .as_array()?
+            .iter()
+            .find(|p| p["id"] == edge["pkg"])?;
+        let lib = package["targets"]
+            .as_array()?
+            .iter()
+            .find(|t| t["kind"][0] == "lib")?;
+        rust_front::dependency_fields::read(
+            Path::new(lib["src_path"].as_str()?),
+            alias,
+            name,
+            &resolved_features(nodes, edge["pkg"].as_str()?),
+            self.target.as_deref(),
+            &mut self.remaining,
+        )
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct CargoManifest {
     pub package_name: Option<String>,

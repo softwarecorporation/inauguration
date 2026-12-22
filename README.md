@@ -133,6 +133,8 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 
 A generic function or `impl Trait` parameter specializes when a call's argument types are known. For imported traits, an unrelated nested `impl` does not prevent specialization. Each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. An unused deferred bound is accepted without a check, which is a deliberate difference from rustc. Local trait bounds still require a complete implementation catalog.
 
+For a call such as `compact(&item.self_ty)`, the Rust front can read a public field type from a direct Cargo dependency's source. This helps infer the generic argument even when the compiler skips building that dependency. It supplies neither the field's memory offset nor an implementation of the trait.
+
 ## Procedural macros the compiler expands
 
 Inauguration expands the procedural macros below itself. It never runs a macro's own code and never calls rustc. The list lives in one place in the code, `OWNED_MACROS` in `in-cli/src/compiler/rust_front/derive_macros.rs`, and a test keeps this section in step with it.
