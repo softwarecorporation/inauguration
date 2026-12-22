@@ -75,8 +75,12 @@ fn inuit-host-folder(request: Int, data: Int, len: Int) -> Int {
 
 // A font file and the face of it to draw with. The slot is 0 for the default
 // font, which is the font of the system when no file is given, 1 for the
-// bold weight, 2 for monospace and 3 for the glyphs a font lacks.
+// bold weight, 2 for monospace and 3 for the glyphs a font lacks. Any other
+// slot stores nothing and returns 1.
 fn inuit-host-font(request: Int, slot: Int, data: Int, len: Int, index: Int) -> Int {
+  if slot < 0 || slot > 3 {
+    return 1;
+  }
   let font: Int = request + 56 + slot * 24;
   store64(font, data);
   store64(font + 8, len);

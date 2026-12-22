@@ -369,6 +369,25 @@ fn a_program_in_in_draws_through_the_hosted_interface_of_inuit() {
     );
     assert_eq!(request[120..152], [0; 32], "the unused slots for fonts");
 
+    // A slot of a font outside 0 to 3 stores nothing in the request.
+    let filled = request;
+    for slot in [-1, 4, 7] {
+        assert_eq!(
+            unsafe {
+                runtime.invoke(
+                    "inuit-host-font-slot-outside",
+                    &[request.as_mut_ptr() as i64, slot],
+                )
+            },
+            Some(1),
+            "slot {slot}"
+        );
+    }
+    assert_eq!(
+        request, filled,
+        "a slot outside 0 to 3 wrote into the request"
+    );
+
     // What was drawn is a picture of the size asked and an element tree.
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());

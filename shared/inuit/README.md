@@ -43,9 +43,10 @@ Import the declarations:
 import "shared/inuit/host.in"
 ```
 
-Each argument is an `Int` holding a pointer or a number of bytes. The caller
-lends a request of 216 bytes and a report of 32 bytes, and fills the request
-with these functions, in this order:
+Each argument is an `Int`. It holds a pointer or a number of bytes, except
+the slot of a font and the index of its face in `inuit-host-font`, which are
+numbers. The caller lends a request of 216 bytes and a report of 32 bytes,
+and fills the request with these functions, in this order:
 
 | Function | Sets |
 | --- | --- |
@@ -60,9 +61,9 @@ with these functions, in this order:
 
 The slot of a font is 0 for the default font, which is the font of the system
 when no file is given, 1 for the bold weight, 2 for monospace and 3 for the
-glyphs that another font lacks. A length of zero means that nothing is given.
-The bits of each size are stored as a number of four bytes, so no float passes
-in a register.
+glyphs that another font lacks. Any other slot stores nothing and returns 1.
+A length of zero means that nothing is given. The bits of each size are stored
+as a number of four bytes, so no float passes in a register.
 
 Each output needs writable memory of its own, apart from the inputs, the
 request and the report. A capacity of zero measures:
@@ -86,8 +87,12 @@ The message of a refusal is UTF-8. Its length is the whole message even when
 the buffer lent for it is shorter: lend that many bytes and call again to
 read all of it.
 
-With the same screen, context, fonts and size, the picture and the element
-tree are the bytes that Inuit's `inuit render` writes.
+For View IR, and for a template with no `include` and no component file
+beside it, the picture and the element tree are the bytes that Inuit's
+`inuit render` writes for the same screen, context, fonts and size. The
+hosted interface lowers a template from its text alone, so it cannot read an
+`include` or a component from a file beside the screen, where Inuit's own
+program reads both.
 
 ## The interface of the guest
 
@@ -108,7 +113,7 @@ C symbols use underscores.
 | `inuit-paint` | `PaintRequest`, `uint32_t` or zero | Paint records and optionally write their count |
 | `inuit-edit` | `EditRequest`, `EditReport` | Apply a keyboard edit to one text field |
 | `inuit-render-cached` | `RenderRequest`, `RenderReport`, `RenderCache` | Reuse work across frames on a retained surface |
-| `inuit-controls` | `RenderRequest`, `ControlExport`, `focused` | Draw over the background and write the tree of controls |
+| `inuit-controls` | `RenderRequest`, `ControlExport`, `focused` | Lay out the screen and write the tree of controls. Nothing is painted. |
 | `inuit-key` | `KeyRequest`, `KeyReport` | Answer a key event |
 
 `RenderRequest` and `RenderReport` are laid out below. The structures of the
@@ -195,9 +200,11 @@ in inuit render screen.inui --snap screen.png --tree screen.json
 ```
 
 With the `inuit` feature, the command draws through the hosted interface in its
-own process, and gives the same picture and the same element tree as Inuit's
-`inuit render` for the same screen, context, font and size. It does not print
-the count of nodes and of drawing records that Inuit's program prints.
+own process. It gives the same picture and the same element tree as Inuit's
+`inuit render` for the same screen, context, font and size, when the screen is
+View IR or a template with no `include` and no component file beside it. It
+does not print the count of nodes and of drawing records that Inuit's program
+prints.
 
 Without the feature, the command runs Inuit's own `inuit` program, which it
 finds through `INUIT_BIN` or on the `PATH`. The plugin `in plugin run inuit`

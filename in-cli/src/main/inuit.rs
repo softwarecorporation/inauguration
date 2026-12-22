@@ -7,6 +7,12 @@
 //! is linked into it and draws in this process. Otherwise this command runs
 //! Inuit's own `inuit` program, which is found through `INUIT_BIN`, or on the
 //! `PATH`.
+//!
+//! The two give the same picture and the same element tree for View IR, and
+//! for a template with no `include` and no component file beside it. The
+//! hosted interface lowers a template from its text alone, so it cannot read
+//! an `include` or a component from a file beside the screen, where Inuit's
+//! own program reads both.
 
 use crate::Result;
 use clap::Subcommand;
@@ -336,11 +342,16 @@ mod hosted {
         if code != OK {
             return refused(&mut draw, code, &mut message, &mut report, path);
         }
-        assert_eq!(
-            (report.png_len, report.tree_len),
-            (png.len() as u64, element_tree.len() as u64),
-            "Inuit wrote another length than it measured"
-        );
+        if (report.png_len, report.tree_len) != (png.len() as u64, element_tree.len() as u64) {
+            return Err(InError::Message(format!(
+                "`inuit render {path}`: Inuit measured {} bytes for the picture and {} for \
+                 the element tree, and wrote {} and {}",
+                png.len(),
+                element_tree.len(),
+                report.png_len,
+                report.tree_len
+            )));
+        }
         for (target, bytes) in [(snap, &png), (tree, &element_tree)] {
             if let Some(target) = target {
                 std::fs::write(&target, bytes)
@@ -636,21 +647,45 @@ mod hosted_tests {
         assert_eq!(tree.last(), Some(&b'\n'));
     }
 
+    /// The names of the entries of a folder, in order.
+    fn entries(folder: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn the_command_writes_only_what_was_asked_for() {
-        let folder = folder("nothing");
+        let screen = fixture("scene.v7.json");
+        let folders: Vec<std::path::PathBuf> = [
+            std::path::Path::new(&screen)
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+            std::env::current_dir().unwrap(),
+        ]
+        .into();
+        let before: Vec<Vec<String>> = folders.iter().map(|f| entries(f)).collect();
         cmd_inuit(InuitCommand::Render {
-            path: fixture("scene.v7.json"),
+            path: screen,
             context: None,
             snap: None,
             tree: None,
-            font: None,
+            // A machine may have no font of its system that Inuit can read.
+            font: Some(font()),
             width: 160.0,
             height: 140.0,
             scale: 1.0,
         })
         .unwrap();
-        std::fs::remove_dir_all(&folder).unwrap();
+        let after: Vec<Vec<String>> = folders.iter().map(|f| entries(f)).collect();
+        assert_eq!(
+            after, before,
+            "the command wrote a file that was not asked for"
+        );
     }
 
     #[test]

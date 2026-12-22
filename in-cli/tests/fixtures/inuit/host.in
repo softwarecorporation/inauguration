@@ -33,6 +33,12 @@ fn main(lent: Int) -> Int {
     return inuit-host-render(request, report);
 }
 
+// Says whether the slot of a font is one of the four the request has. For
+// any other slot the font stores nothing in the request and returns 1.
+fn inuit-host-font-slot-outside(request: Int, slot: Int) -> Int {
+    return inuit-host-font(request, slot, 1, 1, 1);
+}
+
 // Writes into `out` the three lengths the report gives, the picture, the
 // element tree and the message, and gives the code of the report. It lets a
 // program in another language check that the report is read aright.
