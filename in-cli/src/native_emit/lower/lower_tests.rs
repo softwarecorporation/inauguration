@@ -1419,8 +1419,7 @@ fn c_program_calling(source: &str, program: &str) -> String {
     let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
     let signatures =
         crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
-    let dir = std::env::temp_dir().join(format!("inauguration-c-call-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_executable("c-call");
     std::fs::create_dir_all(&dir).unwrap();
     let library = dir.join("libcalled.a");
     let outcome = {
@@ -1496,6 +1495,53 @@ fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
     );
     // Rounding the result must not round the inputs before subtraction.
     assert!(instructions("wide").contains(&aarch64::fsub_d(0, 0, 1)));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_f32_branches_compare_unordered_values_and_preserve_selected_bits() {
+    let mut source = String::from(
+        "fn flip(a: f32) -> f32 { return f32_from_bits(a.to_bits() ^ 2147483648); }\n",
+    );
+    for (i, op) in ["==", "!=", "<", "<=", ">", ">="].iter().enumerate() {
+        source.push_str(&format!("fn choose{i}(a: f32, b: f32) -> f32 {{\n  if a {op} b {{ return a; }}\n  return b;\n}}\n"));
+    }
+    let output = c_program_calling(
+        &source,
+        r#"
+#include <stdio.h>
+#include <string.h>
+extern float flip(float);
+extern float choose0(float,float), choose1(float,float), choose2(float,float),
+             choose3(float,float), choose4(float,float), choose5(float,float);
+static unsigned bits(float x) { unsigned b; memcpy(&b,&x,4); return b; }
+int main(void) {
+    float (*choose[])(float,float) = {choose0,choose1,choose2,choose3,choose4,choose5};
+    unsigned values[] = {0,0x80000000,1,0xbf800000,0x7f800000,0x7f800123};
+    for (int i=0;i<6;i++) {
+        float a; memcpy(&a,&values[i],4);
+        printf("%08x\n", bits(flip(a)));
+        for (int j=0;j<6;j++) {
+            float b; memcpy(&b,&values[j],4);
+            for (int k=0;k<6;k++) printf("%08x\n",bits(choose[k](a,b)));
+        }
+    }
+    return 0;
+}"#,
+    );
+    let values = [0, 0x80000000, 1, 0xbf800000, 0x7f800000, 0x7f800123].map(f32::from_bits);
+    let mut results = output
+        .lines()
+        .map(|line| u32::from_str_radix(line, 16).unwrap());
+    for a in values {
+        assert_eq!(results.next(), Some((-a).to_bits()));
+        for b in values {
+            for take in [a == b, a != b, a < b, a <= b, a > b, a >= b] {
+                assert_eq!(results.next(), Some(if take { a } else { b }.to_bits()));
+            }
+        }
+    }
+    assert_eq!(results.next(), None);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

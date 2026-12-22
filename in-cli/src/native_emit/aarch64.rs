@@ -302,11 +302,11 @@ pub fn fdiv_d(rd: u8, rn: u8, rm: u8) -> u32 {
     0x1E60_1800 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32)
 }
 
-/// `fcmp dn, dm` — sets the flags the comparison branch conditions read.
-///
-/// The float condition codes coincide with the integer ones (`LT`/`MI` and
-/// `LE`/`LS` share an encoding), and unordered operands (NaN) fall out correctly:
-/// only `!=` is true for them.
+/// Both FCMP widths set unordered flags for NaNs. Use MI and LS for < and <=.
+pub fn fcmp_s(rn: u8, rm: u8) -> u32 {
+    0x1E20_2000 | ((rm as u32) << 16) | ((rn as u32) << 5)
+}
+
 pub fn fcmp_d(rn: u8, rm: u8) -> u32 {
     0x1E60_2000 | ((rm as u32) << 16) | ((rn as u32) << 5)
 }
