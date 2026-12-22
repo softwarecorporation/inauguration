@@ -191,6 +191,25 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         }
     }
 
+    let mut report = base_report(request, jobs, started);
+    // Resolve dependencies before parsing. A failed frontend and a cache hit
+    // both need the current manifest, which can change independently of source.
+    report.rust_crate = request.target == CompileTarget::Native
+        && request.linkage == NativeLinkage::StaticLib
+        && std::iter::once(request.path.as_path())
+            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "in"))
+            .filter_map(crate::package_manifest::discover_package_root)
+            .filter_map(|root| {
+                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
+            })
+            .any(|manifest| {
+                manifest
+                    .dependencies
+                    .values()
+                    .any(crate::package_manifest::PackageDependency::is_rust)
+            });
+
     let source = if is_multi {
         multi_sources[0].1.clone()
     } else {
@@ -201,7 +220,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     reason_code: Some("frontend-read-failed".to_string()),
                     reason: Some(err.to_string()),
                     error: Some(err.to_string()),
-                    ..base_report(request, jobs, started)
+                    ..report
                 };
             }
         }
@@ -211,7 +230,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         request.target != CompileTarget::Jit && request.profile == EmitProfile::Default;
     let _guard = ExternalInvocationGuard::enter();
 
-    let mut report = base_report(request, jobs, started);
     report.timing_micros = 0;
     report.frontend_hash = Some(frontend_hash.clone());
 
@@ -736,23 +754,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.call_edge_count = verify_report.call_edges.len();
     }
 
-    // The manifest can change without changing the source hash. It tells the
-    // linker which dependencies to prepare, not which one supplies an extern.
-    report.rust_crate = request.target == CompileTarget::Native
-        && request.linkage == NativeLinkage::StaticLib
-        && std::iter::once(request.path.as_path())
-            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
-            .filter(|path| path.extension().is_some_and(|ext| ext == "in"))
-            .filter_map(crate::package_manifest::discover_package_root)
-            .filter_map(|root| {
-                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
-            })
-            .any(|manifest| {
-                manifest
-                    .dependencies
-                    .values()
-                    .any(crate::package_manifest::PackageDependency::is_rust)
-            });
     if reuse_cache
         && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
         && cached.success

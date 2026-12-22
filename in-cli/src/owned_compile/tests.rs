@@ -14092,11 +14092,13 @@ int main(void) { return probe() != EXPECTED; }
 
 #[test]
 fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
-    let folder = temp_path("rust-package-project");
+    const PLAIN: &str = "name: sample\nversion: 0.1.0\n";
+    let workspace = temp_path("rust-package-project");
+    let folder = workspace.join("sample");
     fs::create_dir_all(&folder).unwrap();
     let source = folder.join("call.in");
-    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
-    let out = temp_path("rust-package-project.o");
+    let manifest = folder.join("inauguration.package");
+    let out = workspace.join("sample.o");
     let request = |path: PathBuf| {
         let mut request =
             default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
@@ -14104,26 +14106,31 @@ fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
         request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
         request
     };
-    // Before the package depends on a crate of Rust, the library is built
-    // and the result is kept for the next build.
-    let first = compile_owned(&request(source.clone()));
-    assert!(first.success, "{:?}", first.reason);
-    for manifest in [
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+    fs::write(&source, "fn main( -> Int { return 1; }").unwrap();
+    for path in [&source, &folder] {
+        let failed = compile_owned(&request(path.clone()));
+        assert_eq!(failed.reason_code.as_deref(), Some("frontend-parse-failed"));
+        assert!(!failed.success && failed.rust_crate, "{failed:?}");
+    }
+
+    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
+    for contents in [
         "name: sample\nversion: 0.1.0\ndependencies:\n  serde:\n    kind: cargo\n    version: 1.0\n",
-        "name: sample\nversion: 0.1.0\n",
+        PLAIN,
         "this is not a manifest",
     ] {
-        fs::write(folder.join("inauguration.package"), manifest).unwrap();
+        fs::write(&manifest, contents).unwrap();
         let report = compile_owned(&request(source.clone()));
-        assert!(report.success, "{manifest}: {:?}", report.reason);
+        assert!(report.success, "{contents}: {:?}", report.reason);
         assert!(!report.rust_crate);
     }
-    fs::write(folder.join("inauguration.package"), RUST_PACKAGE_MANIFEST).unwrap();
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
     let mut missing_out = request(source.clone());
     missing_out.out = None;
     let rejected = compile_owned(&missing_out);
     assert!(!rejected.success && rejected.rust_crate);
-    fs::remove_file(folder.join("inauguration.package")).unwrap();
+    fs::write(&manifest, PLAIN).unwrap();
     let plain = compile_owned(&missing_out);
     assert!(!plain.cache_hit && !plain.rust_crate);
     assert_eq!(
@@ -14132,10 +14139,8 @@ fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
     );
 
     // Successful builds can reuse the artifact as the manifest changes.
-    for path in [source, folder.clone()] {
+    for path in [source, folder] {
         let request = request(path);
-        let manifest = folder.join("inauguration.package");
-        fs::write(&manifest, "name: sample\nversion: 0.1.0\n").unwrap();
         let plain = compile_owned(&request);
         assert!(plain.success && !plain.rust_crate, "{plain:?}");
         fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
@@ -14150,14 +14155,12 @@ fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
                 .get("rust_crate")
                 .is_none()
         );
-        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, PLAIN).unwrap();
         let plain = compile_owned(&request);
         assert!(
             plain.success && plain.cache_hit && !plain.rust_crate,
             "{plain:?}"
         );
     }
-    let _ = fs::remove_file(&out);
-    let _ = fs::remove_file(out.with_extension("abi.json"));
-    let _ = fs::remove_dir_all(&folder);
+    fs::remove_dir_all(workspace).unwrap();
 }
