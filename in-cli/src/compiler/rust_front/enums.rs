@@ -1,5 +1,6 @@
 //! Source-owned enum constructors and discriminant patterns.
 use super::*;
+use type_aliases::VariantUse;
 
 fn zero(typ: &Typ) -> Option<Expr> {
     if let Typ::Named(name) = typ
@@ -144,7 +145,26 @@ fn lower_pattern(
         }
         _ => return Ok(pattern.to_token_stream().to_string()),
     };
-    let Some((owner, variant, tag)) = type_aliases::resolve_enum_variant(path, true)? else {
+    let usage = if matches!(pattern, syn::Pat::Struct(_)) {
+        VariantUse::StructPattern
+    } else {
+        VariantUse::ValuePattern
+    };
+    let Some((owner, variant, tag)) = type_aliases::resolve_enum_variant(path, usage)? else {
+        if let syn::Pat::Struct(value) = pattern {
+            let mut fields = payload
+                .into_iter()
+                .map(|(field, child)| format!("{field}:{child}"))
+                .collect::<Vec<_>>();
+            if value.rest.is_some() {
+                fields.push("..".into());
+            }
+            return Ok(format!(
+                "{}{{{}}}",
+                compact_rust_tokens(path),
+                fields.join(",")
+            ));
+        }
         return Ok(pattern.to_token_stream().to_string());
     };
     let valid_shape = match (pattern, &variant.fields) {
@@ -197,7 +217,8 @@ fn lower_pattern(
 }
 
 pub(super) fn path_value(path: &syn::Path, call_target: bool) -> Option<Expr> {
-    let (owner, variant, _) = match type_aliases::resolve_enum_variant(path, false) {
+    let (owner, variant, _) = match type_aliases::resolve_enum_variant(path, VariantUse::Expression)
+    {
         Ok(Some(variant)) => variant,
         Ok(None) => return None,
         Err(failure) => return Some(Expr::Ident(failure.symbol())),

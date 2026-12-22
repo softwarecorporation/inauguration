@@ -633,16 +633,24 @@ pub(super) fn current() -> Option<Frame> {
     CURRENT.with(|value| value.borrow().clone())
 }
 
-/// Variant value lookup is separate from type lookup: enum globs export no types.
+#[derive(Clone, Copy)]
+pub(super) enum VariantUse {
+    Expression,
+    ValuePattern,
+    StructPattern,
+}
+
 pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path, false).ok().flatten()
+    enum_variants::resolve(path, VariantUse::Expression)
+        .ok()
+        .flatten()
 }
 
 pub(super) fn resolve_enum_variant(
     path: &syn::Path,
-    pattern: bool,
+    usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path, pattern)
+    enum_variants::resolve(path, usage)
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
