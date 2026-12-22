@@ -299,7 +299,7 @@ pub(super) fn compile_jit_with_execution_state(
     let lowered = if let Some(lowered) = scalar_mir {
         Ok(lowered)
     } else if cfg!(target_arch = "x86_64") {
-        x86_64_lower::lower_jit_module(module, &resolved_entry, compile_only).map(|result| {
+        x86_64_lower::lower_jit_module(module, &resolved_entry).map(|result| {
             native_emit::lower::LoweredModule {
                 code: result.code,
                 data: result.data,
