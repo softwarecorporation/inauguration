@@ -133,7 +133,7 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         }
         _ => return pattern.to_token_stream().to_string(),
     };
-    let (owner, variant, tag) = match type_aliases::enum_pattern_variant(path) {
+    let (owner, variant, tag) = match type_aliases::resolve_enum_variant(path, true) {
         Ok(Some(value)) => value,
         Ok(None) => return pattern.to_token_stream().to_string(),
         Err(failure) => return format!("#unowned-enum-pattern:{}", failure.symbol()),
@@ -188,7 +188,7 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
 }
 
 pub(super) fn path_value(path: &syn::Path, call_target: bool) -> Option<Expr> {
-    let (owner, variant, _) = match type_aliases::enum_pattern_variant(path) {
+    let (owner, variant, _) = match type_aliases::resolve_enum_variant(path, false) {
         Ok(Some(variant)) => variant,
         Ok(None) => return None,
         Err(failure) => return Some(Expr::Ident(failure.symbol())),

@@ -631,13 +631,14 @@ pub(super) fn current() -> Option<Frame> {
 
 /// Variant value lookup is separate from type lookup: enum globs export no types.
 pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path).ok().flatten()
+    enum_variants::resolve(path, false).ok().flatten()
 }
 
-pub(super) fn enum_pattern_variant(
+pub(super) fn resolve_enum_variant(
     path: &syn::Path,
+    pattern: bool,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path)
+    enum_variants::resolve(path, pattern)
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
