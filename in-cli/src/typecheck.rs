@@ -5946,6 +5946,7 @@ mod tests {
             "fn convert(x:&syn::Path)->Result<syn::Path>{loop{}}",
             "mod syn{} fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}",
             "fn convert(x:&syn::Path)->Result<syn::Path,Result<other::Path,bool>>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path,Result<syn::Path,bool>>{loop{}}",
         ] {
             assert!(
                 crate::core_ir::type_proofs::failure_in_type(&infer(source)).is_some(),
