@@ -3306,10 +3306,11 @@ fn x86_64_linux_static_library_exports_every_function() {
     let report = compile_owned(&request);
 
     assert!(report.success, "{:?}", report);
-    // A program links a library by the names of its functions.
+    // A program links a library by the names of its functions. It brings a
+    // `main` of its own, so the linker refuses a second one from the library.
     assert_eq!(
         elf_global_symbols(&fs::read(&out_path).unwrap()),
-        ["answer", "helper", "main"]
+        ["answer", "helper"]
     );
 
     fs::remove_file(source_path).unwrap();

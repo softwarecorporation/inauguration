@@ -176,7 +176,14 @@ fn emit_x86_64_elf_object(
     let result = lower_native_module(request.module, request.entry)?;
     // A program links a library by the names of its functions, so every
     // function is exported, as the other writers of static libraries do.
-    let bytes = x86_object_bytes(&result, &result.exports, true)?;
+    // A program has a `main` of its own, and the linker refuses a second.
+    let exports: Vec<(String, u32)> = result
+        .exports
+        .iter()
+        .filter(|(name, _)| name != "main")
+        .cloned()
+        .collect();
+    let bytes = x86_object_bytes(&result, &exports, true)?;
     Ok(Some(NativeObjectArtifact {
         bytes,
         artifact_kind: "elf-relocatable-object",
