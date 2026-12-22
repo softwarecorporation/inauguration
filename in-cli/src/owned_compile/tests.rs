@@ -13910,3 +13910,52 @@ fn a_static_library_of_a_package_with_a_rust_crate_takes_at_most_eight_arguments
     }
     fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn a_project_given_by_its_folder_and_a_result_kept_from_an_earlier_build_meet_the_same_interface() {
+    let folder = temp_path("rust-package-project");
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("call.in");
+    let arguments: Vec<String> = (0..9).map(|at| format!("a{at}: Int")).collect();
+    let values: Vec<String> = (0..9).map(|at| at.to_string()).collect();
+    fs::write(
+        &source,
+        format!(
+            "extern c fn crate({}) -> Int\nfn main() -> Int {{ return crate({}); }}\n",
+            arguments.join(", "),
+            values.join(", ")
+        ),
+    )
+    .unwrap();
+    let out = temp_path("rust-package-project.o");
+    let request = |path: PathBuf| {
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.linkage = NativeLinkage::StaticLib;
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        request
+    };
+    // Before the package depends on a crate of Rust, the library is built
+    // and the result is kept for the next build.
+    let first = compile_owned(&request(source.clone()));
+    assert!(first.success, "{:?}", first.reason);
+    // The package comes to depend on one. A result kept from the earlier
+    // build must not stand in for the library.
+    fs::write(folder.join("inauguration.package"), RUST_PACKAGE_MANIFEST).unwrap();
+    for path in [source.clone(), folder.clone()] {
+        let report = compile_owned(&request(path));
+        assert!(
+            !report.success
+                && report
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| { reason.contains("takes at most eight arguments") }),
+            "{}: {:?}",
+            path.display(),
+            report.reason
+        );
+    }
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(out.with_extension("abi.json"));
+    let _ = fs::remove_dir_all(&folder);
+}

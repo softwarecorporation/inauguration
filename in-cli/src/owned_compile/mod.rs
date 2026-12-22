@@ -732,6 +732,26 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.call_edge_count = verify_report.call_edges.len();
     }
 
+    // A static library of a package with a crate of Rust is linked with that
+    // crate, whose interface takes at most eight whole numbers. The sources
+    // of a project of several files stand in for its folder.
+    // This comes before a result kept from an earlier build is used, so that
+    // a dependency added since then is seen.
+    if request.target == CompileTarget::Native
+        && request.linkage == NativeLinkage::StaticLib
+        && (depends_on_rust_crate(&request.path)
+            || multi_sources
+                .iter()
+                .any(|(path, _)| depends_on_rust_crate(Path::new(path))))
+        && let Err(error) = rust_crate_interface(&module)
+    {
+        report.backend_level = "owned-native-subset".to_string();
+        report.runtime_level = "inrt-native".to_string();
+        report.reason_code = Some("native-lowering-failed".to_string());
+        report.reason = Some(error.clone());
+        report.error = Some(error);
+        return finalize_report(report, started, &cwd, &frontend_hash);
+    }
     if reuse_cache && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
     {
         let requested_out = request.out.as_ref().map(|path| path.display().to_string());
@@ -867,21 +887,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 report.error = Some(err);
             }
         }
-        return finalize_report(report, started, &cwd, &frontend_hash);
-    }
-
-    // A static library of a package with a crate of Rust is linked with that
-    // crate, whose interface takes at most eight whole numbers.
-    if request.target == CompileTarget::Native
-        && request.linkage == NativeLinkage::StaticLib
-        && depends_on_rust_crate(&request.path)
-        && let Err(error) = rust_crate_interface(&module)
-    {
-        report.backend_level = "owned-native-subset".to_string();
-        report.runtime_level = "inrt-native".to_string();
-        report.reason_code = Some("native-lowering-failed".to_string());
-        report.reason = Some(error.clone());
-        report.error = Some(error);
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
 
