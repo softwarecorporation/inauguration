@@ -155,10 +155,15 @@ fn lookup(
             if let Some(value) = scope.values.get(&name) {
                 // In a pattern, falling back to the spelling of a constant
                 // creates an unconditional binder instead of an equality test.
-                if pattern
-                    && !matches!(value, Binding::Visible(binding, _) if matches!(binding.as_ref(), Binding::Value))
-                {
-                    return Err(unsupported("constant or ambiguous value pattern"));
+                if pattern {
+                    let Binding::Visible(binding, visibility) = value else {
+                        return Err(unsupported("ambiguous value pattern"));
+                    };
+                    if matches!(binding.as_ref(), Binding::Constant(_))
+                        && visibility_extent(visibility, &frame.module)?.permits(access)
+                    {
+                        return Err(unsupported("constant value pattern"));
+                    }
                 }
                 return Ok(None);
             }
