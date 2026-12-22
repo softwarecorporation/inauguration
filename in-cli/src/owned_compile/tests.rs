@@ -1322,11 +1322,27 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
 }
 
 #[test]
-fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
+fn rust_container_aliases_preserve_payloads_and_source_obligations() {
     if !super::jit::host_supports_jit() {
         return;
     }
     for (source, expected) in [
+        (
+            "type Values=Vec<i64>;fn choose<T:Into<String>>(x:T)->Values{vec![42]}fn main()->i64{choose(\"a\")[0]}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "type Values=std::vec::Vec<Missing>;fn get()->Values{vec![42]}fn main()->i64{get()[0]}",
+            None,
+        ),
+        (
+            "type Values=Option<std::vec::Vec<i64>>;fn get()->Values{Some(vec![42])}fn main()->i64{let Some(values)=get()else{return 7;};values[0]}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "type Values=Vec<i64,bool>;fn get()->Values{vec![42]}fn main()->i64{get()[0]}",
+            None,
+        ),
         (
             "enum Error{Bad}type Result<T>=std::result::Result<T,Error>;fn check(value:&std::result::Result<i64,bool>)->bool{std::result::Result::is_ok(value)}fn value()->Result<i64>{Ok(42)}fn main()->Result<i64>{value()}",
             Some(EvalValue::Int(42)),
@@ -1352,7 +1368,7 @@ fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
             None,
         ),
     ] {
-        let path = temp_path("result-alias.rs");
+        let path = temp_path("container-alias.rs");
         fs::write(&path, source).unwrap();
         for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
             let mut request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);

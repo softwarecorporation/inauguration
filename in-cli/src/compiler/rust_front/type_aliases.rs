@@ -1704,7 +1704,7 @@ fn nominal_runtime_type(obligations: &[NominalObligation]) -> Option<Typ> {
     (typ.canonical() == typ).then_some(typ)
 }
 
-/// Result uses the error slot; Option and Box retain owned storage identities.
+/// Result uses the error slot; Option, Box and Vec retain owned storage identities.
 /// Resolve aliases after lexical lookup, retaining every source dependency.
 fn runtime_enum(
     parts: &[String],
@@ -1720,6 +1720,7 @@ fn runtime_enum(
         ["Result"] | ["std" | "core", "result", "Result"] => ("Result", 2),
         ["Option"] | ["std" | "core", "option", "Option"] => ("Option", 1),
         ["Box"] | ["std" | "alloc", "boxed", "Box"] => ("Box", 1),
+        ["Vec"] | ["std" | "alloc", "vec", "Vec"] if context.alias_target => ("Vec", 1),
         _ => return Ok(None),
     };
     let Some((arguments, frame)) = context.arguments else {
@@ -1754,6 +1755,8 @@ fn runtime_enum(
         if index == 0 {
             let typ = match value.visibility().0 {
                 Resolved::Type(typ) => typ,
+                // A nominal owner alone does not prove a vector element's storage layout.
+                Resolved::Nominal(_) if name == "Vec" => return Ok(None),
                 Resolved::Nominal(obligations) => {
                     nominal_runtime_type(&obligations).ok_or_else(|| {
                         unsupported(format!("{name} payload owner is not source-owned"))
@@ -1773,6 +1776,8 @@ fn runtime_enum(
             crate::core_ir::rust_options::typ(typ)
         } else if name == "Box" {
             crate::core_ir::rust_boxes::typ(typ)
+        } else if name == "Vec" {
+            Typ::Vector(Box::new(typ))
         } else {
             typ
         })
