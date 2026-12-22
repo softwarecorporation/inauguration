@@ -308,7 +308,7 @@ Native code for AArch64, the architecture of the Mac, follows the convention of 
 
 Native code for x86_64 does not follow it yet: there a float passes in a register of integers, with its bits inside.
 
-A program compiled for the guest `x86_64-unknown-none` computes its floats in software. Every operation on a float is a call to a function of a runtime that is written in `.in` with whole numbers only, so the code has no instruction for a vector register. Each result is the one that the registers of x86_64 give, and a module holds only the functions of the runtime that it calls.
+A static library compiled for the guest `x86_64-unknown-none` computes its floats in software. Every operation on a float is a call to a function of a runtime that is written in `.in` with whole numbers only, so the code has no instruction for a vector register. Each result is the one that the registers of x86_64 give, and a module holds only the functions of the runtime that it calls. A boot image for the same target does not do this yet: it still uses the instructions of the processor.
 
 Missing `capability` lines for `requires` show up as `in agent` warnings (`AGENT-MISSING-CAPABILITY`).
 

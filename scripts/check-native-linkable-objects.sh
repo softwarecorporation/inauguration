@@ -236,7 +236,7 @@ static uint32_t next_random(void) {
 int main(void) {
     _Alignas(64) unsigned char block[4096];
     int64_t used_inauguration = 0, used_c = 0;
-    long taken = 0, refused = 0;
+    long taken = 0, refused = 0, refused_for_room = 0;
     for (int i = 0; i < 4000; i++) {
         int64_t want = next_random() % 16 == 0 ? -(int64_t)(next_random() % 9) : (int64_t)(next_random() % 700);
         int64_t aligns[] = {0, 1, 2, 3, 4, 8, 16, 32, 64, 128};
@@ -248,11 +248,23 @@ int main(void) {
             fprintf(stderr, "native-linkable-objects: memory the caller lends differs at take %d: %lld against %lld\n", i, (long long)got, (long long)expected);
             return 1;
         }
-        if (got == 0) refused++; else taken++;
-        /* The caller lends a fresh block after a refusal. */
-        used_inauguration = used_c = 0;
+        if (got == 0) {
+            refused++;
+            /* The block has no room left for a request that is valid. The
+               caller then lends a fresh block, and the takes go on. */
+            if (want >= 0 && (align & (align - 1)) == 0) {
+                refused_for_room++;
+                used_inauguration = used_c = 0;
+            }
+        } else {
+            taken++;
+        }
     }
-    printf("native-linkable-objects: %ld takes from memory the caller lends agree and %ld refusals name the size needed\n", taken, refused);
+    if (refused_for_room == 0) {
+        fprintf(stderr, "native-linkable-objects: no valid take was refused for lack of room\n");
+        return 1;
+    }
+    printf("native-linkable-objects: %ld takes from memory the caller lends agree, and %ld refusals name the size needed, %ld of them for lack of room\n", taken, refused, refused_for_room);
     return 0;
 }
 SRC
