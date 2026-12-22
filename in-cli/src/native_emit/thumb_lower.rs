@@ -423,6 +423,32 @@ fn main() -> void { return }
     }
 
     #[test]
+    fn an_endless_loop_lowers_its_back_edge_and_its_break() {
+        use crate::core_ir::{LoopKind, Stmt};
+        let functions = HashMap::new();
+        let structs = HashMap::new();
+        let mut ctx = ctx::LowerCtx::new("endless", &[], &functions, &structs);
+        let mut emitter = CodeEmitter::new();
+        let mut pending = Vec::new();
+        // A `while let` is lowered to an endless loop around a match that
+        // breaks when the value no longer matches.
+        let statement = Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: vec![Stmt::Continue, Stmt::Break],
+        };
+        stmt::lower_stmt(&mut emitter, &mut ctx, &statement, &mut pending, 0).unwrap();
+        // `continue` returns to the top of the body, `break` jumps past the
+        // back edge, and the back edge returns to the top.
+        assert_eq!(
+            wide_unconditional_targets(&emitter.bytes),
+            vec![(0, 0), (4, 12), (8, 0)]
+        );
+        assert!(ctx.loop_heads.is_empty());
+        assert!(ctx.break_sites.is_empty());
+    }
+
+    #[test]
     fn continue_and_break_keep_innermost_loop_ownership() {
         use crate::core_ir::{Expr, LoopKind, Stmt};
         let functions = HashMap::new();

@@ -173,7 +173,8 @@ and next iteration, including vector loops. `.in` range-loop expansion advances 
 binding before `continue` on both native backends. AArch64 rejects loop jumps
 outside a loop or across a `try` scope; error-flag unwind for those jumps remains
 unsupported. Thumb `while` loops send `continue` to the innermost condition
-and `break` to its exit; a `continue` outside a loop is refused.
+and `break` to its exit, and an endless loop, which a Rust `while let` lowers to,
+sends `continue` to the top of its body; a `continue` outside a loop is refused.
 Thumb call lowering honors defined functions before MMIO and invoke intrinsics.
 Bodyless MMIO declarations retain intrinsic behavior; declared invoke symbols
 use ordinary calls. Local callee bindings remain unsupported.
