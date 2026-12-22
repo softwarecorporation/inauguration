@@ -110,6 +110,10 @@ pub struct OwnedCompileReport {
     /// compares this with the package it prepared, even on a cache hit.
     #[serde(skip)]
     pub rust_crate: bool,
+    /// Bodyless declarations over eight parameters, before link resolution.
+    /// Neither a reference nor a provider is implied by a declaration.
+    #[serde(skip)]
+    pub wide_externs: Vec<(String, usize)>,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -738,9 +742,8 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
 
     // The manifest can change without changing the source hash. It tells the
     // linker which dependencies to prepare, not which one supplies an extern.
-    report.rust_crate = request.target == CompileTarget::Native
-        && request.linkage == NativeLinkage::StaticLib
-        && std::iter::once(request.path.as_path())
+    if request.target == CompileTarget::Native && request.linkage == NativeLinkage::StaticLib {
+        report.rust_crate = std::iter::once(request.path.as_path())
             .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
             .filter(|path| path.extension().is_some_and(|ext| ext == "in"))
             .filter_map(crate::package_manifest::discover_package_root)
@@ -753,6 +756,17 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     .values()
                     .any(crate::package_manifest::PackageDependency::is_rust)
             });
+        for decl in &module.decls {
+            if let Decl::Function {
+                name, params, body, ..
+            } = decl
+                && body.is_empty()
+                && params.len() > 8
+            {
+                report.wide_externs.push((name.clone(), params.len()));
+            }
+        }
+    }
     if reuse_cache
         && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
         && cached.success
@@ -779,6 +793,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             if artifact_present {
                 cached.cache_hit = true;
                 cached.rust_crate = report.rust_crate;
+                cached.wide_externs = report.wide_externs;
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
