@@ -91,4 +91,93 @@ PYREPORT
   fi
 done
 
+# The guest x86_64-unknown-none has no vector registers. Its floats are
+# computed in software and give the bits that the registers of this machine
+# give.
+cat > "$TMP/floats.in" <<'SRC'
+// Floats as their bits, for a program in C.
+fn inauguration_add(a: Int, b: Int) -> Int {
+    return (f64_from_bits(a) + f64_from_bits(b)).to_bits();
+}
+
+fn inauguration_multiply(a: Int, b: Int) -> Int {
+    return (f64_from_bits(a) * f64_from_bits(b)).to_bits();
+}
+
+fn inauguration_divide(a: Int, b: Int) -> Int {
+    return (f64_from_bits(a) / f64_from_bits(b)).to_bits();
+}
+
+fn inauguration_less(a: Int, b: Int) -> Int {
+    if f64_from_bits(a) < f64_from_bits(b) {
+        return 1;
+    }
+    return 0;
+}
+SRC
+
+cat > "$TMP/floats-harness.c" <<'SRC'
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+extern int64_t inauguration_add(int64_t, int64_t), inauguration_multiply(int64_t, int64_t),
+    inauguration_divide(int64_t, int64_t), inauguration_less(int64_t, int64_t);
+
+static double value(int64_t bits) {
+    double result;
+    uint64_t pattern = (uint64_t)bits;
+    memcpy(&result, &pattern, 8);
+    return result;
+}
+
+static int64_t bits(double value) {
+    uint64_t pattern;
+    memcpy(&pattern, &value, 8);
+    return (int64_t)pattern;
+}
+
+/* Two results agree when their bits are equal, or when both are not numbers. */
+static int agree(double expected, int64_t got) {
+    double result = value(got);
+    return bits(expected) == got || (expected != expected && result != result);
+}
+
+int main(void) {
+    const int64_t values[] = {
+        0, 1, -1, 0x3ff0000000000000LL, 0xbfe0000000000000LL, 0x0000000000000001LL,
+        0x000fffffffffffffLL, 0x7fefffffffffffffLL, 0x7ff0000000000000LL, 0xfff0000000000000LL,
+        0x7ff8000000000000LL, 0x7ff0000000000001LL, 0x3e7ad7f29abca9LL, 0x400921fb54442d18LL,
+    };
+    long checked = 0;
+    for (unsigned i = 0; i < sizeof values / sizeof *values; i++) {
+        for (unsigned j = 0; j < sizeof values / sizeof *values; j++) {
+            int64_t a = values[i], b = values[j];
+            double x = value(a), y = value(b);
+            if (!agree(x + y, inauguration_add(a, b))
+                || !agree(x * y, inauguration_multiply(a, b))
+                || !agree(x / y, inauguration_divide(a, b))
+                || inauguration_less(a, b) != (x < y)) {
+                fprintf(stderr, "native-linkable-objects: software floats differ for %016llx and %016llx\n",
+                        (unsigned long long)a, (unsigned long long)b);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("native-linkable-objects: %ld pairs of floats give the same bits in software\n", checked);
+    return 0;
+}
+SRC
+
+env in compile --path "$TMP/floats.in" --target native --target-triple x86_64-unknown-none \
+  --linkage static-lib --profile lean --out "$TMP/floats.o" --json > "$TMP/floats.json"
+python3 - "$TMP/floats.json" <<'PYREPORT'
+import json
+import sys
+report = json.load(open(sys.argv[1]))
+assert report.get("success") and not report.get("degradations"), report
+PYREPORT
+cc -O1 -ffp-contract=off -static "$TMP/floats-harness.c" "$TMP/floats.o" -o "$TMP/floats-harness"
+"$TMP/floats-harness"
+
 echo "native linkable object checks passed"

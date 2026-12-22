@@ -197,6 +197,9 @@ struct LowerCtx<'a> {
     pending_globals: Vec<PendingGlobal>,
     /// JIT and Linux startup supply R15; only JIT may embed process-local calls.
     runtime: RuntimeAbi,
+    /// Floats are computed by calls to the software runtime, for a machine
+    /// with no vector registers.
+    soft_float: bool,
     /// Error handling: offset for error flag byte (Throw/Try)
     error_flag_offset: u32,
     /// Error handling: offset for error value (Throw/Try)
@@ -255,6 +258,7 @@ impl<'a> LowerCtx<'a> {
             globals,
             pending_globals: Vec::new(),
             runtime: RuntimeAbi::Freestanding,
+            soft_float: false,
             error_flag_offset: 0,
             error_value_offset: 0,
             ret_typ: Typ::Int,
@@ -407,6 +411,7 @@ pub(crate) fn lower_jit_module(
         X86StringLayout::Instring,
         RuntimeAbi::Jit,
         compile_only && !crate::config::env_config().strict_lowering,
+        false,
     )?;
     result.require_resolved_imports()?;
     Ok(result)
@@ -440,6 +445,27 @@ pub fn lower_module_with_bases(
     )
 }
 
+/// Lowers for the guest `x86_64-unknown-none`, whose machine has no vector
+/// registers: every operation on a float is a call to a function of the
+/// software runtime in [`crate::native_emit::soft_float`].
+pub fn lower_module_in_software(
+    module: &UnifiedModule,
+    entry: &str,
+    code_base: u64,
+    data_base: u64,
+) -> Result<X86_64CompileResult, String> {
+    lower_module_impl(
+        module,
+        entry,
+        code_base,
+        data_base,
+        X86StringLayout::Instring,
+        RuntimeAbi::Freestanding,
+        false,
+        true,
+    )
+}
+
 /// Like [`lower_module_with_bases`] with an explicit string-literal layout.
 pub fn lower_module_with_bases_layout(
     module: &UnifiedModule,
@@ -455,6 +481,7 @@ pub fn lower_module_with_bases_layout(
         data_base,
         layout,
         RuntimeAbi::Freestanding,
+        false,
         false,
     )
 }
@@ -473,6 +500,7 @@ pub(crate) fn lower_sci_module(
         X86StringLayout::Cstring,
         RuntimeAbi::Sci,
         false,
+        false,
     )
 }
 
@@ -490,6 +518,7 @@ pub(crate) fn lower_linux_module(
         X86StringLayout::Instring,
         RuntimeAbi::Linux,
         false,
+        false,
     )
 }
 
@@ -501,6 +530,7 @@ fn lower_module_impl(
     layout: X86StringLayout,
     runtime: RuntimeAbi,
     compile_only: bool,
+    soft_float: bool,
 ) -> Result<X86_64CompileResult, String> {
     crate::core_ir_verifier::check_execution_contracts(module)?;
     let semantics = if x86_64::is_32bit() {
@@ -512,7 +542,7 @@ fn lower_module_impl(
     let module = prepared.as_ref();
     crate::core_ir_verifier::check_execution_contracts(module)?;
     crate::core_ir_verifier::check_nonvoid_completion(module)?;
-    let functions = collect_functions(module)?;
+    let mut functions = collect_functions(module)?;
     let structs = collect_structs(module);
     for decl in &module.decls {
         if let Decl::Global { typ, .. } = decl {
@@ -552,8 +582,40 @@ fn lower_module_impl(
         }
     });
 
-    for name in &names {
-        let func = &functions[name];
+    // The module's own functions come in that order. When floats are computed
+    // in software, the runtime functions that were called follow, and those
+    // that they call, until none is left, so a module holds only what it uses.
+    let mut lowered = 0usize;
+    let mut runtime_added = false;
+    loop {
+        let name = match names.get(lowered) {
+            Some(name) => {
+                lowered += 1;
+                name.clone()
+            }
+            None if soft_float => {
+                let next = all_pending_calls
+                    .iter()
+                    .map(|call| call.target.as_str())
+                    .find(|target| {
+                        super::soft_float::is_runtime_function(target)
+                            && !function_offsets.contains_key(*target)
+                    });
+                match next {
+                    Some(target) => target.to_string(),
+                    None => break,
+                }
+            }
+            None => break,
+        };
+        if !runtime_added && super::soft_float::is_runtime_function(&name) {
+            let runtime = collect_functions(&super::soft_float::runtime()?)?;
+            for (name, function) in runtime {
+                functions.entry(name).or_insert(function);
+            }
+            runtime_added = true;
+        }
+        let func = &functions[&name];
         // Skip extern functions (empty body) — they become undefined syms
         if func.body.is_empty() {
             continue;
@@ -575,6 +637,7 @@ fn lower_module_impl(
             &mut all_pending_calls,
             is_interrupt,
             runtime,
+            soft_float,
             layout,
             &module.noalias_params(),
         );
@@ -596,7 +659,7 @@ fn lower_module_impl(
                 all_pending_calls.truncate(calls_start);
                 emitter.emit_insns(&[0x0f, 0x0b]);
                 degradations.push(super::lower::LoweringDegradation::skipped_function(
-                    name, &reason,
+                    &name, &reason,
                 ));
             }
             Err(reason) => return Err(reason),
@@ -703,8 +766,10 @@ fn lower_module_impl(
     }
 
     let entry_offset = function_offsets.get(entry).copied().unwrap_or(0);
+    // The software float runtime is the module's own business.
     let mut exports: Vec<(String, u32)> = function_offsets
         .iter()
+        .filter(|(name, _)| !super::soft_float::is_runtime_function(name))
         .map(|(name, offset)| (name.clone(), *offset))
         .collect();
     exports.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
@@ -1177,6 +1242,7 @@ fn lower_function(
     pending_calls: &mut Vec<PendingCall>,
     is_interrupt: bool,
     runtime: RuntimeAbi,
+    soft_float: bool,
     string_layout: X86StringLayout,
     noalias: &[String],
 ) -> Result<Vec<PendingGlobal>, String> {
@@ -1218,6 +1284,7 @@ fn lower_function(
     ctx.string_layout = string_layout;
     ctx.is_interrupt = is_interrupt;
     ctx.runtime = runtime;
+    ctx.soft_float = soft_float;
     ctx.ret_typ = func.ret.clone();
     // Pre-allocate locals for let bindings
     alloc_declared_locals(&mut ctx, &func.body)?;
@@ -3007,6 +3074,16 @@ fn lower_binary_expr(
     if lhs_float || rhs_float {
         if x86_64::is_32bit() {
             return Err("x86_64-lower: Float requires 64-bit mode".into());
+        }
+        if ctx.soft_float {
+            return lower_float_binary_in_software(
+                emitter,
+                target_reg,
+                op,
+                lhs_float,
+                rhs_float,
+                pending_calls,
+            );
         }
         emitter.emit_insns(&if lhs_float {
             x86_64::movq_xmm_gpr(0, RDX, true)
@@ -5093,9 +5170,124 @@ fn lower_field_access(
     }
 }
 
+/// Calls a function of the software float runtime. Each pair moves a value
+/// from one register into the register of an argument, in order, and the
+/// result is in RAX. The stack is as aligned as at any other call.
+fn emit_soft_float_call(
+    emitter: &mut CodeEmitter,
+    arguments: &[(u8, u8)],
+    name: &str,
+    pending_calls: &mut Vec<PendingCall>,
+) {
+    for &(value, argument) in arguments {
+        if value != argument {
+            emitter.emit_insns(&x86_64::mov_rr(argument, value));
+        }
+    }
+    let site = emitter.len() as u32;
+    emitter.emit_insns(&x86_64::call_rel32(0));
+    pending_calls.push(PendingCall {
+        site,
+        target: name.to_string(),
+    });
+}
+
+/// An operation on two floats for a machine with no vector registers. The
+/// floats are in RDX and RAX as their bits, and a runtime function does the
+/// work with whole numbers.
+fn lower_float_binary_in_software(
+    emitter: &mut CodeEmitter,
+    target_reg: u8,
+    op: &str,
+    lhs_float: bool,
+    rhs_float: bool,
+    pending_calls: &mut Vec<PendingCall>,
+) -> Result<(), String> {
+    // A whole number next to a float becomes a float first.
+    if !lhs_float {
+        // The second operand waits on the stack while the first becomes a
+        // float. A copy of the first above it keeps the stack as aligned as
+        // at any other call.
+        emitter.emit_insns(&x86_64::push_r(RAX));
+        emitter.emit_insns(&x86_64::push_r(RDX));
+        emit_soft_float_call(emitter, &[(RDX, RDI)], "in_soft_i64_to_f64", pending_calls);
+        emitter.emit_insns(&x86_64::mov_rr(RDX, RAX));
+        emitter.emit_insns(&x86_64::pop_r(RAX));
+        emitter.emit_insns(&x86_64::pop_r(RAX));
+    }
+    if !rhs_float {
+        // The first operand waits on the stack in the same way.
+        emitter.emit_insns(&x86_64::push_r(RDX));
+        emitter.emit_insns(&x86_64::push_r(RDX));
+        emit_soft_float_call(emitter, &[(RAX, RDI)], "in_soft_i64_to_f64", pending_calls);
+        emitter.emit_insns(&x86_64::pop_r(RDX));
+        emitter.emit_insns(&x86_64::pop_r(RDX));
+    }
+    let operation = match op {
+        "+" | "+=" => "in_soft_add",
+        "-" | "-=" => "in_soft_sub",
+        "*" | "*=" => "in_soft_mul",
+        "/" | "/=" => "in_soft_div",
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => "in_soft_cmp",
+        _ => return Err(format!("x86_64-lower: unsupported Float operator `{op}`")),
+    };
+    emit_soft_float_call(emitter, &[(RDX, RDI), (RAX, RSI)], operation, pending_calls);
+    if operation == "in_soft_cmp" {
+        // The runtime tells: less (1), equal (0), greater (2), or not to be
+        // compared because one is not a number (3). Every comparison but
+        // "not equal" is then false.
+        let condition = match op {
+            "==" | "<" | ">" => {
+                let order: u8 = match op {
+                    "<" => 1,
+                    ">" => 2,
+                    _ => 0,
+                };
+                emitter.emit_insns(&x86_64::cmp_rmi8(RAX, order));
+                0x94 // sete
+            }
+            "!=" => {
+                emitter.emit_insns(&x86_64::cmp_rmi8(RAX, 0));
+                0x95 // setne
+            }
+            "<=" => {
+                // Less or equal is an order below two, and three never is.
+                emitter.emit_insns(&x86_64::cmp_rmi8(RAX, 2));
+                0x92 // setb
+            }
+            _ => {
+                // Greater or equal is an order without its lowest bit.
+                emitter.emit_insns(&x86_64::load_i64(RDX, 1));
+                emitter.emit_insns(&x86_64::test_rr(RAX, RDX));
+                0x94 // sete
+            }
+        };
+        emitter.emit_insns(&x86_64::setcc(condition, RAX));
+        emitter.emit_insns(&x86_64::movzx_r8(RAX, RAX));
+    }
+    if target_reg != RAX {
+        emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
+    }
+    Ok(())
+}
+
 // RAX carries the source bits. NaNs use integer-only paths so signaling,
 // payload and sign survive transfers; only non-NaNs use numeric conversion.
-fn emit_f32_bit_cast(emitter: &mut CodeEmitter, from_float: bool) {
+fn emit_f32_bit_cast(
+    emitter: &mut CodeEmitter,
+    ctx: &LowerCtx<'_>,
+    pending_calls: &mut Vec<PendingCall>,
+    from_float: bool,
+) {
+    if ctx.soft_float {
+        let name = if from_float {
+            "in_soft_f32_bits"
+        } else {
+            "in_soft_from_f32_bits"
+        };
+        emit_soft_float_call(emitter, &[(RAX, RDI)], name, pending_calls);
+        return;
+    }
     emitter.emit_insns(&x86_64::push_r(RCX));
     emitter.emit_insns(&x86_64::push_r(RDX));
     let (exponent, fraction) = if from_float {
@@ -5158,7 +5350,23 @@ fn emit_f32_bit_cast(emitter: &mut CodeEmitter, from_float: bool) {
 }
 
 // RAX is the already-evaluated Int64 source; preserve the sticky-bit scratch.
-fn emit_integer_float_cast(emitter: &mut CodeEmitter, bits: u8, signed: bool) {
+fn emit_integer_float_cast(
+    emitter: &mut CodeEmitter,
+    ctx: &LowerCtx<'_>,
+    pending_calls: &mut Vec<PendingCall>,
+    bits: u8,
+    signed: bool,
+) {
+    if ctx.soft_float {
+        let name = match (bits, signed) {
+            (64, true) => "in_soft_i64_to_f64",
+            (32, true) => "in_soft_i64_to_f32",
+            (64, false) => "in_soft_u64_to_f64",
+            _ => "in_soft_u64_to_f32",
+        };
+        emit_soft_float_call(emitter, &[(RAX, RDI)], name, pending_calls);
+        return;
+    }
     let convert = if bits == 32 {
         x86_64::cvtsi2ss
     } else {
@@ -5196,7 +5404,53 @@ fn emit_integer_float_cast(emitter: &mut CodeEmitter, bits: u8, signed: bool) {
     emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, false));
 }
 
-fn emit_saturating_float_cast(emitter: &mut CodeEmitter, bits: u8, signed: bool) {
+fn emit_saturating_float_cast(
+    emitter: &mut CodeEmitter,
+    ctx: &LowerCtx<'_>,
+    pending_calls: &mut Vec<PendingCall>,
+    bits: u8,
+    signed: bool,
+) {
+    if ctx.soft_float {
+        // The runtime gives the whole number toward zero, and stops at the
+        // limits of 64 bits or gives zero for a float that is not a number.
+        let name = if signed {
+            "in_soft_to_i64"
+        } else {
+            "in_soft_to_u64"
+        };
+        emit_soft_float_call(emitter, &[(RAX, RDI)], name, pending_calls);
+        // A result above the largest limit is that limit. The order is signed
+        // for a signed result. For an unsigned one the runtime gives all ones
+        // for a float too large for 64 bits, which an unsigned order puts
+        // above every limit.
+        let limits: Vec<(i64, u8)> = match (signed, bits) {
+            // The runtime already stops at the limits of 64 bits.
+            (_, 64) => Vec::new(),
+            (true, _) => {
+                let half = 1i64 << (bits - 1);
+                vec![(half - 1, 0x0E), (-half, 0x0D)]
+            }
+            (false, _) => {
+                let half = 1i64 << (bits - 1);
+                vec![((half << 1) - 1, 0x06)]
+            }
+        };
+        for (limit, leaves) in limits {
+            emitter.emit_insns(&x86_64::load_i64(RDX, limit));
+            emitter.emit_insns(&x86_64::cmp_rr(RAX, RDX));
+            let within = emitter.len();
+            // A signed result at most the limit (jle) or at least it (jge), or
+            // an unsigned one not above it (jbe), keeps its value.
+            emitter.emit_insns(&x86_64::jcc_near(leaves, 0));
+            emitter.emit_insns(&x86_64::mov_rr(RAX, RDX));
+            let done = emitter.len();
+            emitter.emit_insns(&x86_64::jmp_rel32(0));
+            emitter.patch_u32(within + 2, emitter.len() - within - 6);
+            emitter.patch_u32(done + 1, emitter.len() - done - 5);
+        }
+        return;
+    }
     let upper = 2.0f64.powi(i32::from(bits) - i32::from(signed));
     let lower = if signed { -upper } else { 0.0 };
     emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
@@ -5317,7 +5571,12 @@ fn lower_unary_expr(
         }
         lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
         if width == 32 {
-            emit_f32_bit_cast(emitter, crate::core_ir::float_to_bits_width(op).is_some());
+            emit_f32_bit_cast(
+                emitter,
+                ctx,
+                pending_calls,
+                crate::core_ir::float_to_bits_width(op).is_some(),
+            );
         }
         if target_reg != RAX {
             emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
@@ -5370,7 +5629,9 @@ fn lower_unary_expr(
             if scalar_expr_type(expr, ctx) != Some(Typ::Float) {
                 return Err("x86_64-lower: floating width cast needs Float".into());
             }
-            if op == "float-cast-f32" {
+            if op == "float-cast-f32" && ctx.soft_float {
+                emit_soft_float_call(emitter, &[(RAX, RDI)], "in_soft_round_f32", pending_calls);
+            } else if op == "float-cast-f32" {
                 emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
                 emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, true));
                 emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, false));
@@ -5382,21 +5643,32 @@ fn lower_unary_expr(
                 return Err("x86_64-lower: integer conversion needs a 64-bit Int carrier".into());
             }
             let (bits, signed) = crate::core_ir::integer_float_cast_spec(op).unwrap();
-            emit_integer_float_cast(emitter, bits, signed);
+            emit_integer_float_cast(emitter, ctx, pending_calls, bits, signed);
         }
         op if crate::core_ir::saturating_float_cast_spec(op).is_some() => {
             if x86_64::is_32bit() || scalar_expr_type(expr, ctx) != Some(Typ::Float) {
                 return Err("x86_64-lower: saturating conversion needs 64-bit Float layout".into());
             }
             let (bits, signed) = crate::core_ir::saturating_float_cast_spec(op).unwrap();
-            emit_saturating_float_cast(emitter, bits, signed);
+            emit_saturating_float_cast(emitter, ctx, pending_calls, bits, signed);
         }
         "float-to-int" => {
             if scalar_expr_type(expr, ctx) != Some(Typ::Float) {
                 return Err("x86_64-lower: floating conversion needs Float".into());
             }
-            emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
-            emitter.emit_insns(&x86_64::cvttsd2si(RAX, 0));
+            if ctx.soft_float {
+                // The runtime gives what the instruction gives: a float that
+                // is not a number, or outside the range, gives the smallest number.
+                emit_soft_float_call(
+                    emitter,
+                    &[(RAX, RDI)],
+                    "in_soft_to_i64_indefinite",
+                    pending_calls,
+                );
+            } else {
+                emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
+                emitter.emit_insns(&x86_64::cvttsd2si(RAX, 0));
+            }
         }
         "bool-to-int" => {
             if scalar_expr_type(expr, ctx) != Some(Typ::Bool) {
@@ -6596,7 +6868,7 @@ fn main()->Int {return 42;}
             (X86StringLayout::Instring, RuntimeAbi::Sci),
         ] {
             assert!(
-                lower_module_impl(&module, "concat", 0, 0, layout, runtime, false)
+                lower_module_impl(&module, "concat", 0, 0, layout, runtime, false, false)
                     .err()
                     .unwrap()
                     .contains("hosted 64-bit Instring")
@@ -6619,6 +6891,7 @@ fn main()->Int {return 42;}
                 X86StringLayout::Instring,
                 RuntimeAbi::Jit,
                 false,
+                false
             )
             .err()
             .unwrap()
@@ -6641,6 +6914,7 @@ fn main()->Int {return 42;}
                 0,
                 X86StringLayout::Instring,
                 RuntimeAbi::Linux,
+                false,
                 false,
             )
             .unwrap();
@@ -7924,6 +8198,7 @@ fn main()->Int{let rows:[Row]=[];if read(rows,0)==1{return 42;}return 0;}"#,
                     X86StringLayout::Instring,
                     RuntimeAbi::Jit,
                     false,
+                    false,
                 )
                 .unwrap();
                 let offsets: Vec<_> = result
@@ -8274,8 +8549,11 @@ mod integer_float_cast_tests {
         let _restore = Restore(x86_64::is_32bit());
         x86_64::set_32bit(false);
         for bits in [32, 64] {
+            let (structs, functions) = (HashMap::new(), HashMap::new());
+            let ctx = LowerCtx::new("convert", &[], &structs, &functions, HashMap::new());
+            let mut pending_calls = Vec::new();
             let mut emitter = CodeEmitter::new();
-            emit_integer_float_cast(&mut emitter, bits, false);
+            emit_integer_float_cast(&mut emitter, &ctx, &mut pending_calls, bits, false);
             let code = &emitter.bytes;
             let branch = x86_64::test_rr(RAX, RAX).len();
             assert_eq!(&code[branch..branch + 2], &[0x0f, 0x89]);
@@ -8395,8 +8673,11 @@ mod ieee_bit_cast_tests {
         let _restore = Restore(x86_64::is_32bit());
         x86_64::set_32bit(false);
         for from_float in [false, true] {
+            let (structs, functions) = (HashMap::new(), HashMap::new());
+            let ctx = LowerCtx::new("convert", &[], &structs, &functions, HashMap::new());
+            let mut pending_calls = Vec::new();
             let mut emitter = CodeEmitter::new();
-            emit_f32_bit_cast(&mut emitter, from_float);
+            emit_f32_bit_cast(&mut emitter, &ctx, &mut pending_calls, from_float);
             let bytes = &emitter.bytes;
             assert_eq!(&bytes[..2], &[0x51, 0x52]);
             assert_eq!(&bytes[bytes.len() - 2..], &[0x5a, 0x59]);
@@ -8644,5 +8925,393 @@ mod ieee_bit_cast_tests {
             Ok(_) => panic!("rdrand64 must reject 32-bit mode"),
         };
         assert!(err.contains("requires 64-bit mode"), "rdrand64: {err}");
+    }
+}
+
+#[cfg(test)]
+mod software_float_tests {
+    use super::*;
+    use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
+
+    type Reference = fn(i64, i64) -> i64;
+
+    /// Every operation on a float that the lowering has, each as a function
+    /// of the whole numbers `a` and `b`, which hold the bits of two floats.
+    /// A function gives whole numbers too: the bits of a float, a truth as 0
+    /// or 1, or a converted number. The third of each row is what registers
+    /// of floats give for it.
+    fn operations() -> Vec<(&'static str, Expr, Reference)> {
+        let a = || Expr::Ident("a".into());
+        let b = || Expr::Ident("b".into());
+        let float = |value: Expr| Expr::Unary {
+            op: "bits-to-float-f64".into(),
+            expr: Box::new(value),
+        };
+        let bits = |value: Expr| Expr::Unary {
+            op: "float-to-bits-f64".into(),
+            expr: Box::new(value),
+        };
+        let unary = |op: &str, value: Expr| Expr::Unary {
+            op: op.into(),
+            expr: Box::new(value),
+        };
+        let sum = |op: &str| {
+            bits(Expr::Binary {
+                op: op.into(),
+                lhs: Box::new(float(a())),
+                rhs: Box::new(float(b())),
+            })
+        };
+        let truth = |op: &str| {
+            unary(
+                "bool-to-int",
+                Expr::Binary {
+                    op: op.into(),
+                    lhs: Box::new(float(a())),
+                    rhs: Box::new(float(b())),
+                },
+            )
+        };
+        fn f(x: i64) -> f64 {
+            f64::from_bits(x as u64)
+        }
+        fn same(value: f64) -> i64 {
+            value.to_bits() as i64
+        }
+        // The first operand that is not a number gives the result, quiet, as
+        // the registers of x86_64 do for every arithmetic instruction.
+        fn arithmetic(x: i64, y: i64, operation: fn(f64, f64) -> f64) -> i64 {
+            [x, y]
+                .iter()
+                .find_map(|operand| {
+                    f64::from_bits(*operand as u64)
+                        .is_nan()
+                        .then_some(*operand | (1 << 51))
+                })
+                .unwrap_or_else(|| same(operation(f(x), f(y))))
+        }
+        vec![
+            ("add", sum("+"), |x, y| {
+                arithmetic(x, y, |left, right| left + right)
+            }),
+            ("sub", sum("-"), |x, y| {
+                arithmetic(x, y, |left, right| left - right)
+            }),
+            ("mul", sum("*"), |x, y| {
+                arithmetic(x, y, |left, right| left * right)
+            }),
+            ("div", sum("/"), |x, y| {
+                arithmetic(x, y, |left, right| left / right)
+            }),
+            ("equal", truth("=="), |x, y| i64::from(f(x) == f(y))),
+            ("different", truth("!="), |x, y| i64::from(f(x) != f(y))),
+            ("less", truth("<"), |x, y| i64::from(f(x) < f(y))),
+            ("less_or_equal", truth("<="), |x, y| i64::from(f(x) <= f(y))),
+            ("greater", truth(">"), |x, y| i64::from(f(x) > f(y))),
+            ("greater_or_equal", truth(">="), |x, y| {
+                i64::from(f(x) >= f(y))
+            }),
+            (
+                "whole_number_added",
+                bits(Expr::Binary {
+                    op: "+".into(),
+                    lhs: Box::new(a()),
+                    rhs: Box::new(float(b())),
+                }),
+                |x, y| same(x as f64 + f(y)),
+            ),
+            (
+                "added_to_whole_number",
+                bits(Expr::Binary {
+                    op: "+".into(),
+                    lhs: Box::new(float(a())),
+                    rhs: Box::new(b()),
+                }),
+                |x, y| same(f(x) + y as f64),
+            ),
+            ("negated", bits(unary("-", float(a()))), |x, _| same(-f(x))),
+            // A float that is not a number, or outside the range, gives the
+            // smallest number.
+            ("whole_number", unary("float-to-int", float(a())), |x, _| {
+                let value = f(x);
+                if value.is_nan() || value >= 9223372036854775808.0 {
+                    i64::MIN
+                } else {
+                    value as i64
+                }
+            }),
+            ("i8", unary("float-saturate-i8", float(a())), |x, _| {
+                f(x) as i8 as i64
+            }),
+            ("u8", unary("float-saturate-u8", float(a())), |x, _| {
+                f(x) as u8 as i64
+            }),
+            ("i16", unary("float-saturate-i16", float(a())), |x, _| {
+                f(x) as i16 as i64
+            }),
+            ("u16", unary("float-saturate-u16", float(a())), |x, _| {
+                f(x) as u16 as i64
+            }),
+            ("i32", unary("float-saturate-i32", float(a())), |x, _| {
+                f(x) as i32 as i64
+            }),
+            ("u32", unary("float-saturate-u32", float(a())), |x, _| {
+                f(x) as u32 as i64
+            }),
+            ("i64", unary("float-saturate-i64", float(a())), |x, _| {
+                f(x) as i64
+            }),
+            ("u64", unary("float-saturate-u64", float(a())), |x, _| {
+                f(x) as u64 as i64
+            }),
+            (
+                "bits_of_32",
+                unary("float-to-bits-f32", float(a())),
+                |x, _| {
+                    let value = f(x);
+                    if value.is_nan() {
+                        // The top of the payload stays, and never narrows to
+                        // infinity.
+                        let payload = ((x as u64) & 0x000f_ffff_ffff_ffff) >> 29;
+                        ((((x as u64) >> 63) << 31) | 0x7f80_0000 | payload.max(1)) as i64
+                    } else {
+                        (value as f32).to_bits() as i64
+                    }
+                },
+            ),
+            // The 32 bits move into 64 without arithmetic: a NaN stays as it
+            // is, signalling or quiet.
+            (
+                "float_of_32_bits",
+                bits(unary("bits-to-float-f32", a())),
+                |x, _| {
+                    let bits = x as u32 as u64;
+                    let sign = (bits >> 31) << 63;
+                    let fraction = bits & 0x7f_ffff;
+                    match (bits >> 23) & 0xff {
+                        0xff => (sign | 0x7ff0_0000_0000_0000 | (fraction << 29)) as i64,
+                        0 if fraction == 0 => sign as i64,
+                        0 => {
+                            let (mut mantissa, mut power) = (fraction, -126i64);
+                            while mantissa < 0x80_0000 {
+                                mantissa <<= 1;
+                                power -= 1;
+                            }
+                            (sign
+                                | (((power + 1023) as u64) << 52)
+                                | ((mantissa & 0x7f_ffff) << 29)) as i64
+                        }
+                        exponent => {
+                            (sign | (((exponent + 896) as u64) << 52) | (fraction << 29)) as i64
+                        }
+                    }
+                },
+            ),
+            (
+                "rounded_to_32",
+                bits(unary("float-cast-f32", float(a()))),
+                |x, _| same(f64::from(f(x) as f32)),
+            ),
+            (
+                "float_of_whole_number",
+                bits(unary("int-to-float", a())),
+                |x, _| same(x as f64),
+            ),
+            (
+                "float_of_32_bits_whole_number",
+                bits(unary("int-to-float-f32", a())),
+                |x, _| same(f64::from(x as f32)),
+            ),
+            (
+                "float_of_unsigned",
+                bits(unary("uint-to-float", a())),
+                |x, _| same(x as u64 as f64),
+            ),
+            (
+                "float_of_32_bits_unsigned",
+                bits(unary("uint-to-float-f32", a())),
+                |x, _| same(f64::from(x as u64 as f32)),
+            ),
+        ]
+    }
+
+    fn module_of(operations: &[(&'static str, Expr, Reference)]) -> UnifiedModule {
+        let mut decls = vec![Decl::Function {
+            name: "main".into(),
+            params: vec![],
+            ret: Typ::Int,
+            type_params: vec![],
+            body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+        }];
+        for (name, value, _) in operations {
+            decls.push(Decl::Function {
+                name: (*name).into(),
+                params: vec![("a".into(), Typ::Int), ("b".into(), Typ::Int)],
+                ret: Typ::Int,
+                type_params: vec![],
+                body: vec![Stmt::Return(Some(value.clone()))],
+            });
+        }
+        UnifiedModule::new(decls)
+    }
+
+    fn names(exports: &[(String, u32)]) -> Vec<&str> {
+        exports.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// The bits of floats at the edges, in every pair, and random pairs.
+    #[cfg(all(target_arch = "x86_64", unix))]
+    fn inputs() -> Vec<(i64, i64)> {
+        let edges = [
+            0_i64,
+            1,
+            -1,
+            i64::MIN,
+            i64::MAX,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000_u64 as i64,
+            0x7ff8_0000_0000_0000,
+            0x7ff0_0000_0000_0001,
+            0x7ff8_0000_0000_0001,
+            0xfff8_0000_0000_0001_u64 as i64,
+            0x0000_0000_0000_0001,
+            0x000f_ffff_ffff_ffff,
+            0x0010_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+            0x3ff0_0000_0000_0000,
+            0xbfe0_0000_0000_0000_u64 as i64,
+            0x4340_0000_0000_0000,
+            0x43e0_0000_0000_0000,
+            0xc3e0_0000_0000_0000_u64 as i64,
+            0x43f0_0000_0000_0000,
+            0xc3ef_ffff_ffff_ffff_u64 as i64,
+            0x41df_ffff_ffff_ffff,
+            0xc1e0_0000_0000_0000_u64 as i64,
+            0x41f0_0000_0000_0000,
+            0x3e7a_d7f2_9a_bc_a9,
+            0x4009_21fb_5444_2d18,
+        ];
+        let mut pairs: Vec<(i64, i64)> = edges
+            .iter()
+            .flat_map(|x| edges.iter().map(move |y| (*x, *y)))
+            .collect();
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..3000 {
+            let mut next = || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state as i64
+            };
+            let x = next();
+            pairs.push((x, next()));
+        }
+        pairs
+    }
+
+    /// An instruction on a scalar float begins with a prefix that only such
+    /// instructions have, and then the two-byte opcode, with or without a REX
+    /// prefix in between.
+    fn scalar_float_instructions(code: &[u8]) -> usize {
+        code.windows(3)
+            .filter(|bytes| {
+                matches!(bytes[0], 0x66 | 0xF2 | 0xF3)
+                    && (bytes[1] == 0x0F || (bytes[1] == 0x48 && bytes[2] == 0x0F))
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_guest_computes_floats_without_vector_registers() {
+        let module = module_of(&operations());
+        let registers = lower_module_with_bases(&module, "main", 0x1000, 0x8000).unwrap();
+        let software = lower_module_in_software(&module, "main", 0x1000, 0x8000).unwrap();
+        assert!(scalar_float_instructions(&registers.code) > 0);
+        assert_eq!(scalar_float_instructions(&software.code), 0);
+        // Every call stays inside the code, so nothing is left to repair when
+        // the code is loaded.
+        assert!(software.relocations.is_empty());
+        assert!(software.absolute_refs.is_empty());
+        assert!(software.externs.is_empty());
+        // The runtime is the module's own business.
+        assert_eq!(names(&software.exports), names(&registers.exports));
+    }
+
+    #[test]
+    fn only_the_runtime_functions_called_are_lowered() {
+        let one = module_of(&operations()[3..4]);
+        let every = module_of(&operations());
+        let one = lower_module_in_software(&one, "main", 0x1000, 0x8000).unwrap();
+        let every = lower_module_in_software(&every, "main", 0x1000, 0x8000).unwrap();
+        assert!(one.code.len() * 2 < every.code.len());
+    }
+
+    #[test]
+    fn a_module_of_whole_numbers_is_the_same_in_software() {
+        let module = crate::in_lang_parse::parse_in_source(
+            "fn add(a: Int, b: Int) -> Int { return a + b * 3; }\nfn main() -> Int { return add(2, 3); }",
+        )
+        .unwrap();
+        let registers = lower_module_with_bases(&module, "main", 0x1000, 0x8000).unwrap();
+        let software = lower_module_in_software(&module, "main", 0x1000, 0x8000).unwrap();
+        assert_eq!(software.code, registers.code);
+        assert_eq!(software.exports, registers.exports);
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    fn load(result: &X86_64CompileResult) -> crate::jit_runtime::JitRuntime {
+        let offsets: Vec<_> = result
+            .exports
+            .iter()
+            .map(|(name, offset)| (name.clone(), *offset, 0))
+            .collect();
+        let relocations: Vec<_> = result
+            .relocations
+            .iter()
+            .map(|site| (*site, result.codegen_base))
+            .collect();
+        let mut runtime = crate::jit_runtime::JitRuntime::new();
+        runtime
+            .load_with_data_relocations(
+                &result.code,
+                &offsets,
+                &relocations,
+                &result.data,
+                &result.global_relocs,
+                &result.data_relocations,
+            )
+            .unwrap();
+        runtime
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn software_floats_give_the_bits_registers_give() {
+        let operations = operations();
+        let module = module_of(&operations);
+        let software = load(&lower_module_in_software(&module, "main", 0x1000, 0x8000).unwrap());
+        let registers = load(&lower_module(&module, "main").unwrap());
+        for (name, _, registers_give) in &operations {
+            for (a, b) in inputs() {
+                assert_eq!(
+                    unsafe { software.invoke(name, &[a, b]) },
+                    Some(registers_give(a, b)),
+                    "{name}({a:#x}, {b:#x}) in software"
+                );
+                // A translator of x86_64, such as the one of macOS, answers a
+                // sum or a product of two NaNs with the second operand where
+                // the processor answers with the first.
+                let translated_differently = matches!(*name, "add" | "mul")
+                    && f64::from_bits(a as u64).is_nan()
+                    && f64::from_bits(b as u64).is_nan();
+                if !translated_differently {
+                    assert_eq!(
+                        unsafe { registers.invoke(name, &[a, b]) },
+                        Some(registers_give(a, b)),
+                        "{name}({a:#x}, {b:#x}) through the registers"
+                    );
+                }
+            }
+        }
     }
 }

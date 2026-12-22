@@ -16,6 +16,7 @@ pub mod object;
 pub mod qemu_harness;
 pub mod raw;
 pub mod sci;
+pub(crate) mod soft_float;
 pub mod source_emit;
 pub(crate) mod stdlib_wrappers;
 pub mod target;

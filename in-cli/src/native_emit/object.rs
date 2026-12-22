@@ -15,7 +15,7 @@ use crate::native_emit::target::AARCH64_NONE_TRIPLE;
 use crate::native_emit::thumb_lower;
 use crate::native_emit::wasm::{WASM32_UNKNOWN_TRIPLE, WasmModule, write_scalar_i32_module};
 use crate::native_emit::x86_64_lower::{
-    X86_64_TRIPLE, lower_module_with_bases, lower_native_module,
+    X86_64_TRIPLE, lower_module_in_software, lower_module_with_bases, lower_native_module,
 };
 
 pub const NATIVE_OBJECT_SUBSET: &str = "native-object-subset";
@@ -374,8 +374,13 @@ fn emit_x86_64_freestanding_object(
         request.target_triple.starts_with("i386-") || request.target_triple.starts_with("i686-");
     crate::native_emit::x86_64::set_32bit(is_i386);
     // ET_REL section relocations determine final placement, independently of --base.
-    let result =
-        lower_module_with_bases(request.module, request.entry, request.base.unwrap_or(0), 0)?;
+    // The x86_64 guest has no vector registers, so its floats are computed in software.
+    let base = request.base.unwrap_or(0);
+    let result = if is_i386 {
+        lower_module_with_bases(request.module, request.entry, base, 0)?
+    } else {
+        lower_module_in_software(request.module, request.entry, base, 0)?
+    };
     let bytes = x86_object_bytes(&result, &result.exports, !is_i386)?;
     Ok(Some(NativeObjectArtifact {
         bytes,
