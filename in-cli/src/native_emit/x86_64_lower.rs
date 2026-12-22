@@ -4516,13 +4516,17 @@ fn emit_aligned_host_call(emitter: &mut CodeEmitter, ptr: *const u8) {
 
 /// Call the native SysV target in RAX without any language error-page contract.
 fn emit_aligned_indirect_host_call(emitter: &mut CodeEmitter) {
+    emit_aligned_register_call(emitter, |emitter| emitter.emit_insns(&[0xFF, 0xD0]));
+}
+
+fn emit_aligned_register_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut CodeEmitter)) {
     // Operand spills and Harden frames may leave the stack unaligned for C calls.
     emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
     emitter.emit_insns(&x86_64::load_i64(10, -16));
     emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
     emitter.emit_insns(&x86_64::sub_rsp_i8(16));
     emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-    emitter.emit_insns(&[0xFF, 0xD0]);
+    call(emitter);
     emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
 }
 
@@ -4891,32 +4895,19 @@ fn lower_call_expr(
         }
     }
 
-    if !ctx.functions.contains_key(&target_name) {
-        lower_call_args(emitter, ctx, args, &target_name, pending_calls)?;
-        // Extern function: emit CALL instruction with relocation.
-        // The linker resolves the target — until then, displacement=0.
-        if antidecomp::harden_active() {
-            emitter.emit_insns(&antidecomp::junk_pad());
-        }
-        let site = emitter.len() as u32;
-        emitter.emit_insns(&x86_64::call_rel32(0));
-        pending_calls.push(PendingCall {
-            site,
-            target: target_name,
-        });
-        emit_stack_cleanup(emitter, args.len());
-        if target_reg != RAX {
-            emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
-        }
-        return Ok(());
-    }
-
-    let may_throw = ctx.functions[&target_name].may_throw;
+    let function = ctx.functions.get(&target_name);
+    let may_throw = function.is_some_and(|f| f.may_throw);
+    // lower_stack_arguments already aligned calls with arguments beyond the registers.
+    let align = !x86_64::is_32bit()
+        && args.len() <= reg_arg_count()
+        && function.is_none_or(|f| f.body.is_empty());
     // Save caller-saved regs before call (RAX excluded — gets return value).
     // Skip target_reg if caller-saved — holds return value after mov_rr.
     // i386: never touch r8-r15 (REX prefixes are illegal in protected mode).
     // ponytail: conservative save of all caller-saved regs; liveness would reduce.
-    let saved: &[u8] = if x86_64::is_32bit() {
+    let saved: &[u8] = if function.is_none() {
+        &[]
+    } else if x86_64::is_32bit() {
         &[RCX, RDX, RSI, RDI]
     } else {
         &[RCX, RDX, RSI, RDI, 8, 9, 10, 11]
@@ -4933,12 +4924,19 @@ fn lower_call_expr(
     if antidecomp::harden_active() {
         emitter.emit_insns(&antidecomp::junk_pad());
     }
-    let site = emitter.len() as u32;
-    emitter.emit_insns(&x86_64::call_rel32(0));
-    pending_calls.push(PendingCall {
-        site,
-        target: target_name,
-    });
+    let call = |emitter: &mut CodeEmitter| {
+        let site = emitter.len() as u32;
+        emitter.emit_insns(&x86_64::call_rel32(0));
+        pending_calls.push(PendingCall {
+            site,
+            target: target_name,
+        });
+    };
+    if align {
+        emit_aligned_register_call(emitter, call);
+    } else {
+        call(emitter);
+    }
 
     emit_stack_cleanup(emitter, args.len());
 
@@ -6665,8 +6663,10 @@ mod tests {
             // Nothing here can link the object with a program of C.
             return;
         }
-        let module = crate::in_lang_parse::parse_in_library_source(
+        let mut module = crate::in_lang_parse::parse_in_library_source(
             r#"
+extern c fn missing_offset() -> Int
+fn nested() -> Int { return 1 + missing_offset() }
 extern c fn frame_offset(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int
 fn inner(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int {
   return a + b + c + d + e + f + g
@@ -6678,6 +6678,10 @@ fn probe() -> Int {
 "#,
         )
         .expect("parse");
+        // Exercise a linker-resolved call with no declaration in Core IR.
+        module.decls.retain(
+            |decl| !matches!(decl, Decl::Function { name, .. } if name == "missing_offset"),
+        );
         let artifact = crate::native_emit::object::emit_native_object(
             &crate::native_emit::object::NativeObjectRequest {
                 target_triple: "x86_64-unknown-linux-gnu",
@@ -6704,11 +6708,13 @@ fn probe() -> Int {
             &harness,
             r#"#include <stdint.h>
 extern long long probe(void);
+extern long long nested(void);
+long long missing_offset(void) { return (uintptr_t)__builtin_frame_address(0) & 15; }
 long long frame_offset(long a, long b, long c, long d, long e, long f, long g) {
     long aligned = ((((uintptr_t)__builtin_frame_address(0)) + 16) & 15) == 0;
     return (aligned ? 0 : 1000) + a + b + c + d + e + f + g;
 }
-int main(void) { return (int)probe(); }
+int main(void) { return nested() == 1 ? (int)probe() : 1; }
 "#,
         )
         .unwrap();
