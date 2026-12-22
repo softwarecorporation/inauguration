@@ -1542,15 +1542,13 @@ fn void_loop_expression(body: Vec<Stmt>) -> Expr {
 /// A `break` or `continue` with a label names an outer loop. A loop carries no
 /// label in the intermediate code, so such a jump is refused: without its
 /// label it would leave the innermost loop.
-fn labelled_jump(label: Option<&syn::Lifetime>, kind: &str) -> Option<Expr> {
-    label.map(|_| {
-        Expr::Ident(
-            crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
-                "labelled `{kind}` is not supported"
-            ))
-            .symbol(),
-        )
-    })
+fn labelled_jump(kind: &str) -> Expr {
+    Expr::Ident(
+        crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+            "labelled `{kind}` is not supported"
+        ))
+        .symbol(),
+    )
 }
 
 fn lower_initializer(expr: &syn::Expr, typ: &Typ, locals: &mut HashMap<String, String>) -> Expr {
@@ -3298,7 +3296,9 @@ fn length_pattern_locals(
     fn add(pattern: &syn::Pat, locals: &mut HashMap<String, String>) {
         match pattern {
             syn::Pat::Ident(value) => {
-                locals.insert(format!("{LENGTH_LOCAL}{}", value.ident), String::new());
+                let name = value.ident.to_string();
+                locals.remove(&name);
+                locals.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
                 if let Some((_, pattern)) = &value.subpat {
                     add(pattern, locals);
                 }
@@ -4320,14 +4320,14 @@ fn lower_expr_stmt(
         syn::Expr::Paren(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Group(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Return(ret) => lower_return_expr(ret.expr.as_deref(), out, local_types),
-        syn::Expr::Break(value) => match labelled_jump(value.label.as_ref(), "break") {
-            Some(refusal) => out.push(Stmt::Expr(refusal)),
-            None => out.push(Stmt::Break),
-        },
-        syn::Expr::Continue(value) => match labelled_jump(value.label.as_ref(), "continue") {
-            Some(refusal) => out.push(Stmt::Expr(refusal)),
-            None => out.push(Stmt::Continue),
-        },
+        syn::Expr::Break(value) if value.label.is_some() => {
+            out.push(Stmt::Expr(labelled_jump("break")))
+        }
+        syn::Expr::Continue(value) if value.label.is_some() => {
+            out.push(Stmt::Expr(labelled_jump("continue")))
+        }
+        syn::Expr::Break(_) => out.push(Stmt::Break),
+        syn::Expr::Continue(_) => out.push(Stmt::Continue),
         syn::Expr::Try(try_expr) => {
             out.push(Stmt::Expr(lower_fallible_expr(&try_expr.expr, local_types)));
             out.push(Stmt::Propagate);
@@ -5258,19 +5258,14 @@ fn lower_expr_with_types_inner(
             .map(|inner| lower_expr_with_types(inner, local_types))
             .unwrap_or(Expr::IntLit(0)),
         syn::Expr::Assign(_) => assignment::expression(expr, local_types),
-        syn::Expr::Break(value) => {
-            labelled_jump(value.label.as_ref(), "break").unwrap_or_else(|| {
-                value
-                    .expr
-                    .as_ref()
-                    .map(|inner| lower_expr_with_types(inner, local_types))
-                    .unwrap_or(Expr::IntLit(0))
-            })
-        }
-        syn::Expr::Continue(value) => {
-            labelled_jump(value.label.as_ref(), "continue").unwrap_or(Expr::IntLit(0))
-        }
-        syn::Expr::Infer(_) | syn::Expr::Yield(_) => Expr::IntLit(0),
+        syn::Expr::Break(value) if value.label.is_some() => labelled_jump("break"),
+        syn::Expr::Continue(value) if value.label.is_some() => labelled_jump("continue"),
+        syn::Expr::Break(value) => value
+            .expr
+            .as_ref()
+            .map(|inner| lower_expr_with_types(inner, local_types))
+            .unwrap_or(Expr::IntLit(0)),
+        syn::Expr::Continue(_) | syn::Expr::Infer(_) | syn::Expr::Yield(_) => Expr::IntLit(0),
         syn::Expr::ForLoop(f) => void_loop_expression(vec![Stmt::Loop {
             kind: LoopKind::For {
                 binding: match f.pat.as_ref() {
@@ -6249,6 +6244,66 @@ fn main() {
             .expect("main");
         let src = format!("{body:?}");
         assert!(src.contains("Break"), "expected Stmt::Break: {src}");
+    }
+
+    #[test]
+    fn while_let_binding_shadows_receiver_hint_but_preserves_length_marker_and_outer_scope() {
+        let file = syn::parse_file("").unwrap();
+        let _aliases = type_aliases::Frame::root(type_aliases::Catalog::new(&file)).enter();
+        let mut locals = HashMap::from([("value".into(), "String".into())]);
+        let outer = locals.clone();
+        let parse: syn::Expr = syn::parse_str("value.parse::<u64>()").unwrap();
+        let owned_parse = Expr::Call {
+            callee: Box::new(Expr::Ident(integer_parse::U64_PARSE.into())),
+            args: vec![Expr::Ident("value".into()), rust_integer_literal(10, "u32")],
+        };
+        assert_eq!(lower_fallible_expr(&parse, &mut locals), owned_parse);
+
+        let loop_expr: syn::ExprWhile = syn::parse_str(
+            "while let Some(value) = next(value) { opaque!(value); value.parse::<u64>(); }",
+        )
+        .unwrap();
+        let lowered = lower_while_with_types(&loop_expr, &mut locals);
+        assert_eq!(locals, outer, "the pattern must not change the outer scope");
+        assert_eq!(lower_fallible_expr(&parse, &mut locals), owned_parse);
+
+        let Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body,
+        } = lowered
+        else {
+            panic!("expected a while-let loop");
+        };
+        let [Stmt::Match { scrutinee, arms }] = body.as_slice() else {
+            panic!("expected the loop's pattern match: {body:?}");
+        };
+        assert_eq!(
+            scrutinee,
+            &Expr::Call {
+                callee: Box::new(Expr::Ident("next".into())),
+                args: vec![Expr::Ident("value".into())],
+            }
+        );
+        assert_eq!(
+            arms[0].body[0],
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(crate::core_ir::UNSUPPORTED_DEFINED_BODY.into())),
+                args: vec![Expr::Ident("value".into())],
+            }),
+            "the length-local marker must retain the pattern binder as a macro dependency"
+        );
+        assert_eq!(
+            arms[0].body[1],
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(format!(
+                    "{}parse",
+                    crate::core_ir::METHOD_PREFIX
+                ))),
+                args: vec![Expr::Ident("value".into())],
+            }),
+            "the pattern binder must not inherit the outer String receiver hint"
+        );
     }
 
     #[test]
