@@ -3043,13 +3043,18 @@ fn scalar_expr_type_with_bindings(
     }
 }
 
+fn round_xmm0_to_f32(emitter: &mut CodeEmitter) {
+    emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, true));
+    emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, false));
+}
+
 fn lower_binary_expr(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
     target_reg: u8,
     op: &str,
-    lhs: &Expr,
-    rhs: &Expr,
+    [lhs, rhs]: [&Expr; 2],
+    round_f32: bool,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
     let string_concat = op == "+"
@@ -3179,7 +3184,11 @@ fn lower_binary_expr(
                     _ => 0x5e,
                 };
                 emitter.emit_insns(&x86_64::scalar_double(opcode, 0, 1));
-                emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, false));
+                if round_f32 {
+                    round_xmm0_to_f32(emitter);
+                }
+                emitter.emit_insns(&x86_64::movq_xmm_gpr(0, target_reg, false));
+                return Ok(());
             }
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
                 emitter.emit_insns(&x86_64::ucomisd(0, 1));
@@ -3383,8 +3392,8 @@ fn lower_builtin_call(
             ctx,
             target_reg,
             "==",
-            &args[0],
-            &args[1],
+            [&args[0], &args[1]],
+            false,
             pending_calls,
         )?;
         return Ok(true);
@@ -5629,8 +5638,24 @@ fn lower_unary_expr(
             ctx,
             target_reg,
             "==",
-            expr,
-            &Expr::FloatLit(crate::core_ir::FloatVal(0.0)),
+            [expr, &Expr::FloatLit(crate::core_ir::FloatVal(0.0))],
+            false,
+            pending_calls,
+        );
+    }
+    // Round the arithmetic result before it leaves XMM0 for the integer ABI.
+    if op == "float-cast-f32"
+        && !ctx.soft_float
+        && let Expr::Binary { op, lhs, rhs } = expr
+        && scalar_expr_type(expr, ctx) == Some(Typ::Float)
+    {
+        return lower_binary_expr(
+            emitter,
+            ctx,
+            target_reg,
+            op,
+            [lhs, rhs],
+            true,
             pending_calls,
         );
     }
@@ -5708,8 +5733,7 @@ fn lower_unary_expr(
                 emit_soft_float_call(emitter, &[(RAX, RDI)], "in_soft_round_f32", pending_calls);
             } else if op == "float-cast-f32" {
                 emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
-                emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, true));
-                emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, false));
+                round_xmm0_to_f32(emitter);
                 emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, false));
             }
         }
@@ -6541,8 +6565,8 @@ fn lower_expr_into(
             ctx,
             target_reg,
             op.as_str(),
-            lhs,
-            rhs,
+            [lhs, rhs],
+            false,
             pending_calls,
         ),
         Expr::Call { callee, args, .. } => {
@@ -9120,23 +9144,13 @@ mod software_float_tests {
             op: op.into(),
             expr: Box::new(value),
         };
-        let sum = |op: &str| {
-            bits(Expr::Binary {
-                op: op.into(),
-                lhs: Box::new(float(a())),
-                rhs: Box::new(float(b())),
-            })
+        let binary = |op: &str| Expr::Binary {
+            op: op.into(),
+            lhs: Box::new(float(a())),
+            rhs: Box::new(float(b())),
         };
-        let truth = |op: &str| {
-            unary(
-                "bool-to-int",
-                Expr::Binary {
-                    op: op.into(),
-                    lhs: Box::new(float(a())),
-                    rhs: Box::new(float(b())),
-                },
-            )
-        };
+        let sum = |op: &str| bits(binary(op));
+        let truth = |op: &str| unary("bool-to-int", binary(op));
         fn f(x: i64) -> f64 {
             f64::from_bits(x as u64)
         }
@@ -9168,6 +9182,14 @@ mod software_float_tests {
             ("div", sum("/"), |x, y| {
                 arithmetic(x, y, |left, right| left / right)
             }),
+            (
+                "sub_f32",
+                bits(unary("float-cast-f32", binary("-"))),
+                |x, y| {
+                    let difference = arithmetic(x, y, |left, right| left - right);
+                    same(f64::from(f(difference) as f32))
+                },
+            ),
             ("equal", truth("=="), |x, y| i64::from(f(x) == f(y))),
             ("different", truth("!="), |x, y| i64::from(f(x) != f(y))),
             ("less", truth("<"), |x, y| i64::from(f(x) < f(y))),
@@ -9344,6 +9366,9 @@ mod software_float_tests {
             0x0010_0000_0000_0000,
             0x7fef_ffff_ffff_ffff,
             0x3ff0_0000_0000_0000,
+            // Subtracting -2^-24 from 1 or its f32 successor gives opposite ties.
+            (-2.0_f64.powi(-24)).to_bits() as i64,
+            f64::from(f32::from_bits(1.0_f32.to_bits() + 1)).to_bits() as i64,
             0xbfe0_0000_0000_0000_u64 as i64,
             0x4340_0000_0000_0000,
             0x43e0_0000_0000_0000,
@@ -9388,6 +9413,24 @@ mod software_float_tests {
                     && (bytes[1] == 0x0F || (bytes[1] == 0x48 && bytes[2] == 0x0F))
             })
             .count()
+    }
+
+    #[test]
+    fn f32_arithmetic_rounds_before_leaving_xmm0() {
+        let module = module_of(&operations());
+        let result = lower_module(&module, "main").unwrap();
+        let rounded_sub = [
+            x86_64::scalar_double(0x5c, 0, 1),
+            x86_64::convert_scalar_float(0, 0, true),
+            x86_64::convert_scalar_float(0, 0, false),
+        ]
+        .concat();
+        assert!(
+            result
+                .code
+                .windows(rounded_sub.len())
+                .any(|w| w == rounded_sub)
+        );
     }
 
     #[test]
