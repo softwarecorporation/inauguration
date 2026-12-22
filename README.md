@@ -146,7 +146,9 @@ Inauguration expands the procedural macros below itself. It never runs a macro's
 
 For what they support, the clap derives reproduce clap's outcome: which value, flag or subcommand each argument produces, the defaults, a short option joined to its value, `--` ending the options, and a usage error, including a repeated option, an option given without its value, a value outside an enumerated option, or text that is not the option's float or integer, that stops the program with exit code 2. Help is printed to the standard output, for the command that was asked. Help and usage text follow clap's layout and the wording of the attributes, without aiming for byte-for-byte agreement.
 
-A derive that is not in the table is left on the item and is not expanded. An attribute or a field type that these three macros do not support is refused where the item is defined, with a message such as: derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported. It is never expanded as something else.
+The compiler expands `#[derive(Parser)]` when the declaring module imports `Parser` directly from `clap`, including a renamed import or `use clap::*`. A local module or another provider named `clap` shadows relative paths. Use `::clap::Parser` to name the external crate explicitly. The compiler leaves other derives and indirect re-exports such as `use api::Parser` unexpanded. Import directly from `clap` instead.
+
+An attribute or a field type that these three macros do not support is refused where the item is defined, with a message such as: derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported. It is never expanded as something else.
 
 ## Performance
 
