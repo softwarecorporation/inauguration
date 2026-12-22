@@ -766,7 +766,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.error = Some(error);
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
-    if reuse_cache && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+    if reuse_cache
+        && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+        && cached.success
     {
         let requested_out = request.out.as_ref().map(|path| path.display().to_string());
         let cached_out = cached

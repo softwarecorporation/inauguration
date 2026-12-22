@@ -14014,6 +14014,23 @@ fn a_project_given_by_its_folder_and_a_result_kept_from_an_earlier_build_meet_th
             report.reason
         );
     }
+    // A rejected build has no artifact path, which also matches a request
+    // without --out. Removing the dependency must expose the current error.
+    let mut missing_out = request(source.clone());
+    missing_out.out = None;
+    let rejected = compile_owned(&missing_out);
+    assert!(
+        rejected
+            .reason
+            .is_some_and(|s| s.contains("takes at most eight arguments"))
+    );
+    fs::remove_file(folder.join("inauguration.package")).unwrap();
+    let plain = compile_owned(&missing_out);
+    assert_eq!(
+        plain.reason.as_deref(),
+        Some("native compile requires --out executable path")
+    );
+
     // A valid interface can reuse its artifact as the package changes. The
     // build must still see the rule enforced on this invocation.
     fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
