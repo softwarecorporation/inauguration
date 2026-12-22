@@ -258,6 +258,22 @@ pub fn fcvtzs_d(rd_x: u8, rn_v: u8) -> u32 {
     0x9E78_0000 | ((rn_v as u32) << 5) | (rd_x as u32)
 }
 
+pub fn fcvtzs_x_s(rd: u8, rn: u8) -> u32 {
+    0x9E38_0000 | ((rn as u32) << 5) | rd as u32
+}
+
+pub fn fcvtzs_w_s(rd: u8, rn: u8) -> u32 {
+    0x1E38_0000 | ((rn as u32) << 5) | rd as u32
+}
+
+pub fn fcvtzu_w_s(rd: u8, rn: u8) -> u32 {
+    0x1E39_0000 | ((rn as u32) << 5) | rd as u32
+}
+
+pub fn sxtw(rd: u8, rn: u8) -> u32 {
+    0x9340_7C00 | ((rn as u32) << 5) | rd as u32
+}
+
 pub fn fcvtzu_d(rd_x: u8, rn_v: u8) -> u32 {
     0x9E79_0000 | ((rn_v as u32) << 5) | (rd_x as u32)
 }
@@ -452,6 +468,12 @@ mod tests {
         assert_eq!(fsub_d(3, 7, 9), 0x1E6938E3);
         assert_eq!(fmul_d(3, 7, 9), 0x1E6908E3);
         assert_eq!(fdiv_d(3, 7, 9), 0x1E6918E3);
+        assert_eq!(fcvtzs_w_s(0, 3), 0x1E380060);
+        assert_eq!(fcvtzs_x_s(0, 3), 0x9E380060);
+        assert_eq!(fcvtzu_w_s(0, 3), 0x1E390060);
+        assert_eq!(sxtw(0, 0), 0x93407C00);
+        assert_eq!(fcmp_s(3, 9), 0x1E292060);
+        assert_eq!(fmov_s(0, 16), 0x1E204200);
         assert_eq!(fcmp_d(3, 9), 0x1E692060);
         assert_eq!(fcmp_d(0, 1), 0x1E612000);
         assert_eq!(udiv64(5, 0, 2), 0x9AC20805);

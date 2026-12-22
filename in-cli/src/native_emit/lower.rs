@@ -1134,7 +1134,8 @@ fn lower_function(
     ensure_return_type(&func.ret, &func.name, structs)?;
     reject_unsupported_function(func, structs)?;
 
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow())
+    if noalias.is_empty()
+        && TL_NATIVE_MODE.with(|mode| *mode.borrow())
         && let Some(code) = lower_f32::leaf(func)
     {
         emitter.bytes.extend(code.bytes);

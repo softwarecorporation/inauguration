@@ -1546,6 +1546,51 @@ int main(void) {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
+fn native_f32_conversions_saturate_at_the_requested_width() {
+    let source = "fn signed32(a: f32) -> Int { return a.to_i32(); }\nfn unsigned32(a: f32) -> Int { return a.to_u32(); }\nfn whole(a: f32) -> Int { return a.to_int(); }\nfn single(a: Int) -> f32 { return a; }";
+    let output = c_program_calling(
+        source,
+        r#"
+#include <stdio.h>
+#include <string.h>
+extern long long signed32(float);
+extern long long unsigned32(float), whole(float);
+extern float single(long long);
+int main(void) {
+    unsigned centers[] = {0,0x3f800000,0x4f000000,0x4f800000,0x5f000000,0x7f800000};
+    for (int i=0;i<6;i++) for (int j=-2;j<=2;j++) for (int sign=0;sign<=1;sign++) {
+        unsigned bits = (centers[i]+j) ^ ((unsigned)sign<<31);
+        float a; memcpy(&a,&bits,4);
+        long long n = whole(a);
+        float back = single(n);
+        unsigned b; memcpy(&b,&back,4);
+        printf("%u %lld %lld %lld %u\n",bits,signed32(a),unsigned32(a),n,b);
+    }
+    return 0;
+}"#,
+    );
+    assert_eq!(output.lines().count(), 60);
+    for row in output.lines() {
+        let values = row
+            .split_whitespace()
+            .map(|v| v.parse::<i64>().unwrap())
+            .collect::<Vec<_>>();
+        let a = f32::from_bits(values[0] as u32);
+        assert_eq!(
+            values[1..],
+            [
+                a as i32 as i64,
+                a as u32 as i64,
+                a as i64,
+                (a as i64 as f32).to_bits() as i64
+            ],
+            "{a}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
 fn floats_pass_between_a_library_and_a_program_in_c() {
     // A 32-bit float and a 64-bit one as arguments and as results, in the
     // registers of floats, and a call from the library into the C library.
