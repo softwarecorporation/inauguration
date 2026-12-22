@@ -13912,70 +13912,79 @@ fn two_packages_may_not_offer_the_same_name() {
 const RUST_PACKAGE_MANIFEST: &str = "name: sample\nversion: 0.1.0\ndependencies:\n  inuit-abi:\n    kind: rust\n    version: 0.1.0\n";
 
 #[test]
-fn a_static_library_of_a_package_with_a_rust_crate_takes_at_most_eight_arguments() {
+fn nine_argument_c_externs_work_with_and_without_a_rust_dependency() {
     let folder = temp_path("rust-package-interface");
     fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("inauguration.package"), RUST_PACKAGE_MANIFEST).unwrap();
-    // The seventh and the eighth arguments are the first that a call to the
-    // crate puts on the stack.
-    for params in [7, 8, 9] {
-        let source_path = folder.join(format!("call{params}.in"));
-        let arguments: Vec<String> = (0..params).map(|at| format!("a{at}: Int")).collect();
-        let values: Vec<String> = (0..params).map(|at| at.to_string()).collect();
-        fs::write(
-            &source_path,
-            format!(
-                "extern c fn crate({}) -> Int\nfn main() -> Int {{ return crate({}); }}\n",
-                arguments.join(", "),
-                values.join(", ")
-            ),
-        )
-        .unwrap();
-        let out = temp_path(&format!("rust-crate-{params}.o"));
-        let mut request = default_request(
-            source_path,
-            CompileTarget::Native,
-            Some("main"),
-            Some(out.clone()),
-        );
-        request.linkage = NativeLinkage::StaticLib;
-        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
-        let report = compile_owned(&request);
-        let _ = fs::remove_file(&out);
-        let _ = fs::remove_file(out.with_extension("abi.json"));
-        if params > 8 {
-            assert!(!report.success, "{params} arguments were accepted");
-            assert!(
-                report
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("takes at most eight arguments")),
-                "{:?}",
-                report.reason
+    for (rust, manifest) in [
+        (false, "name: sample\nversion: 0.1.0\n"),
+        (true, RUST_PACKAGE_MANIFEST),
+    ] {
+        fs::write(folder.join("inauguration.package"), manifest).unwrap();
+        for (result, expected) in [
+            ("42", 42),
+            ("ninth(1, 2, 3, 4, 5, 6, 7, 8, 123456789)", 123456789),
+        ] {
+            let source = folder.join(format!("probe-{rust}.in"));
+            fs::write(&source, format!(
+                "extern c fn ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int\n\
+                 fn probe() -> Int {{ return {result}; }}\n"
+            )).unwrap();
+            let out = folder.join("probe.o");
+            let mut request = default_request(
+                source,
+                CompileTarget::Native,
+                Some("probe"),
+                Some(out.clone()),
             );
-        } else {
-            assert!(report.success, "{params}: {:?}", report.reason);
+            request.linkage = NativeLinkage::StaticLib;
+            request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+            let report = compile_owned(&request);
+            assert!(
+                report.success && report.rust_crate == rust,
+                "expected {expected}: {report:?}"
+            );
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            {
+                let harness = folder.join("check.c");
+                let program = folder.join("check");
+                fs::write(
+                    &harness,
+                    r#"
+extern long probe(void);
+long ninth(long a, long b, long c, long d, long e, long f, long g, long h, long i) { return i; }
+int main(void) { return probe() != EXPECTED; }
+"#,
+                )
+                .unwrap();
+                assert!(
+                    std::process::Command::new("cc")
+                        .arg(format!("-DEXPECTED={expected}L"))
+                        .arg(harness)
+                        .arg(&out)
+                        .arg("-o")
+                        .arg(&program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert!(
+                    std::process::Command::new(program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
         }
     }
     fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]
-fn a_project_given_by_its_folder_and_a_result_kept_from_an_earlier_build_meet_the_same_interface() {
+fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
     let folder = temp_path("rust-package-project");
     fs::create_dir_all(&folder).unwrap();
     let source = folder.join("call.in");
-    let arguments: Vec<String> = (0..9).map(|at| format!("a{at}: Int")).collect();
-    let values: Vec<String> = (0..9).map(|at| at.to_string()).collect();
-    fs::write(
-        &source,
-        format!(
-            "extern c fn crate({}) -> Int\nfn main() -> Int {{ return crate({}); }}\n",
-            arguments.join(", "),
-            values.join(", ")
-        ),
-    )
-    .unwrap();
+    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
     let out = temp_path("rust-package-project.o");
     let request = |path: PathBuf| {
         let mut request =
@@ -13998,42 +14007,20 @@ fn a_project_given_by_its_folder_and_a_result_kept_from_an_earlier_build_meet_th
         assert!(report.success, "{manifest}: {:?}", report.reason);
         assert!(!report.rust_crate);
     }
-    // The package comes to depend on one. A result kept from the earlier
-    // build must not stand in for the library.
     fs::write(folder.join("inauguration.package"), RUST_PACKAGE_MANIFEST).unwrap();
-    for path in [source.clone(), folder.clone()] {
-        let report = compile_owned(&request(path.clone()));
-        assert!(
-            !report.success
-                && report
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| { reason.contains("takes at most eight arguments") }),
-            "{}: {:?}",
-            path.display(),
-            report.reason
-        );
-    }
-    // A rejected build has no artifact path, which also matches a request
-    // without --out. Removing the dependency must expose the current error.
     let mut missing_out = request(source.clone());
     missing_out.out = None;
     let rejected = compile_owned(&missing_out);
-    assert!(
-        rejected
-            .reason
-            .is_some_and(|s| s.contains("takes at most eight arguments"))
-    );
+    assert!(!rejected.success && rejected.rust_crate);
     fs::remove_file(folder.join("inauguration.package")).unwrap();
     let plain = compile_owned(&missing_out);
+    assert!(!plain.cache_hit && !plain.rust_crate);
     assert_eq!(
         plain.reason.as_deref(),
         Some("native compile requires --out executable path")
     );
 
-    // A valid interface can reuse its artifact as the package changes. The
-    // build must still see the rule enforced on this invocation.
-    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
+    // Successful builds can reuse the artifact as the manifest changes.
     for path in [source, folder.clone()] {
         let request = request(path);
         let manifest = folder.join("inauguration.package");

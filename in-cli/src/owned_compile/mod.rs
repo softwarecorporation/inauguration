@@ -1,5 +1,5 @@
 use crate::compile_cache;
-use crate::core_ir::{Decl, ModuleIdentityReport, UnifiedModule};
+use crate::core_ir::{Decl, ModuleIdentityReport};
 use crate::core_ir_verifier;
 use crate::in_lang_parse;
 
@@ -106,8 +106,8 @@ pub struct OwnedCompileReport {
     pub module_id: String,
     #[serde(default)]
     pub package_name: Option<String>,
-    /// Whether this compilation enforced the Rust crate interface. The linker
-    /// must compare this with the package it prepared, even on a cache hit.
+    /// Whether a static-library input declares a Rust dependency. The linker
+    /// compares this with the package it prepared, even on a cache hit.
     #[serde(skip)]
     pub rust_crate: bool,
     pub module_identity: Option<ModuleIdentityReport>,
@@ -736,11 +736,8 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.call_edge_count = verify_report.call_edges.len();
     }
 
-    // A static library of a package with a crate of Rust is linked with that
-    // crate, whose interface takes at most eight whole numbers. The sources
-    // of a project of several files stand in for its folder.
-    // This comes before a result kept from an earlier build is used, so that
-    // a dependency added since then is seen.
+    // The manifest can change without changing the source hash. It tells the
+    // linker which dependencies to prepare, not which one supplies an extern.
     report.rust_crate = request.target == CompileTarget::Native
         && request.linkage == NativeLinkage::StaticLib
         && std::iter::once(request.path.as_path())
@@ -756,16 +753,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     .values()
                     .any(crate::package_manifest::PackageDependency::is_rust)
             });
-    if report.rust_crate
-        && let Err(error) = rust_crate_interface(&module)
-    {
-        report.backend_level = "owned-native-subset".to_string();
-        report.runtime_level = "inrt-native".to_string();
-        report.reason_code = Some("native-lowering-failed".to_string());
-        report.reason = Some(error.clone());
-        report.error = Some(error);
-        return finalize_report(report, started, &cwd, &frontend_hash);
-    }
     if reuse_cache
         && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
         && cached.success
@@ -1041,25 +1028,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     }
 
     finalize_report(report, started, &cwd, &frontend_hash)
-}
-
-/// Rust packages allow at most eight arguments per external function.
-/// On x86_64 the seventh and eighth integer arguments travel on the stack.
-fn rust_crate_interface(module: &UnifiedModule) -> Result<(), String> {
-    for decl in &module.decls {
-        if let Decl::Function {
-            name, params, body, ..
-        } = decl
-            && body.is_empty()
-            && params.len() > 8
-        {
-            return Err(format!(
-                "external function `{name}` takes at most eight arguments in a Rust package, got {}",
-                params.len()
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn merge_retained_dependency_artifacts(
