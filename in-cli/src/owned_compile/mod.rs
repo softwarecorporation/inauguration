@@ -1043,10 +1043,8 @@ pub fn depends_on_rust_crate(path: &Path) -> bool {
         )
 }
 
-/// Whether every function of a crate that the module declares can be called
-/// through the interface of a package with a crate of Rust, which passes at
-/// most eight whole numbers: the fewest registers a target of the package has
-/// for them are eight.
+/// Rust packages allow at most eight arguments per external function.
+/// On x86_64 the seventh and eighth integer arguments travel on the stack.
 fn rust_crate_interface(module: &UnifiedModule) -> Result<(), String> {
     for decl in &module.decls {
         if let Decl::Function {

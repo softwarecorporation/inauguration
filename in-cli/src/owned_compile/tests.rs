@@ -14016,7 +14016,7 @@ fn a_project_given_by_its_folder_and_a_result_kept_from_an_earlier_build_meet_th
     // build must not stand in for the library.
     fs::write(folder.join("inauguration.package"), RUST_PACKAGE_MANIFEST).unwrap();
     for path in [source.clone(), folder.clone()] {
-        let report = compile_owned(&request(path));
+        let report = compile_owned(&request(path.clone()));
         assert!(
             !report.success
                 && report
