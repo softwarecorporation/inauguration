@@ -1033,14 +1033,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
 /// alike.
 pub fn depends_on_rust_crate(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "in")
-        && crate::package_manifest::load_package_manifest_from_source(path).is_ok_and(
-            |(_, manifest)| {
+        && crate::package_manifest::discover_package_root(path)
+            .and_then(|root| {
+                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
+            })
+            .is_some_and(|manifest| {
                 manifest
                     .dependencies
                     .values()
                     .any(|dependency| dependency.kind.as_deref() == Some("rust"))
-            },
-        )
+            })
 }
 
 /// Rust packages allow at most eight arguments per external function.
