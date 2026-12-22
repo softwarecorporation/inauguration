@@ -6983,6 +6983,49 @@ fn main()->Int {return 42;}
     }
 
     #[test]
+    fn clap_values_refuses_only_the_call_that_selects_the_runtime() {
+        let lower = |source: &str| {
+            let module = crate::in_lang_parse::parse_in_source(source).unwrap();
+            lower_module_impl(
+                &module,
+                "main",
+                0,
+                0,
+                X86StringLayout::Instring,
+                RuntimeAbi::Jit,
+                false,
+                false,
+            )
+        };
+        // A function the program defines is called as itself, whatever the
+        // spelling of the call.
+        let defined = lower(
+            "fn clap-values(m: Int, id: String) -> Int { return 7; }\nfn main(m: Int) -> Int { return clap_values(m, \"items\"); }\n",
+        )
+        .expect("a function of the program is called as itself");
+        let other_name = lower(
+            "fn own_values(m: Int, id: String) -> Int { return 7; }\nfn main(m: Int) -> Int { return own_values(m, \"items\"); }\n",
+        )
+        .unwrap();
+        assert_eq!(defined.code, other_name.code);
+        assert!(defined.externs.is_empty() && defined.extern_calls.is_empty());
+        for source in [
+            "fn main(m: Int) -> Int { return clap-values(m, \"items\"); }\n",
+            // The verifier accepts `_` where an intrinsic has `-`.
+            "fn main(m: Int) -> Int { return clap_values(m, \"items\"); }\n",
+            "extern c fn clap-values(m: Int, id: String) -> Int\nfn main(m: Int) -> Int { return clap-values(m, \"items\"); }\n",
+        ] {
+            let error = lower(source)
+                .err()
+                .expect("the call selects the vector runtime");
+            assert!(
+                error.contains("`clap-values` needs the vector runtime"),
+                "{source}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn optimized_global_expressions_emit_initialized_data() {
         let source = "var difference: Int = 20 - (3 * 4)\nvar negative: Int = -(2 + 3)\nvar mask: Int = (1 << 5) | 3\nfn main() -> Int { return difference; }";
         for profile in [
