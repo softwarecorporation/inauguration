@@ -577,6 +577,55 @@ fn while_let_loops_while_the_value_matches() {
 }
 
 #[test]
+fn a_call_through_a_function_value_is_refused_not_declared_invalid() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("function-value.rs");
+    let definitions = "struct Row{value:i64}fn apply(shape:fn(Box<Row>)->Row)->Row{shape(Box::new(Row{value:1}))}";
+    // A call through a function value is owned only with a signature of
+    // plain integers. Elsewhere it is an unresolved contract, so a program
+    // whose entry does not reach it compiles.
+    fs::write(
+        &path,
+        format!("{definitions}fn unused()->i64{{apply(|inner|*inner).value}}fn main()->i64{{42}}"),
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // When the entry reaches the call, the program is refused for what it is:
+    // a call the engine does not lower, and not a fault in the program.
+    fs::write(
+        &path,
+        format!("{definitions}fn main()->i64{{apply(|inner|*inner).value}}"),
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    let error = format!("{:?}", report.reason);
+    assert!(!report.success, "{report:?}");
+    assert!(
+        error.contains("unresolved contract in `main`: callable value source type is unresolved"),
+        "{error}"
+    );
+    assert!(!error.contains("invalid Rust associated type"), "{error}");
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
