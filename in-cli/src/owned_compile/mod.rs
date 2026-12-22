@@ -106,6 +106,10 @@ pub struct OwnedCompileReport {
     pub module_id: String,
     #[serde(default)]
     pub package_name: Option<String>,
+    /// Whether this compilation enforced the Rust crate interface. The linker
+    /// must compare this with the package it prepared, even on a cache hit.
+    #[serde(skip)]
+    pub rust_crate: bool,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -737,12 +741,22 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     // of a project of several files stand in for its folder.
     // This comes before a result kept from an earlier build is used, so that
     // a dependency added since then is seen.
-    if request.target == CompileTarget::Native
+    report.rust_crate = request.target == CompileTarget::Native
         && request.linkage == NativeLinkage::StaticLib
-        && (depends_on_rust_crate(&request.path)
-            || multi_sources
-                .iter()
-                .any(|(path, _)| depends_on_rust_crate(Path::new(path))))
+        && std::iter::once(request.path.as_path())
+            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "in"))
+            .filter_map(crate::package_manifest::discover_package_root)
+            .filter_map(|root| {
+                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
+            })
+            .any(|manifest| {
+                manifest
+                    .dependencies
+                    .values()
+                    .any(crate::package_manifest::PackageDependency::is_rust)
+            });
+    if report.rust_crate
         && let Err(error) = rust_crate_interface(&module)
     {
         report.backend_level = "owned-native-subset".to_string();
@@ -775,6 +789,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 .unwrap_or(true);
             if artifact_present {
                 cached.cache_hit = true;
+                cached.rust_crate = report.rust_crate;
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
@@ -1024,25 +1039,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     }
 
     finalize_report(report, started, &cwd, &frontend_hash)
-}
-
-/// Whether the program at `path` belongs to a package that depends on a crate
-/// of Rust: the file has the extension `.in`, a package holds it, and the
-/// manifest of that package names a dependency of kind `rust`. The compiler
-/// asks this here, and the build does too, so that they read the manifest
-/// alike.
-pub fn depends_on_rust_crate(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "in")
-        && crate::package_manifest::discover_package_root(path)
-            .and_then(|root| {
-                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
-            })
-            .is_some_and(|manifest| {
-                manifest
-                    .dependencies
-                    .values()
-                    .any(|dependency| dependency.kind.as_deref() == Some("rust"))
-            })
 }
 
 /// Rust packages allow at most eight arguments per external function.
