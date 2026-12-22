@@ -4079,3 +4079,30 @@ fn arm_vector_arity_checks_preserve_defined_scalar_overrides() {
         }
     }
 }
+
+/// A word read straight through a pointer is accepted where a local that
+/// holds a word is. A static library for the Mac refused the first.
+#[test]
+fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
+    let mut module = crate::in_lang_parse::parse_in_library_source(
+        "fn take(words: Int) -> Float {\n  let value: f32 = f32_from_bits(words[2])\n  return value\n}\nfn named(words: Int) -> Float {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value\n}\n",
+    )
+    .unwrap();
+    crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let lowered = lower_native_module(&module, "take", NativeLinkage::StaticLib)
+        .expect("a word read through a pointer has the type of a word");
+    assert!(lowered.exports.iter().any(|export| export.name == "take"));
+    let artifact = crate::native_emit::object::emit_native_object(
+        &crate::native_emit::object::NativeObjectRequest {
+            target_triple: "aarch64-apple-darwin",
+            linkage: NativeLinkage::StaticLib,
+            entry: "take",
+            exit_code: 0,
+            module: &module,
+            module_id: "App",
+            base: None,
+        },
+    )
+    .expect("an archive for the Mac");
+    assert!(artifact.bytes.starts_with(b"!<arch>\n"));
+}

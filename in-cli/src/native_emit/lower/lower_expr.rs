@@ -1861,6 +1861,9 @@ fn native_expr_type_with_bindings(
         Expr::Index { base, .. } => {
             match native_expr_type_with_bindings(base, ctx, functions, bindings)?.canonical() {
                 Typ::Array(item) | Typ::Vector(item) => Some(*item),
+                // A pointer to words, as a caller lends one: a read through
+                // it is a word, where a local that holds one is accepted.
+                Typ::Int => Some(Typ::Int),
                 _ => None,
             }
         }
