@@ -3245,6 +3245,78 @@ fn native_staticlib_emits_aarch64_macho_archive() {
     let _ = fs::remove_file(out_path.with_extension("abi.json"));
 }
 
+/// The names that an ELF object defines as global symbols. A static library
+/// for a target of ELF with x86_64 is one such object.
+fn elf_global_symbols(object: &[u8]) -> Vec<String> {
+    fn read(bytes: &[u8], at: usize, width: usize) -> usize {
+        bytes[at..at + width]
+            .iter()
+            .rev()
+            .fold(0, |value, byte| (value << 8) | usize::from(*byte))
+    }
+    assert!(object.starts_with(b"\x7fELF"), "not an ELF object");
+    let mut names = Vec::new();
+    let sections = read(object, 0x28, 8);
+    let count = read(object, 0x3c, 2);
+    let width = read(object, 0x3a, 2);
+    for index in 0..count {
+        let section = sections + index * width;
+        // A table of symbols.
+        if read(object, section + 4, 4) != 2 {
+            continue;
+        }
+        let symbols = read(object, section + 24, 8);
+        let length = read(object, section + 32, 8);
+        let strings = read(
+            object,
+            sections + read(object, section + 40, 4) * width + 24,
+            8,
+        );
+        for symbol in (symbols..symbols + length).step_by(24) {
+            // Global or weak, and defined in this object.
+            if matches!(object[symbol + 4] >> 4, 1 | 2) && read(object, symbol + 6, 2) != 0 {
+                let start = strings + read(object, symbol, 4);
+                let end = start + object[start..].iter().position(|&byte| byte == 0).unwrap();
+                names.push(String::from_utf8_lossy(&object[start..end]).into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+#[test]
+fn x86_64_linux_static_library_exports_every_function() {
+    let source_path = temp_path("x86-exports.in");
+    let out_path = temp_path("x86-exports.a");
+    fs::write(
+        &source_path,
+        "fn helper(a: Int) -> Int { return a + 1; }\nfn answer() -> Int { return helper(41); }\nfn main() -> void { return; }\n",
+    )
+    .unwrap();
+    let mut request = default_request(
+        source_path.clone(),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out_path.clone()),
+    );
+    request.linkage = NativeLinkage::StaticLib;
+    request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+
+    let report = compile_owned(&request);
+
+    assert!(report.success, "{:?}", report);
+    // A program links a library by the names of its functions.
+    assert_eq!(
+        elf_global_symbols(&fs::read(&out_path).unwrap()),
+        ["answer", "helper", "main"]
+    );
+
+    fs::remove_file(source_path).unwrap();
+    fs::remove_file(&out_path).unwrap();
+    let _ = fs::remove_file(out_path.with_extension("abi.json"));
+}
+
 #[test]
 fn native_executable_emits_x86_64_linux_elf_file() {
     let source_path = temp_path("x86-executable.in");

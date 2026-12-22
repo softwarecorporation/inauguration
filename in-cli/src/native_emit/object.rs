@@ -174,9 +174,9 @@ fn emit_x86_64_elf_object(
 ) -> Result<Option<NativeObjectArtifact>, String> {
     crate::native_emit::x86_64::set_32bit(false);
     let result = lower_native_module(request.module, request.entry)?;
-    // Keep hosted sibling bodies local to avoid collisions with host symbols.
-    let exports = vec![(request.entry.to_string(), result.entry_offset)];
-    let bytes = x86_object_bytes(&result, &exports, true)?;
+    // A program links a library by the names of its functions, so every
+    // function is exported, as the other writers of static libraries do.
+    let bytes = x86_object_bytes(&result, &result.exports, true)?;
     Ok(Some(NativeObjectArtifact {
         bytes,
         artifact_kind: "elf-relocatable-object",
