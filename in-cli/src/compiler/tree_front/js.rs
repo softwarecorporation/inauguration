@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, TEMPLATE_SUBSTITUTION, ast_body, ast_expr, ast_stmt, collect_kinds, find_return_expr,
-    first_named, last_named, node_txt, normalize_entry, refused_expr, unsupported_body_stmt,
+    AstShape, TEMPLATE_SUBSTITUTION, ast_expr, ast_stmt, collect_kinds, find_return_expr,
+    first_named, last_named, node_txt, normalize_entry, refused_expr, refused_stmt,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use crate::core_opt::map_stmt_exprs_mut;
@@ -85,23 +85,45 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
             &mut var_nodes,
         );
     }
-    // The names the entry gives to functions, which another function calls.
+    // The functions the top level declares with `function`.
+    let functions: HashSet<String> = func_nodes
+        .iter()
+        .filter_map(|function| function.child_by_field_name("name"))
+        .map(|name| node_txt(src, name).trim().to_string())
+        .collect();
+    // How many times the top level binds each name. `var f = 42` binds the
+    // name of `function f() {}` a second time and leaves a number in it.
+    let mut bound: HashMap<String, usize> = HashMap::new();
     let mut names: Vec<Node> = func_nodes
         .iter()
         .filter_map(|function| function.child_by_field_name("name"))
         .collect();
     for declaration in &var_nodes {
-        names.extend(
-            declaration
-                .named_children(&mut declaration.walk())
-                .filter(|child| child.kind() == "variable_declarator")
-                .filter_map(|declarator| declarator.child_by_field_name("name")),
-        );
+        for declarator in declaration
+            .named_children(&mut declaration.walk())
+            .filter(|child| child.kind() == "variable_declarator")
+        {
+            names.extend(declarator.child_by_field_name("name"));
+        }
     }
-    let declared: HashSet<String> = names
-        .into_iter()
-        .map(|name| node_txt(src, name).trim().to_string())
-        .collect();
+    for name in names {
+        *bound
+            .entry(node_txt(src, name).trim().to_string())
+            .or_default() += 1;
+    }
+    // A name the top level binds may hide `exports`, `module`, `require` or `Object`.
+    let mut shadowing: HashSet<String> = bound.keys().cloned().collect();
+    for statement in root.named_children(&mut root.walk()) {
+        let declaration = match statement.kind() {
+            "export_statement" => statement.child_by_field_name("declaration"),
+            _ => Some(statement),
+        };
+        if let Some(class) = declaration.filter(|node| node.kind() == "class_declaration")
+            && let Some(name) = class.child_by_field_name("name")
+        {
+            shadowing.insert(node_txt(src, name).trim().to_string());
+        }
+    }
     for f in func_nodes {
         if let Some(d) = js_function_decl(src, f, strict) {
             decls.push(d);
@@ -128,30 +150,35 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
 
     // `exports.f = …` and `module.exports.f = …` publish a function.
     let mut exported = Vec::new();
-    // Names that statements at the top level assign to when the package loads.
-    let mut reassigned = Vec::new();
-    // What a statement at the top level calls that Inauguration cannot follow.
-    let mut called: Option<String> = None;
+    // A statement at the top level whose effect Inauguration cannot follow.
+    let mut unfollowed: Option<String> = None;
     if strict {
         // A later assignment replaces an earlier one, so only the last
         // assignment to a property decides what the package offers.
         let mut assignments: Vec<(String, Option<Decl>)> = Vec::new();
         let mut last: HashMap<String, usize> = HashMap::new();
-        // The statements are read once, in order. A statement Inauguration
-        // does not follow may replace any function published with `exports`.
-        let mut opaque = false;
+        let mut marker = false;
+        let mut marker_property = false;
+        // The statements are read once, in order. One Inauguration cannot
+        // follow may change any function of the package.
         for statement in root.named_children(&mut root.walk()) {
-            match top_level(src, statement) {
-                TopLevel::Export(property, function) => {
+            match followed(src, statement, &functions, &shadowing) {
+                Followed::Export(property, function) => {
+                    marker_property |= property == "__esModule";
                     last.insert(property.clone(), assignments.len());
                     assignments.push((property, function));
                 }
-                // A statement other than a plain assignment to one property
-                // may replace any function published with `exports`.
-                TopLevel::Declaration | TopLevel::Other => opaque |= names_module(src, statement),
+                Followed::Marker => marker = true,
+                Followed::Declaration => {}
+                Followed::Not(kind) => {
+                    unfollowed.get_or_insert(kind);
+                }
             }
-            called = called.or_else(|| calls_unfollowed(src, statement, &declared));
-            reassigned.extend(written(src, statement));
+        }
+        // The marker makes its property read-only, so a later assignment to
+        // that property changes nothing. Inauguration reads neither then.
+        if marker && marker_property {
+            unfollowed.get_or_insert("expression_statement".to_string());
         }
         for position in 0..assignments.len() {
             let property = assignments[position].0.clone();
@@ -161,11 +188,7 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
                 continue;
             };
             if is_last {
-                exported.push(if opaque {
-                    refused_export(&property, EXPORTS_OPAQUE)
-                } else {
-                    decl
-                });
+                exported.push(decl);
             } else if replaced {
                 // A later value that is not a function replaced this function.
                 // Offer the name as refused, so a program that calls it learns why.
@@ -206,24 +229,23 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
                 .entry(decl.trim_start_matches("exports.").to_string())
                 .or_default() += 1;
         }
-        // A call made while the package loads may change any of them.
-        if let Some(what) = called {
-            let marker = format!("a call made while the package loads to {what}");
+        // A statement Inauguration cannot follow may change any of them.
+        if let Some(kind) = unfollowed {
+            let marker = format!("a statement at the top level Inauguration cannot follow: {kind}");
             for decl in exported.iter_mut().chain(decls.iter_mut()) {
                 if let Decl::Function { body, .. } = decl {
-                    body.insert(0, refused_body_stmt(&marker));
+                    body.insert(0, refused_stmt(&marker));
                 }
             }
         }
-        // A top-level assignment to a declared function replaces it as well.
         for decl in exported.iter_mut().chain(decls.iter_mut()) {
             let Decl::Function { name, body, .. } = decl else {
                 continue;
             };
-            let defined_again = definitions.get(name.trim_start_matches("exports.")) > Some(&1)
-                || reassigned.iter().any(|target| target == name);
+            let name = name.trim_start_matches("exports.");
+            let defined_again = definitions.get(name) > Some(&1) || bound.get(name) > Some(&1);
             if defined_again {
-                body.insert(0, refused_body_stmt("a second definition of the same name"));
+                body.insert(0, refused_stmt("a second definition of the same name"));
             }
         }
         decls.extend(exported);
@@ -381,150 +403,292 @@ fn exported_property(src: &[u8], statement: Node<'_>) -> Option<String> {
     }
 }
 
-/// What one statement at the top level of a package entry does.
-enum TopLevel {
-    /// A declaration. Only the functions it declares are read.
+/// What Inauguration follows of one statement at the top level of a package
+/// entry.
+enum Followed {
+    /// A declaration that runs no code while the package loads.
     Declaration,
-    /// `exports.f = value`, the one write of the statement, with the function
-    /// it assigns when the value is one.
+    /// An assignment to one exported property whose value has no effect, with
+    /// the function it assigns when the value is one.
     Export(String, Option<Decl>),
-    /// Any other statement. Inauguration follows neither its reads nor its
-    /// writes, so the functions they may replace are refused.
-    Other,
+    /// `Object.defineProperty(exports, "__esModule", { value: true });`,
+    /// which makes no function of the package change.
+    Marker,
+    /// A statement with an effect Inauguration does not follow, by its kind.
+    Not(String),
 }
 
-fn top_level(src: &[u8], statement: Node<'_>) -> TopLevel {
-    match statement.kind() {
-        "function_declaration"
-        | "generator_function_declaration"
-        | "class_declaration"
-        | "lexical_declaration"
-        | "variable_declaration"
-        | "export_statement" => TopLevel::Declaration,
-        "expression_statement" => {
-            let assignment = statement
-                .named_child(0)
-                .filter(|node| node.kind() == "assignment_expression");
-            // `exports.g = exports.f = …` writes two properties. Inauguration
-            // reads neither of them.
-            let plain = assignment.is_some_and(|node| {
-                node.child_by_field_name("right")
-                    .is_none_or(|right| !has_write(right))
-            });
-            match (plain, exported_property(src, statement)) {
-                (true, Some(property)) => {
-                    TopLevel::Export(property, js_exported_function(src, statement, true))
-                }
-                _ => TopLevel::Other,
+/// A name written without a Unicode escape. `\u0066` is `f` in JavaScript, and
+/// Inauguration compares names as written.
+fn plain_identifier(src: &[u8], name: Node<'_>) -> bool {
+    name.kind() == "identifier" && !node_txt(src, name).contains('\\')
+}
+
+fn followed(
+    src: &[u8],
+    statement: Node<'_>,
+    functions: &HashSet<String>,
+    shadowing: &HashSet<String>,
+) -> Followed {
+    let kind = statement.kind();
+    match kind {
+        "comment" | "empty_statement" => Followed::Declaration,
+        "function_declaration" | "generator_function_declaration"
+            if statement.child_by_field_name("decorator").is_none()
+                && statement
+                    .child_by_field_name("name")
+                    .is_some_and(|name| plain_identifier(src, name)) =>
+        {
+            Followed::Declaration
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let declarators = statement
+                .named_children(&mut statement.walk())
+                .filter(|child| child.kind() != "comment")
+                .all(|declarator| {
+                    declarator.kind() == "variable_declarator"
+                        && declarator
+                            .child_by_field_name("name")
+                            .is_some_and(|name| plain_identifier(src, name))
+                        && declarator
+                            .child_by_field_name("value")
+                            .is_none_or(|value| inert_value(src, value, functions, shadowing))
+                });
+            if declarators {
+                Followed::Declaration
+            } else {
+                Followed::Not(kind.to_string())
             }
         }
-        _ => TopLevel::Other,
-    }
-}
-
-/// Whether the code of a statement that runs when the package loads names
-/// the exports object.
-fn names_module(src: &[u8], statement: Node<'_>) -> bool {
-    let mut found = false;
-    load_time(statement, false, &mut |node| {
-        found |= node.kind() == "identifier" && matches!(node_txt(src, node), "exports" | "module");
-    });
-    found
-}
-
-/// Call `visit` on every node of a statement that runs when the package is
-/// loaded: everything outside a function body, and the body of a function
-/// called at once. `callee` says that `node` is the function a call invokes.
-fn load_time<'a>(node: Node<'a>, callee: bool, visit: &mut impl FnMut(Node<'a>)) {
-    visit(node);
-    let is_function = matches!(
-        node.kind(),
-        "function_declaration"
-            | "generator_function_declaration"
-            | "function_expression"
-            | "arrow_function"
-            | "class_declaration"
-            | "method_definition"
-    );
-    if is_function && !callee {
-        return;
-    }
-    for child in node.named_children(&mut node.walk()) {
-        // `(function () { … })()` calls the function through parentheses.
-        let called = (callee && node.kind() == "parenthesized_expression")
-            || (node.kind() == "call_expression"
-                && node.child_by_field_name("function") == Some(child));
-        load_time(child, called, visit);
-    }
-}
-
-/// A call a statement makes while the package loads that Inauguration cannot
-/// follow: one to a function of the package, or one that receives a function
-/// of the package. The result says which.
-fn calls_unfollowed(src: &[u8], statement: Node<'_>, declared: &HashSet<String>) -> Option<String> {
-    let mut called = None;
-    load_time(statement, false, &mut |node| {
-        if called.is_some() || node.kind() != "call_expression" {
-            return;
+        "export_statement" => match statement.child_by_field_name("declaration") {
+            Some(declaration)
+                if !matches!(
+                    followed(src, declaration, functions, shadowing),
+                    Followed::Declaration
+                ) =>
+            {
+                Followed::Not(kind.to_string())
+            }
+            Some(_) => Followed::Declaration,
+            None => Followed::Not(kind.to_string()),
+        },
+        // `class \u004fbject` hides `Object` in JavaScript. Inauguration compares
+        // names as written, so a class named with an escape is not followed.
+        "class_declaration"
+            if class_runs_nothing(statement)
+                && statement
+                    .child_by_field_name("name")
+                    .is_some_and(|name| plain_identifier(src, name)) =>
+        {
+            Followed::Declaration
         }
-        if let Some(name) = called_name(src, node).filter(|name| declared.contains(*name)) {
-            called = Some(format!("`{name}`"));
-            return;
-        }
-        // A function handed to another function may run now.
-        let receives = node
-            .child_by_field_name("arguments")
-            .is_some_and(|arguments| {
-                arguments
-                    .named_children(&mut arguments.walk())
-                    .any(|argument| {
-                        matches!(
-                            unparenthesized(argument).kind(),
-                            "arrow_function" | "function_expression"
-                        )
-                    })
+        "expression_statement" => {
+            // A directive such as "use strict" is a literal and does nothing.
+            let literal = statement.named_child(0).is_some_and(|expression| {
+                matches!(
+                    expression.kind(),
+                    "string" | "number" | "true" | "false" | "null"
+                )
             });
-        if receives {
-            called = Some("a function it defines".to_string());
+            let marker = statement
+                .named_child(0)
+                .is_some_and(|expression| esmodule_marker(src, expression, shadowing));
+            match (!literal, marker) {
+                (false, _) => Followed::Declaration,
+                (_, true) => Followed::Marker,
+                (_, false) => match export_write(src, statement, functions, shadowing) {
+                    Some((property, function)) => Followed::Export(property, function),
+                    None => Followed::Not(kind.to_string()),
+                },
+            }
         }
-    });
-    called
+        _ => Followed::Not(kind.to_string()),
+    }
 }
 
-/// The name an assignment writes to, when it writes to a plain name.
-fn write_target<'a>(src: &'a [u8], node: Node<'a>) -> Option<&'a str> {
-    let target = match node.kind() {
-        "assignment_expression" | "augmented_assignment_expression" => {
-            node.child_by_field_name("left")?
+/// A value that has no effect while the package loads: a function, whose body
+/// runs when it is called, a literal, the name of a declared function, an
+/// operator on such a value, or a call to `require` with a string.
+fn inert_value(
+    src: &[u8],
+    value: Node<'_>,
+    functions: &HashSet<String>,
+    shadowing: &HashSet<String>,
+) -> bool {
+    match value.kind() {
+        "arrow_function" | "function_expression" => true,
+        "number" | "string" | "true" | "false" | "null" => true,
+        // A function declaration is initialized before any statement runs.
+        "identifier" => functions.contains(node_txt(src, value).trim()),
+        "unary_expression" => {
+            let operator = value
+                .child_by_field_name("operator")
+                .is_some_and(|operator| {
+                    matches!(node_txt(src, operator), "-" | "+" | "!" | "void" | "typeof")
+                });
+            operator
+                && value
+                    .child_by_field_name("argument")
+                    .is_some_and(|argument| inert_value(src, argument, functions, shadowing))
         }
-        "update_expression" => node.child_by_field_name("argument")?,
+        "call_expression" => {
+            // A function of the package named `require` is not the one that loads a module.
+            let callee = unparenthesized(value.child_by_field_name("function").unwrap_or(value));
+            !shadowing.contains("require")
+                && plain_identifier(src, callee)
+                && node_txt(src, callee) == "require"
+                && value
+                    .child_by_field_name("arguments")
+                    .is_some_and(|arguments| {
+                        let mut cursor = arguments.walk();
+                        let mut arguments = arguments.named_children(&mut cursor);
+                        arguments
+                            .next()
+                            .is_some_and(|argument| argument.kind() == "string")
+                            && arguments.next().is_none()
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// The name an assignment to an exported property goes through: `exports` for
+/// `exports.f`, and `module` for `module.exports.f`.
+fn export_binding(src: &[u8], statement: Node<'_>) -> Option<&'static str> {
+    let assignment = statement.named_child(0)?;
+    let target = assignment.child_by_field_name("left")?;
+    let object = match target.kind() {
+        "member_expression" | "subscript_expression" => target.child_by_field_name("object")?,
         _ => return None,
     };
-    (target.kind() == "identifier").then(|| node_txt(src, target).trim())
+    match object.kind() {
+        "identifier" if node_txt(src, object) == "exports" => Some("exports"),
+        "member_expression" if is_module_exports(src, object) => Some("module"),
+        _ => None,
+    }
 }
 
-/// The names a statement assigns to when the package loads. Parentheses, a
-/// block or a chain around the assignment do not hide it.
-fn written(src: &[u8], statement: Node<'_>) -> Vec<String> {
-    let mut names = Vec::new();
-    load_time(statement, false, &mut |node| {
-        if let Some(name) = write_target(src, node) {
-            names.push(name.to_string());
+/// An assignment to one exported property whose value has no effect, with the
+/// function it assigns when the value is one. The property is not read when a
+/// name of the top level hides `exports`, or when the property is written with
+/// an escape.
+fn export_write(
+    src: &[u8],
+    statement: Node<'_>,
+    functions: &HashSet<String>,
+    shadowing: &HashSet<String>,
+) -> Option<(String, Option<Decl>)> {
+    let assignment = statement.named_child(0)?;
+    // `exports.f ||= …` and `exports.f += …` are assignments of another meaning.
+    let plain = assignment.kind() == "assignment_expression"
+        && assignment
+            .children(&mut assignment.walk())
+            .filter(|token| !token.is_named())
+            .all(|token| token.kind() == "=")
+        && assignment
+            .child_by_field_name("right")
+            .is_some_and(|value| inert_value(src, value, functions, shadowing));
+    // The assignment goes through one name, and that name must be the one the
+    // module system provides.
+    let binding = export_binding(src, statement)?;
+    if !plain || shadowing.contains(binding) {
+        return None;
+    }
+    let property = exported_property(src, statement)?;
+    // `exports.\u0066` is the property `f`.
+    (!property.contains('\\'))
+        .then(|| (property.clone(), js_exported_function(src, statement, true)))
+}
+
+/// Whether an expression is `Object.defineProperty(exports, "__esModule", {
+/// value: true });`, which TypeScript writes before the functions it exports.
+/// It is the only call to `Object.defineProperty` that Inauguration follows:
+/// another descriptor may hold a setter or make a function read-only.
+fn esmodule_marker(src: &[u8], expression: Node<'_>, shadowing: &HashSet<String>) -> bool {
+    let named = |node: Node<'_>, name: &str| {
+        matches!(node.kind(), "identifier" | "property_identifier")
+            && !node_txt(src, node).contains('\\')
+            && node_txt(src, node).trim() == name
+    };
+    if expression.kind() != "call_expression"
+        || shadowing.contains("Object")
+        || shadowing.contains("exports")
+    {
+        return false;
+    }
+    let Some(callee) = expression.child_by_field_name("function") else {
+        return false;
+    };
+    let defines = callee.kind() == "member_expression"
+        && callee
+            .child_by_field_name("object")
+            .is_some_and(|object| named(object, "Object"))
+        && callee
+            .child_by_field_name("property")
+            .is_some_and(|property| named(property, "defineProperty"));
+    let Some(arguments) = expression
+        .child_by_field_name("arguments")
+        .filter(|_| defines)
+    else {
+        return false;
+    };
+    let members: Vec<Node> = arguments
+        .named_children(&mut arguments.walk())
+        .filter(|argument| argument.kind() != "comment")
+        .collect();
+    let [exports, key, descriptor] = members.as_slice() else {
+        return false;
+    };
+    if !named(*exports, "exports")
+        || key.kind() != "string"
+        || node_txt(src, *key) != "\"__esModule\""
+    {
+        return false;
+    }
+    // The descriptor is exactly `{ value: true }`.
+    let pairs: Vec<Node> = descriptor
+        .named_children(&mut descriptor.walk())
+        .filter(|pair| pair.kind() != "comment")
+        .collect();
+    let [pair] = pairs.as_slice() else {
+        return false;
+    };
+    descriptor.kind() == "object"
+        && pair.kind() == "pair"
+        && pair
+            .child_by_field_name("key")
+            .is_some_and(|key| named(key, "value"))
+        && pair
+            .child_by_field_name("value")
+            .is_some_and(|value| value.kind() == "true")
+}
+
+/// Whether a class declaration runs no code while the package loads: it has
+/// plain methods only, with no heritage, field initializer, static block,
+/// computed name or decorator.
+fn class_runs_nothing(class: Node<'_>) -> bool {
+    let Some(body) = class.child_by_field_name("body") else {
+        return false;
+    };
+    for member in body
+        .named_children(&mut body.walk())
+        .filter(|member| member.kind() != "comment")
+    {
+        // A field initializer, a static block or a computed name runs code.
+        if member.kind() != "method_definition"
+            || member.child_by_field_name("decorator").is_some()
+            || member
+                .child_by_field_name("name")
+                .is_some_and(|name| name.kind() == "computed_property_name")
+        {
+            return false;
         }
-    });
-    names
-}
-
-/// Whether an assignment runs under `node` when the package loads.
-fn has_write(node: Node<'_>) -> bool {
-    let mut found = false;
-    load_time(node, false, &mut |inner| {
-        found |= matches!(
-            inner.kind(),
-            "assignment_expression" | "augmented_assignment_expression" | "update_expression"
-        );
-    });
-    found
+    }
+    // An `extends` clause runs code as well.
+    class.child_by_field_name("decorator").is_none()
+        && class
+            .named_children(&mut class.walk())
+            .all(|child| matches!(child.kind(), "identifier" | "class_body" | "comment"))
 }
 
 /// A function a package offers only as refused, so that a program which
@@ -534,7 +698,7 @@ fn refused_export(property: &str, reason: &str) -> Decl {
         name: format!("exports.{property}"),
         params: vec![],
         ret: Typ::Void,
-        body: vec![refused_body_stmt(reason)],
+        body: vec![refused_stmt(reason)],
         type_params: vec![],
     }
 }
@@ -610,7 +774,7 @@ fn declared_name(src: &[u8], name: Node<'_>, strict: bool) -> String {
 fn js_function(src: &[u8], name: String, fun: Node<'_>, strict: bool) -> Decl {
     let (mut body, params) = js_typed_body(src, fun, js_formal_params(src, fun), strict);
     if strict && let Some(kind) = unsupported_syntax(src, fun) {
-        body.insert(0, refused_body_stmt(&kind));
+        body.insert(0, refused_stmt(&kind));
     }
     let ret = js_return_type(&body, &params);
     Decl::Function {
@@ -634,7 +798,7 @@ fn js_typed_body(
 ) -> (Vec<Stmt>, Vec<(String, Typ)>) {
     let mut body = fun
         .child_by_field_name("body")
-        .map(|body| js_body(src, body, strict))
+        .map(|body| js_body(src, body))
         .unwrap_or_default();
     // A package function has its strings inferred where every binding has
     // its own scope (`package_js`), so a substitution stays wrapped here.
@@ -1124,28 +1288,12 @@ const PACKAGE_BINARY_OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "&&", "||",
 ];
 const PACKAGE_UNARY_OPERATORS: &[&str] = &["-", "!"];
-/// A package body is lowered with strict arguments, so an argument that cannot
-/// be lowered refuses the call instead of disappearing from it.
+/// Every JavaScript body is lowered with strict arguments, so an argument
+/// that cannot be lowered refuses the call instead of disappearing from it.
 const PACKAGE_AST: AstShape = AstShape {
     strict_args: true,
     ..JS_AST
 };
-
-/// The marker of a function that a statement using the exports object in a
-/// way the front cannot read may have replaced.
-const EXPORTS_OPAQUE: &str = "an assignment to the exports object Inauguration cannot read";
-
-/// A statement the front would otherwise drop, or syntax outside the package
-/// subset. The callee carries the syntax node's name.
-fn refused_body_stmt(kind: &str) -> Stmt {
-    Stmt::Expr(Expr::Call {
-        callee: Box::new(Expr::Ident(format!(
-            "{}{kind}",
-            crate::core_ir::UNSUPPORTED_SYNTAX
-        ))),
-        args: vec![],
-    })
-}
 
 /// The first syntax in a package function that Inauguration does not compile.
 fn unsupported_syntax(src: &[u8], fun: Node<'_>) -> Option<String> {
@@ -1442,18 +1590,14 @@ fn js_return_type(body: &[Stmt], params: &[(String, Typ)]) -> Typ {
         .unwrap_or_else(|| Typ::Named("Any".into()))
 }
 
-pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
+pub(super) fn js_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     // `x => expr` has an expression for a body and returns its value.
     if body.kind() != "statement_block" {
-        return ast_expr(src, body, if strict { PACKAGE_AST } else { JS_AST })
+        return ast_expr(src, body, PACKAGE_AST)
             .map(|expr| vec![Stmt::Return(Some(expr))])
-            .unwrap_or_else(|| vec![unsupported_body_stmt()]);
+            .unwrap_or_else(|| vec![refused_stmt(body.kind())]);
     }
-    let mut statements = if strict {
-        js_block(src, body)
-    } else {
-        ast_body(src, body, JS_AST)
-    };
+    let mut statements = js_block(src, body, PACKAGE_AST);
     let constructor = body.parent().is_some_and(|parent| {
         parent.kind() == "method_definition"
             && parent
@@ -1472,10 +1616,10 @@ pub(super) fn js_body(src: &[u8], body: Node<'_>, strict: bool) -> Vec<Stmt> {
     statements
 }
 
-/// The statements of one block of a package function. A comment between
+/// The statements of one block of a JavaScript function. A comment between
 /// statements is skipped. Every other statement is lowered on its own, so a
 /// statement the front would drop stays as a refusal.
-fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
+fn js_block(src: &[u8], block: Node<'_>, shape: AstShape) -> Vec<Stmt> {
     let mut locals = HashSet::new();
     let mut cursor = block.walk();
     let mut statements = Vec::new();
@@ -1483,19 +1627,34 @@ fn js_block(src: &[u8], block: Node<'_>) -> Vec<Stmt> {
         if matches!(child.kind(), "comment" | "empty_statement") {
             continue;
         }
-        statements.push(js_statement(src, child, &mut locals));
+        statements.push(js_statement(src, child, &mut locals, shape));
     }
     statements
 }
 
-fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -> Stmt {
+fn js_statement(
+    src: &[u8],
+    statement: Node<'_>,
+    locals: &mut HashSet<String>,
+    shape: AstShape,
+) -> Stmt {
     // `if` and `while` are lowered here: the shared lowering would also read a
     // block nested in the body of an `if` as its `else`.
     match statement.kind() {
         "if_statement" => {
-            let condition = js_condition(src, statement);
-            let then_body = js_branch(src, statement.child_by_field_name("consequence"), locals);
-            let else_body = js_branch(src, statement.child_by_field_name("alternative"), locals);
+            let condition = js_condition(src, statement, shape);
+            let then_body = js_branch(
+                src,
+                statement.child_by_field_name("consequence"),
+                locals,
+                shape,
+            );
+            let else_body = js_branch(
+                src,
+                statement.child_by_field_name("alternative"),
+                locals,
+                shape,
+            );
             Stmt::If {
                 cond: condition,
                 then_body,
@@ -1504,33 +1663,85 @@ fn js_statement(src: &[u8], statement: Node<'_>, locals: &mut HashSet<String>) -
         }
         "while_statement" => Stmt::Loop {
             kind: crate::core_ir::LoopKind::While,
-            cond: Some(js_condition(src, statement)),
-            body: js_branch(src, statement.child_by_field_name("body"), locals),
+            cond: Some(js_condition(src, statement, shape)),
+            body: js_branch(src, statement.child_by_field_name("body"), locals, shape),
         },
-        _ => ast_stmt(src, statement, PACKAGE_AST, locals)
-            .unwrap_or_else(|| refused_body_stmt(statement.kind())),
+        // A bare block keeps its statements, each lowered on its own.
+        "statement_block" => Stmt::Expr(Expr::Block {
+            body: js_block(src, statement, shape),
+            result: None,
+        }),
+        // Two declarators would lower as one. The other, and what its
+        // initializer does, would be lost.
+        "lexical_declaration" | "variable_declaration" if declarators(statement) > 1 => {
+            refused_stmt(statement.kind())
+        }
+        _ => match ast_stmt(src, statement, shape, locals) {
+            // `return value` must not become `return` when the front cannot
+            // lower the value.
+            Some(Stmt::Return(None)) if returns_a_value(statement) => {
+                refused_stmt("return_statement")
+            }
+            Some(stmt) if is_unnamed_refusal(&stmt) => refused_stmt(statement.kind()),
+            Some(stmt) => stmt,
+            None => refused_stmt(statement.kind()),
+        },
     }
 }
 
-fn js_condition(src: &[u8], statement: Node<'_>) -> Expr {
+/// Whether a `return` statement has a value. A comment is not one.
+fn returns_a_value(statement: Node<'_>) -> bool {
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .any(|child| !child.is_extra())
+}
+
+/// How many variables a declaration declares.
+fn declarators(statement: Node<'_>) -> usize {
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "variable_declarator")
+        .count()
+}
+
+/// Whether a statement is the refusal the shared lowering writes, which names
+/// no statement.
+fn is_unnamed_refusal(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Expr(Expr::Call { callee, args })
+        if args.is_empty()
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::UNSUPPORTED_DEFINED_BODY))
+}
+
+fn js_condition(src: &[u8], statement: Node<'_>, shape: AstShape) -> Expr {
     statement
         .child_by_field_name("condition")
-        .and_then(|condition| ast_expr(src, condition, PACKAGE_AST))
+        .and_then(|condition| ast_expr(src, condition, shape))
         .unwrap_or_else(|| refused_expr("a condition"))
 }
 
 /// The statements of one branch of an `if` or of a `while` body.
-fn js_branch(src: &[u8], branch: Option<Node<'_>>, locals: &mut HashSet<String>) -> Vec<Stmt> {
+fn js_branch(
+    src: &[u8],
+    branch: Option<Node<'_>>,
+    locals: &mut HashSet<String>,
+    shape: AstShape,
+) -> Vec<Stmt> {
     let Some(mut branch) = branch else {
         return Vec::new();
     };
     if branch.kind() == "else_clause" {
         branch = last_named(branch).unwrap_or(branch);
     }
+    // `if (condition);` and `while (condition);` have an empty branch.
+    if branch.kind() == "empty_statement" {
+        return Vec::new();
+    }
     if branch.kind() == "statement_block" {
-        js_block(src, branch)
+        js_block(src, branch, shape)
     } else {
-        vec![js_statement(src, branch, locals)]
+        vec![js_statement(src, branch, locals, shape)]
     }
 }
 

@@ -1,6 +1,6 @@
 use super::lower_expr;
 use super::lower_util::{
-    array_item_matches, emit_epilogue, emit_failure_return, expr_contains_call, expr_type,
+    array_item_matches, emit_failure_return, emit_function_end, expr_contains_call, expr_type,
     find_field_offset, is_native_scalar_type, native_struct_fields,
 };
 use super::{FunctionInfo, LocalSlot, LowerCtx, PendingCall};
@@ -65,7 +65,7 @@ pub(crate) fn emit_error_exit(emitter: &mut CodeEmitter, ctx: &mut LowerCtx<'_>)
         } else {
             emitter.emit_u32(aarch64::ldr64(0, 27, 8));
         }
-        emit_epilogue(emitter, ctx.prologue_stack_reserve);
+        emit_function_end(emitter, ctx);
     }
 }
 
@@ -175,7 +175,7 @@ pub(crate) fn lower_stmt(
             } else {
                 emitter.emit_insns(&aarch64::load_i64(0, 0));
             }
-            emit_epilogue(emitter, ctx.prologue_stack_reserve);
+            emit_function_end(emitter, ctx);
             ctx.emitted_return = true;
             Ok(())
         }

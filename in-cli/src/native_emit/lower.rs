@@ -71,6 +71,7 @@ mod lower_collect;
 mod lower_compile;
 mod lower_ctx;
 mod lower_expr;
+mod lower_f32;
 mod lower_iterator;
 mod lower_stdlib;
 mod lower_stmt;
@@ -93,7 +94,7 @@ pub(crate) use lower_ctx::{
 pub(crate) use lower_iterator::lower_vec_for;
 pub(crate) use lower_stmt::{lower_stmt, lower_struct_expr_into_regs};
 pub(crate) use lower_util::{
-    base_struct_name, emit_epilogue, emit_failure_return, ensure_return_type, expr_type,
+    base_struct_name, emit_failure_return, emit_function_end, ensure_return_type, expr_type,
     find_field_offset, is_native_scalar_type, lower_comparison_result, native_param_abi_slots,
     native_struct_fields, pick_scratch, reject_unsupported_function,
 };
@@ -399,6 +400,12 @@ pub struct LoweredModule {
     /// External symbol names referenced by the code (for native linking).
     /// Each entry is (instruction_offset, symbol_name).
     pub external_refs: Vec<(u32, String)>,
+    /// Calls from one function of the module to another, as the instruction
+    /// offset and the name of the function called. The code holds each call
+    /// as a distance already. An object also keeps it as a relocation, so
+    /// that a linker which moves or removes code keeps the call on its
+    /// function.
+    pub internal_refs: Vec<(u32, String)>,
     /// Code the lowerer could not compile. Each entry corresponds to a trap
     /// body in `code`, so an empty list means nothing was substituted.
     pub degradations: Vec<LoweringDegradation>,
@@ -587,6 +594,11 @@ pub(crate) struct FunctionInfo {
     pub(crate) ret: Typ,
     pub(crate) body: Vec<Stmt>,
     pub(crate) may_throw: bool,
+    /// The width in bits of each parameter that is a float, and zero for any
+    /// other parameter.
+    pub(crate) float_params: Vec<u8>,
+    /// The width in bits of a result that is a float.
+    pub(crate) float_result: Option<u8>,
 }
 
 fn lower_function_to_buffer(
@@ -698,10 +710,19 @@ pub fn lower_module_with_jobs(
     linkage: NativeLinkage,
     jobs: usize,
 ) -> Result<LoweredModule, String> {
-    crate::core_ir_verifier::check_entry_contracts(module, entry)?;
+    // A library exports every function, so each one must satisfy its
+    // contracts and not only those the entry can reach.
+    let check = |module: &UnifiedModule| {
+        if linkage == NativeLinkage::Executable {
+            crate::core_ir_verifier::check_entry_contracts(module, entry)
+        } else {
+            crate::core_ir_verifier::check_execution_contracts(module)
+        }
+    };
+    check(module)?;
     let prepared = crate::lower_core::prepared_native_module(module);
     let module = prepared.as_ref();
-    crate::core_ir_verifier::check_entry_contracts(module, entry)?;
+    check(module)?;
     // Clear any stale external refs from previous invocations
     TL_EXTERNAL_REFS.with(|refs| refs.borrow_mut().clear());
     TL_ERROR_SLOT_REFS.with(|refs| refs.borrow_mut().clear());
@@ -716,7 +737,10 @@ pub fn lower_module_with_jobs(
         ErrorSlotMode::Unsupported
     };
     TL_ERROR_SLOT_MODE.with(|mode| *mode.borrow_mut() = slot_mode);
-    let functions = collect_functions(module)?;
+    // The compiler pipeline lends the widths of the floats in signatures,
+    // which a signature carries no longer.
+    let signatures = crate::core_ir::float32::lent_signatures();
+    let functions = collect_functions(module, &signatures)?;
     let structs = collect_structs(module);
     let strings = collect_strings(module);
     let noalias = module.noalias_params();
@@ -767,6 +791,7 @@ pub fn lower_module_with_jobs(
     emitter.bytes.resize(ENTRY_STUB_SIZE as usize, 0);
     let mut function_offsets = HashMap::new();
     let mut external_refs = Vec::new();
+    let mut internal_refs = Vec::new();
     let mut pending_inrt_calls = Vec::new();
     let mut pending_strings = Vec::new();
     let mut names: Vec<String> = functions.keys().cloned().collect();
@@ -780,6 +805,32 @@ pub fn lower_module_with_jobs(
         !name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry
     });
     names.sort();
+    // A function without a body is a declaration. Native code does not define
+    // it: a call refers to the library that defines it.
+    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        names.retain(|name| !functions[name].body.is_empty());
+    }
+    // The convention of C has eight registers of floats for arguments. A
+    // ninth would reach a register that a caller in C does not use, so such a
+    // function stops the lowering here, before its body would be skipped.
+    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        let too_many: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                functions[*name]
+                    .float_params
+                    .iter()
+                    .filter(|width| **width != 0)
+                    .count()
+                    > 8
+            })
+            .collect();
+        if let Some(name) = too_many.first() {
+            return Err(format!(
+                "native-lower: `{name}` has more than eight float parameters, which the convention of C passes in registers"
+            ));
+        }
+    }
 
     // Lower each function. Failures are skipped; callers get return-0 stubs.
     // ponytail: graceful degradation for self-hosting — skip stdlib functions
@@ -926,6 +977,7 @@ pub fn lower_module_with_jobs(
             .get(&buf.name)
             .ok_or_else(|| format!("native-lower: missing function offset for `{}`", buf.name))?;
         for call in &buf.pending_calls {
+            let to_function = function_offsets.contains_key(&call.target);
             let target_offset = function_offsets.get(&call.target).copied();
             let target_offset = match target_offset {
                 Some(o) => o,
@@ -948,6 +1000,9 @@ pub fn lower_module_with_jobs(
                 global_site,
                 function_reference_insn(global_site, target_offset, call.kind)?,
             );
+            if to_function {
+                internal_refs.push((global_site, call.target.clone()));
+            }
         }
     }
 
@@ -1050,6 +1105,7 @@ pub fn lower_module_with_jobs(
         entry_offset,
         exports,
         function_offsets,
+        internal_refs,
         relocations: Vec::new(), // Code-relative references use PC-relative instructions.
         data,
         data_relocations,
@@ -1078,6 +1134,19 @@ fn lower_function(
     ensure_return_type(&func.ret, &func.name, structs)?;
     reject_unsupported_function(func, structs)?;
 
+    if noalias.is_empty()
+        && TL_NATIVE_MODE.with(|mode| *mode.borrow())
+        && let Some((code, calls)) = lower_f32::lower(func, functions)
+    {
+        let start = emitter.len();
+        for mut call in calls {
+            call.site += start;
+            pending_calls.push(call);
+        }
+        emitter.bytes.extend(code.bytes);
+        return Ok(());
+    }
+
     emitter.emit_u32(0xA9BF_7BFD);
     emitter.emit_u32(aarch64::mov_reg64(REG_FP, aarch64::REG_SP));
     // X27 set by JIT caller to error page address (throw/try/catch).
@@ -1093,6 +1162,11 @@ fn lower_function(
         &func.name,
     )?;
     ctx.ret_typ = func.ret.clone();
+    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        // C passes a float in a register of floats and returns one there.
+        ctx.pass_floats_in_float_registers(&func.float_params);
+        ctx.float_result = func.float_result;
+    }
     alloc_declared_locals(&mut ctx, &func.body, &func.name, functions)?;
     for name in crate::core_effects::error_bindings(&func.body) {
         if ctx.locals.contains_key(&name) {
@@ -1189,6 +1263,19 @@ fn lower_function(
     ctx.prologue_stack_reserve = ctx.stack_reserve();
     for (reg, offset) in &ctx.param_stores {
         emitter.emit_u32(aarch64::str64(*reg, aarch64::REG_SP, *offset));
+    }
+    // A float parameter arrives in a register of floats and is stored as the carrier.
+    for (register, offset, bits) in &ctx.float_params {
+        if *bits == 32 {
+            // The low 32 bits of the register hold the float. It becomes the
+            // carrier by whole numbers, and keeps every bit when it is not a
+            // number.
+            emitter.emit_u32(aarch64::fmov_s_to_gp(16, *register as u8));
+            lower_expr::emit_f32_bit_conversion(emitter, 16, false);
+        } else {
+            emitter.emit_u32(aarch64::fmov_to_gp(16, *register as u8));
+        }
+        emitter.emit_u32(aarch64::str64(16, aarch64::REG_SP, *offset));
     }
     // Load incoming stack words before dereferencing any receiver pointer.
     let stack_base = ctx.stack_reserve() + 16;
@@ -1314,7 +1401,7 @@ fn lower_function(
         if func.ret.canonical() == Typ::Void {
             emitter.emit_insns(&aarch64::load_i64(0, 0));
         }
-        emit_epilogue(emitter, ctx.prologue_stack_reserve);
+        emit_function_end(emitter, &ctx);
     }
 
     pending_globals.append(&mut ctx.pending_globals);

@@ -1,6 +1,7 @@
 //! Cross-frontend core AST (v0). Bodies may be empty until a frontend fills statements.
 
 pub(crate) mod array_copy;
+pub(crate) mod float32;
 pub(crate) mod rust_arrays;
 pub(crate) mod rust_boxes;
 pub(crate) mod rust_callables;

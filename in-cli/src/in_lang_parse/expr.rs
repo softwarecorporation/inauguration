@@ -1,7 +1,7 @@
 use super::stmt::{LoopParseContext, parse_function_body, parse_function_body_with_context};
 use super::types::{parse_in_type, parse_param};
 use super::util::*;
-use crate::core_ir::{Expr, FloatVal, Stmt, Typ};
+use crate::core_ir::{Expr, Stmt, Typ};
 
 fn value_block_ends_with_semicolon(inner: &str) -> bool {
     let mut chars = inner.chars().peekable();
@@ -126,7 +126,21 @@ fn try_parse_control_value(s: &str, context: &mut LoopParseContext<'_>) -> Optio
     Some(Expr::Block { body, result })
 }
 
+/// An expression on its own has no type around it, so a decimal literal in
+/// it is read in 64 bits.
+#[cfg(test)]
 pub(crate) fn parse_expr(s: &str) -> Expr {
+    let mut expr = parse_module_expr(s);
+    crate::core_opt::map_expr_mut(
+        &mut expr,
+        &mut crate::core_ir::float32::read_literals_in_64_bits,
+    );
+    expr
+}
+
+/// An expression of a module. A decimal literal whose readings in 32 and 64
+/// bits differ keeps its digits until the types of the module are known.
+pub(crate) fn parse_module_expr(s: &str) -> Expr {
     parse_expr_with_context(s, &mut LoopParseContext::new(s))
 }
 
@@ -158,7 +172,7 @@ pub(crate) fn parse_expr_with_context(s: &str, context: &mut LoopParseContext<'_
     if s.contains(['.', 'e', 'E'])
         && let Ok(value) = s.parse::<f64>()
     {
-        return Expr::FloatLit(FloatVal(value));
+        return crate::core_ir::float32::literal(s, value);
     }
     let operators = find_top_level_ops(
         s,

@@ -1642,7 +1642,11 @@ pub(crate) fn lower_binary(
 
 /// Preserve NaN signaling/payload bits without passing NaNs through FP conversion.
 /// Operand evaluation has completed before this leaf sequence changes SP.
-fn emit_f32_bit_conversion(emitter: &mut CodeEmitter, rd: u8, to_bits: bool) {
+/// Changes a 32-bit float in the carrier of `rd` to its bits, or its bits in
+/// `rd` to the carrier. A float that is not a number changes by whole numbers,
+/// so that it keeps every bit: the instruction of the processor would make a
+/// NaN quiet.
+pub(crate) fn emit_f32_bit_conversion(emitter: &mut CodeEmitter, rd: u8, to_bits: bool) {
     let sign = pick_scratch(&[rd]);
     let mask = pick_scratch(&[rd, sign]);
     emitter.emit_u32(aarch64::stp_pre(sign, mask, -16));
@@ -1857,6 +1861,9 @@ fn native_expr_type_with_bindings(
         Expr::Index { base, .. } => {
             match native_expr_type_with_bindings(base, ctx, functions, bindings)?.canonical() {
                 Typ::Array(item) | Typ::Vector(item) => Some(*item),
+                // A pointer to words, as a caller lends one: a read through
+                // it is a word, where a local that holds one is accepted.
+                Typ::Int => Some(Typ::Int),
                 _ => None,
             }
         }

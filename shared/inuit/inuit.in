@@ -2,7 +2,8 @@
 // inuit.in — Inuit's C interface for programs written in `.in`
 //
 // Hosted 64-bit macOS/Linux JIT only, with the `inuit` Cargo feature.
-// Arguments are pointers. Each function returns 0 on success.
+// Every argument is a pointer, except `focused` of `inuit-controls`, which is
+// a number of 32 bits. Each function returns 0 on success.
 //
 // Import:  import "shared/inuit/inuit.in"
 // See README.md for layouts, buffer lifetimes and result codes.
@@ -23,3 +24,10 @@ extern c fn inuit-edit(request: Int, report: Int) -> Int;
 
 // Keep the cache and pixel buffer intact between frames.
 extern c fn inuit-render-cached(request: Int, report: Int, cache: Int) -> Int;
+
+// Lay out the screen and write the tree of controls into scratch. Nothing
+// is painted.
+extern c fn inuit-controls(request: Int, export: Int, focused: Int) -> Int;
+
+// Answer a key event.
+extern c fn inuit-key(request: Int, report: Int) -> Int;

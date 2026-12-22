@@ -46,7 +46,8 @@ jobs:
           INUIT_LIB_DIR: ${{ github.workspace }}/in-cli/target/release
         run: |
           cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked
-          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --lib inuit_render_draws
+          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --lib inuit
+          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --bin in inuit
       - name: Execute i386 and i686 writable boot data
         run: python3 scripts/check-i386-boot-data.py --compiler in-cli/target/debug/in
 
@@ -127,6 +128,27 @@ jobs:
         run: echo "$PWD/in-cli/target/release" >> "$GITHUB_PATH"
       - name: Run conformance suite
         run: ./scripts/run-conformance.sh
+
+  linux-backend-differential:
+    name: Backend differential (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+      - name: Build in binary
+        run: cargo build --release --locked --bin in --features extended
+        working-directory: in-cli
+      - name: Add to PATH
+        run: echo "$PWD/in-cli/target/release" >> "$GITHUB_PATH"
+      - name: Static coverage
+        run: bash scripts/check-coverage.sh
+      - name: Backend differential
+        run: bash scripts/check-backend-differential.sh
 
   self-host:
     name: Self-host

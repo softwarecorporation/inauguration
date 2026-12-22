@@ -46,7 +46,7 @@ On Apple Silicon macOS, `in compile --path apps/polyglot-sample/sample.in --targ
 
 The target registry also carries checked-in In target equivalents for the Rust target triple matrix. These names are compiler target identities for planning, reports, manifests, and future lowering work. They do not imply object emission, linking, ABI lowering, or a native runtime until a target-specific backend is implemented and tested in this repository.
 
-The object backends include `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, and `wasm32-unknown-unknown`. x86_64 ELF objects contain real function bodies, writable `.data`, external call relocations, and section-relative references to globals, strings and function addresses. The freestanding `i386-unknown-none`, `i686-unknown-none` and `x86_64-unknown-none` object paths preserve these sections and export every function. Hosted x86_64 objects export the requested entry while keeping sibling bodies local. The linker chooses final section addresses independently of `--base`; Harden preserves library export and external names. `scripts/check-freestanding-object-data.py` verifies i386 and x86_64 linking and execution in QEMU across all profiles, including separate code/data placement. `aarch64-unknown-linux-gnu` and `aarch64-unknown-none` emit ELF64 AArch64 objects containing real function bodies, including parameters, internal calls, and every exported function at its actual code offset. External calls and writable globals are rejected until ELF relocations support them. The emitted AArch64 bodies are tested on the host; Linux runtime execution remains unverified. ARMv7 objects and WebAssembly modules still cover const-evaluable scalar entry functions.
+The object backends include `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, and `wasm32-unknown-unknown`. x86_64 ELF objects contain real function bodies, writable `.data`, external call relocations, and section-relative references to globals, strings and function addresses. The freestanding `i386-unknown-none`, `i686-unknown-none` and `x86_64-unknown-none` object paths preserve these sections and export every function. A static library for `x86_64-unknown-none` computes every operation on a float by a call to the software float runtime in `in-cli/src/native_emit/soft_float.in`, which uses whole numbers only and is included as far as a module calls it, so the code has no vector register instruction. The calls to the runtime add no relocation. A module that takes the address of a function, refers to a global or a string literal, or calls a function outside itself still has the relocations of those references. A boot image for this target does not use the runtime: it still uses the instructions of the processor. A static library for `x86_64-unknown-linux-gnu` exports every function under its own name, except a function named `main`: every program that links the library has a `main` of its own, and the linker refuses a second. The linker chooses final section addresses independently of `--base`; Harden preserves library export and external names. `scripts/check-freestanding-object-data.py` verifies i386 and x86_64 linking and execution in QEMU across all profiles, including separate code/data placement. `aarch64-unknown-linux-gnu` and `aarch64-unknown-none` emit ELF64 AArch64 objects containing real function bodies, including parameters, internal calls, and every exported function at its actual code offset. External calls and writable globals are rejected until ELF relocations support them. The emitted AArch64 bodies are tested on the host; Linux runtime execution remains unverified. ARMv7 objects and WebAssembly modules still cover const-evaluable scalar entry functions.
 
 ### x86-64 SCI array runtime
 
@@ -66,13 +66,22 @@ alone do not prove a provider's signature, provenance, or authority. See the
 On Linux x86-64, `in execute --result-channel` writes the JIT entry result to
 file descriptor 3. `in build --result-channel --out <path>` emits an executable
 that writes its entry result to descriptor 3 after it runs. Both accept Int,
-Bool, Void and Float results; the instrumented native executable refuses other types.
-Without the flag, execution and emitted executables do not use the channel.
+Bool, Void, Float and String results. A Linux executable also accepts a String
+entry without the channel and exits 0, which is the status the JIT gives a
+string result. Without the flag, execution and emitted executables do not use
+the channel.
 
 Each record contains `INR1`, a one-byte type tag (1 for Int, 2 for Bool, 3 for
-Void, 4 for Float), and an eight-byte little-endian value. Bool values are 0 or
-1; Void has a zero payload; Float uses its exact IEEE-754 bits. A failed
-execution or write must not be treated as a result.
+Void, 4 for Float, 5 for String), and an eight-byte little-endian value. Bool
+values are 0 or 1; Void has a zero payload; Float uses its exact IEEE-754 bits.
+A String record holds its byte length in the value and carries exactly that
+many bytes after the header; an empty string is the header alone. A String entry
+exits 0, because its value is in the record and not in the process status. The
+JIT record carries the string as the command reports it, where invalid UTF-8 is
+replaced; the native record carries the entry's bytes. A program whose entry
+returns invalid UTF-8 therefore shows as a disagreement, never as agreement.
+A failed execution or write must not be treated as a result, and a String
+record whose length does not match its bytes is malformed.
 The differential deliberately treats positive and negative zero, and NaNs with
 different payloads, as disagreements. These are representation differences to
 investigate, not proof that every source program can observe a semantic difference.
@@ -82,6 +91,16 @@ it rejects missing or malformed records.
 `in compile --target native --target-triple aarch64-apple-darwin --linkage static-lib --entry answer --out target/libanswer.a` emits an `ar` archive containing a Mach-O ARM64 object member with an exported `_answer` symbol. The archive contains real Core IR function bodies, a linker index, and external call relocations. Integer parameters, multiple exports, and libc calls are verified by linking and running C callers. Writable-global references and degraded exports are rejected until the object writer can represent them.
 
 `in compile --target native --target-triple x86_64-unknown-linux-gnu --linkage executable --entry answer --out target/answer` emits a minimal ELF64 Linux executable that exits with the const-evaluated scalar value through the Linux `exit` syscall. This is not general x86_64 native lowering: it has no linker, libc, dynamic loader, relocations, argv/envp contract, heap, imports, or general function ABI support.
+
+A Linux executable with a lowered body embeds the machine-code routines for the
+calls the JIT resolves through its wrapper table where a Linux routine exists:
+`print`, `print-int`, `str-concat`, `str-contains` and `+` on strings, with
+`str-eq` expanded inline. Each routine keeps its JIT wrapper's contract, so a
+program prints and compares the same bytes in both builds. A call with another
+contract is refused, a function the program defines keeps its own body, and a
+wrapper with no embedded routine, such as `read-file`, is refused by name as an
+unresolved runtime import. The runtime's own names, such as `__inrt_print`, are
+not wrapper calls and are refused the same way.
 
 `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf` also emit minimal Linux executables for the same const-evaluated scalar subset. They use target-native Linux `exit` syscalls and are checked structurally on all hosts, with QEMU runtime checks when `qemu-aarch64` or `qemu-arm` is installed.
 

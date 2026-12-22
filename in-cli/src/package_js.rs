@@ -41,7 +41,7 @@ pub fn npm_package_functions(
         .filter(|decl| matches!(decl, Decl::Function { .. }))
         .collect();
     // Every JavaScript number is a double. An integer literal the front kept
-    // is at most 2^53, which a double holds exactly, so it is the same number.
+    // is exactly a double, so it is the same number.
     for decl in &mut functions {
         map_decl_exprs_mut(std::slice::from_mut(decl), &mut |expr| {
             if let Expr::IntLit(value) = expr {
@@ -246,13 +246,10 @@ fn compile_function(
                 Some(kind) if kind.starts_with("a second definition") => {
                     "it is defined more than once, and Inauguration cannot tell which definition applies".to_string()
                 }
-                Some(kind) if let Some(what) = kind.strip_prefix("a call made while the package loads to ") => {
+                Some(kind) if let Some(kind) = kind.strip_prefix("a statement at the top level Inauguration cannot follow: ") => {
                     format!(
-                        "while the package loads it calls {what}, and Inauguration cannot follow what that call changes"
+                        "the package entry has a statement of kind `{kind}` at its top level, and Inauguration cannot follow what it does while the package loads"
                     )
-                }
-                Some(kind) if kind.starts_with("an assignment to the exports object") => {
-                    "it may be replaced by an assignment to the exports object that Inauguration cannot read, such as `exports[key] = …` or `module.exports = …`".to_string()
                 }
                 Some(kind) => format!("it uses {kind}, which Inauguration does not compile"),
                 None => format!("it uses JavaScript Inauguration does not compile (`{marker}`)"),
@@ -1435,10 +1432,11 @@ mod tests {
                 "it is defined more than once",
             ),
             // A top-level assignment replaces a declared function.
+            // A statement that assigns to a function runs while the package loads.
             (
                 "const f = () => 1; f = () => 2;\n",
                 "demo_f",
-                "it is defined more than once",
+                "at its top level, and Inauguration cannot follow what it does",
             ),
             // `exports.h` is a property, not a name another function can call.
             (
@@ -1688,17 +1686,6 @@ mod tests {
                 "demo_f",
                 "it calls `h`, which is a variable in that function",
             ),
-            // `exports["\x66"]` assigns to the property `f` as well.
-            (
-                "exports.f = () => 1;\nexports[\"\\x66\"] = () => 2;\n",
-                "demo_f",
-                "it may be replaced by an assignment to the exports object",
-            ),
-            (
-                "exports.f = () => 1;\nmodule.exports = () => 2;\n",
-                "demo_f",
-                "it may be replaced by an assignment to the exports object",
-            ),
             // A tagged template would call the function with no argument.
             (
                 "function tag() { return 3; }\n\
@@ -1826,61 +1813,178 @@ mod tests {
         );
     }
 
+    /// The reason that names a statement Inauguration cannot follow.
+    const UNFOLLOWED: &str =
+        "at its top level, and Inauguration cannot follow what it does while the package loads";
+
     #[test]
-    fn a_statement_that_replaces_a_function_is_read() {
+    fn a_statement_inauguration_cannot_follow_refuses_the_whole_package() {
         for (entry, callee, reason) in [
             // Both properties receive the second function.
             (
                 "exports.f = () => 1;\nexports.g = exports.f = () => 2;\n",
                 "demo_f",
-                "it may be replaced by an assignment to the exports object",
+                "a statement of kind `expression_statement` at its top level",
             ),
             // Parentheses do not hide the assignment.
             (
                 "function f() { return 1; }\n(f = () => 2);\n",
                 "demo_f",
-                "it is defined more than once",
+                UNFOLLOWED,
             ),
             // Nor does a block around it.
             (
                 "function f() { return 1; }\nif (true) { f = () => 2; }\n",
                 "demo_f",
-                "it is defined more than once",
+                "a statement of kind `if_statement` at its top level",
             ),
             // A function called at once writes the exports object.
             (
                 "exports.f = () => 1;\n(function () { module.exports = {}; })();\n",
                 "demo_f",
-                "it may be replaced by an assignment to the exports object",
+                UNFOLLOWED,
             ),
             // A function called at once assigns to a declared function.
             (
                 "function f() { return 1; }\n(function () { f = () => 2; })();\n",
                 "demo_f",
-                "it is defined more than once",
+                UNFOLLOWED,
             ),
             // The initializer of a declaration writes the exports object.
             (
                 "exports.f = () => 1;\nconst x = (module.exports = {}, 1);\n",
                 "demo_f",
-                "it may be replaced by an assignment to the exports object",
+                "a statement of kind `lexical_declaration` at its top level",
             ),
-            // A function of the package called while it loads may change any of them.
+            // A function of the package called while the package loads may change any of them.
             (
                 "function f() { return 1; }\nfunction reset() { return 0; }\nreset();\n",
                 "demo_f",
-                "while the package loads it calls `reset`",
+                UNFOLLOWED,
             ),
             // So may a function of the package handed to another function.
             (
                 "exports.f = () => 1;\n[1].forEach(function () {});\n",
                 "demo_f",
-                "while the package loads it calls a function it defines",
+                UNFOLLOWED,
             ),
             (
                 "exports.f = () => 1;\n[1].forEach((function () {}));\n",
                 "demo_f",
-                "while the package loads it calls a function it defines",
+                UNFOLLOWED,
+            ),
+            // A function of the package handed to another function runs there.
+            (
+                "exports.f = () => 1;\nfunction reset() { exports.f = () => 2; }\n[1].forEach(reset);\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            (
+                "exports.f = () => 1;\nfunction reset() { exports.f = () => 2; }\nnew reset();\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // A function of the package kept in a value and called from there.
+            (
+                "exports.f = () => 1;\nconst handlers = [() => { exports.f = () => 2; }];\nhandlers[0]();\n",
+                "demo_f",
+                "a statement of kind `lexical_declaration` at its top level",
+            ),
+            // A name is read safely only when it is a declared function. Any
+            // other name may not be initialized yet.
+            ("const g = () => 2;\nexports.f = g;\n", "demo_g", UNFOLLOWED),
+            // A descriptor may make a property read-only.
+            (
+                "Object.defineProperty(exports, \"f\", { value: 42 });\nexports.f = () => 1;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // The marker makes its property read-only, so a later write to it changes nothing.
+            (
+                "exports.f = () => 1;\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.__esModule = () => 2;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // A function of the package named `require` is not the module loader.
+            (
+                "exports.f = () => 1;\nfunction require(s) { exports.f = () => 2; }\nconst x = require(\"fs\");\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // `Object` is not the global one when the package declares a class of that name.
+            (
+                "exports.f = () => 1;\nclass Object { static defineProperty() { exports.f = () => 2; } }\nObject.defineProperty(exports, \"__esModule\", { value: true });\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // A class named with an escape hides `Object` all the same.
+            (
+                "exports.f = () => 1;\nclass \\u004fbject { static defineProperty() { exports.f = () => 2; } }\nObject.defineProperty(exports, \"__esModule\", { value: true });\n",
+                "demo_f",
+                "a statement of kind `class_declaration` at its top level",
+            ),
+            // A name written with an escape is the same name.
+            (
+                "exports.f = () => 1;\nexports.\\u0066 = () => 2;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            (
+                "function f() { return 1; }\nvar \\u0066 = 42;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // A logical or compound assignment keeps the first function.
+            (
+                "exports.f = () => 1;\nexports.f ||= () => 2;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            (
+                "exports.f = () => 1;\nexports.f += 1;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // `delete` removes the property.
+            (
+                "exports.f = () => 1;\nexports.g = delete exports.f;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // A pattern on the left assigns as well.
+            (
+                "function f() { return 1; }\n[f] = [() => 2];\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            // `var f = 42` leaves a number where the function was.
+            (
+                "function f() { return 1; }\nvar f = 42;\n",
+                "demo_f",
+                "it is defined more than once",
+            ),
+            // A static block of a class runs while the package loads.
+            (
+                "exports.f = () => 1;\nclass C { static { exports.f = () => 2; } }\n",
+                "demo_f",
+                "a statement of kind `class_declaration` at its top level",
+            ),
+            // A field initializer of a class may run while the package loads.
+            (
+                "exports.f = () => 1;\nclass C { static x = 1; }\n",
+                "demo_f",
+                "a statement of kind `class_declaration` at its top level",
+            ),
+            // An escaped key may name the same property as `exports.f`.
+            (
+                "exports.f = () => 1;\nexports[\"\\x66\"] = () => 2;\n",
+                "demo_f",
+                UNFOLLOWED,
+            ),
+            (
+                "exports.f = () => 1;\nmodule.exports = () => 2;\n",
+                "demo_f",
+                UNFOLLOWED,
             ),
             // `let x` holds for its whole block, so `x` above it is not declared yet.
             (
@@ -1926,6 +2030,89 @@ mod tests {
             signatures(&decls),
             vec![("demo_g".to_string(), vec![], Typ::Float)]
         );
+        // A directive, a `require` of a string and a class of plain methods
+        // run nothing Inauguration needs to follow.
+        let decls = compile(
+            "\"use strict\";\n\
+             const fs = require(\"fs\");\n\
+             class Point { x() { return 1; } }\n\
+             exports.f = (n) => n + 1;\n",
+            &[],
+        )
+        .expect("compile");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_f".to_string(), vec![Typ::Float], Typ::Float)]
+        );
+        // This is what TypeScript writes before and after a function it exports.
+        let decls = compile(
+            "\"use strict\";\n\
+             Object.defineProperty(exports, \"__esModule\", { value: true });\n\
+             exports.greet = void 0;\n\
+             function greet(name) { return \"hello \" + name; }\n\
+             exports.greet = greet;\n",
+            &[],
+        )
+        .expect("compile");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_greet".to_string(), vec![Typ::String], Typ::String)]
+        );
+        // An assignment is read through the one name it uses. The other may be
+        // bound at the top level without hiding it.
+        for entry in [
+            "var module = 0;\nexports.f = () => 1;\n",
+            "var exports = 0;\nmodule.exports.f = () => 1;\n",
+        ] {
+            let decls = compile(entry, &[]).expect("compile");
+            assert_eq!(
+                signatures(&decls),
+                vec![("demo_f".to_string(), vec![], Typ::Float)]
+            );
+        }
+        // A name of the top level that hides `exports` leaves no function to offer.
+        for entry in [
+            "const exports = {};\nexports.f = () => 1;\n",
+            "var module = 0;\nmodule.exports.f = () => 1;\n",
+        ] {
+            let error = compile(entry, &[]).expect_err("no function is offered");
+            assert!(error.contains("declares no function"), "{entry}: {error}");
+        }
+        // The marker leaves every other property alone, a property assigned from
+        // a declared function is not offered under that name, and a comment
+        // between the methods of a class runs nothing.
+        for (entry, name) in [
+            (
+                "Object.defineProperty(exports, \"__esModule\", { value: true });\nexports.f = () => 1;\n",
+                "demo_f",
+            ),
+            (
+                "class Point { /* coordinate */ x() { return 1; } }\nexports.f = () => 1;\n",
+                "demo_f",
+            ),
+        ] {
+            let decls = compile(entry, &[]).expect("compile");
+            assert_eq!(
+                signatures(&decls),
+                vec![(name.to_string(), vec![], Typ::Float)]
+            );
+        }
+        let decls = compile(
+            "function greet() { return 1; }\nexports.alias = greet;\n",
+            &[],
+        )
+        .expect("compile");
+        assert_eq!(
+            signatures(&decls),
+            vec![("demo_greet".to_string(), vec![], Typ::Float)]
+        );
+        // A call to anything else runs code while the package loads.
+        let error = compile(
+            "const fs = require(\"fs\").default;\nexports.f = (n) => n + 1;\n",
+            &[calling("demo_f", Expr::IntLit(1))],
+        )
+        .expect_err("a call to it must fail");
+        assert!(error.contains(UNFOLLOWED), "{error}");
     }
 
     #[test]

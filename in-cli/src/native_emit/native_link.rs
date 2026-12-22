@@ -126,6 +126,7 @@ pub fn bootstrap_jit_native() {
     register_path_funcs(&mut c);
     register_vec_funcs(&mut c);
     register_misc_funcs(&mut c);
+    register_clap_funcs(&mut c);
     #[cfg(feature = "inuit")]
     for &(_, symbol, pointer, _) in INUIT {
         c.insert(symbol.to_owned(), NativePtr(pointer));
@@ -139,11 +140,46 @@ unsafe extern "C" {
     fn inuit_paint(request: *const (), painted: *mut u32) -> u32;
     fn inuit_edit(request: *const (), report: *mut ()) -> u32;
     fn inuit_render_cached(request: *const (), report: *mut (), cache: *mut ()) -> u32;
+    // The hosted interface, which draws into a picture and an element tree,
+    // and the newer functions of the guest's.
+    #[link_name = "inuit_host_render"]
+    fn linked_inuit_host_render(request: *const (), report: *mut ()) -> u32;
+    fn inuit_controls(request: *const (), export: *mut (), focused: u32) -> u32;
+    fn inuit_key(request: *const (), report: *mut ()) -> u32;
 }
 
-// Surface name, C symbol, linked address and number of pointer arguments.
+/// Calls the hosted interface of Inuit with the request and the report the
+/// caller lends, and gives the code of the report.
+///
+/// # Safety
+///
+/// `request` must point to a readable request of 216 bytes whose pointers are
+/// valid for reads, and `report` to a writable report of 32 bytes apart from
+/// it, as `inuit_host.h` asks.
+#[cfg(feature = "inuit")]
+pub unsafe fn inuit_host_render(request: *const (), report: *mut ()) -> u32 {
+    // SAFETY: the caller upholds the conditions of the interface, and the
+    // function keeps no pointer.
+    unsafe { linked_inuit_host_render(request, report) }
+}
+
+// Surface name, C symbol, linked address and number of arguments, each an
+// `Int` that holds a pointer or a number of 32 bits.
 #[cfg(feature = "inuit")]
 pub(super) const INUIT: &[(&str, &str, *const u8, usize)] = &[
+    (
+        "inuit-host-render",
+        "inuit_host_render",
+        linked_inuit_host_render as *const u8,
+        2,
+    ),
+    (
+        "inuit-controls",
+        "inuit_controls",
+        inuit_controls as *const u8,
+        3,
+    ),
+    ("inuit-key", "inuit_key", inuit_key as *const u8, 2),
     ("inuit-render", "inuit_render", inuit_render as *const u8, 2),
     (
         "inuit-export-scene",
@@ -363,6 +399,72 @@ fn register_misc_funcs<S: std::hash::BuildHasher>(
         "in_int_to_string".to_string(),
         NativePtr(crate::native_stdlib::in_int_to_string as *const u8),
     );
+}
+
+/// The JIT host functions behind the compiler's clap derive expansion.
+fn register_clap_funcs<S: std::hash::BuildHasher>(
+    c: &mut std::collections::HashMap<String, NativePtr, S>,
+) {
+    for (name, pointer) in [
+        (
+            "in_clap_exit",
+            crate::native_stdlib::in_clap_exit as *const u8,
+        ),
+        (
+            "in_clap_matches",
+            crate::native_stdlib::in_clap_matches as *const u8,
+        ),
+        (
+            "in_clap_value",
+            crate::native_stdlib::in_clap_value as *const u8,
+        ),
+        (
+            "in_clap_value_at",
+            crate::native_stdlib::in_clap_value_at as *const u8,
+        ),
+        (
+            "in_clap_values_into",
+            crate::native_stdlib::in_clap_values_into as *const u8,
+        ),
+        (
+            "in_clap_present",
+            crate::native_stdlib::in_clap_present as *const u8,
+        ),
+        (
+            "in_clap_count",
+            crate::native_stdlib::in_clap_count as *const u8,
+        ),
+        (
+            "in_clap_flag",
+            crate::native_stdlib::in_clap_flag as *const u8,
+        ),
+        (
+            "in_clap_enum_index",
+            crate::native_stdlib::in_clap_enum_index as *const u8,
+        ),
+        (
+            "in_clap_subcommand",
+            crate::native_stdlib::in_clap_subcommand as *const u8,
+        ),
+        (
+            "in_clap_sub_matches",
+            crate::native_stdlib::in_clap_sub_matches as *const u8,
+        ),
+        (
+            "in_clap_float_bits",
+            crate::native_stdlib::in_clap_float_bits as *const u8,
+        ),
+        (
+            "in_clap_float32_bits",
+            crate::native_stdlib::in_clap_float32_bits as *const u8,
+        ),
+        (
+            "in_clap_int",
+            crate::native_stdlib::in_clap_int as *const u8,
+        ),
+    ] {
+        c.insert(name.to_string(), NativePtr(pointer));
+    }
 }
 
 fn dlsym_exact(name: &str) -> Option<*const u8> {

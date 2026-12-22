@@ -120,13 +120,16 @@ pub struct OwnedCompileReport {
     pub external_invocations: Vec<String>,
     pub reason_code: Option<String>,
     pub reason: Option<String>,
+    /// Includes compile-only IR analysis that emits no machine code. In that
+    /// case `backend_level` is `owned-core-ir-only` and `reason_code` is
+    /// `jit-ir-only`; success alone does not prove code generation.
     pub success: bool,
     pub artifact_path: Option<String>,
     pub executable_path: Option<String>,
     pub abi_path: Option<String>,
-    /// Functions the lowerer replaced with a runtime trap. Empty means the
-    /// artifact contains no substituted code. Check this rather than `success`
-    /// when a build must be fully compiled.
+    /// Functions the lowerer replaced with a runtime trap. Empty is omitted
+    /// from JSON; absent and empty both mean no trap substitutions, not that
+    /// machine code exists. Check the backend and reason code as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degradations: Vec<LoweringDegradation>,
     pub parsed_function_count: usize,
@@ -611,6 +614,29 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     } else {
         crate::target::integer_semantics(request.target_triple.as_deref())
     };
+    // `f32` takes its exact meaning in ordinary Core IR before any other
+    // step reads the types, so that each of them sees the `Float` it expects.
+    // The `.in` and JSON fronts give values the type. The Rust front gives the
+    // floats of Rust their exact meaning in Core IR of its own.
+    let mut float_signatures = crate::core_ir::float32::FloatSignatures::default();
+    // Rust's floor, ceil and trunc of a float that is not a number follow the
+    // processor: they leave the float quiet on AArch64 and with its bits on
+    // x86_64.
+    let quiet_nan = request.target_triple.as_deref().map_or_else(
+        || cfg!(target_arch = "aarch64"),
+        |triple| triple.starts_with("aarch64") || triple.starts_with("arm64"),
+    );
+    if let parser_registry::ResolvedBuildParser::CoreIr(
+        parser_registry::ParserId::In | parser_registry::ParserId::Icore,
+    ) = resolved
+        && let Err(error) = crate::core_ir::float32::lower_module(&mut module, quiet_nan)
+            .map(|signatures| float_signatures = signatures)
+    {
+        report.reason_code = Some("frontend-parse-failed".into());
+        report.reason = Some(error.clone());
+        report.error = Some(error);
+        return finalize_report(report, started, &cwd, &frontend_hash);
+    }
     // Desugaring and optimization must evaluate constants in the same target word.
     crate::lower_core::desugar_module_with_semantics(&mut module, integer_semantics);
     if let parser_registry::ResolvedBuildParser::CoreIr(parser_id) = resolved
@@ -844,6 +870,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
 
+    // Native code passes a float as the convention of C says, which needs the
+    // width that a signature no longer carries.
+    let _float_signatures = crate::core_ir::float32::SignatureGuard::lend(float_signatures);
     match request.target {
         CompileTarget::Native => match compile_native(&module, &request.module_id, request) {
             Ok(native_result) => {

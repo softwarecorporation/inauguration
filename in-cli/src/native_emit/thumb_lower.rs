@@ -335,16 +335,32 @@ fn main() -> void { return }
         // Back-edge unconditional B must be a backward branch: either the
         // 16-bit form (0xExxx, imm11 > 0x400 for backward) or the 32-bit B.W
         // (low halfword 0x9xxx in memory).
-        let words = result.code.as_chunks::<2>().0;
-        let has_backward_b = words.iter().any(|w| {
+        assert!(
+            has_backward_branch(&result.code),
+            "while back-edge missing signed imm11 b"
+        );
+    }
+
+    /// Whether the code has an unconditional branch to an earlier halfword:
+    /// the 16-bit form (0xExxx, imm11 > 0x400 for backward) or the 32-bit B.W
+    /// (low halfword 0x9xxx in memory).
+    fn has_backward_branch(code: &[u8]) -> bool {
+        let words = code.as_chunks::<2>().0;
+        words.iter().any(|w| {
             let insn = u16::from_le_bytes(*w);
             (insn & 0xF800) == 0xE000 && (insn & 0x0400) != 0
         }) || words.windows(2).any(|w| {
             let hw1 = u16::from_le_bytes(w[0]);
             let hw2 = u16::from_le_bytes(w[1]);
             (hw1 & 0xF800) == 0xF000 && (hw1 & 0x0400) != 0 && (hw2 & 0xD000) == 0x9000
-        });
-        assert!(has_backward_b, "while back-edge missing signed imm11 b");
+        })
+    }
+
+    #[test]
+    fn rejects_unaligned_branch_pattern() {
+        // Read one byte out of place, `00 E4` reads as `E400`, a backward
+        // branch. No halfword of this code is a branch.
+        assert!(!has_backward_branch(&[0x00, 0x00, 0xE4, 0x00]));
     }
 
     #[test]
@@ -420,6 +436,32 @@ fn main() -> void { return }
             branches.push((site, i64::from(site) + 4 + i64::from(displacement)));
         }
         branches
+    }
+
+    #[test]
+    fn an_endless_loop_lowers_its_back_edge_and_its_break() {
+        use crate::core_ir::{LoopKind, Stmt};
+        let functions = HashMap::new();
+        let structs = HashMap::new();
+        let mut ctx = ctx::LowerCtx::new("endless", &[], &functions, &structs);
+        let mut emitter = CodeEmitter::new();
+        let mut pending = Vec::new();
+        // A `while let` is lowered to an endless loop around a match that
+        // breaks when the value no longer matches.
+        let statement = Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: vec![Stmt::Continue, Stmt::Break],
+        };
+        stmt::lower_stmt(&mut emitter, &mut ctx, &statement, &mut pending, 0).unwrap();
+        // `continue` returns to the top of the body, `break` jumps past the
+        // back edge, and the back edge returns to the top.
+        assert_eq!(
+            wide_unconditional_targets(&emitter.bytes),
+            vec![(0, 0), (4, 12), (8, 0)]
+        );
+        assert!(ctx.loop_heads.is_empty());
+        assert!(ctx.break_sites.is_empty());
     }
 
     #[test]
