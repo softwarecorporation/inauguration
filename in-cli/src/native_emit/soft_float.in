@@ -493,7 +493,7 @@ fn in_soft_round_f32(x: Int) -> Int {
         }
         m2 = in_soft_ushr(m, s);
         guard = (m >> (s - 1)) & 1;
-        if (m & ((1 << s) - 1)) != 0 {
+        if (m & ((1 << (s - 1)) - 1)) != 0 {
             rest = 1;
         }
         let rounded: Int = m2 + in_soft_round_up(m2, guard, rest);
