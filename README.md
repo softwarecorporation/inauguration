@@ -124,6 +124,7 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 | Rust (simple functions, structs, methods) | parse, native binary (as+ld) |
 | Rust (closures, traits, async, unsafe) | parse only / skipped |
 | Rust generic functions and `impl Trait` parameters | specialize when argument types are known; a trait bound is checked where the body uses it |
+| Rust `Result<T, E>` returns | return `T` on success and use the error slot on failure. A matching qualified input can identify `T` without providing its layout. |
 | Rust `Option<T>` | `is_some()` and `is_none()` read the tag without consuming the payload, so `Some(0)` differs from `None` |
 | 37 other languages (Swift, Go, Zig, etc.) | Tree-sitter parse → Core IR |
 | Native AArch64 backend | JIT + Mach-O binary |

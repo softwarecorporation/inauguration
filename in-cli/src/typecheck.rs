@@ -5910,6 +5910,59 @@ fn normalize_parser_type(parser_id: ParserId, typ: &Typ) -> Typ {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn result_payload_preserves_qualified_input_identity() {
+        let checker = TypeChecker::new();
+        let call = Expr::Call {
+            callee: Box::new(Expr::Ident("convert".into())),
+            args: vec![Expr::Ident("x".into())],
+        };
+        let infer = |source: &str| {
+            let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+            let facts = checker.collect_facts(&module);
+            let shadow = HashMap::from([("convert".into(), Typ::Bool)]);
+            assert_eq!(checker.expr_type(&call, &facts, &shadow), None);
+            checker.expr_type(&call, &facts, &HashMap::new()).unwrap()
+        };
+        for (source, owner) in [
+            ("fn convert(x:&syn::Path)->syn::Path{loop{}}", "syn::Path"),
+            (
+                "struct Path{} fn convert(x:&Path)->Result<Path,bool>{loop{}}",
+                "Path",
+            ),
+            (
+                "fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}",
+                "syn::Path",
+            ),
+            (
+                "enum Fault{Bad} fn convert(x:other::Path)->core::result::Result<other::Path,crate::Fault>{loop{}}",
+                "other::Path",
+            ),
+        ] {
+            assert_eq!(infer(source), Typ::Named(owner.into()), "{source}");
+        }
+        for source in [
+            "fn convert(x:&other::Path)->Result<syn::Path,bool>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path,Missing>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path>{loop{}}",
+            "mod syn{} fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path,Result<other::Path,bool>>{loop{}}",
+        ] {
+            assert!(
+                crate::core_ir::type_proofs::failure_in_type(&infer(source)).is_some(),
+                "{source}"
+            );
+        }
+        let payload = infer("fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}");
+        for name in ["Ok", "Path", "syn::Path"] {
+            let pattern = crate::core_ir::MatchPattern::StructPat {
+                name: name.into(),
+                fields: vec![],
+            };
+            assert!(pattern.typed_bindings(&payload, &|_| None).is_err());
+        }
+    }
+
+    #[test]
     fn option_schemas_coalesce_only_after_metadata_erasure() {
         for source in [
             "fn first(x:Option<fn(i64)->i64>)->Option<fn(i64)->i64>{x}fn second(x:Option<fn(bool)->bool>)->Option<fn(bool)->bool>{x}fn main()->i64{42}",

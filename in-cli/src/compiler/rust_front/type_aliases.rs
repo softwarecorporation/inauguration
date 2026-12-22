@@ -257,6 +257,7 @@ enum Binding {
 #[derive(Clone, Default)]
 struct Scope {
     aliases: Vec<syn::Ident>,
+    input_owners: Vec<Typ>,
     parameters: bool,
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
@@ -688,6 +689,34 @@ pub(super) fn block_scope(block: &syn::Block) -> Option<Guard> {
 }
 pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
     current().map(|frame| frame.generics(generics).enter())
+}
+
+/// Give the existing output lookup the signature's input owners. The guard
+/// restores the original generic frame before any body annotations resolve.
+pub(super) fn return_inputs(output: &syn::Type, params: &[(String, Typ)]) -> Option<Guard> {
+    if let syn::Type::Path(path) = output
+        && path.qself.is_none()
+        && path
+            .path
+            .segments
+            .last()
+            .is_some_and(|part| part.ident == "Result")
+        && let Some(mut frame) = current()
+        && let Some(scope) = frame.locals.last_mut()
+    {
+        Rc::make_mut(scope).input_owners = params
+            .iter()
+            .filter_map(|(_, typ)| match typ {
+                Typ::Named(name) => Some(
+                    crate::core_ir::rust_references::decode(name)
+                        .map_or_else(|| typ.clone(), |reference| reference.referent),
+                ),
+                _ => None,
+            })
+            .collect();
+        return Some(frame.enter());
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -1746,6 +1775,45 @@ fn runtime_enum(
         let syn::GenericArgument::Type(argument) = argument else {
             return Err(Failure::Invalid(format!("{name} requires type arguments")));
         };
+        // The error slot returns T directly. A parameter proves its opaque
+        // identity, not a layout, and cannot supply E or nested alias arguments.
+        if name == "Result"
+            && index == 0
+            && !context.alias_target
+            && (parts.len() > 1 || frame.implicit_prelude())
+            && let Some(scope) = frame.locals.last()
+            && !scope.input_owners.is_empty()
+            && let syn::Type::Path(ok) = argument
+            && ok.qself.is_none()
+            && ok.path.leading_colon.is_none()
+            && ok.path.segments.len() == 2
+            && ok
+                .path
+                .segments
+                .iter()
+                .all(|part| matches!(part.arguments, syn::PathArguments::None))
+        {
+            let root = ok.path.segments[0].ident.to_string();
+            let identity = Typ::Named(super::nominal_path_name(&ok.path));
+            if scope.input_owners.contains(&identity)
+                && !matches!(
+                    root.as_str(),
+                    "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc"
+                )
+                && !frame
+                    .locals
+                    .iter()
+                    .chain(frame.catalog.modules.get(&frame.module))
+                    .any(|scope| {
+                        scope.glob
+                            || scope.bindings.contains_key(&root)
+                            || scope.imports.contains_key(&root)
+                    })
+            {
+                payload = Some(identity);
+                continue;
+            }
+        }
         let value = generic_aliases::rhs_type(argument, frame, active)?;
         dependencies.merge(value.dependencies());
         if let Some(failure) = structural_failure(value.clone()) {
