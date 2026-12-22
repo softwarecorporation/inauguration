@@ -124,7 +124,7 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 | Rust (simple functions, structs, methods) | parse, native binary (as+ld) |
 | Rust (closures, traits, async, unsafe) | parse only / skipped |
 | Rust generic functions and `impl Trait` parameters | specialize when argument types are known; a trait bound is checked where the body uses it |
-| Rust `Result<T, E>` returns | return `T` on success and use the error slot on failure. A matching qualified input can identify `T` without providing its layout. |
+| Rust `Result<T, E>` returns | Success returns `T`. Failure uses the error slot. To [identify `T` without its layout](docs/multi-frontend-ir.md#rust-associated-function-lookup), a direct parameter must name the same two-part path as its lowered type, such as `dep::Item`. |
 | Rust `Option<T>` | `is_some()` and `is_none()` read the tag without consuming the payload. Matching `Some(x)` on `&Option<T>` lets generic calls use the known type of `x`. Nested tuple and struct patterns check each `Some` and `None` tag. |
 | 37 other languages (Swift, Go, Zig, etc.) | Tree-sitter parse → Core IR |
 | Native AArch64 backend | JIT + Mach-O binary |
