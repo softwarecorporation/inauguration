@@ -18,10 +18,7 @@ pub(super) fn obligations(
     function: &syn::ItemFn,
     frame: &Frame,
 ) -> Result<Option<Bounds>, Failure> {
-    if !frame.source_is_active()
-        || attrs_presence(&function.attrs) != Presence::Active
-        || index.incomplete
-    {
+    if !frame.source_is_active() || attrs_presence(&function.attrs) != Presence::Active {
         return Ok(None);
     }
     let frame = frame.generics(&function.sig.generics);
@@ -61,7 +58,8 @@ pub(super) fn obligations(
                 {
                     defer(&receiver, result)
                 }
-                Ok(Some((identity, false))) => {
+                // Only local proofs enumerate implementations in this catalog.
+                Ok(Some((identity, false))) if !index.incomplete => {
                     if seen.contains(&(receiver.clone(), identity.clone())) {
                         continue;
                     }
