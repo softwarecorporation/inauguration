@@ -214,6 +214,7 @@ pub fn compile_native_artifact_with_report(
             NativeLinkage::Dylib | NativeLinkage::StaticLib => lowered.exports,
         },
         external_refs: lowered.external_refs,
+        internal_refs: lowered.internal_refs,
     };
     let mut file_bytes = Vec::new();
     macho::write_image(&image, linkage.into(), &install, &mut file_bytes);

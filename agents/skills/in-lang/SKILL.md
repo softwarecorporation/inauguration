@@ -150,7 +150,7 @@ fn pci-read32(bus: Int, dev: Int, func: Int, off: Int) -> Int {
 
 - `fn name(params) -> Ret` — `fn` only, no `func`/`function` in v0
 - Parameters: `param: Type` comma-separated
-- Types: `Int`, `String`, `Bool`, `void`/`Void`, named structs/classes
+- Types: `Int`, `String`, `Bool`, `Float` (64-bit), `f32` (32-bit, the same bits as Rust's `f32`), `void`/`Void`, named structs/classes
 - `fn main` required (same as Swift subset)
 
 ### Extern declarations
@@ -183,6 +183,19 @@ parallel {
 ```
 
 Counted as orchestration region, lowered to deterministic local plan steps. No threaded execution yet.
+
+### Floats
+
+```in
+let area: Float = 2.5 * 3.5        // 64-bit float
+let side: f32 = 0.5                // 32-bit float, rounded to 32 bits after each step
+let bits: Int = side.to_bits()
+let back: f32 = f32_from_bits(bits)
+let whole: f32 = side.round()      // also floor, ceil, trunc, abs, min(other), max(other)
+let count: Int = side.to_int()     // also to_i32, to_u32: toward zero, stopping at the limits
+```
+
+A literal is read in the width of the type it is given to. `f32` is carried in `Float` as a number exact in 32 bits, so a field or array element of type `f32` takes 8 bytes; read a 32-bit float from memory with `f32_from_bits(load32(address))`.
 
 ### Control flow
 

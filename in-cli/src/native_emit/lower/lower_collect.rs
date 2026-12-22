@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 pub(crate) fn collect_functions(
     module: &UnifiedModule,
+    signatures: &crate::core_ir::float32::FloatSignatures,
 ) -> Result<HashMap<String, FunctionInfo>, String> {
     let mut functions = HashMap::new();
     let mut name_counts: HashMap<String, u32> = HashMap::new();
@@ -38,6 +39,10 @@ pub(crate) fn collect_functions(
                 ret: canonical_type(ret),
                 body: body.clone(),
                 may_throw: false,
+                float_params: signatures
+                    .get(name)
+                    .map_or_else(Vec::new, |(widths, _)| widths.clone()),
+                float_result: signatures.get(name).and_then(|(_, result)| *result),
             },
         );
     }

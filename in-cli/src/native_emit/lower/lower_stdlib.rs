@@ -881,14 +881,28 @@ pub(crate) fn resolve_function_name(
     })
 }
 
-pub(crate) fn is_resolvable_function_ref(
+/// Whether the shorthand for a call through `Option::map` and its kind may
+/// call the function `expr` names. The shorthand puts the argument in `x0`
+/// and reads the result from `x0`. Native code passes a float as the
+/// convention of C says, so there a function with a float in its signature is
+/// left to the ordinary lowering of a call.
+fn shorthand_applies(
     expr: &Expr,
     functions: &std::collections::HashMap<String, FunctionInfo>,
 ) -> bool {
-    let Expr::Ident(name) = expr else {
+    let Some(target) = resolve_function_name(
+        match expr {
+            Expr::Ident(name) => name.as_str(),
+            _ => return false,
+        },
+        functions,
+    ) else {
         return false;
     };
-    resolve_function_name(name, functions).is_some()
+    let floats = functions.get(&target).is_some_and(|function| {
+        function.float_params.iter().any(|width| *width != 0) || function.float_result.is_some()
+    });
+    !(floats && super::TL_NATIVE_MODE.with(|mode| *mode.borrow()))
 }
 
 pub(crate) fn try_emit_closure_call(
@@ -904,6 +918,9 @@ pub(crate) fn try_emit_closure_call(
     let Some(target) = resolve_function_name(name, functions) else {
         return Ok(false);
     };
+    if !shorthand_applies(closure_expr, functions) {
+        return Ok(false);
+    }
     if let Some(arg) = arg_reg {
         if arg != 0 {
             emitter.emit_u32(aarch64::mov_reg64(0, arg));
@@ -2407,7 +2424,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Option::map → if Some, apply closure to value and wrap in Some; else None
         "map" if args.len() == 2 && target.contains("Option") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
@@ -2438,7 +2455,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Option::and_then → if Some, call closure with value and return its result; else None
         "and-then" if args.len() == 2 && target.contains("Option") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
@@ -2479,7 +2496,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Option::unwrap_or_else → return value if Some, else call closure
         "unwrap-or-else" if args.len() == 2 && target.contains("Option") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
@@ -2502,7 +2519,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Option::ok_or_else → Some → Ok; None → Err(closure())
         "ok-or-else" if args.len() == 2 && target.contains("Option") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
@@ -2531,7 +2548,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Result::map → if Ok, apply closure to value and keep Ok; else Err
         "map" if args.len() == 2 && target.contains("Result") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
@@ -2560,7 +2577,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Result::map_err → if Err, apply closure to error and keep Err; else Ok
         "map-err" if args.len() == 2 && target.contains("Result") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
@@ -2590,7 +2607,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Result::and_then → if Ok, call closure with value and return its result; else Err
         "and-then" if args.len() == 2 && target.contains("Result") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
@@ -2629,7 +2646,7 @@ pub(crate) fn lower_stdlib_call(
         }
         // Result::unwrap_or_else → return value if Ok, else call closure
         "unwrap-or-else" if args.len() == 2 && target.contains("Result") => {
-            if !is_resolvable_function_ref(&args[1], functions) {
+            if !shorthand_applies(&args[1], functions) {
                 return Ok(false);
             }
             lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;

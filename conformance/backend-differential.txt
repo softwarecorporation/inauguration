@@ -43,6 +43,9 @@ agree conformance/types/array-basic.in
 agree conformance/types/bool-ops.in
 agree conformance/types/float-arithmetic.in
 agree conformance/types/float-compare.in
+agree conformance/types/float32-arithmetic.in
+agree conformance/types/float32-rounding.in
+agree conformance/types/float32.in
 agree conformance/types/global-struct-field.in
 agree conformance/types/mutable-global.in
 agree conformance/types/primitive-types.in

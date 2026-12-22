@@ -159,6 +159,39 @@ fn bump() -> Int {
 
 Built-ins: `Int`, `String`, `Bool`, `void` / `Void`, plus struct/class names you declare.
 
+### The type `f32`
+
+```in
+// How far a point is from the nearer of two edges that cross at the middle.
+fn reach(px: f32, py: f32, w: f32, h: f32) -> f32 {
+  let across = (px - w * 0.5).abs();
+  let down = (py - h * 0.5).abs();
+  return across.max(down).round();
+}
+```
+
+`Float` is a 64-bit float and `f32` is a 32-bit float. Every result on `f32` is the same to the last bit as Rust's `f32` gives for the same operation: `+`, `-`, `*`, `/`, the six comparisons, and these:
+
+| Written | Gives |
+| --- | --- |
+| `value.to_bits()` | the 32 bits of the float, as an `Int` |
+| `f32_from_bits(bits)` | the float with these 32 bits |
+| `value.abs()` | the float without its sign |
+| `value.min(other)`, `value.max(other)` | the smaller or the larger; a float that is not a number loses |
+| `value.floor()`, `value.ceil()`, `value.trunc()` | the nearest whole number below, above, or toward zero |
+| `value.round()` | the nearest whole number; halfway goes away from zero |
+| `value.to_int()`, `value.to_i32()`, `value.to_u32()` | the whole number toward zero, stopping at the limits of the width; zero for a float that is not a number |
+
+A `Float` has `value.to_bits()` and `f64_from_bits(bits)` in the same way, for its 64 bits.
+
+- In `.in` a literal is read in the width of the type it is given to. `let value: f32 = 0.1;` is the `f32` nearest to 0.1, as it is in Rust. The JSON front carries a literal as a 64-bit float, so a program in `.icore` rounds it to 32 bits.
+- An `Int` becomes the nearest `f32` where an `f32` is expected.
+- Beside a value of type `Float`, a step is computed in 64 bits. A result that is then given to an `f32` is rounded to 32 bits there.
+- An `if` used as a value takes the width of its branches that are not literals. In `x + (if c { y } else { 0.0 })` with `x` and `y` of type `f32`, the `0.0` is an `f32` and the sum is rounded to 32 bits.
+- A value of `f32` is carried in the built-in `Float` as a number exact in 32 bits, so a field or an array element of type `f32` takes 8 bytes. To read a 32-bit float that another language wrote in memory, write `f32_from_bits(load32(address))`.
+
+The type belongs to Core IR and not only to `.in`: the `.in` front and the JSON front give a value the type, and any front could. The compiler gives its arithmetic the same meaning when it builds or runs a program, and when it measures coverage. The emitters behind `in --emit c`, `--emit rust`, `--emit go` and `--emit boot` do not give it that meaning, so a program that names `f32` is not ready for them.
+
 ### Struct and class
 
 ```in
@@ -264,11 +297,16 @@ capability memory;
 
 extern rust fn alloc(size: Int) -> Int;
 extern c fn free(ptr: Int) -> void requires memory;
+extern c fn sqrtf(value: f32) -> f32;
 
 fn main() -> void {
   return;
 }
 ```
+
+Native code for AArch64, the architecture of the Mac, follows the convention of C for floats. An `f32` is a C `float` and a `Float` is a C `double`, as an argument and as a result of a function, so a program in C or in Rust can call a function written in `.in` that takes or gives a float. A float that is not a number keeps its bits on both sides of the call. The convention passes eight arguments in registers, so a function with more than eight float parameters, or a call with more than eight arguments, is refused with a message. A function that is only declared, like `sqrtf` above, is not defined by native code: a call to it goes to the library that defines it.
+
+Native code for x86_64 does not follow it yet: there a float passes in a register of integers, with its bits inside.
 
 Missing `capability` lines for `requires` show up as `in agent` warnings (`AGENT-MISSING-CAPABILITY`).
 

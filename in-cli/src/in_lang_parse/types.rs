@@ -12,6 +12,7 @@ pub(crate) fn parse_in_type(s: &str) -> Typ {
     match s {
         "Int" => Typ::Int,
         "Float" => Typ::Float,
+        "f32" => crate::core_ir::float32::typ(),
         "String" => Typ::String,
         "Bool" => Typ::Bool,
         "Void" => Typ::Void,

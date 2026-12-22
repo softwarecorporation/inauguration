@@ -1294,6 +1294,372 @@ fn jit_preserves_nested_binary_operands() {
 
 #[test]
 #[cfg(target_arch = "aarch64")]
+fn memory_operations_read_and_write_the_address_without_a_call() {
+    let module = crate::in_lang_parse::parse_in_source(
+        r#"
+fn main(p: Int) -> Int {
+  store64(p, 0x0102030405060708);
+  store32(p + 8, 0x0A0B0C0D);
+  store16(p + 12, 0x1122);
+  store8(p + 14, 0x7F);
+  let a: Int = load64(p);
+  let b: Int = load32(p + 8);
+  let c: Int = load16(p + 12);
+  let d: Int = load8(p + 14);
+  let e: Int = load8(p + 13);
+  return a + b + c + d + e * 256;
+}
+"#,
+    )
+    .expect("parse");
+    let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    assert!(
+        lowered.external_refs.is_empty(),
+        "{:?}",
+        lowered.external_refs
+    );
+    assert!(
+        lowered.degradations.is_empty(),
+        "{:?}",
+        lowered.degradations
+    );
+    let offsets = lowered
+        .function_offsets
+        .iter()
+        .map(|(name, offset)| (name.clone(), *offset, 0))
+        .collect::<Vec<_>>();
+    let mut rt = crate::jit_runtime::JitRuntime::new();
+    rt.load(&lowered.code, &offsets, &lowered.relocations)
+        .expect("jit load");
+    let expected = 0x0102_0304_0506_0708_i64 + 0x0A0B_0C0D + 0x1122 + 0x7F + 0x11 * 256;
+    // The address is a block of memory the caller lends, as a C caller passes it.
+    let mut memory = [0u8; 64];
+    let address = memory.as_mut_ptr() as i64;
+    assert_eq!(
+        unsafe { rt.invoke("main", &[address]).expect("invoke") },
+        expected
+    );
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn a_call_to_a_function_the_module_does_not_define_keeps_its_arguments() {
+    // Inuit's entry for the guest stores a byte it has just read:
+    // `store8(out + at, load8(from))`. The first argument was evaluated into a
+    // register, and the call that gave the second overwrote it.
+    use crate::core_ir::{Decl, Expr, Stmt, UnifiedModule};
+    crate::native_emit::native_link::bootstrap_jit_native();
+    let call = |args: Vec<Expr>| Expr::Call {
+        callee: Box::new(Expr::Ident("memcpy".into())),
+        args,
+    };
+    let ident = |name: &str| Expr::Ident(name.into());
+    let plus = |left: Expr, right: Expr| Expr::Binary {
+        op: "+".into(),
+        lhs: Box::new(left),
+        rhs: Box::new(right),
+    };
+    let minus = |left: Expr, right: Expr| Expr::Binary {
+        op: "-".into(),
+        lhs: Box::new(left),
+        rhs: Box::new(right),
+    };
+    // memcpy(dst, src, 8 + memcpy(dst + 16, src, 1) - (dst + 16))
+    let probe = call(vec![
+        plus(ident("dst"), Expr::IntLit(16)),
+        ident("src"),
+        Expr::IntLit(1),
+    ]);
+    let body = vec![Stmt::Return(Some(call(vec![
+        ident("dst"),
+        ident("src"),
+        plus(
+            Expr::IntLit(8),
+            minus(probe, plus(ident("dst"), Expr::IntLit(16))),
+        ),
+    ])))];
+    let module = UnifiedModule::new(vec![Decl::Function {
+        name: "main".into(),
+        params: vec![("dst".into(), Typ::Int), ("src".into(), Typ::Int)],
+        ret: Typ::Int,
+        body,
+        type_params: vec![],
+    }]);
+    let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    assert!(
+        lowered.degradations.is_empty(),
+        "{:?}",
+        lowered.degradations
+    );
+    let offsets = vec![(
+        "main".to_string(),
+        *lowered.function_offsets.get("main").unwrap(),
+        0,
+    )];
+    let mut rt = crate::jit_runtime::JitRuntime::new();
+    rt.load(&lowered.code, &offsets, &lowered.relocations)
+        .expect("jit load");
+    let source = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut target = [0u8; 32];
+    let (dst, src) = (target.as_mut_ptr() as i64, source.as_ptr() as i64);
+    unsafe { rt.invoke("main", &[dst, src]).expect("invoke") };
+    assert_eq!(
+        &target[16..17],
+        &source[0..1],
+        "the call inside the argument"
+    );
+    assert_eq!(&target[0..8], &source, "the eight bytes copied to `dst`");
+}
+
+/// Compiles a library written in `.in`, links it with a program in C as Rust
+/// links a test, runs the program and returns what it printed.
+#[cfg(target_os = "macos")]
+fn c_program_calling(source: &str, program: &str) -> String {
+    use crate::native_emit::NativeLinkage;
+    let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+    let signatures =
+        crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
+    let dir = std::env::temp_dir().join(format!("inauguration-c-call-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join("libcalled.a");
+    let outcome = {
+        let _signatures = crate::core_ir::float32::SignatureGuard::lend(signatures);
+        crate::native_emit::compile_native_artifact_with_report(
+            &module,
+            "called",
+            "main",
+            NativeLinkage::StaticLib,
+            &library,
+        )
+        .unwrap()
+    };
+    assert!(
+        outcome.degradations.is_empty(),
+        "{:?}",
+        outcome.degradations
+    );
+    let main = dir.join("main.c");
+    let executable = dir.join("program");
+    std::fs::write(&main, program).unwrap();
+    let link = std::process::Command::new("cc")
+        .args(["-Wl,-dead_strip", "-o"])
+        .arg(&executable)
+        .arg(&main)
+        .arg(&library)
+        .output()
+        .expect("cc");
+    let linked = link.status.success();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&link.stdout),
+        String::from_utf8_lossy(&link.stderr)
+    );
+    if linked {
+        let run = std::process::Command::new(&executable)
+            .output()
+            .expect("run the program");
+        let printed = String::from_utf8_lossy(&run.stdout).to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(run.status.success(), "{printed}");
+        return printed;
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    panic!("the program did not link: {text}");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn floats_pass_between_a_library_and_a_program_in_c() {
+    // A 32-bit float and a 64-bit one as arguments and as results, in the
+    // registers of floats, and a call from the library into the C library.
+    let printed = c_program_calling(
+        "fn scale(value: f32, times: Int) -> f32 {\n  let factor: f32 = times;\n  return value * factor;\n}\nfn widen(value: Float) -> Float { return value * 0.5; }\nfn cover(distance: f32) -> Int {\n  let value: f32 = (0.5 - distance) * 255.0 + 0.5;\n  if value <= 0.0 { return 0; }\n  if value >= 255.0 { return 255; }\n  return value.to_u32();\n}\nfn root_of_c(value: f32) -> f32 { return sqrtf(value); }\nfn through(value: f32) -> f32 { return value; }\nfn bits_of(value: f32) -> Int { return value.to_bits(); }\nfn from_bits(value: Int) -> f32 { return f32_from_bits(value); }\nextern c fn sqrtf(value: f32) -> f32;",
+        r#"#include <stdio.h>
+#include <string.h>
+extern float scale(float, long long);
+extern double widen(double);
+extern long long cover(float);
+extern float root_of_c(float);
+extern float through(float);
+extern long long bits_of(float);
+extern float from_bits(long long);
+static unsigned int bits(float value) { unsigned int result; memcpy(&result, &value, 4); return result; }
+static float of_bits(unsigned int value) { float result; memcpy(&result, &value, 4); return result; }
+int main(void) {
+    float value;
+    unsigned int bits_of_value = 0x40e17c04;
+    memcpy(&value, &bits_of_value, 4);
+    double widened = widen(0.1);
+    unsigned long long wide;
+    memcpy(&wide, &widened, 8);
+    // A NaN that is not quiet keeps its bits on both sides of a call.
+    unsigned int nan = 0x7f800001;
+    printf("%08x %016llx %lld %lld %08x %08x %08x %08x %08x\n", bits(scale(value, 3)), wide,
+        cover(0.25f), cover(-3.5f), bits(root_of_c(4.0f)), bits(root_of_c(2.0f)),
+        bits(through(of_bits(nan))), bits_of(of_bits(nan)), bits(from_bits(nan)));
+    return 0;
+}"#,
+    );
+    fn cover(distance: f32) -> i64 {
+        let value = (0.5 - distance) * 255.0 + 0.5;
+        if value <= 0.0 {
+            0
+        } else if value >= 255.0 {
+            255
+        } else {
+            i64::from(value as u32)
+        }
+    }
+    let value = f32::from_bits(0x40e1_7c04);
+    let expected = format!(
+        "{:08x} {:016x} {} {} {:08x} {:08x} {:08x} {:08x} {:08x}",
+        (value * 3.0f32).to_bits(),
+        (0.1_f64 * 0.5).to_bits(),
+        cover(0.25),
+        cover(-3.5),
+        4.0f32.sqrt().to_bits(),
+        2.0f32.sqrt().to_bits(),
+        0x7f80_0001,
+        0x7f80_0001,
+        0x7f80_0001
+    );
+    assert_eq!(printed.trim(), expected);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn option_map_of_a_function_with_a_float_passes_the_float_in_native_code() {
+    use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
+    use crate::native_emit::NativeLinkage;
+    let half = |value: &str| Expr::Binary {
+        op: "*".into(),
+        lhs: Box::new(Expr::Ident(value.into())),
+        rhs: Box::new(Expr::FloatLit(crate::core_ir::FloatVal(0.5))),
+    };
+    let load = |at: Expr| Expr::Call {
+        callee: Box::new(Expr::Ident("load64".into())),
+        args: vec![at],
+    };
+    let plus = |left: Expr, right: Expr| Expr::Binary {
+        op: "+".into(),
+        lhs: Box::new(left),
+        rhs: Box::new(right),
+    };
+    // `Option::map(opt, half)`, with the value of the option a 64-bit float.
+    let module = UnifiedModule::new(vec![
+        Decl::Function {
+            name: "half".into(),
+            params: vec![("value".into(), Typ::Float)],
+            ret: Typ::Float,
+            body: vec![Stmt::Return(Some(half("value")))],
+            type_params: vec![],
+        },
+        Decl::Function {
+            name: "main".into(),
+            params: vec![("opt".into(), Typ::Int)],
+            ret: Typ::Int,
+            body: vec![
+                Stmt::Let(
+                    "mapped".into(),
+                    Some(Typ::Int),
+                    Expr::Call {
+                        callee: Box::new(Expr::Ident("Option::map".into())),
+                        args: vec![Expr::Ident("opt".into()), Expr::Ident("half".into())],
+                    },
+                ),
+                Stmt::Return(Some(plus(
+                    load(Expr::Ident("mapped".into())),
+                    load(plus(Expr::Ident("mapped".into()), Expr::IntLit(8))),
+                ))),
+            ],
+            type_params: vec![],
+        },
+    ]);
+    // In the JIT the argument and the result pass in integer registers, and
+    // in native code in registers of floats. Both must give the same value.
+    let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    let native = lower_native_module(&module, "main", NativeLinkage::StaticLib).expect("lower");
+    for lowered in [&lowered, &native] {
+        assert!(
+            lowered.external_refs.is_empty(),
+            "{:?}",
+            lowered.external_refs
+        );
+        let offsets = vec![(
+            "main".to_string(),
+            *lowered.function_offsets.get("main").unwrap(),
+            0,
+        )];
+        let mut rt = crate::jit_runtime::JitRuntime::new();
+        rt.load(&lowered.code, &offsets, &lowered.relocations)
+            .expect("jit load");
+        // An option is a tag and a value: `Some(7.5)`.
+        let option: [i64; 2] = [1, (7.5_f64).to_bits() as i64];
+        let actual = unsafe { rt.invoke("main", &[option.as_ptr() as i64]) };
+        assert_eq!(actual, Some(1 + (3.75_f64).to_bits() as i64));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a_ninth_float_or_a_ninth_argument_is_refused() {
+    use crate::native_emit::NativeLinkage;
+    let nine = |unit: &str| -> String {
+        (0..9)
+            .map(|index| format!("p{index}: {unit}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let call = |name: &str| -> String {
+        format!(
+            "{name}({})",
+            (0..9)
+                .map(|_| "1".to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let refuses = |source: &str, message: &str| {
+        let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+        let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+        let _signatures = crate::core_ir::float32::SignatureGuard::lend(signatures);
+        let error =
+            lower_native_module(&module, "main", NativeLinkage::StaticLib).expect_err(source);
+        assert!(error.contains(message), "{source}: {error}");
+    };
+    // A ninth float would go into a register that a caller in C does not use.
+    refuses(
+        &format!(
+            "fn many({}) -> f32 {{ return p0; }} fn main() -> Int {{ return 0; }}",
+            nine("f32")
+        ),
+        "more than eight float parameters",
+    );
+    refuses(
+        &format!(
+            "extern c fn nine({}) -> f32; fn main() -> Int {{ return nine({}).to_bits(); }}",
+            nine("f32"),
+            (0..9)
+                .map(|_| "1.0".to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        "more than eight arguments",
+    );
+    // A ninth argument would go on the stack, which the lowering does not write.
+    refuses(
+        &format!(
+            "extern c fn nine({}) -> Int; fn main() -> Int {{ return {}; }}",
+            nine("Int"),
+            call("nine")
+        ),
+        "more than eight arguments",
+    );
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
 fn jit_shares_writable_globals_across_functions() {
     let cases = [
         (

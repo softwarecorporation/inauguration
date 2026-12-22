@@ -1,0 +1,9 @@
+// @expect parse: ok
+// @expect bytecode: executes
+// @expect result: Int(1036831949)
+
+// The bits of 0.1 read in 32 bits, which are 0x3DCCCCCD.
+fn main() -> Int {
+    let value: f32 = 0.1;
+    return value.to_bits();
+}

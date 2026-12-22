@@ -178,6 +178,27 @@ pub fn ldrb(rt: u8, rn: u8, offset: u32) -> u32 {
     0x3940_0000 | (offset << 10) | ((rn as u32) << 5) | (rt as u32)
 }
 
+/// Store or load a 16-bit or a 32-bit value with an unsigned offset.
+pub fn strh(rt: u8, rn: u8, offset: u32) -> u32 {
+    assert!(offset < 8192 && offset.is_multiple_of(2));
+    0x7900_0000 | ((offset / 2) << 10) | ((rn as u32) << 5) | (rt as u32)
+}
+
+pub fn ldrh(rt: u8, rn: u8, offset: u32) -> u32 {
+    assert!(offset < 8192 && offset.is_multiple_of(2));
+    0x7940_0000 | ((offset / 2) << 10) | ((rn as u32) << 5) | (rt as u32)
+}
+
+pub fn str32(rt: u8, rn: u8, offset: u32) -> u32 {
+    assert!(offset < 16384 && offset.is_multiple_of(4));
+    0xB900_0000 | ((offset / 4) << 10) | ((rn as u32) << 5) | (rt as u32)
+}
+
+pub fn ldr32(rt: u8, rn: u8, offset: u32) -> u32 {
+    assert!(offset < 16384 && offset.is_multiple_of(4));
+    0xB940_0000 | ((offset / 4) << 10) | ((rn as u32) << 5) | (rt as u32)
+}
+
 pub fn cbnz_w(rt: u8, offset_bytes: i32) -> u32 {
     let imm19 = ((offset_bytes >> 2) as u32) & 0x7_FFFF;
     0x3500_0000 | (imm19 << 5) | (rt as u32)
@@ -392,6 +413,10 @@ mod tests {
         assert_eq!(brk(1), 0xD4200020);
         assert_eq!(strb(3, 7, 5), 0x390014E3);
         assert_eq!(ldrb(3, 7, 5), 0x394014E3);
+        assert_eq!(strh(3, 7, 24), 0x7900_30E3);
+        assert_eq!(ldrh(3, 7, 24), 0x7940_30E3);
+        assert_eq!(str32(3, 7, 24), 0xB90018E3);
+        assert_eq!(ldr32(3, 7, 24), 0xB94018E3);
         assert_eq!(cbnz_w(3, 8), 0x35000043);
         assert_eq!(cbz_w(3, 8), 0x34000043);
         assert_eq!(nop(), 0xD503201F);

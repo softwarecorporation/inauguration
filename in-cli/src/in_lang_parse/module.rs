@@ -2,7 +2,7 @@ use super::decl::{
     has_empty_braces, parse_class_block, parse_component_block, parse_extern_fn_block,
     parse_fn_block, parse_interface_block, parse_struct_block,
 };
-use super::expr::parse_expr;
+use super::expr::parse_module_expr;
 use super::lexer::{is_core_decl_item, normalize_human_in_source, split_top_level_items};
 use super::surface::{
     binding_decl, in_standard_import_bindings, normalize_import_path, parse_in_surface_info,
@@ -144,7 +144,7 @@ fn parse_module_from_blocks<'a>(
                 } else {
                     (lhs.to_string(), None)
                 };
-                let init = parse_expr(rhs.trim_end_matches(';').trim());
+                let init = parse_module_expr(rhs.trim_end_matches(';').trim());
                 if typ.is_none() {
                     pending_globals.insert(name.clone());
                 }
@@ -173,7 +173,7 @@ fn parse_module_from_blocks<'a>(
                 } else {
                     (lhs.to_string(), None)
                 };
-                let init = parse_expr(rhs.trim_end_matches(';').trim());
+                let init = parse_module_expr(rhs.trim_end_matches(';').trim());
                 if typ.is_none() {
                     pending_globals.insert(name.clone());
                 }
@@ -337,6 +337,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
             }
         }
     }
+    crate::core_ir::float32::materialize_unused_literals(&mut module);
     if let Some(duplicate) = duplicate_top_level_names(&module).first() {
         return Err(format!(".in: duplicate top-level name: {duplicate}"));
     }
