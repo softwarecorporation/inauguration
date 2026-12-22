@@ -234,7 +234,7 @@ fn clap_derives_parse_arguments_like_clap() {
         return;
     }
     let path = temp_path("clap-derives.rs");
-    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let definitions = r#"use clap::{Parser, Subcommand, ValueEnum};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
     let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}if cli.width==100.5f32{score+=128;}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
     let compile = |source: &str, arguments: &[&str]| {
         fs::write(&path, source).unwrap();
@@ -275,7 +275,7 @@ fn clap_derives_parse_arguments_like_clap() {
     }
     // An integer option is read as its type, with its default when it was
     // not given.
-    let integers = r#"#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
+    let integers = r#"use clap::{Parser, Subcommand};#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
     for (arguments, expected) in [(&["run"][..], 3), (&["--count=7", "run"][..], 256)] {
         let report = compile(integers, arguments);
         assert!(
@@ -291,7 +291,7 @@ fn clap_derives_parse_arguments_like_clap() {
     // `--` ends the options: what follows is positional, flags included. The
     // `Vec<String>` positional needs the AArch64 backend's vector runtime.
     if cfg!(target_arch = "aarch64") {
-        let tail = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
+        let tail = r#"use clap::{Parser};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
         let report = compile(tail, &["--", "--verbose", "-p"]);
         assert!(
             report.success && report.degradations.is_empty(),
@@ -538,6 +538,33 @@ fn javascript_a_statement_the_front_cannot_lower_stops_the_program() {
 }
 
 #[test]
+fn direct_match_binders_preserve_the_scrutinees_string_receiver() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("parse-match-binding.rs");
+    for binder in ["value", "text"] {
+        let source = format!(
+            r#"
+            fn read(value: &str) -> Result<u64, i64> {{
+                match value {{ {binder} => {binder}.parse::<u64>().map_err(|_| 91i64) }}
+            }}
+            fn main() -> Result<i64, i64> {{ Ok(read("42")? as i64) }}
+        "#
+        );
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn while_let_loops_while_the_value_matches() {
     if !super::jit::host_supports_jit() {
         return;
@@ -577,6 +604,84 @@ fn while_let_loops_while_the_value_matches() {
             "{source}"
         );
     }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_loop_in_the_position_of_a_value_runs_its_body() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("loop-values.rs");
+    for (statement, expected) in [
+        ("let _ = while n < 3 { n += 1; };", 3),
+        ("let _ = for index in 0..3 { n += 1; };", 3),
+        ("let _ = loop { n += 1; if n >= 3 { break; } };", 3),
+    ] {
+        // A loop has no value. Used as one, it still runs for its effect.
+        fs::write(
+            &path,
+            format!("fn main() -> i64 {{ let mut n = 0; {statement} n }}"),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{statement}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{statement}"
+        );
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_labelled_jump_is_refused_instead_of_leaving_the_innermost_loop() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("labelled-jump.rs");
+    // A loop carries no label in the intermediate code, so the jump is
+    // refused where the entry reaches it.
+    fs::write(
+        &path,
+        "fn main() -> i64 { 'outer: loop { loop { break 'outer; } } 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    let error = format!("{:?}", report.reason);
+    assert!(!report.success, "{report:?}");
+    assert!(
+        error.contains("labelled `break` is not supported"),
+        "{error}"
+    );
+    // Where the entry cannot reach it, the jump is information only.
+    fs::write(
+        &path,
+        "fn dead() -> i64 { 'outer: loop { loop { continue 'outer; } } 42 } fn main() -> i64 { 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
     fs::remove_file(&path).unwrap();
 }
 
