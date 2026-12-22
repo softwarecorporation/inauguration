@@ -4260,10 +4260,49 @@ fn reg_arg_count() -> usize {
 
 fn emit_stack_cleanup(emitter: &mut CodeEmitter, args_len: usize) {
     let nreg = reg_arg_count();
-    if args_len > nreg {
-        let stack_bytes = (args_len - nreg) * if x86_64::is_32bit() { 4 } else { 8 };
-        emitter.emit_width(&[0x81, 0xC4], &[0x48, 0x81, 0xC4]); // add esp/rsp, imm32
+    if args_len <= nreg {
+        return;
+    }
+    if x86_64::is_32bit() {
+        let stack_bytes = (args_len - nreg) * 4;
+        emitter.emit_bytes(&[0x81, 0xC4]); // add esp, imm32
         emitter.emit_bytes(&(stack_bytes as u32).to_le_bytes());
+    } else {
+        // The word above the arguments on the stack holds the pointer that
+        // the caller had, as `lower_stack_arguments` left it.
+        let saved = (args_len - nreg) * 8;
+        emitter.emit_insns(&x86_64::mov_r_m(
+            x86_64::REG_SP,
+            x86_64::REG_SP,
+            saved as i32,
+        ));
+    }
+}
+
+/// Writes the arguments that go beyond the registers onto the stack, with the
+/// stack aligned to 16 bytes where the call will be. A frame, or the registers
+/// saved before the call, may have left the stack pointer anywhere, so the
+/// pointer is aligned here and not assumed. The word above the arguments
+/// holds the pointer the caller had: a call to a host wrapper moves the
+/// pointer again and puts it back, and `emit_stack_cleanup` then reads it.
+fn lower_stack_arguments(emitter: &mut CodeEmitter, slots: &[u32]) {
+    let count = slots.len();
+    if count == 0 {
+        return;
+    }
+    let saved = (count * 8) as i32;
+    emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
+    emitter.emit_insns(&x86_64::mov_rr(10, x86_64::REG_SP));
+    emitter.emit_insns(&x86_64::load_i64(RAX, -16));
+    emitter.emit_insns(&x86_64::and_rr(10, RAX));
+    // The arguments and the word above them, rounded up to 16 bytes.
+    let room = (count * 8 + 8 + 15) & !15;
+    emitter.emit_insns(&x86_64::sub_rmi32(10, room as i32));
+    emitter.emit_insns(&x86_64::mov_rr(x86_64::REG_SP, 10));
+    emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, saved, 11));
+    for (index, &slot) in slots.iter().enumerate() {
+        emitter.emit_insns(&x86_64::ldr64(RAX, slot as u16));
+        emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, index as i32 * 8, RAX));
     }
 }
 
@@ -4454,9 +4493,14 @@ fn lower_call_args(
         emitter.emit_insns(&x86_64::str64(RAX, slot as u16));
         staged.push(slot);
     }
-    for &slot in staged[nreg.min(staged.len())..].iter().rev() {
-        emitter.emit_insns(&x86_64::ldr64(RAX, slot as u16));
-        emitter.emit_insns(&x86_64::push_r(RAX));
+    let on_stack = &staged[nreg.min(staged.len())..];
+    if x86_64::is_32bit() {
+        for &slot in on_stack.iter().rev() {
+            emitter.emit_insns(&x86_64::ldr64(RAX, slot as u16));
+            emitter.emit_insns(&x86_64::push_r(RAX));
+        }
+    } else {
+        lower_stack_arguments(emitter, on_stack);
     }
     for (&slot, &reg) in staged.iter().zip(arg_regs) {
         emitter.emit_insns(&x86_64::ldr64(reg, slot as u16));
@@ -4472,13 +4516,17 @@ fn emit_aligned_host_call(emitter: &mut CodeEmitter, ptr: *const u8) {
 
 /// Call the native SysV target in RAX without any language error-page contract.
 fn emit_aligned_indirect_host_call(emitter: &mut CodeEmitter) {
+    emit_aligned_register_call(emitter, |emitter| emitter.emit_insns(&[0xFF, 0xD0]));
+}
+
+fn emit_aligned_register_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut CodeEmitter)) {
     // Operand spills and Harden frames may leave the stack unaligned for C calls.
     emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
     emitter.emit_insns(&x86_64::load_i64(10, -16));
     emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
     emitter.emit_insns(&x86_64::sub_rsp_i8(16));
     emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-    emitter.emit_insns(&[0xFF, 0xD0]);
+    call(emitter);
     emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
 }
 
@@ -4847,32 +4895,19 @@ fn lower_call_expr(
         }
     }
 
-    if !ctx.functions.contains_key(&target_name) {
-        lower_call_args(emitter, ctx, args, &target_name, pending_calls)?;
-        // Extern function: emit CALL instruction with relocation.
-        // The linker resolves the target — until then, displacement=0.
-        if antidecomp::harden_active() {
-            emitter.emit_insns(&antidecomp::junk_pad());
-        }
-        let site = emitter.len() as u32;
-        emitter.emit_insns(&x86_64::call_rel32(0));
-        pending_calls.push(PendingCall {
-            site,
-            target: target_name,
-        });
-        emit_stack_cleanup(emitter, args.len());
-        if target_reg != RAX {
-            emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
-        }
-        return Ok(());
-    }
-
-    let may_throw = ctx.functions[&target_name].may_throw;
+    let function = ctx.functions.get(&target_name);
+    let may_throw = function.is_some_and(|f| f.may_throw);
+    // lower_stack_arguments already aligned calls with arguments beyond the registers.
+    let align = !x86_64::is_32bit()
+        && args.len() <= reg_arg_count()
+        && function.is_none_or(|f| f.body.is_empty());
     // Save caller-saved regs before call (RAX excluded — gets return value).
     // Skip target_reg if caller-saved — holds return value after mov_rr.
     // i386: never touch r8-r15 (REX prefixes are illegal in protected mode).
     // ponytail: conservative save of all caller-saved regs; liveness would reduce.
-    let saved: &[u8] = if x86_64::is_32bit() {
+    let saved: &[u8] = if function.is_none() {
+        &[]
+    } else if x86_64::is_32bit() {
         &[RCX, RDX, RSI, RDI]
     } else {
         &[RCX, RDX, RSI, RDI, 8, 9, 10, 11]
@@ -4889,12 +4924,19 @@ fn lower_call_expr(
     if antidecomp::harden_active() {
         emitter.emit_insns(&antidecomp::junk_pad());
     }
-    let site = emitter.len() as u32;
-    emitter.emit_insns(&x86_64::call_rel32(0));
-    pending_calls.push(PendingCall {
-        site,
-        target: target_name,
-    });
+    let call = |emitter: &mut CodeEmitter| {
+        let site = emitter.len() as u32;
+        emitter.emit_insns(&x86_64::call_rel32(0));
+        pending_calls.push(PendingCall {
+            site,
+            target: target_name,
+        });
+    };
+    if align {
+        emit_aligned_register_call(emitter, call);
+    } else {
+        call(emitter);
+    }
 
     emit_stack_cleanup(emitter, args.len());
 
@@ -6606,6 +6648,98 @@ fn lower_expr_into(
 
 #[cfg(test)]
 mod tests {
+    /// A call that puts arguments on the stack finds the stack aligned to 16
+    /// bytes there, as the ABI of System V asks. A function of C keeps a local
+    /// that asks for that alignment where the pointer of its caller says it
+    /// is, so one that was called with the stack eight bytes off goes wrong.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn a_call_with_arguments_on_the_stack_finds_the_stack_aligned() {
+        if std::process::Command::new("cc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            // Nothing here can link the object with a program of C.
+            return;
+        }
+        let mut module = crate::in_lang_parse::parse_in_library_source(
+            r#"
+extern c fn missing_offset() -> Int
+fn nested() -> Int { return 1 + missing_offset() }
+extern c fn frame_offset(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int
+fn inner(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int {
+  return a + b + c + d + e + f + g
+}
+fn probe() -> Int {
+  let outside: Int = frame_offset(1, 2, 3, 4, 5, 6, 7)
+  return outside + inner(10, 20, 30, 40, 50, 60, 70)
+}
+"#,
+        )
+        .expect("parse");
+        // Exercise a linker-resolved call with no declaration in Core IR.
+        module.decls.retain(
+            |decl| !matches!(decl, Decl::Function { name, .. } if name == "missing_offset"),
+        );
+        let artifact = crate::native_emit::object::emit_native_object(
+            &crate::native_emit::object::NativeObjectRequest {
+                target_triple: "x86_64-unknown-linux-gnu",
+                linkage: crate::native_emit::NativeLinkage::StaticLib,
+                entry: "probe",
+                exit_code: 0,
+                module: &module,
+                module_id: "App",
+                base: None,
+            },
+        )
+        .expect("object for Linux with x86_64");
+        let dir = std::env::temp_dir().join(format!("in-stack-call-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let object = dir.join("probe.o");
+        let harness = dir.join("harness.c");
+        let program = dir.join("harness");
+        std::fs::write(&object, artifact.bytes).unwrap();
+        // The seventh argument is the first that goes onto the stack. When
+        // the caller aligned the stack, the frame of this function starts
+        // eight bytes below an address divisible by 16.
+        std::fs::write(
+            &harness,
+            r#"#include <stdint.h>
+extern long long probe(void);
+extern long long nested(void);
+long long missing_offset(void) { return (uintptr_t)__builtin_frame_address(0) & 15; }
+long long frame_offset(long a, long b, long c, long d, long e, long f, long g) {
+    long aligned = ((((uintptr_t)__builtin_frame_address(0)) + 16) & 15) == 0;
+    return (aligned ? 0 : 1000) + a + b + c + d + e + f + g;
+}
+int main(void) { return nested() == 1 ? (int)probe() : 1; }
+"#,
+        )
+        .unwrap();
+        let linked = std::process::Command::new("cc")
+            .arg(&harness)
+            .arg(&object)
+            .arg("-o")
+            .arg(&program)
+            .output()
+            .unwrap();
+        let status = linked
+            .status
+            .success()
+            .then(|| std::process::Command::new(&program).status().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        // 28 comes from the function of C with its seven arguments intact, and
+        // 280 from the internal call. An exit status keeps eight bits of it.
+        assert_eq!(status.unwrap().code(), Some((28 + 280) % 256));
+    }
+
     #[test]
     fn a_function_the_entry_cannot_reach_keeps_a_trap_instead_of_failing_the_module() {
         use crate::compiler::rust_front::parse_rust_source;
@@ -7772,20 +7906,29 @@ fn main() -> Int {
 "#;
         let module = crate::in_lang_parse::parse_in_source(src).expect("parse");
         let result = lower_module(&module, "main").expect("lower");
-        // The outgoing value is reloaded from its staged frame slot before push rax.
-        let stack_arg_end = result
+        // The outgoing value is reloaded from its staged frame slot, then
+        // written to the top of the stack, where the call leaves the return
+        // address above it.
+        let store = x86_64::mov_m_r(x86_64::REG_SP, 0, RAX);
+        let reloads = |written: usize| {
+            let before = &result.code[written - 7..written];
+            before[..3] == [0x48, 0x8B, 0x85] || before[3..6] == [0x48, 0x8B, 0x45]
+        };
+        let written = (7..result.code.len() - store.len())
+            .find(|&at| result.code[at..at + store.len()] == store && reloads(at))
+            .expect("stack argument written to the top of the stack");
+        // The stack is aligned to 16 bytes before the arguments are written.
+        let align = [x86_64::load_i64(RAX, -16), x86_64::and_rr(10, RAX)].concat();
+        let aligned = result
             .code
-            .windows(5)
-            .position(|bytes| bytes[..3] == [0x48, 0x8B, 0x45] && bytes[4] == 0x50)
-            .map(|site| site + 5)
-            .or_else(|| {
-                result
-                    .code
-                    .windows(8)
-                    .position(|bytes| bytes[..3] == [0x48, 0x8B, 0x85] && bytes[7] == 0x50)
-                    .map(|site| site + 8)
-            })
-            .expect("staged stack argument");
+            .windows(align.len())
+            .position(|bytes| bytes == align)
+            .expect("alignment of the stack");
+        assert!(
+            aligned < written - 7,
+            "the stack is aligned after the arguments"
+        );
+        let stack_arg_end = written + store.len();
         let call = result.code[stack_arg_end..]
             .iter()
             .position(|&byte| byte == 0xE8)
@@ -7797,9 +7940,10 @@ fn main() -> Int {
                 .any(|bytes| bytes == [0x41, 0x53]),
             "caller register saves must precede stack arguments"
         );
+        let restore_stack = x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 8);
         let cleanup = result.code[call..]
-            .windows(7)
-            .position(|bytes| bytes == [0x48, 0x81, 0xC4, 8, 0, 0, 0])
+            .windows(restore_stack.len())
+            .position(|bytes| bytes == restore_stack)
             .expect("stack cleanup")
             + call;
         let restore = result.code[call..]
