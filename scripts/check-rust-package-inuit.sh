@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# A program in `.in` draws Rover's companion screen through the C interface of
+# A program in `.in` draws a survey log through the C interface of
 # Inuit. Every pixel must be the same as in the picture that `inuit render` writes.
 #
 # Needs `in` on the PATH (or named by IN_BIN), Cargo and Python with Pillow.
@@ -35,8 +35,8 @@ cargo build --release --locked -p inuit \
 inuit=$work/inuit-target/release/inuit
 
 # The C interface reads View IR. The program of Inuit lowers the screen to it.
-"$inuit" ir --for-inuit "$package/CompanionScreen.crepus" > "$work/view.json"
-"$inuit" render "$package/CompanionScreen.crepus" \
+"$inuit" ir --for-inuit "$package/Survey.crepus" > "$work/view.json"
+"$inuit" render "$package/Survey.crepus" \
     --context "$package/context.json" --font "$font" \
     --width 390 --height 844 --scale 2 --snap "$work/reference.png"
 
@@ -52,13 +52,13 @@ data = (out / 'frame.bgrx').read_bytes()
 if len(data) != 780 * 1688 * 4:
     sys.exit(f'inuit_render: unexpected frame length: {len(data)}')
 frame = Image.frombytes('RGB', (780, 1688), data, 'raw', 'BGRX')
-frame.save(out / 'companion.png')
+frame.save(out / 'survey.png')
 if frame.size != reference.size:
     sys.exit(f'inuit_render: the frame is {frame.size} and inuit render wrote {reference.size}')
 difference = ImageChops.difference(frame, reference)
 if difference.getbbox():
     changed = sum(1 for pixel in difference.getdata() if pixel != (0, 0, 0))
     sys.exit(f'inuit_render: {changed} of {frame.width * frame.height} pixels differ; '
-             f'see companion.png and reference.png in {out}')
+             f'see survey.png and reference.png in {out}')
 print(f'inuit_render: all {frame.width * frame.height} pixels match inuit render')
 PY

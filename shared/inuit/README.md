@@ -120,7 +120,7 @@ as a crate of Rust. `in build` has Cargo fetch the crate at the revision the
 package pins, compile it, and link it with the program. That route needs no
 feature of `in` and no archive built by hand, and it is not limited to Inuit:
 [Rust crates in native packages](../../docs/in-language.md#rust-crates-in-native-packages)
-describes it. The fixture `fixtures/rust-package` draws Rover's companion screen
+describes it. The fixture `fixtures/rust-package` draws a field survey
 this way.
 
 `in inuit` still runs the `inuit` executable selected by `INUIT_BIN` or `PATH`.

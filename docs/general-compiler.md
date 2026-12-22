@@ -257,7 +257,7 @@ builds a program against one crate found by a folder, by a registry and by a
 repository at a revision, and checks that a second build compiles no Rust. It
 replaces crates.io with a folder and needs no network; add `--online` to fetch a
 crate from crates.io itself. `in test --toolchain` runs it. `bash
-scripts/check-rust-package-inuit.sh` draws Rover's companion screen from a
+scripts/check-rust-package-inuit.sh` draws a field survey from a
 program in `.in` through the C interface of Inuit and requires every pixel to
 match the picture of `inuit render`. It needs Python with Pillow and builds that
 program from the revision of Inuit that Cargo fetched.

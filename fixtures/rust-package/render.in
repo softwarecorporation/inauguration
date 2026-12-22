@@ -21,7 +21,7 @@ fn put64(address: Int, value: Int) -> Int {
   return put32(address + 4, value >> 32);
 }
 
-// Draws Rover's companion screen, 390 by 844 points at scale 2. The View IR
+// Draws the survey log, 390 by 844 points at scale 2. The View IR
 // of the screen arrives on descriptor 3, the context on 4 and the font on 5.
 // The picture leaves as BGRX bytes on standard output.
 fn main() -> Int {

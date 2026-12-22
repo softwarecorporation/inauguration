@@ -1,4 +1,4 @@
-name: companion
+name: survey
 version: 0.1.0
 entry: render.in
 dependencies:
