@@ -113,6 +113,21 @@ Retry the call. Each size is a lower bound, so a later allocation may need more.
 | 4 | A buffer was too small (`NO_ROOM`) |
 | 5 | The font could not be read |
 
+## A package that depends on the crate
+
+A program in a package with an `inauguration.package` can depend on `inuit-abi`
+as a crate of Rust. `in build` has Cargo fetch the crate at the revision the
+package pins, compile it, and link it with the program. That route needs no
+feature of `in` and no archive built by hand, and it is not limited to Inuit:
+[Rust crates in native packages](../../docs/in-language.md#rust-crates-in-native-packages)
+describes it. The fixture `fixtures/rust-package` draws Rover's companion screen
+this way.
+
+`in inuit` still runs the `inuit` executable selected by `INUIT_BIN` or `PATH`.
+It accepts Crepus source and forwards the renderer's options. The pinned C ABI
+takes lowered View IR and caller-owned buffers, so substituting it would change
+which renderer runs and what inputs the command accepts.
+
 ## The command and the plugin
 
 The command-line tool has a command for Inuit:

@@ -1,0 +1,9 @@
+name: companion
+version: 0.1.0
+entry: render.in
+dependencies:
+  inuit-abi:
+    kind: rust
+    version: 0.1.0
+    source: https://github.com/softwarecorporation/inuit
+    rev: 86663806c5304d9d30fe7a178dd06f7c23a2f5e0
