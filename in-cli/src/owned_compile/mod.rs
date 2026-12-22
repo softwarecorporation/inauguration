@@ -1,5 +1,5 @@
 use crate::compile_cache;
-use crate::core_ir::{Decl, ModuleIdentityReport};
+use crate::core_ir::{Decl, ModuleIdentityReport, UnifiedModule};
 use crate::core_ir_verifier;
 use crate::in_lang_parse;
 
@@ -870,6 +870,21 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
 
+    // A static library of a package with a crate of Rust is linked with that
+    // crate, whose interface takes at most eight whole numbers.
+    if request.target == CompileTarget::Native
+        && request.linkage == NativeLinkage::StaticLib
+        && depends_on_rust_crate(&request.path)
+        && let Err(error) = rust_crate_interface(&module)
+    {
+        report.backend_level = "owned-native-subset".to_string();
+        report.runtime_level = "inrt-native".to_string();
+        report.reason_code = Some("native-lowering-failed".to_string());
+        report.reason = Some(error.clone());
+        report.error = Some(error);
+        return finalize_report(report, started, &cwd, &frontend_hash);
+    }
+
     // Native code passes a float as the convention of C says, which needs the
     // width that a signature no longer carries.
     let _float_signatures = crate::core_ir::float32::SignatureGuard::lend(float_signatures);
@@ -1004,6 +1019,44 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     }
 
     finalize_report(report, started, &cwd, &frontend_hash)
+}
+
+/// Whether the program at `path` belongs to a package that depends on a crate
+/// of Rust: the file has the extension `.in`, a package holds it, and the
+/// manifest of that package names a dependency of kind `rust`. The compiler
+/// asks this here, and the build does too, so that they read the manifest
+/// alike.
+pub fn depends_on_rust_crate(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "in")
+        && crate::package_manifest::load_package_manifest_from_source(path).is_ok_and(
+            |(_, manifest)| {
+                manifest
+                    .dependencies
+                    .values()
+                    .any(|dependency| dependency.kind.as_deref() == Some("rust"))
+            },
+        )
+}
+
+/// Whether every function of a crate that the module declares can be called
+/// through the interface of a package with a crate of Rust, which passes at
+/// most eight whole numbers: the fewest registers a target of the package has
+/// for them are eight.
+fn rust_crate_interface(module: &UnifiedModule) -> Result<(), String> {
+    for decl in &module.decls {
+        if let Decl::Function {
+            name, params, body, ..
+        } = decl
+            && body.is_empty()
+            && params.len() > 8
+        {
+            return Err(format!(
+                "external function `{name}` takes at most eight arguments in a Rust package, got {}",
+                params.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn merge_retained_dependency_artifacts(

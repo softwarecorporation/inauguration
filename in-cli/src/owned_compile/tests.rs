@@ -13828,3 +13828,85 @@ fn two_packages_may_not_offer_the_same_name() {
         "{report:?}"
     );
 }
+/// A manifest that makes a package depend on a crate of Rust.
+const RUST_PACKAGE_MANIFEST: &str = "name: sample\nversion: 0.1.0\ndependencies:\n  inuit-abi:\n    kind: rust\n    version: 0.1.0\n";
+
+#[test]
+fn a_program_belongs_to_a_package_with_a_rust_crate_only_by_its_manifest() {
+    let folder = temp_path("rust-package");
+    fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("main.in");
+    fs::write(&program, "fn main() -> Int { return 1; }").unwrap();
+    // No package holds the program.
+    assert!(!super::depends_on_rust_crate(&program));
+    for (manifest, depends) in [
+        (RUST_PACKAGE_MANIFEST, true),
+        (
+            "name: sample\nversion: 0.1.0\ndependencies:\n  cargo:serde:\n    kind: cargo\n    version: 1.0\n",
+            false,
+        ),
+        ("name: sample\nversion: 0.1.0\n", false),
+        ("this is not a manifest", false),
+    ] {
+        fs::write(folder.join("inauguration.package"), manifest).unwrap();
+        assert_eq!(
+            super::depends_on_rust_crate(&program),
+            depends,
+            "{manifest}"
+        );
+    }
+    // A file of another kind is not a program of the package.
+    let notes = folder.join("notes.txt");
+    fs::write(&notes, "").unwrap();
+    assert!(!super::depends_on_rust_crate(&notes));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_static_library_of_a_package_with_a_rust_crate_takes_at_most_eight_arguments() {
+    let folder = temp_path("rust-package-interface");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("inauguration.package"), RUST_PACKAGE_MANIFEST).unwrap();
+    // The seventh and the eighth arguments are the first that a call to the
+    // crate puts on the stack.
+    for params in [7, 8, 9] {
+        let source_path = folder.join(format!("call{params}.in"));
+        let arguments: Vec<String> = (0..params).map(|at| format!("a{at}: Int")).collect();
+        let values: Vec<String> = (0..params).map(|at| at.to_string()).collect();
+        fs::write(
+            &source_path,
+            format!(
+                "extern c fn crate({}) -> Int\nfn main() -> Int {{ return crate({}); }}\n",
+                arguments.join(", "),
+                values.join(", ")
+            ),
+        )
+        .unwrap();
+        let out = temp_path(&format!("rust-crate-{params}.o"));
+        let mut request = default_request(
+            source_path,
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        );
+        request.linkage = NativeLinkage::StaticLib;
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let report = compile_owned(&request);
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_file(out.with_extension("abi.json"));
+        if params > 8 {
+            assert!(!report.success, "{params} arguments were accepted");
+            assert!(
+                report
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("takes at most eight arguments")),
+                "{:?}",
+                report.reason
+            );
+        } else {
+            assert!(report.success, "{params}: {:?}", report.reason);
+        }
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
