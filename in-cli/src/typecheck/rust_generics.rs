@@ -70,7 +70,10 @@ pub(super) fn infer_call(
     }
     let mut evidence = std::borrow::Cow::Borrowed(arguments);
     for (index, (arg, actual)) in args.iter().zip(arguments).enumerate() {
+        // A concrete destination can coerce &Box<U> to &U. The field's
+        // declared type alone cannot establish a contradiction there.
         if actual.is_none()
+            && contains_generic(&signature[index].1)
             && let Some(typ) = borrowed_dependency_field(arg, facts, env)
         {
             evidence.to_mut()[index] = Some(typ);
@@ -1620,6 +1623,54 @@ mod implicit_argument_tests {
             assert!(check());
         }
         assert!(!check());
+    }
+
+    #[test]
+    fn dependency_fields_defer_after_shadowing_or_in_concrete_positions() {
+        let _fields = crate::cargo_linker::dependency_field_scope(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            None,
+        );
+        let mut module = source_module(
+            r#"
+            fn consume<T>(value: &T) -> bool { true }
+            fn concrete<T>(value: T, node: &syn::Type) -> bool { true }
+            fn shadow(i: &syn::ItemImpl, other: &other::Holder) -> bool {
+                let i = &other.child;
+                consume(&i.self_ty)
+            }
+            fn coerce(i: &syn::ItemImpl) -> bool { concrete(true, &i.self_ty) }
+            fn direct(i: &syn::ItemImpl) -> bool { consume(&i.self_ty) }
+        "#,
+        )
+        .unwrap();
+        normalize(&mut module);
+        let callee = |caller: &str| {
+            module
+                .decls
+                .iter()
+                .find_map(|decl| {
+                    let Decl::Function { name, body, .. } = decl else {
+                        return None;
+                    };
+                    if name != caller {
+                        return None;
+                    }
+                    let crate::core_ir::Stmt::Return(Some(Expr::Call { callee, .. })) =
+                        body.last()?
+                    else {
+                        return None;
+                    };
+                    let Expr::Ident(target) = callee.as_ref() else {
+                        return None;
+                    };
+                    Some(target.as_str())
+                })
+                .unwrap()
+        };
+        assert!(callee("direct").starts_with("#rust-specialization:consume:"));
+        assert_eq!(callee("shadow"), "consume");
+        assert_eq!(callee("coerce"), "concrete");
     }
     fn infer(
         source: &str,

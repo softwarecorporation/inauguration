@@ -40,17 +40,35 @@ fn parse(path: &Path, remaining: &mut usize) -> Option<syn::File> {
 fn bindings(file: &syn::File, public: bool) -> HashMap<String, imports::Import> {
     let mut names = HashMap::new();
     for item in &file.items {
+        if item_presence(item) == Presence::Inactive {
+            continue;
+        }
+        if !public {
+            let shadow = match item {
+                Item::Mod(m) => Some(&m.ident),
+                Item::ExternCrate(c) => {
+                    Some(c.rename.as_ref().map_or(&c.ident, |(_, alias)| alias))
+                }
+                _ => None,
+            };
+            if let Some(root) = shadow {
+                names.insert(root.to_string(), None);
+            }
+        }
         if let Item::Use(binding) = item
             && (!public || matches!(binding.vis, Visibility::Public(_)))
-            && item_presence(item) != Presence::Inactive
         {
             let mut leaves = HashMap::new();
-            imports::import_leaves(
+            let glob = imports::import_leaves(
                 &binding.tree,
                 &[],
                 binding.leading_colon.is_some(),
                 &mut leaves,
             );
+            if glob && !public {
+                names.insert("std".into(), None);
+                names.insert("alloc".into(), None);
+            }
             for (name, path) in leaves {
                 names
                     .entry(name)
@@ -76,6 +94,12 @@ fn child(dir: &Path, module: &syn::ItemMod, remaining: &mut usize) -> Option<syn
         return None;
     }
     parse(&path, remaining)
+}
+
+fn may_export_macros(item: &syn::Item) -> bool {
+    matches!(item, Item::Mod(m) if item_presence(item) != Presence::Inactive
+        && m.attrs.iter().any(|a| a.path().is_ident("macro_use")
+            || (a.path().is_ident("cfg_attr") && !declaration_attribute(a))))
 }
 
 pub(crate) fn read(
@@ -114,14 +138,14 @@ pub(crate) fn read(
                     }
                     source = Some(child(lib.parent()?, m, remaining)?);
                 }
-                Item::Mod(m)
-                    if source.is_none()
-                        && m.attrs.iter().any(|a| a.path().is_ident("macro_use")) =>
-                {
+                Item::Mod(m) if source.is_none() && may_export_macros(item) => {
                     if item_presence(item) != Presence::Active {
                         return None;
                     }
                     let macros = child(lib.parent()?, m, remaining)?;
+                    if macros.items.iter().any(may_export_macros) {
+                        return None;
+                    }
                     definitions.extend(macros.items.into_iter().filter(
                         |i| matches!(i, Item::Macro(m) if m.mac.path.is_ident("macro_rules")),
                     ));
@@ -133,17 +157,24 @@ pub(crate) fn read(
         let imports = bindings(&file, false);
         // The invocation's spelling selects candidates, never the field types.
         // Only the existing lexical expander's output supplies a declaration.
-        definitions.extend(file.items.into_iter().filter(|item| {
-            match item {
-                Item::Struct(s) => s.ident == original,
-                Item::Macro(m) => {
-                    m.mac.path.is_ident("macro_rules")
-                        || syn::parse2::<syn::ItemStruct>(m.mac.tokens.clone())
-                            .is_ok_and(|s| s.ident == original)
+        let mut unresolved_macros = false;
+        for item in file.items {
+            match &item {
+                Item::Struct(s) if s.ident == original => definitions.push(item),
+                Item::Macro(m) if m.mac.path.is_ident("macro_rules") => definitions.push(item),
+                Item::Macro(m)
+                    if syn::parse2::<syn::ItemStruct>(m.mac.tokens.clone())
+                        .is_ok_and(|s| s.ident == original) =>
+                {
+                    // A skipped child may have shadowed an inherited definition.
+                    if unresolved_macros && item_presence(&item) != Presence::Inactive {
+                        return None;
+                    }
+                    definitions.push(item);
                 }
-                _ => false,
+                _ => unresolved_macros |= may_export_macros(&item),
             }
-        }));
+        }
         file.items = definitions;
         item_macros::expand(&mut file).ok()?;
         let mut candidates = file.items.iter().filter_map(|item| match item {
@@ -211,6 +242,9 @@ fn field_type(
         syn::PathArguments::AngleBracketed(args)
             if parts == &["alloc", "boxed", "Box"] || parts == &["std", "boxed", "Box"] =>
         {
+            if imports.contains_key(&parts[0]) {
+                return None;
+            }
             let syn::GenericArgument::Type(inner) = args.args.first()? else {
                 return None;
             };
@@ -253,5 +287,60 @@ fn only_unambiguous_active_public_fields_supply_evidence() {
     )
     .unwrap();
     assert!(lookup().is_none());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shadowed_box_roots_do_not_supply_field_evidence() {
+    for root in ["std", "alloc"] {
+        let file = syn::parse_file(&format!(
+            "use {root}::boxed::Box; use crate::inner::Leaf; pub use crate::inner::Leaf as Node;"
+        ))
+        .unwrap();
+        let exports = bindings(&file, true);
+        let ty = syn::parse_str("Box<Leaf>").unwrap();
+        assert_eq!(
+            field_type(&ty, "dep", &bindings(&file, false), &exports),
+            Some(rust_boxes::typ(Typ::Named("dep::Node".into())))
+        );
+        for binding in [
+            format!("use crate::custom as {root};"),
+            format!("mod {root} {{}}"),
+            format!("extern crate custom as {root};"),
+            "use crate::custom::*;".into(),
+        ] {
+            let mut shadowed = file.clone();
+            shadowed.items.push(syn::parse_str(&binding).unwrap());
+            assert!(
+                field_type(&ty, "dep", &bindings(&shadowed, false), &exports).is_none(),
+                "{binding}"
+            );
+        }
+    }
+}
+
+#[test]
+fn child_macro_use_can_shadow_an_inherited_owner_macro() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("in-field-macros-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("lib.rs");
+    fs::write(
+        &root,
+        "macro_rules! declare { ($($item:tt)*) => { $($item)* } }
+        mod model; pub use crate::model::Owner; mod inner { pub struct Leaf; }
+        pub use crate::inner::Leaf;",
+    )
+    .unwrap();
+    let model = dir.join("model.rs");
+    let lookup = || read(&root, "dep", "Owner", &[], None, &mut 65536);
+    let invocation = "use crate::inner::Leaf; declare! { pub struct Owner { pub node: Leaf } }";
+    let child = "#[macro_use] mod overrides {
+        macro_rules! declare { ($($item:tt)*) => { pub struct Owner {} } }
+    }";
+    fs::write(&model, format!("{invocation} {child}")).unwrap();
+    assert_eq!(lookup().unwrap()["node"], Typ::Named("dep::Leaf".into()));
+    fs::write(&model, format!("{child} {invocation}")).unwrap();
+    assert!(lookup().is_none_or(|fields| !fields.contains_key("node")));
     fs::remove_dir_all(dir).unwrap();
 }
