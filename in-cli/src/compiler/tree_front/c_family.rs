@@ -100,19 +100,27 @@ pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModu
             // Do not promise that ABI for calls to separately compiled code.
             let word = |n: Node<'_>| {
                 n.child_by_field_name("type").is_some_and(|t| {
+                    let text = c_type_specifier_text(src, t);
                     matches!(
-                        node_txt(src, t),
-                        "long" | "unsigned long" | "size_t" | "ssize_t" | "void"
+                        text.split_whitespace().collect::<Vec<_>>().as_slice(),
+                        ["long" | "size_t" | "ssize_t" | "void"] | ["unsigned", "long"]
                     )
                 })
             };
             if (prefix.is_empty() && !word(node))
                 || arguments.any(|arg| {
-                    match arg.child_by_field_name("declarator").map(|d| d.kind()) {
-                        None | Some("identifier") => !word(arg),
-                        Some("pointer_declarator" | "abstract_pointer_declarator") => false,
-                        _ => true,
+                    let Some(decl) = arg.child_by_field_name("declarator") else {
+                        return !word(arg);
+                    };
+                    if decl.kind() == "identifier" {
+                        return !word(arg);
                     }
+                    c_declarator_spine(decl).iter().any(|part| {
+                        !matches!(
+                            part.kind(),
+                            "pointer_declarator" | "abstract_pointer_declarator" | "identifier"
+                        )
+                    })
                 })
             {
                 return Err(format!("unsupported C header ABI for `{name}`"));
@@ -145,10 +153,23 @@ fn c_header_rejects_non_prototypes_and_unsupported_abis() {
         "typedef double ssize_t; ssize_t measure(ssize_t x);",
         "typedef double Other, size_t; size_t measure(void);",
         "long draw(long (*callback)(long));",
+        "long draw(void *(*callback)(long));",
+        "long draw(void *(*)(long));",
         "long draw(void); long draw(long x);",
         "long draw(void); long broken(;",
     ] {
         assert!(parse_c_header(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn c_header_accepts_word_spacing_and_plain_pointer_chains() {
+    for source in [
+        "unsigned  long draw(unsigned  long x);",
+        "unsigned /*word*/ long draw(unsigned /*word*/ long);",
+        "long draw(void **data, const struct Surface **);",
+    ] {
+        parse_c_header(source).unwrap_or_else(|err| panic!("{source}: {err}"));
     }
 }
 

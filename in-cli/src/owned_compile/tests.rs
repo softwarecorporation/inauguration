@@ -4149,9 +4149,10 @@ fn report_defaults_identity_metadata_without_source_identity() {
 
 #[test]
 fn native_cache_tracks_shared_transitive_imports_and_package_identity() {
-    if !super::jit::host_supports_jit() {
-        return;
-    }
+    let run_native = cfg!(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ));
     let dir = temp_path("native-cache");
     fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join(crate::package_manifest::PACKAGE_MANIFEST_FILE);
@@ -4171,7 +4172,10 @@ fn native_cache_tracks_shared_transitive_imports_and_package_identity() {
     }
     let shared = dir.join("shared.in");
     let out = dir.join("app");
-    let request = default_request(main, CompileTarget::Native, None, Some(out.clone()));
+    let mut request = default_request(main, CompileTarget::Native, None, Some(out.clone()));
+    if !run_native {
+        request.target_triple = Some("x86_64-unknown-linux-gnu".into());
+    }
     for (value, expected) in [(19, 38), (21, 42), (19, 38)] {
         fs::write(
             &shared,
@@ -4182,10 +4186,12 @@ fn native_cache_tracks_shared_transitive_imports_and_package_identity() {
             let report = compile_owned(&request);
             assert!(report.success, "{report:?}");
             assert_eq!(report.cache_hit, hit, "{report:?}");
-            assert_eq!(
-                std::process::Command::new(&out).status().unwrap().code(),
-                Some(expected)
-            );
+            if run_native {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(expected)
+                );
+            }
         }
     }
     fs::write(&manifest, "name: renamed\nversion: 1.0.0\n").unwrap();
