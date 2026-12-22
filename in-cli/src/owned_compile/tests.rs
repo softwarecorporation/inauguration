@@ -534,6 +534,33 @@ fn javascript_a_statement_the_front_cannot_lower_stops_the_program() {
 }
 
 #[test]
+fn direct_match_binders_preserve_the_scrutinees_string_receiver() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("parse-match-binding.rs");
+    for binder in ["value", "text"] {
+        let source = format!(
+            r#"
+            fn read(value: &str) -> Result<u64, i64> {{
+                match value {{ {binder} => {binder}.parse::<u64>().map_err(|_| 91i64) }}
+            }}
+            fn main() -> Result<i64, i64> {{ Ok(read("42")? as i64) }}
+        "#
+        );
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn while_let_loops_while_the_value_matches() {
     if !super::jit::host_supports_jit() {
         return;

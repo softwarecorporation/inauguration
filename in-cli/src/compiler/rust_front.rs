@@ -4179,6 +4179,25 @@ fn lower_tail_expr_with_types(
     }
 }
 
+fn match_locals(
+    pattern: &syn::Pat,
+    scrutinee: &syn::Expr,
+    locals: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut inner = length_pattern_locals(pattern, locals);
+    // A direct binder receives the whole scrutinee. A nested binder receives
+    // only a component, whose type cannot be inferred from the outer name.
+    if let syn::Pat::Ident(binding) = pattern
+        && binding.by_ref.is_none()
+        && let syn::Expr::Path(source) = scrutinee
+        && let Some(name) = source.path.get_ident()
+        && let Some(hint) = locals.get(&name.to_string())
+    {
+        inner.insert(binding.ident.to_string(), hint.clone());
+    }
+    inner
+}
+
 fn lower_match_with_types(
     value: &syn::ExprMatch,
     tail: bool,
@@ -4191,7 +4210,7 @@ fn lower_match_with_types(
         .iter()
         .map(|arm| {
             let mut body = Vec::new();
-            let mut inner = length_pattern_locals(&arm.pat, local_types);
+            let mut inner = match_locals(&arm.pat, &value.expr, local_types);
             let guard = arm
                 .guard
                 .as_ref()
@@ -4219,7 +4238,7 @@ fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, 
         let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
         let body = lower_block_no_implicit_return_with_types(
             &w.body,
-            &mut length_pattern_locals(&expr_let.pat, local_types),
+            &mut match_locals(&expr_let.pat, &expr_let.expr, local_types),
         );
         return Stmt::Loop {
             kind: LoopKind::Infinite,
@@ -4274,7 +4293,7 @@ fn lower_if_with_types(
         let then_body = lower_block_inner_with_types(
             &eif.then_branch,
             tail,
-            &mut length_pattern_locals(&expr_let.pat, local_types),
+            &mut match_locals(&expr_let.pat, &expr_let.expr, local_types),
         );
         let else_body = eif
             .else_branch
@@ -5235,7 +5254,7 @@ fn lower_expr_with_types_inner(
                 .arms
                 .iter()
                 .map(|arm| {
-                    let mut inner = length_pattern_locals(&arm.pat, local_types);
+                    let mut inner = match_locals(&arm.pat, &value.expr, local_types);
                     MatchValueArm {
                         pattern: enums::pattern(&arm.pat),
                         guard: arm

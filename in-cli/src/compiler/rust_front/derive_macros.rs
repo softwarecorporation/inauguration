@@ -44,24 +44,48 @@ pub(crate) const OWNED_MACROS: &[OwnedMacro] = &[
 struct ClapImports {
     names: HashMap<String, imports::Import>,
     glob: bool,
+    shadowed: bool,
 }
 
 impl ClapImports {
     fn of(items: &[syn::Item]) -> Self {
         let mut imports = Self::default();
+        let mut relative_glob = false;
         for item in items {
-            if let syn::Item::Use(item) = item
-                && type_aliases::attrs_presence(&item.attrs) == type_aliases::Presence::Active
-            {
-                imports.glob |= imports::import_leaves_matching_glob(
-                    &item.tree,
-                    &[],
-                    item.leading_colon.is_some(),
-                    &mut imports.names,
-                    &["clap".into()],
-                );
+            let presence = type_aliases::item_presence(item);
+            if presence == type_aliases::Presence::Inactive {
+                continue;
+            }
+            match item {
+                syn::Item::Mod(module) if module.ident == "clap" => imports.shadowed = true,
+                syn::Item::ExternCrate(external)
+                    if external.ident != "clap"
+                        && external
+                            .rename
+                            .as_ref()
+                            .is_some_and(|(_, alias)| alias == "clap") =>
+                {
+                    imports.shadowed = true;
+                }
+                syn::Item::Use(item) if presence == type_aliases::Presence::Active => {
+                    let absolute = item.leading_colon.is_some();
+                    let glob = imports::import_leaves_matching_glob(
+                        &item.tree,
+                        &[],
+                        absolute,
+                        &mut imports.names,
+                        &["clap".into()],
+                    );
+                    imports.glob |= absolute && glob;
+                    relative_glob |= !absolute && glob;
+                }
+                _ => {}
             }
         }
+        if let Some(binding) = imports.names.get("clap") {
+            imports.shadowed |= !matches!(binding, Some((path, _)) if path == &["clap"]);
+        }
+        imports.glob |= relative_glob && !imports.shadowed;
         imports
     }
 
@@ -69,7 +93,11 @@ impl ClapImports {
     /// module imports it from `clap`.
     fn imported_from_clap<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         match self.names.get(name) {
-            Some(Some((path, _))) if path.len() == 2 && path[0] == "clap" => Some(&path[1]),
+            Some(Some((path, absolute)))
+                if (*absolute || !self.shadowed) && path.len() == 2 && path[0] == "clap" =>
+            {
+                Some(&path[1])
+            }
             // Imported from elsewhere, or by two imports that leave it undecided.
             Some(_) => None,
             None if self.glob => Some(name),
@@ -94,18 +122,18 @@ fn owned(attrs: &[syn::Attribute], imports: &ClapImports) -> Vec<&'static OwnedM
         .filter_map(|path| {
             let mut segments = path.segments.iter();
             let last = segments.next_back()?;
-            let owners: Vec<&syn::PathSegment> = segments.collect();
             let name = last.ident.to_string();
-            let imported = if owners.is_empty() {
-                imports.imported_from_clap(&name)?
-            } else {
-                if !owners
-                    .iter()
-                    .all(|segment| segment.ident == "clap" && segment.arguments.is_none())
+            let imported = match segments.next() {
+                None if path.leading_colon.is_none() => imports.imported_from_clap(&name)?,
+                Some(owner)
+                    if owner.ident == "clap"
+                        && owner.arguments.is_none()
+                        && segments.next().is_none()
+                        && (path.leading_colon.is_some() || !imports.shadowed) =>
                 {
-                    return None;
+                    name.as_str()
                 }
-                name.as_str()
+                _ => return None,
             };
             OWNED_MACROS
                 .iter()
@@ -1683,6 +1711,40 @@ mod tests {
             let mut decls = Vec::new();
             expand_struct(item, &file.items, Path::new("."), &mut decls);
             assert_eq!(!decls.is_empty(), expected, "{imports}");
+        }
+    }
+
+    #[test]
+    fn clap_provider_must_not_be_shadowed_or_forwarded() {
+        for (imports, derive, expected) in [
+            ("mod clap {} use clap::Parser as Read;", "Read", false),
+            (
+                "use other as clap; use clap::Parser as Read;",
+                "Read",
+                false,
+            ),
+            ("use clap::*; use other as clap;", "Parser", false),
+            ("extern crate other as clap;", "clap::Parser", false),
+            ("mod clap {}", "clap::Parser", false),
+            ("mod clap {}", "::clap::Parser", true),
+            ("mod clap {} use ::clap::Parser as Read;", "Read", true),
+            ("use other as clap; use ::clap::*;", "Parser", true),
+            ("#[cfg(any())] mod clap {} use clap::*;", "Parser", true),
+            (
+                "mod api { pub use clap::Parser; } use api::Parser;",
+                "Parser",
+                false,
+            ),
+        ] {
+            let file = syn::parse_file(imports).unwrap();
+            let item: syn::ItemStruct =
+                syn::parse_str(&format!("#[derive({derive})] struct Cli {{}}")).unwrap();
+            let imports_in_scope = ClapImports::of(&file.items);
+            assert_eq!(
+                !owned(&item.attrs, &imports_in_scope).is_empty(),
+                expected,
+                "{imports} {derive}"
+            );
         }
     }
 
