@@ -759,6 +759,7 @@ enum Resolved {
     Type(Typ),
     Module(Vec<String>),
     Nominal(Vec<NominalObligation>),
+    ImportedTrait(String),
     Value,
     Constant(SourceConstant),
     Missing,
@@ -1588,7 +1589,11 @@ fn resolve_parts(
                                 Some("std" | "core")
                             ) =>
                         {
-                            Err(unsupported(format!("unresolved imported type `{first}`")))
+                            if context.trait_position {
+                                Ok(Resolved::ImportedTrait(first.clone()))
+                            } else {
+                                Err(unsupported(format!("unresolved imported type `{first}`")))
+                            }
                         }
                         result => Ok(result.with_dependencies(dependencies)),
                     }
@@ -1860,6 +1865,9 @@ pub(super) fn resolve_in(frame: &Frame, path: &syn::Path) -> Result<Option<Typ>,
         }
         Resolved::Value | Resolved::Constant(_) | Resolved::Missing | Resolved::Module(_) => {
             Ok(None)
+        }
+        Resolved::ImportedTrait(name) => {
+            Err(unsupported(format!("unresolved imported type `{name}`")))
         }
         Resolved::Visible(..) | Resolved::Dependencies(..) => {
             Err(unsupported("nested source resolution wrapper"))

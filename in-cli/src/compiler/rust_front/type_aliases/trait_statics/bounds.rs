@@ -40,26 +40,18 @@ pub(super) fn obligations(
             {
                 return Ok(false);
             }
-            match trait_nominal(&bound.path, &frame) {
-                Err(failure) if failure.is_invalid() => return Err(failure),
-                // A trait imported from another crate is outside this catalog.
-                Err(_)
-                    if !named(&bound.path, REFUSED_PRELUDE_TRAITS)
-                        && deferrable(&receiver, &parameters, &bound.path) =>
-                {
-                    defer(&receiver, result)
-                }
-                // A trait of the standard library, named by its crate path or
-                // by its prelude name, is outside every source catalog too.
-                Ok(None)
-                    if standard_library_trait(&bound.path, frame.implicit_prelude())
-                        && !named(&bound.path, REFUSED_PRELUDE_TRAITS)
-                        && deferrable(&receiver, &parameters, &bound.path) =>
+            let target = trait_target(&bound.path, &frame)?;
+            let external = matches!(target, Resolved::ImportedTrait(_))
+                || standard_library_trait(&bound.path, frame.implicit_prelude());
+            match nominal_result(target, &frame)? {
+                None if external
+                    && !named(&bound.path, REFUSED_PRELUDE_TRAITS)
+                    && deferrable(&receiver, &parameters, &bound.path) =>
                 {
                     defer(&receiver, result)
                 }
                 // Only local proofs enumerate implementations in this catalog.
-                Ok(Some((identity, false))) if !index.incomplete => {
+                Some((identity, false)) if !index.incomplete => {
                     if seen.contains(&(receiver.clone(), identity.clone())) {
                         continue;
                     }

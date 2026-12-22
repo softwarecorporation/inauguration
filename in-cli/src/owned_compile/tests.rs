@@ -707,6 +707,7 @@ fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     }
     let path = temp_path("source-trait-bounds-refusal.rs");
     for source in [
+        "fn unrelated(){struct Local;impl Local{}}#[cfg(feature=\"maybe\")]trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "fn unrelated(){struct Local;impl Local{}}use other::Read;trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Read+Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose(row:&impl Mark)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
