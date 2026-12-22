@@ -559,39 +559,42 @@ enum InFile {
     },
 }
 
-// Claim each file before descending. Independent worker-local visited sets
-// would parse shared subtrees once per incoming path, even on a cache hit.
-fn collect_in_files(
-    path: &Path,
-    seen: &mut HashSet<PathBuf>,
-    files: &mut Vec<InFile>,
-) -> Result<(), String> {
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if !seen.insert(key) {
-        return Ok(());
-    }
-    let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if path.extension().is_some_and(|ext| ext == "h") {
-        files.push(InFile::Header {
-            path: path.to_owned(),
-            source,
-        });
-        return Ok(());
-    }
-    let items = split_top_level_items(&normalize_human_in_source(&source))?;
-    drop(source);
-    let surface = parse_in_surface_info_with_items(&items)?;
-    for import in &surface.imports {
-        if let Some(child) = local_in_import_path(path, import) {
-            collect_in_files(&child, seen, files)?;
+#[derive(Default)]
+struct ImportTraversal {
+    seen: HashSet<PathBuf>,
+    files: Vec<InFile>,
+}
+
+impl ImportTraversal {
+    // Claim each file before descending so shared subtrees are parsed once.
+    fn visit(&mut self, path: &Path) -> Result<(), String> {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if !self.seen.insert(key) {
+            return Ok(());
         }
+        let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if path.extension().is_some_and(|ext| ext == "h") {
+            self.files.push(InFile::Header {
+                path: path.to_owned(),
+                source,
+            });
+            return Ok(());
+        }
+        let items = split_top_level_items(&normalize_human_in_source(&source))?;
+        drop(source);
+        let surface = parse_in_surface_info_with_items(&items)?;
+        for import in &surface.imports {
+            if let Some(child) = local_in_import_path(path, import) {
+                self.visit(&child)?;
+            }
+        }
+        self.files.push(InFile::Source {
+            path: path.to_owned(),
+            items,
+            surface: Box::new(surface),
+        });
+        Ok(())
     }
-    files.push(InFile::Source {
-        path: path.to_owned(),
-        items,
-        surface: Box::new(surface),
-    });
-    Ok(())
 }
 
 fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
@@ -640,10 +643,10 @@ fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
 }
 
 fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
-    let mut inputs = Vec::new();
+    let mut inputs = ImportTraversal::default();
     // Earlier imports' declaration errors precede a later missing file.
-    let collected = collect_in_files(path, &mut HashSet::new(), &mut inputs);
-    let mut files = parse_in_files(&inputs)?;
+    let collected = inputs.visit(path);
+    let mut files = parse_in_files(&inputs.files)?;
     collected?;
     // An initially empty visited set always includes the root file last.
     let root = files
