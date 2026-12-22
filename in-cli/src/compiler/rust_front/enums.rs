@@ -99,6 +99,11 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
 pub(super) fn pattern(pattern: &syn::Pat) -> String {
     let identifier_path;
     let (path, payload) = match pattern {
+        syn::Pat::Paren(value) => return self::pattern(&value.pat),
+        syn::Pat::Tuple(value) => {
+            let items = value.elems.iter().map(self::pattern).collect::<Vec<_>>();
+            return format!("({})", items.join(", "));
+        }
         syn::Pat::TupleStruct(value) => (
             &value.path,
             value

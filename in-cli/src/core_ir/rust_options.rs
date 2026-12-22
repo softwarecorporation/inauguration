@@ -171,16 +171,42 @@ pub(crate) fn pattern(
         typ: &Typ,
         schema: &impl Fn(&str) -> Option<Vec<(String, Typ)>>,
     ) {
+        // Resolve variant owners on referents, leaving the original borrow
+        // intact for typed_bindings to apply to each payload binding.
+        if let Typ::Named(owner) = typ
+            && let Some(reference) = super::rust_references::decode(owner)
+        {
+            return walk(pattern, &reference.referent, schema);
+        }
+        if let MatchPattern::TuplePat(items) = pattern {
+            let Typ::Named(owner) = typ else { return };
+            let Some(fields) = tuples::fields(owner) else {
+                return;
+            };
+            let rest = items
+                .iter()
+                .position(|item| matches!(item, MatchPattern::RestPat));
+            let count = items.len();
+            for (index, item) in items.iter_mut().enumerate() {
+                if matches!(item, MatchPattern::RestPat) {
+                    continue;
+                }
+                let slot = if rest.is_some_and(|rest| index > rest) {
+                    fields.len().checked_sub(count - index)
+                } else {
+                    Some(index)
+                };
+                if let Some((_, field)) = slot.and_then(|slot| fields.get(slot)) {
+                    walk(item, field, schema);
+                }
+            }
+            return;
+        }
         let MatchPattern::StructPat { name, fields } = pattern else {
             return;
         };
         if matches!(name.as_str(), SOME_PATTERN | NONE_PATTERN) {
             let Typ::Named(owner) = typ else { return };
-            // Resolve the variant on the source referent. typed_bindings still
-            // needs the original reference to borrow the payload correctly.
-            if let Some(reference) = super::rust_references::decode(owner) {
-                return walk(pattern, &reference.referent, schema);
-            }
             let Some(payload) = payload(owner) else {
                 return;
             };

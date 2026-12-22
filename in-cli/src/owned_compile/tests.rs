@@ -1173,6 +1173,8 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "struct Row{tag:bool}impl Row{fn is_some(&self)->bool{!self.tag}}fn main()->i64{let x=Row{tag:false};if x.is_some(){42}else{9}}",
         "use core::option::Option::{Some as Present,None as Empty};type Maybe=Option<u32>;fn read()->Maybe{Present(42)}fn main()->i64{match read(){Empty=>9,Present(value)=>value as i64,_=>0}}",
         "fn read()->Option<Option<u32>>{Some(Some(42))}fn main()->i64{match read(){Some(Some(value))=>value as i64,_=>9}}",
+        "fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((None,x))=&v{f(x)}else{42}}",
+        "fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((None,true));if let Some((None,x))=&v{f(x)}else{7}}",
         "fn id<T>(value:Option<T>)->Option<T>{value}fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=id(read())else{return 9;};value as i64}",
         "fn read(value:Option<u32>)->i64{match value{Some(value)=>value as i64,_=>9}}fn main()->i64{read(Some(42))}",
         "use core::option::Option::*;fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",

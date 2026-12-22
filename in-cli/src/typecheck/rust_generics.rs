@@ -1917,6 +1917,48 @@ mod implicit_argument_tests {
         );
     }
     #[test]
+    fn borrowed_option_tuple_tests_the_inner_tag() {
+        use crate::core_ir::{MatchPattern, Stmt};
+        for (pattern, expected) in [("None", false), ("Some(_)", true)] {
+            let mut module = source_module(&format!(
+                r#"
+                fn f<T>(x: &T) -> i64 {{ 42 }}
+                fn read(v: Option<(Option<i64>, bool)>) -> i64 {{
+                    if let Some(({pattern}, x)) = &v {{ return f(x); }}
+                    9
+                }}
+            "#
+            ))
+            .unwrap();
+            normalize(&mut module);
+            let arm = module
+                .decls
+                .iter()
+                .find_map(|decl| match decl {
+                    Decl::Function { name, body, .. } if name == "read" => {
+                        body.iter().find_map(|stmt| match stmt {
+                            Stmt::Match { arms, .. } => arms.first(),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let MatchPattern::StructPat { fields, .. } = MatchPattern::parse(&arm.pattern).unwrap()
+            else {
+                panic!("{}", arm.pattern)
+            };
+            let MatchPattern::TuplePat(items) = &fields[1].1 else {
+                panic!("{}", arm.pattern)
+            };
+            let MatchPattern::StructPat { fields: inner, .. } = &items[0] else {
+                panic!("{}", arm.pattern)
+            };
+            assert_eq!(inner[0], ("tag".into(), MatchPattern::BoolPat(expected)));
+        }
+    }
+
+    #[test]
     fn borrowed_option_pattern_specializes_only_the_proven_payload() {
         for (imports, payload, pattern, inner) in [
             (
