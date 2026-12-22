@@ -626,6 +626,77 @@ fn a_call_through_a_function_value_is_refused_not_declared_invalid() {
 }
 
 #[test]
+fn a_match_on_a_value_of_unknown_type_does_not_fail_the_compile() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("match-unknown-scrutinee.rs");
+    // A function that is used as a value has its body checked for
+    // initialization. There the engine does not know the type of the value a
+    // match inspects, and that is not a fault in the program.
+    fs::write(
+        &path,
+        "enum InError{Message(String)}type Result<T>=std::result::Result<T,InError>;\
+         fn parse_base(value:&str)->Result<u64>{if let Some(stripped)=value.strip_prefix(\"0x\"){\
+         u64::from_str_radix(stripped,16).map_err(|_|InError::Message(String::new()))}else{Ok(0)}}\
+         fn run(base:Option<&str>)->Result<()>{let parsed_base=base.map(parse_base).transpose()?;Ok(())}\
+         fn main()->i64{42}",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // The function the entry cannot reach is still reported as not lowered.
+    let [degradation] = report.degradations.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(degradation.function, "parse_base");
+    assert_eq!(degradation.code, "IN3001");
+    assert!(!degradation.reachable);
+    assert!(
+        degradation.reason.contains("unsupported match pattern"),
+        "{degradation:?}"
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_uninitialized_read_the_entry_cannot_reach_does_not_fail_the_compile() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("unreached-uninitialized-read.rs");
+    // The entry cannot reach `dead`, so its read cannot run and is reported
+    // as information only.
+    fs::write(
+        &path,
+        "fn dead()->i64{let value:i64;value}fn main()->i64{42}",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    assert!(
+        !report
+            .degradations
+            .iter()
+            .any(|degradation| { degradation.reason.contains("definite-initialization") }),
+        "{report:?}"
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;

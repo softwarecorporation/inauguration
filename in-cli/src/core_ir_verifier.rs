@@ -1,7 +1,7 @@
 mod definite_initialization;
 pub(crate) use definite_initialization::{
-    check_definite_initialization, initialization_errors_by_function,
-    initialization_errors_by_global,
+    check_definite_initialization, check_definite_initialization_of,
+    initialization_errors_by_function, initialization_errors_by_global,
 };
 
 use crate::core_ir::{Decl, UnifiedModule};
@@ -35,19 +35,20 @@ pub(crate) fn check_execution_contracts(module: &UnifiedModule) -> Result<(), St
     check_definite_initialization(module)
 }
 
-/// Every contract that the entry can reach must be resolved before emission.
-/// A declaration the entry cannot reach never runs, so its contract is
-/// reported as information and does not fail the module. A module without the
-/// entry keeps the whole-module rule.
+/// Every contract that the entry can reach must be resolved before emission,
+/// and every variable a reachable declaration reads must be assigned first.
+/// A declaration the entry cannot reach never runs, so its contract and its
+/// initialization are reported as information and do not fail the module. A
+/// module without the entry keeps the whole-module rule.
 pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Result<(), String> {
     let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
-    if proofs.is_empty() {
-        return check_definite_initialization(module);
-    }
     let Some(reachable) = entry_reachable(module, entry) else {
         return check_execution_contracts(module);
     };
     let live = |name: &str| reachable.contains(name);
+    if proofs.is_empty() {
+        return check_definite_initialization_of(module, &live);
+    }
     let mut ordered: Vec<_> = proofs
         .iter()
         .filter(|(name, _)| live(name.as_str()))
@@ -87,7 +88,7 @@ pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Resu
     if messages.len() > 8 {
         eprintln!("  ... and {} more messages", messages.len() - 8);
     }
-    check_definite_initialization(module)
+    check_definite_initialization_of(module, &live)
 }
 
 /// The functions and globals an entry can reach, by the same closure of calls
@@ -200,6 +201,55 @@ mod entry_contract_tests {
         ]);
         check_entry_contracts(&module, "main").unwrap();
         assert!(check_execution_contracts(&module).is_err());
+    }
+
+    #[test]
+    fn an_uninitialized_read_the_entry_cannot_reach_does_not_fail() {
+        let function = |name: &str, body: Vec<Stmt>| Decl::Function {
+            name: name.into(),
+            params: vec![],
+            ret: Typ::Int,
+            type_params: vec![],
+            body,
+        };
+        let call = |name: &str| {
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(name.into())),
+                args: vec![],
+            })
+        };
+        let uninitialized = |name: &str| {
+            function(
+                name,
+                vec![
+                    Stmt::Declare("value".into(), Typ::Int),
+                    Stmt::Return(Some(Expr::Ident("value".into()))),
+                ],
+            )
+        };
+        let module = UnifiedModule::new(vec![
+            function("main", vec![Stmt::Return(Some(Expr::IntLit(42)))]),
+            uninitialized("dead"),
+        ]);
+        check_entry_contracts(&module, "main").unwrap();
+        // Without the entry the whole-module rule applies.
+        assert!(
+            check_execution_contracts(&module)
+                .unwrap_err()
+                .starts_with("definite-initialization: read of `value`")
+        );
+        // Reached from the entry, the same read is a fault.
+        let module = UnifiedModule::new(vec![
+            function("main", vec![call("leaf")]),
+            uninitialized("leaf"),
+        ]);
+        assert!(
+            check_entry_contracts(&module, "main")
+                .unwrap_err()
+                .starts_with(
+                    "definite-initialization: read of `value` before assignment in `leaf`"
+                )
+        );
     }
 
     #[test]

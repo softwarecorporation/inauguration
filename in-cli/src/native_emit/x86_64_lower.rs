@@ -394,14 +394,29 @@ impl<'a> LowerCtx<'a> {
 }
 
 /// Lower a Core IR module for the JIT ABI, whose invocation supplies R15.
+/// A function the lowering cannot handle fails the module.
 pub fn lower_module(module: &UnifiedModule, entry: &str) -> Result<X86_64CompileResult, String> {
-    lower_jit_module(module, entry, false)
+    let result = lower_module_impl(
+        module,
+        entry,
+        0x101100,
+        0x200000,
+        X86StringLayout::Instring,
+        RuntimeAbi::Jit,
+        false,
+        false,
+    )?;
+    result.require_resolved_imports()?;
+    Ok(result)
 }
 
+/// Lower a module for the owned JIT compile. A function the lowering cannot
+/// handle keeps a trap where it stands and is reported, as on AArch64: the
+/// artifact stays honest, because reaching the trap aborts the program. Only
+/// the entry itself must lower here.
 pub(crate) fn lower_jit_module(
     module: &UnifiedModule,
     entry: &str,
-    compile_only: bool,
 ) -> Result<X86_64CompileResult, String> {
     let result = lower_module_impl(
         module,
@@ -410,7 +425,7 @@ pub(crate) fn lower_jit_module(
         0x200000,
         X86StringLayout::Instring,
         RuntimeAbi::Jit,
-        compile_only && !crate::config::env_config().strict_lowering,
+        true,
         false,
     )?;
     result.require_resolved_imports()?;
@@ -522,6 +537,11 @@ pub(crate) fn lower_linux_module(
     )
 }
 
+/// Lower a module for one target. `tolerates_unsupported` says whether a
+/// function the lowering cannot handle is reported, with a trap kept where it
+/// stands, instead of failing the module. A compile-only report and the owned
+/// JIT compile do so. An image or an executable that is written to a file does
+/// not, because every function of it must be in the file.
 fn lower_module_impl(
     module: &UnifiedModule,
     entry: &str,
@@ -529,7 +549,7 @@ fn lower_module_impl(
     data_base: u64,
     layout: X86StringLayout,
     runtime: RuntimeAbi,
-    compile_only: bool,
+    tolerates_unsupported: bool,
     soft_float: bool,
 ) -> Result<X86_64CompileResult, String> {
     crate::core_ir_verifier::check_execution_contracts(module)?;
@@ -666,9 +686,9 @@ fn lower_module_impl(
                         .collect(),
                 );
             }
-            Err(reason) if compile_only && name != entry => {
-                // Discard the entire partial function, including its relocations.
-                // Compile-only reports retain a real trap, never a return-zero body.
+            Err(reason) if tolerates_unsupported && name != entry => {
+                // Discard the entire partial function, including its relocations,
+                // and keep a real trap in its place, never a return-zero body.
                 emitter.bytes.truncate(offset as usize);
                 all_pending_calls.truncate(calls_start);
                 emitter.emit_insns(&[0x0f, 0x0b]);
@@ -6585,6 +6605,53 @@ fn lower_expr_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_function_the_entry_cannot_reach_keeps_a_trap_instead_of_failing_the_module() {
+        use crate::compiler::rust_front::parse_rust_source;
+        // The match pattern of `parse_base` has no lowering on this backend.
+        let refused = "fn parse_base(value:&str)->i64{if let Some(stripped)=value.strip_prefix(\"0x\"){stripped.len() as i64}else{0}}";
+        let module = parse_rust_source(&format!("{refused}fn main()->i64{{42}}")).unwrap();
+        let result = lower_jit_module(&module, "main").unwrap();
+        let [degradation] = result.degradations.as_slice() else {
+            panic!("{:?}", result.degradations)
+        };
+        assert_eq!(degradation.function, "parse_base");
+        assert!(
+            degradation.reason.contains("unsupported match pattern"),
+            "{degradation:?}"
+        );
+        assert!(!degradation.reachable, "{degradation:?}");
+        // Reached from the entry, the same trap is marked as reachable.
+        let module =
+            parse_rust_source(&format!("{refused}fn main()->i64{{parse_base(\"0x10\")}}")).unwrap();
+        let result = lower_jit_module(&module, "main").unwrap();
+        assert!(
+            result.degradations.iter().any(|degradation| {
+                degradation.function == "parse_base" && degradation.reachable
+            }),
+            "{:?}",
+            result.degradations
+        );
+        // The entry itself has no trap to fall back on and must lower.
+        let module = parse_rust_source(
+            "fn main()->i64{if let Some(stripped)=\"0x\".strip_prefix(\"0x\"){stripped.len() as i64}else{0}}",
+        )
+        .unwrap();
+        assert!(
+            lower_jit_module(&module, "main")
+                .err()
+                .is_some_and(|reason| reason.contains("unsupported match pattern"))
+        );
+        // An image or executable written to a file holds every function, so
+        // it still refuses one that cannot be lowered.
+        let module = parse_rust_source(&format!("{refused}fn main()->i64{{42}}")).unwrap();
+        assert!(
+            lower_module(&module, "main")
+                .err()
+                .is_some_and(|reason| reason.contains("unsupported match pattern"))
+        );
+    }
+
     #[test]
     fn unsigned_word_ops_use_unsigned_x86_encodings_in_both_modes() {
         struct Restore(bool);
