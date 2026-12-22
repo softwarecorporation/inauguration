@@ -1,0 +1,739 @@
+// Floating point in software: the arithmetic of 64-bit floats on whole numbers.
+//
+// A float is the 64 bits of its IEEE 754 encoding, held in an `Int`. Every
+// function here uses whole numbers only, so a machine with no vector registers
+// runs the code a compiler makes from it. Results round to the nearest,
+// halfway to even, as the standard says.
+//
+// The results are the ones that the registers of x86_64 give, so that a
+// program gives the same numbers on the guest as on a machine with such
+// registers. When an operand is not a number, the first such operand gives the
+// result, quiet. An operation without a result, such as infinity added to
+// infinity of the other sign, gives the float of `in_soft_not_a_number`.
+//
+// Parts of the encoding: the sign is bit 63, the exponent bits 52 to 62 with
+// a bias of 1023, and the fraction the low 52 bits. A float with exponent zero
+// is subnormal: its value is the fraction times 2^-1074, with no leading one.
+
+fn in_soft_ushr(x: Int, n: Int) -> Int {
+    // A shift to the right that fills with zeros.
+    if n <= 0 {
+        return x;
+    }
+    if n >= 64 {
+        return 0;
+    }
+    return ((x >> 1) & 0x7FFFFFFFFFFFFFFF) >> (n - 1);
+}
+
+fn in_soft_round_up(m: Int, guard: Int, rest: Int) -> Int {
+    // Whether a mantissa `m` rounds up: the first dropped bit is `guard` and
+    // `rest` tells whether any bit below it is set. Halfway goes to even.
+    if guard == 0 {
+        return 0;
+    }
+    if rest != 0 {
+        return 1;
+    }
+    return m & 1;
+}
+
+fn in_soft_pack(sign: Int, e: Int, m: Int) -> Int {
+    // The float with exponent `e` (without bias) and the mantissa `m`, which
+    // has its leading one in bit 52 unless the float is subnormal.
+    let e2: Int = e;
+    let m2: Int = m;
+    if m >= 9007199254740992 {
+        // Rounding carried the mantissa into the next power of two.
+        e2 = e + 1;
+        m2 = 4503599627370496;
+    }
+    if e2 > 1023 {
+        return sign | 0x7FF0000000000000;
+    }
+    if m2 >= 4503599627370496 {
+        return sign | ((e2 + 1023) << 52) | (m2 & 4503599627370495);
+    }
+    // A subnormal: no leading one, and the exponent field stays zero.
+    return sign | m2;
+}
+
+// The quiet float that is not a number and has its sign bit set: what the
+// registers of x86_64 give for an operation without a result.
+fn in_soft_not_a_number() -> Int {
+    return -2251799813685248;
+}
+
+// The operand made quiet: bit 51 set, as the registers leave a float that is
+// not a number.
+fn in_soft_quiet(x: Int) -> Int {
+    return x | 2251799813685248;
+}
+
+fn in_soft_is_nan(x: Int) -> Int {
+    if ((x >> 52) & 0x7FF) == 0x7FF && (x & 4503599627370495) != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn in_soft_add(a: Int, b: Int) -> Int {
+    let ea: Int = (a >> 52) & 0x7FF;
+    let eb: Int = (b >> 52) & 0x7FF;
+    let fa: Int = a & 4503599627370495;
+    let fb: Int = b & 4503599627370495;
+    if in_soft_is_nan(a) == 1 {
+        return in_soft_quiet(a);
+    }
+    if in_soft_is_nan(b) == 1 {
+        return in_soft_quiet(b);
+    }
+    if ea == 0x7FF && eb == 0x7FF {
+        if a < 0 {
+            if b >= 0 {
+                return in_soft_not_a_number();
+            }
+            return a;
+        }
+        if b < 0 {
+            return in_soft_not_a_number();
+        }
+        return a;
+    }
+    if ea == 0x7FF {
+        return a;
+    }
+    if eb == 0x7FF {
+        return b;
+    }
+    if ((a << 1) == 0) && ((b << 1) == 0) {
+        // Of two zeros of different signs the sum is the positive one.
+        if a == b {
+            return a;
+        }
+        return 0;
+    }
+    if ((a << 1) == 0) {
+        return b;
+    }
+    if ((b << 1) == 0) {
+        return a;
+    }
+    // Each mantissa is moved into the top of 63 bits, with ten bits of room
+    // below for the rounding. A subnormal has no leading one.
+    let ma: Int = fa;
+    let mb: Int = fb;
+    let ea2: Int = -1022;
+    let eb2: Int = -1022;
+    if ea != 0 {
+        ma = fa | 4503599627370496;
+        ea2 = ea - 1023;
+    }
+    if eb != 0 {
+        mb = fb | 4503599627370496;
+        eb2 = eb - 1023;
+    }
+    return in_soft_add_aligned(a, b, ma << 10, mb << 10, ea2, eb2);
+}
+
+fn in_soft_add_aligned(a: Int, b: Int, ma: Int, mb: Int, ea: Int, eb: Int) -> Int {
+    // `ma` and `mb` are the mantissas of `a` and `b` in the top of 63 bits,
+    // with the exponents `ea` and `eb`. The exponents are not both zero here.
+    let e: Int = ea;
+    if eb > ea {
+        return in_soft_add_aligned(b, a, mb, ma, eb, ea);
+    }
+    let sign: Int = a & -9223372036854775808;
+    let other: Int = b & -9223372036854775808;
+    let d: Int = ea - eb;
+    let rb: Int = mb;
+    if d >= 64 {
+        if mb != 0 {
+            rb = 1;
+        } else {
+            rb = 0;
+        }
+    } else {
+        if d > 0 {
+            rb = in_soft_ushr(mb, d);
+            if (mb & ((1 << d) - 1)) != 0 {
+                rb = rb | 1;
+            }
+        }
+    }
+    let s: Int = 0;
+    let result_sign: Int = sign;
+    if sign == other {
+        s = ma + rb;
+    } else {
+        if ma >= rb {
+            s = ma - rb;
+        } else {
+            s = rb - ma;
+            result_sign = other;
+        }
+    }
+    if s == 0 {
+        // Equal magnitudes of different signs give a positive zero.
+        return 0;
+    }
+    let sticky: Int = s & 1;
+    let m: Int = s & -2;
+    let e2: Int = e;
+    if m < 0 {
+        // The sum carried into bit 63.
+        m = (in_soft_ushr(m, 1)) | sticky;
+        e2 = e + 1;
+    }
+    while m < 4611686018427387904 && e2 > -1022 {
+        m = m << 1;
+        e2 = e2 - 1;
+    }
+    return in_soft_finish(result_sign, e2, m, sticky);
+}
+
+fn in_soft_finish(sign: Int, e: Int, m: Int, sticky: Int) -> Int {
+    // Rounds the mantissa `m`, in the top of 63 bits with its lowest bit the
+    // first dropped one, to 53 bits.
+    let whole: Int = m >> 10;
+    let guard: Int = (m >> 9) & 1;
+    let rest: Int = (m & 511) | sticky;
+    return in_soft_pack(sign, e, whole + in_soft_round_up(whole, guard, rest));
+}
+
+fn in_soft_sub(a: Int, b: Int) -> Int {
+    // The first operand that is not a number gives the result, with its sign.
+    if in_soft_is_nan(a) == 1 {
+        return in_soft_quiet(a);
+    }
+    if in_soft_is_nan(b) == 1 {
+        return in_soft_quiet(b);
+    }
+    return in_soft_add(a, b ^ -9223372036854775808);
+}
+
+fn in_soft_mul(a: Int, b: Int) -> Int {
+    if in_soft_is_nan(a) == 1 {
+        return in_soft_quiet(a);
+    }
+    if in_soft_is_nan(b) == 1 {
+        return in_soft_quiet(b);
+    }
+    let sign: Int = (a ^ b) & -9223372036854775808;
+    let ea: Int = (a >> 52) & 0x7FF;
+    let eb: Int = (b >> 52) & 0x7FF;
+    if ea == 0x7FF || eb == 0x7FF {
+        if ((a << 1) == 0) || ((b << 1) == 0) {
+            return in_soft_not_a_number();
+        }
+        return sign | 0x7FF0000000000000;
+    }
+    if ((a << 1) == 0) || ((b << 1) == 0) {
+        return sign;
+    }
+    // A normal float has a leading one that its fraction does not show.
+    let ma: Int = a & 4503599627370495;
+    let mb: Int = b & 4503599627370495;
+    let ea2: Int = -1022;
+    let eb2: Int = -1022;
+    if ea != 0 {
+        ma = ma | 4503599627370496;
+        ea2 = ea - 1023;
+    }
+    if eb != 0 {
+        mb = mb | 4503599627370496;
+        eb2 = eb - 1023;
+    }
+    while ma < 4503599627370496 {
+        ma = ma << 1;
+        ea2 = ea2 - 1;
+    }
+    while mb < 4503599627370496 {
+        mb = mb << 1;
+        eb2 = eb2 - 1;
+    }
+    // The product of two 53-bit numbers: each is cut into 27 and 26 bits.
+    let ah: Int = ma >> 26;
+    let al: Int = ma & 67108863;
+    let bh: Int = mb >> 26;
+    let bl: Int = mb & 67108863;
+    let hh: Int = ah * bh;
+    let mid: Int = ah * bl + al * bh;
+    let ll: Int = al * bl;
+    let mid_lo: Int = mid & 67108863;
+    let mid_hi: Int = mid >> 26;
+    // The product is t * 2^52 + low53. When low53 reaches 2^52 it carries
+    // into the part of the product from bit 64 up.
+    let low53: Int = (mid_lo << 26) + ll;
+    let t: Int = hh + mid_hi + (low53 >> 52);
+    let low: Int = ((t & 4095) << 52) | (low53 & 4503599627370495);
+    let high: Int = t >> 12;
+    // The top 63 bits of the product, and the rest of it.
+    let top: Int = (high << 21) | in_soft_ushr(low, 43);
+    let rest: Int = low & 8796093022207;
+    let e: Int = ea2 + eb2;
+    let m: Int = 0;
+    if top >= 4611686018427387904 {
+        // The product is at least 2^105: its leading one is bit 105.
+        m = top >> 10;
+        e = e + 1;
+        return in_soft_mul_finish(sign, e, m, (top >> 9) & 1, (top & 511) | rest);
+    }
+    m = top >> 9;
+    return in_soft_mul_finish(sign, e, m, (top >> 8) & 1, (top & 255) | rest);
+}
+
+fn in_soft_mul_finish(sign: Int, e: Int, m: Int, guard: Int, rest: Int) -> Int {
+    // `m` is the 53-bit mantissa before rounding and `guard` and `rest` the
+    // dropped bits below it.
+    let e2: Int = e;
+    let m2: Int = m;
+    let guard2: Int = guard;
+    let rest2: Int = rest;
+    if e < -1022 {
+        // The product is subnormal: the mantissa moves right.
+        let s: Int = -1022 - e;
+        if s >= 54 {
+            m2 = 0;
+            guard2 = 0;
+            rest2 = rest;
+            if m != 0 {
+                rest2 = 1;
+            }
+        } else {
+            m2 = in_soft_ushr(m, s);
+            guard2 = (m >> (s - 1)) & 1;
+            // The halfway bit that came in is now below the new one.
+            rest2 = (m & ((1 << (s - 1)) - 1)) | rest | guard;
+        }
+        e2 = -1022;
+    }
+    let rounded: Int = m2 + in_soft_round_up(m2, guard2, rest2);
+    return in_soft_pack(sign, e2, rounded);
+}
+
+fn in_soft_div(a: Int, b: Int) -> Int {
+    if in_soft_is_nan(a) == 1 {
+        return in_soft_quiet(a);
+    }
+    if in_soft_is_nan(b) == 1 {
+        return in_soft_quiet(b);
+    }
+    let sign: Int = (a ^ b) & -9223372036854775808;
+    let ea: Int = (a >> 52) & 0x7FF;
+    let eb: Int = (b >> 52) & 0x7FF;
+    if ea == 0x7FF {
+        if eb == 0x7FF {
+            return in_soft_not_a_number();
+        }
+        return sign | 0x7FF0000000000000;
+    }
+    if eb == 0x7FF {
+        return sign;
+    }
+    if ((b << 1) == 0) {
+        if ((a << 1) == 0) {
+            return in_soft_not_a_number();
+        }
+        return sign | 0x7FF0000000000000;
+    }
+    if ((a << 1) == 0) {
+        return sign;
+    }
+    // A normal float has a leading one that its fraction does not show.
+    let ma: Int = a & 4503599627370495;
+    let mb: Int = b & 4503599627370495;
+    let e: Int = -1022;
+    if ea != 0 {
+        ma = ma | 4503599627370496;
+        e = ea - 1023;
+    }
+    if eb != 0 {
+        mb = mb | 4503599627370496;
+        e = e - (eb - 1023);
+    } else {
+        e = e + 1022;
+    }
+    while ma < 4503599627370496 {
+        ma = ma << 1;
+        e = e - 1;
+    }
+    while mb < 4503599627370496 {
+        mb = mb << 1;
+        e = e + 1;
+    }
+    if ma < mb {
+        // The quotient is then between one half and one: doubling makes it
+        // between one and two.
+        ma = ma << 1;
+        e = e - 1;
+    }
+    // Long division gives the quotient as a one and sixty fraction bits.
+    let rem: Int = ma - mb;
+    let q: Int = 1;
+    let i: Int = 0;
+    while i < 60 {
+        rem = rem << 1;
+        q = q << 1;
+        if rem >= mb {
+            rem = rem - mb;
+            q = q | 1;
+        }
+        i = i + 1;
+    }
+    let sticky: Int = 0;
+    if rem != 0 {
+        sticky = 1;
+    }
+    let m: Int = 0;
+    let guard: Int = 0;
+    let rest: Int = 0;
+    let e2: Int = e;
+    // The quotient has a leading one in bit 60. The mantissa keeps bits 8 to
+    // 60 and drops the rest.
+    let k: Int = 8;
+    if e < -1022 {
+        // The quotient is subnormal: the mantissa moves further right.
+        e2 = -1022;
+        k = 8 + (-1022 - e);
+    }
+    if k <= 60 {
+        m = in_soft_ushr(q, k);
+        guard = (q >> (k - 1)) & 1;
+        rest = (q & ((1 << (k - 1)) - 1)) | sticky;
+    } else {
+        if k == 61 {
+            // The leading one is the first dropped bit.
+            guard = 1;
+            rest = (q & 1152921504606846975) | sticky;
+        } else {
+            rest = 1;
+        }
+    }
+    let rounded: Int = m + in_soft_round_up(m, guard, rest);
+    return in_soft_pack(sign, e2, rounded);
+}
+
+// Whether `a` is less than `b` (1), equal (0), greater (2), or not to be
+// compared because one is not a number (3).
+fn in_soft_cmp(a: Int, b: Int) -> Int {
+    if in_soft_is_nan(a) == 1 || in_soft_is_nan(b) == 1 {
+        return 3;
+    }
+    if ((a << 1) == 0) && ((b << 1) == 0) {
+        return 0;
+    }
+    // A float as a whole number that orders like its value: a ((x < 0)) float
+    // has its magnitude bits inverted.
+    let ka: Int = a;
+    let kb: Int = b;
+    if a < 0 {
+        ka = a ^ 0x7FFFFFFFFFFFFFFF;
+    }
+    if b < 0 {
+        kb = b ^ 0x7FFFFFFFFFFFFFFF;
+    }
+    if ka < kb {
+        return 1;
+    }
+    if ka > kb {
+        return 2;
+    }
+    return 0;
+}
+
+// The nearest 64-bit float to a whole number read as unsigned.
+fn in_soft_u64_to_f64(i: Int) -> Int {
+    if i >= 0 {
+        return in_soft_i64_to_f64(i);
+    }
+    // From 2^63 up: halve first, which rounds to nearest, then double.
+    let half: Int = in_soft_ushr(i, 1) | (i & 1);
+    return in_soft_i64_to_f64(half) + 4503599627370496;
+}
+
+// The nearest 32-bit float to a whole number read as unsigned.
+fn in_soft_u64_to_f32(i: Int) -> Int {
+    if i >= 0 {
+        return in_soft_i64_to_f32(i);
+    }
+    let half: Int = in_soft_ushr(i, 1) | (i & 1);
+    return in_soft_i64_to_f32(half) + 4503599627370496;
+}
+
+// The nearest 32-bit float, as a 64-bit one.
+fn in_soft_round_f32(x: Int) -> Int {
+    let e: Int = (x >> 52) & 0x7FF;
+    let sign: Int = x & -9223372036854775808;
+    if e == 0x7FF {
+        if in_soft_is_nan(x) == 1 {
+            // Narrowed to 32 bits and widened again, as the registers do it:
+            // quiet, and with only the top of the payload left.
+            let high: Int = ((x & 4503599627370495) >> 29) | 4194304;
+            return sign | 0x7FF0000000000000 | (high << 29);
+        }
+        return x;
+    }
+    if e == 0 {
+        // Below the smallest 32-bit float: the nearest is a signed zero.
+        return sign;
+    }
+    let m: Int = (x & 4503599627370495) | 4503599627370496;
+    let e2: Int = e - 1023;
+    let m2: Int = m;
+    let guard: Int = 0;
+    let rest: Int = 0;
+    let e3: Int = e2;
+    if e2 < -126 {
+        // Subnormal in 32 bits: at most 23 fraction bits, moved right.
+        // The fraction of a 32-bit subnormal is the value times 2^149.
+        let s: Int = -97 - e2;
+        if s >= 54 {
+            return sign;
+        }
+        m2 = in_soft_ushr(m, s);
+        guard = (m >> (s - 1)) & 1;
+        if (m & ((1 << (s - 1)) - 1)) != 0 {
+            rest = 1;
+        }
+        let rounded: Int = m2 + in_soft_round_up(m2, guard, rest);
+        // The fraction bits of the 32-bit float, expanded to 64 bits.
+        return in_soft_from_f32_bits((sign >> 32) | rounded);
+    }
+    // In 24 bits: the fraction keeps its top 23 bits.
+    m2 = m >> 29;
+    guard = (m >> 28) & 1;
+    if (m & 268435455) != 0 {
+        rest = 1;
+    }
+    let rounded: Int = m2 + in_soft_round_up(m2, guard, rest);
+    if rounded >= 16777216 {
+        m2 = 8388608;
+        e3 = e2 + 1;
+    } else {
+        m2 = rounded;
+    }
+    if e3 > 127 {
+        return sign | 0x7FF0000000000000;
+    }
+    return sign | ((e3 + 1023) << 52) | ((m2 & 8388607) << 29);
+}
+
+// The 32 bits of the nearest 32-bit float, held in an `Int` without a sign of
+// its own.
+fn in_soft_f32_bits(x: Int) -> Int {
+    let e: Int = (x >> 52) & 0x7FF;
+    let sign: Int = in_soft_ushr(x, 32) & 2147483648;
+    if e == 0x7FF {
+        if in_soft_is_nan(x) == 1 {
+            // The top of the payload is kept, as a machine with vector
+            // registers keeps it, and never narrows to infinity.
+            let high: Int = (x & 4503599627370495) >> 29;
+            if high == 0 {
+                high = 1;
+            }
+            return sign | 2139095040 | high;
+        }
+        return sign | 2139095040;
+    }
+    // A value with more precision than 32 bits have takes the nearest 32-bit
+    // float first, as a machine with vector registers narrows it.
+    let value: Int = in_soft_round_f32(x);
+    let e2: Int = (value >> 52) & 0x7FF;
+    if e2 == 0x7FF {
+        return sign | 2139095040;
+    }
+    if e2 == 0 {
+        return sign;
+    }
+    if e2 < 897 {
+        // A 32-bit subnormal: value = fraction * 2^-149.
+        let m: Int = (value & 4503599627370495) | 4503599627370496;
+        return sign | in_soft_ushr(m, 926 - e2);
+    }
+    return sign | ((e2 - 896) << 23) | ((value >> 29) & 8388607);
+}
+
+// The 64-bit float with the 32 bits of a float.
+fn in_soft_from_f32_bits(u: Int) -> Int {
+    let sign: Int = (u & -2147483648) << 32;
+    let e: Int = (u >> 23) & 0xFF;
+    let f: Int = u & 8388607;
+    if e == 0xFF {
+        return sign | 0x7FF0000000000000 | (f << 29);
+    }
+    if e == 0 {
+        if f == 0 {
+            return sign;
+        }
+        let m: Int = f;
+        let e2: Int = -126;
+        while m < 8388608 {
+            m = m << 1;
+            e2 = e2 - 1;
+        }
+        return sign | ((e2 + 1023) << 52) | ((m & 8388607) << 29);
+    }
+    return sign | ((e + 896) << 52) | (f << 29);
+}
+
+// The nearest 32-bit float to a whole number, as a 64-bit one.
+fn in_soft_i64_to_f32(i: Int) -> Int {
+    if i == 0 {
+        return 0;
+    }
+    let sign: Int = 0;
+    let mag: Int = i;
+    if i < 0 {
+        sign = -9223372036854775808;
+        mag = (i ^ -1) + 1;
+    }
+    // The top 25 bits of the magnitude, aligned to bit 24, and the rest.
+    let top: Int = 0;
+    let rest: Int = 0;
+    let e: Int = 0;
+    if mag < 0 {
+        // Only the smallest number has bit 63 set.
+        top = 16777216;
+        e = 63;
+    } else {
+        let shifts: Int = 0;
+        while mag < 4611686018427387904 && mag > 0 {
+            mag = mag << 1;
+            shifts = shifts + 1;
+        }
+        top = mag >> 38;
+        rest = mag & 274877906943;
+        e = 62 - shifts;
+    }
+    let rounded: Int = (top >> 1) + in_soft_round_up(top >> 1, top & 1, rest);
+    if rounded >= 16777216 {
+        return sign | (((e + 1024) << 52)) | 0;
+    }
+    return sign | ((e + 1023) << 52) | ((rounded & 8388607) << 29);
+}
+
+// The nearest 64-bit float to a whole number.
+fn in_soft_i64_to_f64(i: Int) -> Int {
+    if i == 0 {
+        return 0;
+    }
+    let sign: Int = 0;
+    let mag: Int = i;
+    if i < 0 {
+        sign = -9223372036854775808;
+        mag = (i ^ -1) + 1;
+    }
+    let top: Int = 0;
+    let rest: Int = 0;
+    let e: Int = 0;
+    if mag < 0 {
+        top = 9007199254740992;
+        e = 63;
+    } else {
+        let shifts: Int = 0;
+        while mag < 4611686018427387904 && mag > 0 {
+            mag = mag << 1;
+            shifts = shifts + 1;
+        }
+        top = mag >> 9;
+        rest = mag & 511;
+        e = 62 - shifts;
+    }
+    let rounded: Int = (top >> 1) + in_soft_round_up(top >> 1, top & 1, rest);
+    if rounded >= 9007199254740992 {
+        return sign | ((e + 1024) << 52);
+    }
+    return sign | ((e + 1023) << 52) | (rounded & 4503599627370495);
+}
+
+// The whole number toward zero, stopping at the limits of 64 bits. Zero for
+// a float that is not a number.
+fn in_soft_to_i64(x: Int) -> Int {
+    if in_soft_is_nan(x) == 1 {
+        return 0;
+    }
+    let e: Int = (x >> 52) & 0x7FF;
+    if e == 0x7FF {
+        if ((x < 0)) {
+            return -9223372036854775808;
+        }
+        return 9223372036854775807;
+    }
+    if e == 0 {
+        return 0;
+    }
+    let m: Int = (x & 4503599627370495) | 4503599627370496;
+    let e2: Int = e - 1023;
+    if e2 < 0 {
+        return 0;
+    }
+    if e2 > 63 {
+        if ((x < 0)) {
+            return -9223372036854775808;
+        }
+        return 9223372036854775807;
+    }
+    if e2 == 63 {
+        if m != 4503599627370496 {
+            if ((x < 0)) {
+                return -9223372036854775808;
+            }
+            return 9223372036854775807;
+        }
+        if ((x < 0)) {
+            return -9223372036854775808;
+        }
+        return 9223372036854775807;
+    }
+    let value: Int = 0;
+    if e2 >= 52 {
+        value = m << (e2 - 52);
+    } else {
+        value = m >> (52 - e2);
+    }
+    if ((x < 0)) {
+        return -value;
+    }
+    return value;
+}
+
+// The whole number toward zero as a machine with vector registers gives it:
+// a float that is not a number, or 2^63 or more, gives the smallest number.
+fn in_soft_to_i64_indefinite(x: Int) -> Int {
+    if in_soft_is_nan(x) == 1 {
+        return -9223372036854775808;
+    }
+    let value: Int = in_soft_to_i64(x);
+    if value == 9223372036854775807 && x >= 4618441417868443648 {
+        return -9223372036854775808;
+    }
+    return value;
+}
+
+// The whole number toward zero as an unsigned 64-bit pattern, stopping at the
+// limits. A ((x < 0)) float gives zero, and so does one that is not a number.
+fn in_soft_to_u64(x: Int) -> Int {
+    if in_soft_is_nan(x) == 1 || x < 0 {
+        return 0;
+    }
+    let e: Int = (x >> 52) & 0x7FF;
+    if e == 0x7FF {
+        return -1;
+    }
+    if e == 0 {
+        return 0;
+    }
+    let m: Int = (x & 4503599627370495) | 4503599627370496;
+    let e2: Int = e - 1023;
+    if e2 < 0 {
+        return 0;
+    }
+    if e2 >= 64 {
+        return -1;
+    }
+    if e2 >= 52 {
+        return m << (e2 - 52);
+    }
+    return m >> (52 - e2);
+}

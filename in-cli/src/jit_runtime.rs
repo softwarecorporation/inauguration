@@ -2835,6 +2835,49 @@ fn main(op: Int) -> Int {
         }
     }
 
+    /// A value of 64 bits that becomes a subnormal of 32 bits loses bits when
+    /// it is rounded. Halfway between two such subnormals it goes to the even
+    /// one, as the processor makes it, and not away from zero.
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn ties_between_subnormals_of_32_bits_go_to_the_even_one_in_software() {
+        let source = format!(
+            "{}\nfn probe(bits: Int) -> Int {{ return in_soft_round_f32(bits); }}\nfn main() -> Int {{ return 0; }}",
+            crate::native_emit::soft_float::RUNTIME
+        );
+        let module = crate::in_lang_parse::parse_in_source(&source).unwrap();
+        let runtime = runtime_for_module(&module, crate::emit_profile::EmitProfile::Default);
+        let mut values = vec![
+            // 2^-150 lies halfway between zero and the smallest subnormal.
+            0x3690_0000_0000_0000u64,
+            0x3690_0000_0000_0001,
+            0x368f_ffff_ffff_ffff,
+            0x3800_0000_2000_0000,
+            0x37f0_0000_4000_0000,
+        ];
+        // A float with the exponent `power` from -149 to -127, and a mantissa
+        // of 64 bits that lies halfway between two mantissas of 23 bits, or
+        // just below or above the halfway point.
+        for power in -149i32..=-127 {
+            let shift = -98 - power;
+            for whole in 0..4u64 {
+                let halfway = (whole << shift) | (1u64 << (shift - 1));
+                for around in [halfway - 1, halfway, halfway + 1] {
+                    values.push((((power + 1023) as u64) << 52) | around);
+                }
+            }
+        }
+        for bits in values {
+            // The runtime gives the nearest 32-bit float as a 64-bit one.
+            let expected = f64::from(f64::from_bits(bits) as f32).to_bits() as i64;
+            assert_eq!(
+                unsafe { runtime.invoke("probe", &[bits as i64]) },
+                Some(expected),
+                "{bits:#x}"
+            );
+        }
+    }
+
     #[test]
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn f32_operations_give_the_bits_rust_gives() {
