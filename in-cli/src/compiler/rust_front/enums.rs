@@ -97,12 +97,23 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
 }
 
 pub(super) fn pattern(pattern: &syn::Pat) -> String {
+    lower_pattern(pattern)
+        .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()))
+}
+
+fn lower_pattern(
+    pattern: &syn::Pat,
+) -> Result<String, crate::core_ir::type_proofs::ResolutionFailure> {
     let identifier_path;
     let (path, payload) = match pattern {
-        syn::Pat::Paren(value) => return self::pattern(&value.pat),
+        syn::Pat::Paren(value) => return lower_pattern(&value.pat),
         syn::Pat::Tuple(value) => {
-            let items = value.elems.iter().map(self::pattern).collect::<Vec<_>>();
-            return format!("({})", items.join(", "));
+            let items = value
+                .elems
+                .iter()
+                .map(lower_pattern)
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("({})", items.join(", ")));
         }
         syn::Pat::TupleStruct(value) => (
             &value.path,
@@ -110,8 +121,10 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
                 .elems
                 .iter()
                 .enumerate()
-                .map(|(index, pattern)| (index.to_string(), self::pattern(pattern)))
-                .collect::<Vec<_>>(),
+                .map(|(index, pattern)| {
+                    lower_pattern(pattern).map(|value| (index.to_string(), value))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         syn::Pat::Struct(value) => (
             &value.path,
@@ -119,24 +132,20 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
                 .fields
                 .iter()
                 .map(|field| {
-                    (
-                        compact_rust_tokens(&field.member),
-                        self::pattern(&field.pat),
-                    )
+                    lower_pattern(&field.pat)
+                        .map(|value| (compact_rust_tokens(&field.member), value))
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         syn::Pat::Path(value) => (&value.path, vec![]),
         syn::Pat::Ident(value) if value.by_ref.is_none() && value.subpat.is_none() => {
             identifier_path = syn::Path::from(value.ident.clone());
             (&identifier_path, vec![])
         }
-        _ => return pattern.to_token_stream().to_string(),
+        _ => return Ok(pattern.to_token_stream().to_string()),
     };
-    let (owner, variant, tag) = match type_aliases::resolve_enum_variant(path, true) {
-        Ok(Some(value)) => value,
-        Ok(None) => return pattern.to_token_stream().to_string(),
-        Err(failure) => return format!("#unowned-enum-pattern:{}", failure.symbol()),
+    let Some((owner, variant, tag)) = type_aliases::resolve_enum_variant(path, true)? else {
+        return Ok(pattern.to_token_stream().to_string());
     };
     let valid_shape = match (pattern, &variant.fields) {
         (syn::Pat::TupleStruct(pattern), syn::Fields::Unnamed(fields)) => {
@@ -161,7 +170,7 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         _ => false,
     };
     if !valid_shape {
-        return pattern.to_token_stream().to_string();
+        return Ok(pattern.to_token_stream().to_string());
     }
     if owner == crate::core_ir::rust_options::OWNER {
         let marker = if variant.ident == "Some" {
@@ -169,14 +178,14 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         } else {
             crate::core_ir::rust_options::NONE_PATTERN
         };
-        return format!(
+        return Ok(format!(
             "{marker}{{{}}}",
             payload
                 .into_iter()
                 .map(|(field, value)| format!("_{field}:{value}"))
                 .collect::<Vec<_>>()
                 .join(",")
-        );
+        ));
     }
     let mut fields = vec![format!("__discriminant:{tag}")];
     fields.extend(
@@ -184,7 +193,7 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
             .into_iter()
             .map(|(field, value)| format!("{}_{field}:{value}", variant.ident)),
     );
-    format!("{owner}{{{}}}", fields.join(","))
+    Ok(format!("{owner}{{{}}}", fields.join(",")))
 }
 
 pub(super) fn path_value(path: &syn::Path, call_target: bool) -> Option<Expr> {

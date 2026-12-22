@@ -159,10 +159,16 @@ fn lookup(
                     let Binding::Visible(binding, visibility) = value else {
                         return Err(unsupported("ambiguous value pattern"));
                     };
-                    if matches!(binding.as_ref(), Binding::Constant(_))
-                        && visibility_extent(visibility, &frame.module)?.permits(access)
-                    {
-                        return Err(unsupported("constant value pattern"));
+                    if visibility_extent(visibility, &frame.module)?.permits(access) {
+                        match binding.as_ref() {
+                            Binding::Constant(_) => {
+                                return Err(unsupported("constant value pattern"));
+                            }
+                            Binding::Conditional => {
+                                return Err(unsupported("ambiguous value pattern"));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 return Ok(None);

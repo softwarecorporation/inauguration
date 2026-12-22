@@ -431,7 +431,11 @@ impl Scope {
                 };
                 let value_only = matches!(&binding, Binding::Value | Binding::Constant(..));
                 let binding = if presence == Presence::Conditional {
-                    Binding::Conditional
+                    if value_only {
+                        Binding::Visible(Box::new(Binding::Conditional), visibility.clone())
+                    } else {
+                        Binding::Conditional
+                    }
                 } else {
                     Binding::Visible(Box::new(binding), visibility.clone())
                 };
