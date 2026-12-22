@@ -1136,8 +1136,13 @@ fn lower_function(
 
     if noalias.is_empty()
         && TL_NATIVE_MODE.with(|mode| *mode.borrow())
-        && let Some(code) = lower_f32::leaf(func)
+        && let Some((code, calls)) = lower_f32::lower(func, functions)
     {
+        let start = emitter.len();
+        for mut call in calls {
+            call.site += start;
+            pending_calls.push(call);
+        }
         emitter.bytes.extend(code.bytes);
         return Ok(());
     }
