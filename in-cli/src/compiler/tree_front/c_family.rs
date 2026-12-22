@@ -1069,7 +1069,14 @@ fn c_destination_typ(src: &[u8], specifier: Node<'_>) -> Typ {
     let text = c_type_specifier_text(src, specifier);
     c_fixed_integer_name(&text)
         .map(|name| Typ::Named(format!("#integer-{name}")))
-        .unwrap_or_else(|| c_typ_from_decl_specifier_text(node_txt(src, specifier)))
+        .unwrap_or_else(|| {
+            // Strip comments between numeric keywords without splitting C++ names like Ns::Widget.
+            if specifier.kind() == "sized_type_specifier" {
+                c_typ_from_decl_specifier_text(&text)
+            } else {
+                c_typ_from_decl_specifier_text(node_txt(src, specifier))
+            }
+        })
 }
 
 fn c_cast_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
@@ -1575,6 +1582,34 @@ mod definition_parameter_tests {
             extract_cpp_with_classes(source.as_bytes(), tree.root_node())
         } else {
             extract_c(source.as_bytes(), tree.root_node())
+        }
+    }
+
+    #[test]
+    fn c_header_ignores_void_comments_in_word_returns() {
+        let module = parse_c_header("unsigned /* void */ long measure(void);").unwrap();
+        let Decl::Function { params, ret, .. } = &module.decls[0] else {
+            panic!("measure")
+        };
+        assert!(params.is_empty());
+        assert_eq!(*ret, Typ::Int);
+    }
+
+    #[test]
+    fn word_parameters_ignore_void_comments_in_headers_and_definitions() {
+        let signature = "unsigned /* void */ long measure(unsigned /* void */ long x)";
+        let definition = format!("{signature} {{ return x; }}");
+        for decls in [
+            parse_c_header(&format!("{signature};")).map(|m| m.decls),
+            parse(&definition, false),
+            parse(&definition, true),
+        ] {
+            let decls = decls.unwrap();
+            let Decl::Function { params, ret, .. } = &decls[0] else {
+                panic!("measure")
+            };
+            assert_eq!(params, &[("x".into(), Typ::Int)]);
+            assert_eq!(*ret, Typ::Int);
         }
     }
 
