@@ -335,16 +335,32 @@ fn main() -> void { return }
         // Back-edge unconditional B must be a backward branch: either the
         // 16-bit form (0xExxx, imm11 > 0x400 for backward) or the 32-bit B.W
         // (low halfword 0x9xxx in memory).
-        let words = result.code.as_chunks::<2>().0;
-        let has_backward_b = words.iter().any(|w| {
+        assert!(
+            has_backward_branch(&result.code),
+            "while back-edge missing signed imm11 b"
+        );
+    }
+
+    /// Whether the code has an unconditional branch to an earlier halfword:
+    /// the 16-bit form (0xExxx, imm11 > 0x400 for backward) or the 32-bit B.W
+    /// (low halfword 0x9xxx in memory).
+    fn has_backward_branch(code: &[u8]) -> bool {
+        let words = code.as_chunks::<2>().0;
+        words.iter().any(|w| {
             let insn = u16::from_le_bytes(*w);
             (insn & 0xF800) == 0xE000 && (insn & 0x0400) != 0
         }) || words.windows(2).any(|w| {
             let hw1 = u16::from_le_bytes(w[0]);
             let hw2 = u16::from_le_bytes(w[1]);
             (hw1 & 0xF800) == 0xF000 && (hw1 & 0x0400) != 0 && (hw2 & 0xD000) == 0x9000
-        });
-        assert!(has_backward_b, "while back-edge missing signed imm11 b");
+        })
+    }
+
+    #[test]
+    fn rejects_unaligned_branch_pattern() {
+        // Read one byte out of place, `00 E4` reads as `E400`, a backward
+        // branch. No halfword of this code is a branch.
+        assert!(!has_backward_branch(&[0x00, 0x00, 0xE4, 0x00]));
     }
 
     #[test]
