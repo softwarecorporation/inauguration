@@ -184,6 +184,8 @@ A generic function or `impl Trait` parameter specializes once a call's argument 
 
 Lifetimes, const parameters, type-parameter defaults, associated-type bindings on a bound, `?Sized` and bounds on types other than the function's own type parameters still require constraint resolution and are refused. So are bounds on auto traits and on `Copy`, which act without a method call that could prove them.
 
+Rust aliases resolve `Vec<T>`, `std::vec::Vec<T>` and `alloc::vec::Vec<T>` after lexical lookup. The runtime type retains the resolved element, including in tuples and `Option` payloads. An unresolved element, a nominal name without a proven element layout, or an extra allocator argument remains unsupported.
+
 ## Integer-to-floating casts
 
 Rust integer-to-floating casts retain the source signedness and destination precision. Canonical `int-to-float` / `uint-to-float` produce Float64; `int-to-float-f32` / `uint-to-float-f32` round directly from the signed or unsigned 64-bit integer to Float32 before widening into the Float64 carrier. This avoids double rounding through Float64. Unsigned sources retain their complete word bits. These operations require resolved integer operands and evaluate them once.
