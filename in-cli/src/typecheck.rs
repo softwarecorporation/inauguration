@@ -2310,6 +2310,26 @@ impl TypeChecker {
             {
                 // shortcut: owned iterator adapters keep their receiver until iterator values are modeled.
                 *expr = args[0].clone();
+            } else if matches!(method, "is_some" | "is_none")
+                && args.len() == 1
+                && let Typ::Named(name) =
+                    crate::core_ir::rust_references::aggregate_referent(&receiver)
+                        .as_ref()
+                        .unwrap_or(&receiver)
+                && crate::core_ir::rust_options::payload(name).is_some()
+            {
+                let tag = Expr::Field {
+                    base: Box::new(args.remove(0)),
+                    name: "tag".into(),
+                };
+                *expr = if method == "is_none" {
+                    Expr::Unary {
+                        op: "!".into(),
+                        expr: Box::new(tag),
+                    }
+                } else {
+                    tag
+                };
             } else if crate::core_atomic::Kind::from_type(&receiver).is_some()
                 || matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
             {
