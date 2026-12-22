@@ -53,6 +53,7 @@ struct Crate {
     version: String,
     source: Source,
     features: Vec<String>,
+    bytes_u32: Option<String>,
 }
 
 enum Source {
@@ -98,10 +99,22 @@ impl Crate {
             }
         };
         let mut features = Vec::new();
+        let mut bytes_u32 = None;
         for (option, value) in &dependency.build {
+            if option == "bytes-u32" {
+                if syn::parse_str::<syn::Ident>(value).is_err()
+                    || crate::package_discover::sanitize_symbol_component(value) != *value
+                {
+                    return Err(format!(
+                        "Rust dependency `{key}` needs one ASCII function name for `bytes-u32`"
+                    ));
+                }
+                bytes_u32 = Some(value.clone());
+                continue;
+            }
             if option != "features" {
                 return Err(format!(
-                    "Rust dependency `{key}` takes `features` under `build`, not `{option}`"
+                    "Rust dependency `{key}` takes `features` or `bytes-u32` under `build`, not `{option}`"
                 ));
             }
             features.extend(
@@ -117,6 +130,7 @@ impl Crate {
             version: dependency.version.clone(),
             source,
             features,
+            bytes_u32,
         })
     }
 }
@@ -207,8 +221,25 @@ impl RustPackage {
     /// keeps the code of each one in the static library.
     fn lib_source(&self) -> String {
         let mut lib = String::new();
-        for index in 0..self.crates.len() {
+        for (index, dependency) in self.crates.iter().enumerate() {
             writeln!(lib, "pub extern crate dep{index};").unwrap();
+            // Borrow a prefix of a local word, never a pointer supplied by .in.
+            // Every u32 fits in Int, leaving -1 for an invalid byte count.
+            if let Some(function) = &dependency.bytes_u32 {
+                let name = crate::package_discover::sanitize_symbol_component(&dependency.name);
+                writeln!(
+                    lib,
+                    r#"#[no_mangle]
+pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
+    let call: fn(&[u8]) -> u32 = dep{index}::{function};
+    match word.to_le_bytes().get(..count as usize) {{
+        Some(bytes) => i64::from(call(bytes)),
+        None => -1,
+    }}
+}}"#
+                )
+                .unwrap();
+            }
         }
         lib
     }
@@ -437,7 +468,11 @@ mod tests {
             ),
             (
                 "  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n    build:\n      default-features: \"false\"\n",
-                "takes `features` under `build`, not `default-features`",
+                "takes `features` or `bytes-u32` under `build`, not `default-features`",
+            ),
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    build:\n      bytes-u32: hash();oops\n",
+                "needs one ASCII function name",
             ),
             (
                 "  cargo:adder:\n    kind: rust\n    version: 0.1.0\n",

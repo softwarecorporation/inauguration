@@ -55,6 +55,28 @@ EOF
     "$IN" build --path "$online"
     exits "$online/.build/rust/app" 42
     echo "crates.io: libz-rs-sys returned 42"
+
+    cat > "$online/inauguration.package" <<'EOF'
+name: online
+version: 0.1.0
+entry: main.in
+dependencies:
+  crc32fast:
+    kind: rust
+    version: =1.5.0
+    build:
+      bytes-u32: hash
+EOF
+    cat > "$online/main.in" <<'EOF'
+extern c fn in_bytes_crc32fast_hash(word: Int, count: Int) -> Int;
+fn main() -> Int {
+    if in_bytes_crc32fast_hash(16711745, 3) == 2736509288 { return 42; }
+    return 1;
+}
+EOF
+    "$IN" build --path "$online"
+    exits "$online/.build/rust/app" 42
+    echo 'crates.io: crc32fast::hash matched the CRC of [65, 0, 255]'
 fi
 
 # One copy of the crate for each of the three places it is found by. The copy
@@ -117,6 +139,33 @@ sed -i.bak 's/a + b$/a + b + 1/' "$tmp/path-crate/src/lib.rs"
 "$IN" build --path "$tmp/path"
 exits "$tmp/path/.build/rust/app" 43
 echo "path: an edited crate returns 43"
+
+# The crate has no C export for this Rust slice function.
+cat >> "$tmp/path-crate/src/lib.rs" <<'EOF'
+pub fn sum(bytes: &[u8]) -> u32 { bytes.iter().map(|&b| u32::from(b)).sum() }
+EOF
+printf '    build:\n      bytes-u32: sum\n' >> "$tmp/path/inauguration.package"
+cat > "$tmp/path/main.in" <<'EOF'
+extern c fn in_bytes_fixture_add_sum(word: Int, count: Int) -> Int;
+fn main() -> Int {
+    if in_bytes_fixture_add_sum(513, 1) != 1 { return 1; }
+    if in_bytes_fixture_add_sum(513, 0) != 0 { return 2; }
+    if in_bytes_fixture_add_sum(-1, 8) != 2040 { return 3; }
+    if in_bytes_fixture_add_sum(513, 9) != -1 { return 4; }
+    if in_bytes_fixture_add_sum(513, -1) != -1 { return 5; }
+    return 42;
+}
+EOF
+"$IN" build --path "$tmp/path"
+exits "$tmp/path/.build/rust/app" 42
+echo 'slice: zero to eight bytes accepted, invalid lengths rejected'
+sed -i.bak 's/bytes-u32: sum/bytes-u32: fixture_add/' "$tmp/path/inauguration.package"
+if "$IN" build --path "$tmp/path" > "$tmp/signature.log" 2>&1; then
+    fail 'accepted an integer adder as a slice function'
+fi
+grep -q 'mismatched types' "$tmp/signature.log" || fail 'missing Rust signature diagnostic'
+sed -i.bak '/^    build:/,$d' "$tmp/path/inauguration.package"
+cp "$program" "$tmp/path/main.in"
 
 # A dependency must name one commit of a repository.
 sed -i.bak "s/rev: .*/rev: main/" "$tmp/git/inauguration.package"

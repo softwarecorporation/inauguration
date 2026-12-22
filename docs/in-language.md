@@ -185,8 +185,26 @@ separated by commas. `in install` leaves a Rust dependency alone: nothing of it
 is installed before a build. Build only packages that you trust, because Cargo
 runs the build scripts and the procedural macros of a crate.
 
-A crate must be a library that Cargo can depend on, and it must export each
-function that the program calls with a C interface: a symbol that keeps its
+A crate must be a library that Cargo can depend on. For one safe Rust function
+with the signature `fn(&[u8]) -> u32`, the build can generate a C wrapper:
+
+```yaml
+dependencies:
+  crc32fast:
+    kind: rust
+    version: =1.5.0
+    build:
+      bytes-u32: hash
+```
+
+Declare `extern c fn in_bytes_crc32fast_hash(word: Int, count: Int) -> Int;`.
+The wrapper passes the first `count` bytes of `word` in little-endian order.
+For example, `in_bytes_crc32fast_hash(16711745, 3)` hashes `[65, 0, 255]` and
+returns `2736509288`. Counts outside 0 through 8 return `-1` without calling
+Rust. Use a single ASCII function name at the crate root. In the wrapper name,
+replace hyphens in the crate name with underscores.
+
+For other functions, the crate must export a C interface: a symbol that keeps its
 name and takes and returns C-compatible values. In `adder/src/lib.rs` (Rust
 2021 edition; use `#[unsafe(no_mangle)]` in the 2024 edition):
 
