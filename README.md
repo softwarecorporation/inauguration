@@ -132,7 +132,7 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 | Compiler daemon | Unix socket server, eval/build path |
 | Self-hosting (native) | in progress |
 
-A generic function or `impl Trait` parameter specializes when a call's argument types are known. A trait bound is checked where the function body uses it: each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. A bound that the body never uses is accepted without a check, which is a deliberate difference from rustc.
+A generic function or `impl Trait` parameter specializes when a call's argument types are known. For imported traits, an unrelated nested `impl` does not prevent specialization. Each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. An unused deferred bound is accepted without a check, which is a deliberate difference from rustc. Local trait bounds still require a complete implementation catalog.
 
 ## Procedural macros the compiler expands
 
