@@ -596,21 +596,44 @@ pub(crate) fn initialization_errors_by_global(decls: &[Decl]) -> HashMap<String,
 /// Direct whole-module emission treats all emitted functions/initializers as
 /// roots. Owned executable selection instead uses the function error query.
 pub(crate) fn check_definite_initialization(module: &UnifiedModule) -> Result<(), String> {
+    check_definite_initialization_of(module, &|_| true)
+}
+
+/// `check_definite_initialization` for the functions and globals `live` names.
+/// A declaration the entry cannot reach is not compiled into the executable,
+/// so a read before assignment there cannot run.
+pub(crate) fn check_definite_initialization_of(
+    module: &UnifiedModule,
+    live: &impl Fn(&str) -> bool,
+) -> Result<(), String> {
     let (functions, globals) = errors_in_declarations(&module.decls);
+    let mut beyond = 0;
     let mut errors: Vec<_> = functions
         .into_iter()
-        .map(|(name, error)| (format!("function {name}"), error))
+        .map(|(name, error)| (name, error, "function"))
         .chain(
             globals
                 .into_iter()
-                .map(|(name, error)| (format!("global {name}"), error)),
+                .map(|(name, error)| (name, error, "global")),
         )
+        .filter_map(|(name, error, kind)| {
+            if live(&name) {
+                Some((format!("{kind} {name}"), error))
+            } else {
+                beyond += 1;
+                None
+            }
+        })
         .collect();
     errors.sort_by(|left, right| left.0.cmp(&right.0));
-    if let Some((_, error)) = errors.into_iter().next() {
-        Err(error)
-    } else {
-        Ok(())
+    if beyond > 0 {
+        eprintln!(
+            "in: {beyond} declarations the entry cannot reach read a variable before assignment"
+        );
+    }
+    match errors.into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
     }
 }
 
