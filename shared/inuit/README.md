@@ -1,10 +1,17 @@
 # Inuit from a program in `.in`
 
 Inuit draws screens that are described in `.inui` files. It is a project of its
-own, `softwarecorporation/inuit`. Its core builds without an operating system,
-and this directory is how a program written in `.in` reaches it.
+own, `softwarecorporation/inuit`. This directory is how a program written in
+`.in` reaches it, through two interfaces:
 
-## The library
+- the hosted interface, which draws a template or View IR into a picture and an
+  element tree, in the process it runs in;
+- the interface of the guest, which draws into a buffer of pixels and which a
+  machine without an operating system also uses.
+
+Both are linked into `in` by one archive. Neither runs a child process.
+
+## Build
 
 The bindings require the opt-in `inuit` Cargo feature and a hosted 64-bit
 macOS or Linux JIT. They are not available in standalone binaries or guests.
@@ -16,31 +23,97 @@ export CARGO_TARGET_DIR="$PWD/in-cli/target"
 cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked
 export INUIT_LIB_DIR="$CARGO_TARGET_DIR/release"
 cargo build --manifest-path in-cli/Cargo.toml --features inuit --locked --bin in
-cargo test --manifest-path in-cli/Cargo.toml --features inuit --locked --lib inuit_render_draws
+cargo test --manifest-path in-cli/Cargo.toml --features inuit --locked --lib inuit
+cargo test --manifest-path in-cli/Cargo.toml --features inuit --locked --bin in inuit
 ```
 
-The archive builds from a pinned revision of `inuit-abi`. Cargo fetches it
-only for the separate host build. Default builds need neither Inuit nor the
-archive. The test uses the checked-in `examples/scene` inputs from that
+The archive `libinuit_for_inauguration.a` builds from a pinned revision of
+Inuit. Cargo fetches it only for the separate host build. Default builds need
+neither Inuit nor the archive. The tests use the checked-in screen from that
 revision and the system's DejaVu Sans (Ubuntu) or Arial (macOS).
 
 Only run trusted programs with these bindings. The JIT checks argument types
-and counts but cannot check the memory behind a pointer. Import the declarations:
+and counts but cannot check the memory behind a pointer.
+
+## The hosted interface
+
+Import the declarations:
+
+```in
+import "shared/inuit/host.in"
+```
+
+Each argument is an `Int` holding a pointer or a number of bytes. The caller
+lends a request of 216 bytes and a report of 32 bytes, and fills the request
+with these functions, in this order:
+
+| Function | Sets |
+| --- | --- |
+| `inuit-host-start(request)` | Every byte of the request to zero, then version 1. Call it first. |
+| `inuit-host-view-ir(request)` | That the screen is View IR as JSON. Without it the screen is a template. |
+| `inuit-host-screen(request, data, len)` | The screen: a UTF-8 template or View IR. |
+| `inuit-host-context(request, data, len)` | One JSON object that the bindings of the screen name. |
+| `inuit-host-folder(request, data, len)` | A UTF-8 directory that relative names of pictures are read from. |
+| `inuit-host-font(request, slot, data, len, index)` | A font file and the face of it to draw with. |
+| `inuit-host-size(request, width, height, scale)` | The size of the screen in points and the device pixels in a point. The three are `f32`. |
+| `inuit-host-outputs(request, png, png-capacity, tree, tree-capacity, message, message-capacity)` | The three outputs the caller lends. |
+
+The slot of a font is 0 for the default font, which is the font of the system
+when no file is given, 1 for the bold weight, 2 for monospace and 3 for the
+glyphs that another font lacks. A length of zero means that nothing is given.
+The bits of each size are stored as a number of four bytes, so no float passes
+in a register.
+
+Each output needs writable memory of its own, apart from the inputs, the
+request and the report. A capacity of zero measures:
+
+1. Call `inuit-host-render(request, report)` with nothing lent for the picture
+   and the element tree. It returns 4, and the report gives the exact number of
+   bytes each needs.
+2. Lend two buffers of those sizes and call it again. It returns 0.
+
+The report is read with `inuit-host-code(report)`,
+`inuit-host-png-length(report)`, `inuit-host-tree-length(report)` and
+`inuit-host-message-length(report)`.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The picture and the element tree are written, and the two lengths say how many bytes each takes. |
+| 1 | Inuit refused the screen or could not draw it. The message says why. |
+| 4 | The buffers lent are too small, or nothing was lent to measure. The lengths give the sizes. |
+
+The message of a refusal is UTF-8. Its length is the whole message even when
+the buffer lent for it is shorter: lend that many bytes and call again to
+read all of it.
+
+With the same screen, context, fonts and size, the picture and the element
+tree are the bytes that Inuit's `inuit render` writes.
+
+## The interface of the guest
+
+Import the declarations:
 
 ```in
 import "shared/inuit/inuit.in"
 ```
 
-Each argument is an `Int` holding a pointer. Each function returns an `Int`
-result code. The `.in` names use hyphens where the C symbols use underscores.
+Each argument is an `Int` holding a pointer or a number of 32 bits. Each
+function returns an `Int` result code. The `.in` names use hyphens where the
+C symbols use underscores.
 
-| Function | Pointers in call order | Action |
+| Function | Arguments in call order | Action |
 | --- | --- | --- |
 | `inuit-render` | `RenderRequest`, `RenderReport` | Draw over the current background |
 | `inuit-export-scene` | `RenderRequest`, `SceneExport` | Lay out a scene in scratch, ignoring `pixels` and `stride` |
 | `inuit-paint` | `PaintRequest`, `uint32_t` or zero | Paint records and optionally write their count |
 | `inuit-edit` | `EditRequest`, `EditReport` | Apply a keyboard edit to one text field |
 | `inuit-render-cached` | `RenderRequest`, `RenderReport`, `RenderCache` | Reuse work across frames on a retained surface |
+| `inuit-controls` | `RenderRequest`, `ControlExport`, `focused` | Draw over the background and write the tree of controls |
+| `inuit-key` | `KeyRequest`, `KeyReport` | Answer a key event |
+
+`RenderRequest` and `RenderReport` are laid out below. The structures of the
+other functions are laid out as Inuit's ABI v1 and its headers `inuit_controls.h`
+and `inuit_keys.h` say.
 
 ## The structures
 
@@ -121,7 +194,12 @@ The command-line tool has a command for Inuit:
 in inuit render screen.inui --snap screen.png --tree screen.json
 ```
 
-It runs Inuit's own `inuit` program, which it finds through `INUIT_BIN` or on the
-`PATH`. The plugin `in plugin run inuit` does the same for every `.inui` file in
-a directory, and also writes the View IR of each file when a `crepus` program is
-available.
+With the `inuit` feature, the command draws through the hosted interface in its
+own process, and gives the same picture and the same element tree as Inuit's
+`inuit render` for the same screen, context, font and size. It does not print
+the count of nodes and of drawing records that Inuit's program prints.
+
+Without the feature, the command runs Inuit's own `inuit` program, which it
+finds through `INUIT_BIN` or on the `PATH`. The plugin `in plugin run inuit`
+does the same for every `.inui` file in a directory, and also writes the View
+IR of each file when a `crepus` program is available.

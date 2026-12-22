@@ -1,0 +1,44 @@
+import "../../../../shared/inuit/host.in"
+
+// Draws the screen whose bytes, context and font the caller lends, into
+// buffers the caller lends, and gives the code of the report.
+//
+// `lent` is a table of words of eight bytes:
+//   0, 1   the screen as View IR, and its length
+//   2, 3   the context, and its length
+//   4, 5   a font file, and its length
+//   6      the request: 216 bytes
+//   7      the report: 32 bytes
+//   8, 9   the picture, and its capacity
+//   10, 11 the element tree, and its capacity
+//   12, 13 the message, and its capacity
+fn main(lent: Int) -> Int {
+    let request: Int = load64(lent + 48);
+    let report: Int = load64(lent + 56);
+    inuit-host-start(request);
+    inuit-host-view-ir(request);
+    inuit-host-screen(request, load64(lent), load64(lent + 8));
+    inuit-host-context(request, load64(lent + 16), load64(lent + 24));
+    inuit-host-font(request, 0, load64(lent + 32), load64(lent + 40), 0);
+    inuit-host-size(request, 160.0, 140.0, 1.0);
+    inuit-host-outputs(
+        request,
+        load64(lent + 64),
+        load64(lent + 72),
+        load64(lent + 80),
+        load64(lent + 88),
+        load64(lent + 96),
+        load64(lent + 104)
+    );
+    return inuit-host-render(request, report);
+}
+
+// Writes into `out` the three lengths the report gives, the picture, the
+// element tree and the message, and gives the code of the report. It lets a
+// program in another language check that the report is read aright.
+fn inuit-host-lengths(report: Int, out: Int) -> Int {
+    store64(out, inuit-host-png-length(report));
+    store64(out + 8, inuit-host-tree-length(report));
+    store64(out + 16, inuit-host-message-length(report));
+    return inuit-host-code(report);
+}

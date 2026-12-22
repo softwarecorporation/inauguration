@@ -1,12 +1,18 @@
 [package]
-name = "inuit-host"
+name = "inauguration-inuit-host"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [lib]
+# Inuit has a crate whose library is called `inuit_host`, so this archive has
+# a name of its own.
+name = "inuit_for_inauguration"
 crate-type = ["staticlib"]
 path = "lib.rs"
 
 [dependencies]
-inuit-abi = { git = "https://github.com/softwarecorporation/inuit", rev = "c378672646f5b8577d37124b14bc19166a5a140f" }
+# Both interfaces come from one revision of Inuit: the one the guest uses,
+# and the one a host uses to draw a screen into a picture and an element tree.
+inuit-abi = { git = "https://github.com/softwarecorporation/inuit", rev = "be2a34aec36612ae62d1f94d26f1c31b8757d3be" }
+inuit-host = { git = "https://github.com/softwarecorporation/inuit", rev = "be2a34aec36612ae62d1f94d26f1c31b8757d3be" }

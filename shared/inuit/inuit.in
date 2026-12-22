@@ -23,3 +23,9 @@ extern c fn inuit-edit(request: Int, report: Int) -> Int;
 
 // Keep the cache and pixel buffer intact between frames.
 extern c fn inuit-render-cached(request: Int, report: Int, cache: Int) -> Int;
+
+// Draw over the background and write the tree of controls into scratch.
+extern c fn inuit-controls(request: Int, export: Int, focused: Int) -> Int;
+
+// Answer a key event.
+extern c fn inuit-key(request: Int, report: Int) -> Int;

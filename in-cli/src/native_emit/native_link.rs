@@ -140,11 +140,46 @@ unsafe extern "C" {
     fn inuit_paint(request: *const (), painted: *mut u32) -> u32;
     fn inuit_edit(request: *const (), report: *mut ()) -> u32;
     fn inuit_render_cached(request: *const (), report: *mut (), cache: *mut ()) -> u32;
+    // The hosted interface, which draws into a picture and an element tree,
+    // and the newer functions of the guest's.
+    #[link_name = "inuit_host_render"]
+    fn linked_inuit_host_render(request: *const (), report: *mut ()) -> u32;
+    fn inuit_controls(request: *const (), export: *mut (), focused: u32) -> u32;
+    fn inuit_key(request: *const (), report: *mut ()) -> u32;
 }
 
-// Surface name, C symbol, linked address and number of pointer arguments.
+/// Calls the hosted interface of Inuit with the request and the report the
+/// caller lends, and gives the code of the report.
+///
+/// # Safety
+///
+/// `request` must point to a readable request of 216 bytes whose pointers are
+/// valid for reads, and `report` to a writable report of 32 bytes apart from
+/// it, as `inuit_host.h` asks.
+#[cfg(feature = "inuit")]
+pub unsafe fn inuit_host_render(request: *const (), report: *mut ()) -> u32 {
+    // SAFETY: the caller upholds the conditions of the interface, and the
+    // function keeps no pointer.
+    unsafe { linked_inuit_host_render(request, report) }
+}
+
+// Surface name, C symbol, linked address and number of arguments, each an
+// `Int` that holds a pointer or a number of 32 bits.
 #[cfg(feature = "inuit")]
 pub(super) const INUIT: &[(&str, &str, *const u8, usize)] = &[
+    (
+        "inuit-host-render",
+        "inuit_host_render",
+        linked_inuit_host_render as *const u8,
+        2,
+    ),
+    (
+        "inuit-controls",
+        "inuit_controls",
+        inuit_controls as *const u8,
+        3,
+    ),
+    ("inuit-key", "inuit_key", inuit_key as *const u8, 2),
     ("inuit-render", "inuit_render", inuit_render as *const u8, 2),
     (
         "inuit-export-scene",
