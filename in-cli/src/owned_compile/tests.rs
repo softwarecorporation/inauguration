@@ -4043,6 +4043,61 @@ fn report_defaults_identity_metadata_without_source_identity() {
 }
 
 #[test]
+fn native_cache_tracks_shared_transitive_imports_and_package_identity() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let dir = temp_path("native-cache");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join(crate::package_manifest::PACKAGE_MANIFEST_FILE);
+    fs::write(&manifest, "name: original\nversion: 1.0.0\n").unwrap();
+    let main = dir.join("main.in");
+    fs::write(
+        &main,
+        "import \"./left.in\";\nimport \"./right.in\";\nfn main() -> Int { return left()+right(); }\n",
+    )
+    .unwrap();
+    for name in ["left", "right"] {
+        fs::write(
+            dir.join(format!("{name}.in")),
+            format!("import \"./shared.in\";\nfn {name}() -> Int {{ return shared(); }}\n"),
+        )
+        .unwrap();
+    }
+    let shared = dir.join("shared.in");
+    let out = dir.join("app");
+    let request = default_request(main, CompileTarget::Native, None, Some(out.clone()));
+    for (value, expected) in [(19, 38), (21, 42), (19, 38)] {
+        fs::write(
+            &shared,
+            format!("fn shared() -> Int {{ return {value}; }}\n"),
+        )
+        .unwrap();
+        for hit in [false, true] {
+            let report = compile_owned(&request);
+            assert!(report.success, "{report:?}");
+            assert_eq!(report.cache_hit, hit, "{report:?}");
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(expected)
+            );
+        }
+    }
+    fs::write(&manifest, "name: renamed\nversion: 1.0.0\n").unwrap();
+    let renamed = compile_owned(&request);
+    assert!(renamed.success && !renamed.cache_hit, "{renamed:?}");
+    assert_eq!(renamed.package_name.as_deref(), Some("renamed"));
+    fs::write(&manifest, "name: renamed\nversion: 1.0.0\nentry: main\n").unwrap();
+    let entry = compile_owned(&request);
+    assert!(entry.success && !entry.cache_hit, "{entry:?}");
+    assert!(compile_owned(&request).cache_hit);
+    fs::remove_file(shared).unwrap();
+    let missing = compile_owned(&request);
+    assert!(!missing.success && !missing.cache_hit, "{missing:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn jit_execution_does_not_reuse_report_cache() {
     if !native_backend::native_subset_host_available() {
         return;

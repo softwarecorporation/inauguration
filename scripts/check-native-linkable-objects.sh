@@ -97,9 +97,14 @@ typedef struct { long width, height; } Surface;
 const Surface *current_surface(void);
 long pixel_index(const Surface *surface, long x, long y);
 SRC
+cat > "$TMP/frame.in" <<'SRC'
+import "graphics.h";
+fn frame() -> Int { return current_surface(); }
+SRC
 cat > "$TMP/graphics.in" <<'SRC'
+import "./frame.in";
 import "./graphics.h";
-fn sample() -> Int { return pixel_index(current_surface(), 7, 3); }
+fn sample() -> Int { return pixel_index(frame(), 7, 3); }
 fn main() -> void { return; }
 SRC
 cat > "$TMP/graphics.c" <<'SRC'

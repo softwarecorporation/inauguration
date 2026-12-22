@@ -216,20 +216,20 @@ fn is_skipped_topology_block(line: &str) -> bool {
 }
 
 fn parse_in_module_without_validation(source: &str) -> Result<ParsedInModule, String> {
-    let items = split_top_level_items(&normalize_human_in_source(source))?;
+    let items = split_top_level_items(source)?;
     let surface = parse_in_surface_info_with_items(&items)?;
-    parse_in_module_from_items(&items, surface, None, None)
+    parse_in_module_from_items(&items, &surface, None, None)
 }
 
 fn parse_in_module_from_items(
     items: &[(usize, String)],
-    surface: InSurfaceInfo,
-    source_path: Option<&Path>,
+    surface: &InSurfaceInfo,
+    source_path: Option<&std::path::Path>,
     counts: Option<&mut Vec<usize>>,
 ) -> Result<ParsedInModule, String> {
     let identity = CoreModuleIdentity {
-        package: surface.package,
-        module: surface.module,
+        package: surface.package.clone(),
+        module: surface.module.clone(),
     };
     let ParsedInModule {
         mut module,
@@ -243,14 +243,15 @@ fn parse_in_module_from_items(
     module.identity = identity;
     let mut std_decls = Vec::new();
     let mut package_decls: HashMap<String, String> = HashMap::new();
-    for import in surface.imports {
+    for import in &surface.imports {
         std_decls.extend(
-            in_standard_import_bindings(&import)
+            in_standard_import_bindings(import)
                 .into_iter()
                 .map(|binding| binding_decl(&binding)),
         );
     }
-    if let Some(path) = source_path
+    if !surface.semantic_imports.is_empty()
+        && let Some(path) = source_path
         && let Ok((root, manifest)) =
             crate::package_manifest::load_package_manifest_from_source(path)
     {
@@ -487,7 +488,7 @@ pub(crate) fn validate_module(module: &UnifiedModule, require_main: bool) -> Res
 
 /// Parse and validate `.in` v0.2 source; returns human-readable errors as strings.
 pub fn parse_in_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(source)?;
+    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source))?;
     finalize_in_module(parsed, true)
 }
 
@@ -503,9 +504,9 @@ pub(crate) struct CanonicalSource {
 pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSource, String> {
     let normalized = normalize_human_in_source(source);
     let items = split_top_level_items(&normalized)?;
-    let surface = parse_in_surface_info_with_items(&items)?;
     let mut counts = Vec::new();
-    let parsed = parse_in_module_from_items(&items, surface, None, Some(&mut counts))?;
+    let surface = parse_in_surface_info_with_items(&items)?;
+    let parsed = parse_in_module_from_items(&items, &surface, None, Some(&mut counts))?;
     let user_count: usize = counts.iter().sum();
     let generated_count = parsed
         .module
@@ -524,7 +525,7 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
 
 /// Parse library source without requiring a `main` entry point.
 pub fn parse_in_library_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(source)?;
+    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source))?;
     finalize_in_module(parsed, false)
 }
 
@@ -546,89 +547,106 @@ pub(crate) fn local_in_import_path(base: &Path, raw: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
-// Keep source-file provenance until the complete graph is merged. A declaration
-// name is not an import identity: distinct files may declare the same name, and
-// validation must still report that collision.
-fn parse_in_file_inner(
+enum InFile {
+    Source {
+        path: PathBuf,
+        items: Vec<(usize, String)>,
+        surface: Box<InSurfaceInfo>,
+    },
+    Header {
+        path: PathBuf,
+        source: String,
+    },
+}
+
+// Claim each file before descending. Independent worker-local visited sets
+// would parse shared subtrees once per incoming path, even on a cache hit.
+fn collect_in_files(
     path: &Path,
     seen: &mut HashSet<PathBuf>,
-) -> Result<Vec<(PathBuf, ParsedInModule)>, String> {
+    files: &mut Vec<InFile>,
+) -> Result<(), String> {
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if !seen.insert(key.clone()) {
-        return Ok(Vec::new());
+    if !seen.insert(key) {
+        return Ok(());
     }
     let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if path.extension().is_some_and(|ext| ext == "h") {
-        let module = crate::compiler::tree_front::parse_c_header(&source)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(vec![(
-            key,
-            ParsedInModule {
-                module,
-                pending_globals: HashSet::new(),
-                empty_brace_fns: HashSet::new(),
-                package_decls: HashMap::new(),
-            },
-        )]);
+        files.push(InFile::Header {
+            path: path.to_owned(),
+            source,
+        });
+        return Ok(());
     }
     let items = split_top_level_items(&normalize_human_in_source(&source))?;
     drop(source);
     let surface = parse_in_surface_info_with_items(&items)?;
-    let mut files = Vec::new();
-    let mut emitted = HashSet::new();
-    let mut scheduled = HashSet::new();
-    let imports: Vec<_> = surface
-        .imports
-        .iter()
-        .filter_map(|import| local_in_import_path(path, import))
-        .filter(|import| {
-            let key = import.canonicalize().unwrap_or_else(|_| import.clone());
-            !seen.contains(&key) && scheduled.insert(key)
-        })
-        .collect();
-    if imports.len() > 1 {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(imports.len());
-            for import_path in imports {
-                // Include ancestors so a cycle crossing a worker boundary stops.
-                // Each worker keeps independent visitation; join order decides
-                // which occurrence of a shared dependency is retained.
-                let mut local_seen = seen.clone();
-                handles.push(s.spawn(move || parse_in_file_inner(&import_path, &mut local_seen)));
-            }
-            for handle in handles {
-                let imported = handle
-                    .join()
-                    .map_err(|e| format!("import parse thread panicked: {e:?}"))??;
-                for (key, parsed) in imported {
-                    seen.insert(key.clone());
-                    if emitted.insert(key.clone()) {
-                        files.push((key, parsed));
-                    }
-                }
-            }
-            Ok::<(), String>(())
-        })?;
-    } else {
-        for import_path in imports {
-            for (key, parsed) in parse_in_file_inner(&import_path, seen)? {
-                if emitted.insert(key.clone()) {
-                    files.push((key, parsed));
-                }
-            }
+    for import in &surface.imports {
+        if let Some(child) = local_in_import_path(path, import) {
+            collect_in_files(&child, seen, files)?;
         }
     }
-    files.push((
-        key,
-        parse_in_module_from_items(&items, surface, Some(path), None)?,
-    ));
-    Ok(files)
+    files.push(InFile::Source {
+        path: path.to_owned(),
+        items,
+        surface: Box::new(surface),
+    });
+    Ok(())
+}
+
+fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
+    let parse = |chunk: &[InFile]| {
+        chunk
+            .iter()
+            .map(|file| match file {
+                InFile::Source {
+                    path,
+                    items,
+                    surface,
+                } => parse_in_module_from_items(items, surface, Some(path), None),
+                InFile::Header { path, source } => {
+                    let module = crate::compiler::tree_front::parse_c_header(source)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    Ok(ParsedInModule {
+                        module,
+                        pending_globals: HashSet::new(),
+                        empty_brace_fns: HashSet::new(),
+                        package_decls: HashMap::new(),
+                    })
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    if files.len() <= 2 {
+        return parse(files);
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        let mut chunks = files.chunks(files.len().div_ceil(workers));
+        let first = chunks.next().unwrap();
+        let handles: Vec<_> = chunks
+            .map(|chunk| scope.spawn(move || parse(chunk)))
+            .collect();
+        let mut parsed = parse(first)?;
+        for handle in handles {
+            parsed.extend(
+                handle
+                    .join()
+                    .map_err(|e| format!("import parse thread panicked: {e:?}"))??,
+            );
+        }
+        Ok(parsed)
+    })
 }
 
 fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
-    let mut files = parse_in_file_inner(path, &mut HashSet::new())?;
+    let mut inputs = Vec::new();
+    // Earlier imports' declaration errors precede a later missing file.
+    let collected = collect_in_files(path, &mut HashSet::new(), &mut inputs);
+    let mut files = parse_in_files(&inputs)?;
+    collected?;
     // An initially empty visited set always includes the root file last.
-    let (_, root) = files
+    let root = files
         .pop()
         .ok_or_else(|| format!("{}: missing root module", path.display()))?;
     let identity = root.module.identity.clone();
@@ -639,7 +657,7 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
-    for parsed in files.into_iter().map(|(_, parsed)| parsed) {
+    for parsed in files {
         for decl in parsed.module.decls {
             let name = declaration_name(&decl).unwrap_or("").to_string();
             if let Some(import) = parsed.package_decls.get(&name) {

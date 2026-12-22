@@ -758,10 +758,21 @@ fn file_diagnostics_prioritize_surface_then_imports_then_declarations() {
         parse_in_file(&path).unwrap_err(),
         ".in: duplicate module declaration"
     );
-    fs::write(&path, source).unwrap();
+    fs::write(&path, &source).unwrap();
     let err = parse_in_file(&path).expect_err("missing import");
-    let _ = fs::remove_file(&path);
     assert!(err.contains(&format!("missing-{unique}.in")), "{err}");
+
+    let header = path.with_extension("h");
+    fs::write(&header, "long draw(double scale);").unwrap();
+    let name = header.file_name().unwrap().to_str().unwrap();
+    fs::write(&path, format!("import \"{name}\";\n{source}")).unwrap();
+    let err = parse_in_file(&path).unwrap_err();
+    assert!(
+        err.contains(name) && err.contains("unsupported C header ABI"),
+        "{err}"
+    );
+    fs::remove_file(header).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
