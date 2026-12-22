@@ -3038,6 +3038,38 @@ fn step(a: f32, b: f32) -> f32 {
         }
     }
 
+    /// A float taken from a word read straight through a pointer is the
+    /// float that a local holding the word gives.
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn a_float_is_taken_from_a_word_read_through_a_pointer() {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "fn direct(words: Int) -> Int {\n  let value: f32 = f32_from_bits(words[2])\n  return value.to_bits()\n}\nfn named(words: Int) -> Int {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value.to_bits()\n}\nfn main() -> Int { return 0 }\n",
+        )
+        .unwrap();
+        crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
+        let runtime = runtime_for_module(&module, crate::emit_profile::EmitProfile::Default);
+        // A fraction, a signed zero, a quiet NaN with a payload, the smallest
+        // subnormal and the largest finite number.
+        for bits in [
+            0x4048_f5c3u32,
+            0x8000_0000,
+            0x7fc0_0001,
+            0x0000_0001,
+            0x7f7f_ffff,
+        ] {
+            let words = [u64::MAX, 0, u64::from(bits)];
+            let pointer = words.as_ptr() as i64;
+            for name in ["direct", "named"] {
+                assert_eq!(
+                    unsafe { runtime.invoke(name, &[pointer]) },
+                    Some(i64::from(bits)),
+                    "{name} with {bits:08x}"
+                );
+            }
+        }
+    }
+
     #[test]
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn floating_width_casts_execute_rounding_without_folding() {
