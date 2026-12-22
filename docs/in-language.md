@@ -169,8 +169,10 @@ The key names the crate. `kind` names the language of the dependency, so that
 another language can take the same place later, and `version` is a requirement
 of Cargo. A crate comes from one of three places:
 
-* A folder of the same repository: `source: path:<folder>`. The folder holds
-  the `Cargo.toml` of the crate, and the path is relative to `inauguration.package`.
+* A local folder containing the crate's `Cargo.toml`: `source: path:<folder>`.
+  Relative paths start beside `inauguration.package`. Absolute paths, `..` and
+  symlinks can point outside the repository. Check that you trust the crate at
+  the resolved path before building.
 * crates.io: neither `source` nor `rev`. `=0.1.0` asks for that version and
   `0.1.0` for a release that is compatible with it.
 * A repository at one commit: `source` is the URL of the repository and `rev`

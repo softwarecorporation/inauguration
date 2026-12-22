@@ -1261,6 +1261,10 @@ mod tests {
         )
         .expect("manifest");
 
+        let (_, _, before) = crate::package_lock::load_manifest_and_lock(&temp).expect("manifest");
+        assert!(!before.valid);
+        assert_eq!(before.missing, ["cargo:demo"]);
+
         let report =
             install_dependencies(&temp, InstallOptions { offline: true }).expect("install");
         assert_eq!(report.installed.len(), 1);
@@ -1268,6 +1272,8 @@ mod tests {
         let lock = fs::read_to_string(report.lock_path).expect("lock");
         assert!(lock.contains("cargo:demo"));
         assert!(!lock.contains("adder"));
+        let (_, _, after) = crate::package_lock::load_manifest_and_lock(&temp).expect("reload");
+        assert!(after.valid, "{after:?}");
         let _ = fs::remove_dir_all(temp);
     }
 

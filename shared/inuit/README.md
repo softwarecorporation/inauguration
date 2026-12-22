@@ -123,10 +123,8 @@ feature of `in` and no archive built by hand, and it is not limited to Inuit:
 describes it. The fixture `fixtures/rust-package` draws a field survey
 this way.
 
-`in inuit` still runs the `inuit` executable selected by `INUIT_BIN` or `PATH`.
-It accepts Crepus source and forwards the renderer's options. The pinned C ABI
-takes lowered View IR and caller-owned buffers, so substituting it would change
-which renderer runs and what inputs the command accepts.
+The package links `inuit-abi` into the program itself. The `inuit` feature of
+the CLI controls hosted rendering in `in inuit`, independently of that link.
 
 ## The command and the plugin
 

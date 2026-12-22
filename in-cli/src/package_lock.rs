@@ -165,10 +165,20 @@ pub fn validate_package_lock(
     manifest: &PackageManifest,
     lock: &PackageLock,
 ) -> PackageLockValidation {
+    validate_dependencies(manifest, &lock.dependencies)
+}
+
+fn validate_dependencies(
+    manifest: &PackageManifest,
+    locked: &BTreeMap<String, PackageDependency>,
+) -> PackageLockValidation {
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
     for (name, dependency) in &manifest.dependencies {
-        match lock.dependencies.get(name) {
+        if crate::package_rust::is_rust(dependency) {
+            continue;
+        }
+        match locked.get(name) {
             None => missing.push(name.clone()),
             Some(locked) if !dependency_matches(dependency, locked) => {
                 mismatched.push(name.clone());
@@ -176,8 +186,7 @@ pub fn validate_package_lock(
             Some(_) => {}
         }
     }
-    let extra = lock
-        .dependencies
+    let extra = locked
         .keys()
         .filter(|name| !manifest.dependencies.contains_key(*name))
         .cloned()
@@ -211,12 +220,7 @@ pub fn load_manifest_and_lock(
     let validation = lock
         .as_ref()
         .map(|entry| validate_package_lock(&manifest, entry))
-        .unwrap_or(PackageLockValidation {
-            valid: manifest.dependencies.is_empty(),
-            missing: manifest.dependencies.keys().cloned().collect(),
-            extra: Vec::new(),
-            mismatched: Vec::new(),
-        });
+        .unwrap_or_else(|| validate_dependencies(&manifest, &BTreeMap::new()));
     Ok((manifest, lock, validation))
 }
 
@@ -931,6 +935,21 @@ dependencies:
         assert_eq!(validation.missing, vec!["redis".to_string()]);
         assert_eq!(validation.extra, vec!["cache".to_string()]);
         assert_eq!(validation.mismatched, vec!["postgres".to_string()]);
+    }
+
+    #[test]
+    fn rust_only_manifest_needs_no_lock() {
+        let temp = TempDirGuard::new();
+        fs::write(
+            temp.path.join(PACKAGE_MANIFEST_FILE),
+            "name: demo\nversion: 0.1.0\ndependencies:\n  adder:\n    kind: rust\n    version: 0.1.0\n",
+        )
+        .expect("write manifest");
+
+        let (_, lock, validation) = load_manifest_and_lock(&temp.path).expect("load manifest");
+        assert!(lock.is_none());
+        assert!(validation.valid);
+        assert!(validation.missing.is_empty());
     }
 
     #[test]

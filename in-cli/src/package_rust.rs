@@ -58,7 +58,7 @@ struct Crate {
 enum Source {
     /// crates.io.
     Registry,
-    /// A folder of the same repository.
+    /// A local crate, possibly outside the repository.
     Path(PathBuf),
     /// A repository, at one commit.
     Git { url: String, rev: String },
@@ -93,7 +93,7 @@ impl Crate {
             },
             _ => {
                 return Err(format!(
-                    "Rust dependency `{key}` needs `version` alone for crates.io, `source: path:<folder>` for a folder of this repository, or `source: <repository>` with `rev: <commit>`, all 40 digits of a commit"
+                    "Rust dependency `{key}` needs `version` alone for crates.io, `source: path:<folder>` for a local crate, or `source: <repository>` with `rev: <commit>`, all 40 digits of a commit"
                 ));
             }
         };
@@ -261,9 +261,19 @@ impl RustPackage {
                 fs::write(dir.join(file), text).map_err(io)?;
             }
         }
+        let profile = dir
+            .canonicalize()
+            .map_err(io)?
+            .join("target")
+            .join(target)
+            .join(if release { "release" } else { "debug" });
+        // Cargo skips rustc on a cache hit. Keep its link flags beside the archive.
+        let flags = profile.join("native-static-libs");
+        let mut print = std::ffi::OsString::from("--print=native-static-libs=");
+        print.push(&flags);
         let mut cargo = Command::new("cargo");
         cargo.current_dir(&dir).args([
-            "build",
+            "rustc",
             "--lib",
             "--target",
             target,
@@ -273,6 +283,7 @@ impl RustPackage {
         if release {
             cargo.arg("--release");
         }
+        cargo.arg("--").arg(print);
         // A Cargo that runs inside another one must not share its job server,
         // which this process did not pass on.
         for variable in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
@@ -290,17 +301,15 @@ impl RustPackage {
                 self.name
             ));
         }
-        let archive = dir
-            .join("target")
-            .join(target)
-            .join(if release { "release" } else { "debug" })
-            .join("libin_package_deps.a");
+        let libs =
+            fs::read_to_string(&flags).map_err(|err| format!("read {}: {err}", flags.display()))?;
         let mut cc = Command::new("cc");
-        cc.arg(self.object()).arg(archive);
+        cc.arg(self.object())
+            .arg(profile.join("libin_package_deps.a"))
+            .args(libs.split_whitespace());
         if cfg!(target_os = "linux") {
-            // The program's object holds absolute addresses, and Rust's
-            // runtime calls into these libraries.
-            cc.args(["-no-pie", "-ldl", "-lpthread", "-lm"]);
+            // The program's object holds absolute addresses.
+            cc.arg("-no-pie");
         }
         let status = cc.arg("-o").arg(out).status().map_err(|err| {
             format!(
