@@ -152,6 +152,14 @@ pub fn ldr64(rt: u8, rn: u8, offset: u32) -> u32 {
     0xF940_0000 | (imm12 << 10) | ((rn as u32) << 5) | (rt as u32)
 }
 
+pub fn str_s(rt: u8, rn: u8, offset: u32) -> u32 {
+    0xBD00_0000 | ((offset / 4) << 10) | ((rn as u32) << 5) | rt as u32
+}
+
+pub fn ldr_s(rt: u8, rn: u8, offset: u32) -> u32 {
+    0xBD40_0000 | ((offset / 4) << 10) | ((rn as u32) << 5) | rt as u32
+}
+
 pub fn ldr64_reg_offset(rt: u8, rn: u8, rm: u8) -> u32 {
     0xF860_7800 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rt as u32)
 }
