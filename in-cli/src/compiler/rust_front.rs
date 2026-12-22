@@ -2387,7 +2387,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             let ret = match &f.sig.output {
                 syn::ReturnType::Default => Typ::Void,
                 syn::ReturnType::Type(_, ty) => {
-                    let _inputs = type_aliases::return_inputs(ty, &params);
+                    let _inputs = type_aliases::return_inputs(&f.sig, &params);
                     map_type(ty)
                 }
             };
@@ -2623,7 +2623,7 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
     let ret = match &f.sig.output {
         syn::ReturnType::Default => Typ::Void,
         syn::ReturnType::Type(_, ty) => {
-            let _inputs = type_aliases::return_inputs(ty, &params);
+            let _inputs = type_aliases::return_inputs(&f.sig, &params);
             map_type(ty)
         }
     };

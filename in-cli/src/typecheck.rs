@@ -5953,14 +5953,67 @@ mod tests {
                 "{source}"
             );
         }
-        let payload = infer("fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}");
+        let source = "fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}";
+        let payload = infer(source);
+        let facts =
+            checker.collect_facts(&crate::compiler::rust_front::parse_rust_source(source).unwrap());
         for name in ["Ok", "Path", "syn::Path"] {
             let pattern = crate::core_ir::MatchPattern::StructPat {
                 name: name.into(),
                 fields: vec![],
             };
-            assert!(pattern.typed_bindings(&payload, &|_| None).is_err());
+            assert!(
+                pattern
+                    .typed_bindings(&payload, &|name| facts.structs.get(name).map(Vec::as_slice))
+                    .is_err()
+            );
         }
+    }
+
+    #[test]
+    fn result_payload_rejects_erased_wrapper_evidence() {
+        for input in [
+            "vendor::Result<dep::Item,bool>",
+            "&vendor::Result<dep::Item,bool>",
+        ] {
+            let module = crate::compiler::rust_front::parse_rust_source(&format!(
+                "fn convert(x:{input})->Result<dep::Item,bool>{{loop{{}}}}"
+            ))
+            .unwrap();
+            let facts = TypeChecker::new().collect_facts(&module);
+            let (_, result) = &facts.functions["convert"];
+            assert!(
+                crate::core_ir::type_proofs::failure_in_type(result).is_some(),
+                "{input}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn result_payload_cannot_borrow_a_sibling_schema() {
+        let module = crate::compiler::rust_front::parse_rust_source(
+            "mod dep { pub struct Item { pub local: bool } } mod consumer { pub fn convert(x: dep::Item) -> Result<dep::Item,bool> { Ok(x) } }"
+        ).unwrap();
+        let facts = TypeChecker::new().collect_facts(&module);
+        let schema = |name: &str| facts.structs.get(name).map(Vec::as_slice);
+        let pattern = crate::core_ir::MatchPattern::StructPat {
+            name: "dep::Item".into(),
+            fields: vec![(
+                "local".into(),
+                crate::core_ir::MatchPattern::IdentPat("x".into()),
+            )],
+        };
+        assert!(
+            pattern
+                .typed_bindings(&Typ::Named("dep::Item".into()), &schema)
+                .is_ok()
+        );
+        let (_, result) = &facts.functions["consumer::convert"];
+        assert!(
+            pattern.typed_bindings(result, &schema).is_err(),
+            "{result:?}"
+        );
+        assert!(crate::core_ir::type_proofs::failure_in_type(result).is_some());
     }
 
     #[test]

@@ -184,7 +184,7 @@ A generic function or `impl Trait` parameter specializes once a call's argument 
 
 Lifetimes, const parameters, type-parameter defaults, associated-type bindings on a bound, `?Sized` and bounds on types other than the function's own type parameters still require constraint resolution and are refused. So are bounds on auto traits and on `Copy`, which act without a method call that could prove them.
 
-For a standard `Result<T, E>` return, a direct parameter of type `dep::Item` or `&dep::Item` can supply the same opaque `dep::Item` identity for `T`. This applies to a two-part path with no type arguments, local owner or competing imports. The front still checks `E` separately. Success returns the payload and failure uses the error slot. The identity alone supplies neither a field layout nor a tagged `Ok` record for pattern matching.
+For a standard `Result<T, E>` return, a direct parameter of type `dep::Item` or `&dep::Item` can supply the same opaque `dep::Item` identity for `T`. The source path and lowered type must agree. A wrapper that lowers to `dep::Item` cannot supply this evidence. The front excludes paths with type arguments, local owners, competing imports or a crate-root module named `dep` whose schema could collide. It checks `E` separately. Success returns the payload and failure uses the error slot. The identity alone supplies neither a field layout nor a tagged `Ok` record for pattern matching.
 
 ## Integer-to-floating casts
 

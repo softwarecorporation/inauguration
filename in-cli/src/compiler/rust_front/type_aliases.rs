@@ -693,8 +693,9 @@ pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
 
 /// Give the existing output lookup the signature's input owners. The guard
 /// restores the original generic frame before any body annotations resolve.
-pub(super) fn return_inputs(output: &syn::Type, params: &[(String, Typ)]) -> Option<Guard> {
-    if let syn::Type::Path(path) = output
+pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]) -> Option<Guard> {
+    if let syn::ReturnType::Type(_, output) = &signature.output
+        && let syn::Type::Path(path) = output.as_ref()
         && path.qself.is_none()
         && path
             .path
@@ -704,14 +705,34 @@ pub(super) fn return_inputs(output: &syn::Type, params: &[(String, Typ)]) -> Opt
         && let Some(mut frame) = current()
         && let Some(scope) = frame.locals.last_mut()
     {
-        Rc::make_mut(scope).input_owners = params
+        Rc::make_mut(scope).input_owners = signature
+            .inputs
             .iter()
-            .filter_map(|(_, typ)| match typ {
-                Typ::Named(name) => Some(
-                    crate::core_ir::rust_references::decode(name)
-                        .map_or_else(|| typ.clone(), |reference| reference.referent),
-                ),
-                _ => None,
+            .zip(params)
+            .filter_map(|(input, (_, typ))| {
+                let syn::FnArg::Typed(input) = input else {
+                    return None;
+                };
+                let (source, lowered) = match (input.ty.as_ref(), typ) {
+                    (syn::Type::Reference(reference), Typ::Named(name)) => (
+                        reference.elem.as_ref(),
+                        crate::core_ir::rust_references::decode(name)?.referent,
+                    ),
+                    (source, typ) => (source, typ.clone()),
+                };
+                let syn::Type::Path(source) = source else {
+                    return None;
+                };
+                (source.qself.is_none()
+                    && source.path.leading_colon.is_none()
+                    && source.path.segments.len() == 2
+                    && source
+                        .path
+                        .segments
+                        .iter()
+                        .all(|part| matches!(part.arguments, syn::PathArguments::None))
+                    && lowered == Typ::Named(super::nominal_path_name(&source.path)))
+                .then_some(lowered)
             })
             .collect();
         return Some(frame.enter());
@@ -1796,6 +1817,8 @@ fn runtime_enum(
             let root = ok.path.segments[0].ident.to_string();
             let identity = Typ::Named(super::nominal_path_name(&ok.path));
             if scope.input_owners.contains(&identity)
+                // Sibling modules share the same flattened schema names as external paths.
+                && !frame.catalog.modules.contains_key(std::slice::from_ref(&root))
                 && !matches!(
                     root.as_str(),
                     "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc"
