@@ -2908,6 +2908,7 @@ fn scalar_expr_type_with_bindings(
         Expr::Index { base, .. } => {
             match scalar_expr_type_with_bindings(base, ctx, bindings)?.canonical() {
                 Typ::Array(item) | Typ::Vector(item) => Some(*item),
+                Typ::Int => Some(Typ::Int),
                 _ => None,
             }
         }

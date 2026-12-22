@@ -71,6 +71,7 @@ mod lower_collect;
 mod lower_compile;
 mod lower_ctx;
 mod lower_expr;
+mod lower_f32;
 mod lower_iterator;
 mod lower_stdlib;
 mod lower_stmt;
@@ -1132,6 +1133,14 @@ fn lower_function(
 ) -> Result<(), String> {
     ensure_return_type(&func.ret, &func.name, structs)?;
     reject_unsupported_function(func, structs)?;
+
+    if noalias.is_empty()
+        && TL_NATIVE_MODE.with(|mode| *mode.borrow())
+        && let Some(code) = lower_f32::leaf(func)
+    {
+        emitter.bytes.extend(code.bytes);
+        return Ok(());
+    }
 
     emitter.emit_u32(0xA9BF_7BFD);
     emitter.emit_u32(aarch64::mov_reg64(REG_FP, aarch64::REG_SP));
