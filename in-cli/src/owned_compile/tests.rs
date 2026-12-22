@@ -230,7 +230,7 @@ fn clap_derives_parse_arguments_like_clap() {
         return;
     }
     let path = temp_path("clap-derives.rs");
-    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let definitions = r#"use clap::{Parser, Subcommand, ValueEnum};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
     let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}if cli.width==100.5f32{score+=128;}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
     let compile = |source: &str, arguments: &[&str]| {
         fs::write(&path, source).unwrap();
@@ -271,7 +271,7 @@ fn clap_derives_parse_arguments_like_clap() {
     }
     // An integer option is read as its type, with its default when it was
     // not given.
-    let integers = r#"#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
+    let integers = r#"use clap::{Parser, Subcommand};#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
     for (arguments, expected) in [(&["run"][..], 3), (&["--count=7", "run"][..], 256)] {
         let report = compile(integers, arguments);
         assert!(
@@ -287,7 +287,7 @@ fn clap_derives_parse_arguments_like_clap() {
     // `--` ends the options: what follows is positional, flags included. The
     // `Vec<String>` positional needs the AArch64 backend's vector runtime.
     if cfg!(target_arch = "aarch64") {
-        let tail = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
+        let tail = r#"use clap::{Parser};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
         let report = compile(tail, &["--", "--verbose", "-p"]);
         assert!(
             report.success && report.degradations.is_empty(),

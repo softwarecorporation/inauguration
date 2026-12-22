@@ -39,8 +39,58 @@ pub(crate) const OWNED_MACROS: &[OwnedMacro] = &[
     },
 ];
 
-/// The owned derives an item carries.
-fn owned(attrs: &[syn::Attribute]) -> Vec<&'static OwnedMacro> {
+/// The names a file imports from `clap`, each by an explicit leaf, and whether
+/// it imports all of `clap`. A derive written as a single name is clap's only
+/// when the file imports that name from `clap`.
+#[derive(Clone, Default)]
+struct ClapImports {
+    names: HashMap<String, imports::Import>,
+    glob: bool,
+}
+
+impl ClapImports {
+    fn of(items: &[syn::Item]) -> Self {
+        Self::in_scope(items, &Self::default())
+    }
+
+    /// The names the items of a module see: those of the modules around it,
+    /// which an import of this module may shadow.
+    fn in_scope(items: &[syn::Item], outer: &Self) -> Self {
+        let mut imports = Self::default();
+        for item in items {
+            let syn::Item::Use(item) = item else {
+                continue;
+            };
+            imports.glob |= imports::import_leaves(
+                &item.tree,
+                &[],
+                item.leading_colon.is_some(),
+                &mut imports.names,
+            );
+        }
+        imports.names.extend(outer.names.clone());
+        imports.glob |= outer.glob;
+        imports
+    }
+
+    /// The name in `clap` that a derive written as `name` stands for, when the
+    /// file imports it from `clap`.
+    fn imported_from_clap<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        match self.names.get(name) {
+            Some(Some((path, _))) if path.first().is_some_and(|first| first == "clap") => {
+                path.get(1).map(String::as_str)
+            }
+            // Imported from elsewhere, or by two imports that leave it undecided.
+            Some(_) => None,
+            None if self.glob => Some(name),
+            None => None,
+        }
+    }
+}
+
+/// The owned derives an item carries. A derive written as a single name is
+/// clap's when the item's module imports that name from `clap`.
+fn owned(attrs: &[syn::Attribute], imports: &ClapImports) -> Vec<&'static OwnedMacro> {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("derive"))
@@ -55,13 +105,21 @@ fn owned(attrs: &[syn::Attribute]) -> Vec<&'static OwnedMacro> {
             let mut segments = path.segments.iter();
             let last = segments.next_back()?;
             let owners: Vec<&syn::PathSegment> = segments.collect();
-            let owned = OWNED_MACROS
+            let name = last.ident.to_string();
+            let imported = if owners.is_empty() {
+                imports.imported_from_clap(&name)?
+            } else {
+                if !owners
+                    .iter()
+                    .all(|segment| segment.ident == "clap" && segment.arguments.is_none())
+                {
+                    return None;
+                }
+                name.as_str()
+            };
+            OWNED_MACROS
                 .iter()
-                .find(|owned| owned.path.ends_with(&format!("::{}", last.ident)))?;
-            let owned_by_clap = owners
-                .iter()
-                .all(|segment| segment.ident == "clap" && segment.arguments.is_none());
-            owned_by_clap.then_some(owned)
+                .find(|owned| owned.path.ends_with(&format!("::{imported}")))
         })
         .collect()
 }
@@ -73,20 +131,23 @@ pub(super) fn expand_struct(
     base_dir: &Path,
     decls: &mut Vec<Decl>,
 ) {
-    if !owned(&item.attrs)
+    let imports = ClapImports::of(items);
+    if !owned(&item.attrs, &imports)
         .iter()
         .any(|macro_| macro_.path == "clap::Parser")
         || type_aliases::attrs_presence(&item.attrs) != type_aliases::Presence::Active
     {
         return;
     }
-    let enums = enum_items(items);
+    let (enums, scopes) = enum_items(items);
     let library = library_enums(base_dir);
     let consts = string_consts(items);
     let expansion = Expansion {
         enums: &enums,
         consts: &consts,
         library: &library,
+        scopes: &scopes,
+        imports: &imports,
         base_dir,
     };
     let name = item.ident.to_string();
@@ -120,20 +181,23 @@ pub(super) fn expand_enum(
     base_dir: &Path,
     decls: &mut Vec<Decl>,
 ) {
-    if !owned(&item.attrs)
+    let imports = ClapImports::of(items);
+    if !owned(&item.attrs, &imports)
         .iter()
         .any(|macro_| macro_.path == "clap::Subcommand")
         || type_aliases::attrs_presence(&item.attrs) != type_aliases::Presence::Active
     {
         return;
     }
-    let enums = enum_items(items);
+    let (enums, scopes) = enum_items(items);
     let library = library_enums(base_dir);
     let consts = string_consts(items);
     let expansion = Expansion {
         enums: &enums,
         consts: &consts,
         library: &library,
+        scopes: &scopes,
+        imports: &imports,
         base_dir,
     };
     let name = item.ident.to_string();
@@ -203,14 +267,27 @@ fn equals(lhs: Expr, rhs: i64) -> Expr {
     }
 }
 
-fn enum_items(items: &[syn::Item]) -> HashMap<String, &syn::ItemEnum> {
+/// The enums a file declares, including those inside its inline modules, each
+/// with the imports its module sees.
+fn enum_items(
+    items: &[syn::Item],
+) -> (
+    HashMap<String, &syn::ItemEnum>,
+    HashMap<String, ClapImports>,
+) {
     let mut enums = HashMap::new();
-    collect_enums(items, &mut enums);
-    enums
+    let mut scopes = HashMap::new();
+    collect_enums(items, &mut enums, &mut scopes, &ClapImports::default());
+    (enums, scopes)
 }
 
-/// The enums a file declares, including those inside its inline modules.
-fn collect_enums<'a>(items: &'a [syn::Item], enums: &mut HashMap<String, &'a syn::ItemEnum>) {
+fn collect_enums<'a>(
+    items: &'a [syn::Item],
+    enums: &mut HashMap<String, &'a syn::ItemEnum>,
+    scopes: &mut HashMap<String, ClapImports>,
+    outer: &ClapImports,
+) {
+    let scope = ClapImports::in_scope(items, outer);
     for item in items {
         // An enum that is not compiled is not declared. One whose presence
         // depends on a predicate the front end cannot decide is kept, and
@@ -220,11 +297,13 @@ fn collect_enums<'a>(items: &'a [syn::Item], enums: &mut HashMap<String, &'a syn
         }
         match item {
             syn::Item::Enum(item) => {
-                enums.entry(item.ident.to_string()).or_insert(item);
+                let name = item.ident.to_string();
+                enums.entry(name.clone()).or_insert(item);
+                scopes.entry(name).or_insert_with(|| scope.clone());
             }
             syn::Item::Mod(module) => {
                 if let Some((_, items)) = &module.content {
-                    collect_enums(items, enums);
+                    collect_enums(items, enums, scopes, &scope);
                 }
             }
             _ => {}
@@ -305,12 +384,14 @@ fn library_enums(base_dir: &Path) -> HashMap<String, Vec<(usize, String)>> {
     {
         return enums;
     }
-    let mut declared = HashMap::new();
-    collect_enums(&file.items, &mut declared);
+    let (declared, scopes) = enum_items(&file.items);
     for (name, item) in declared {
-        if owned(&item.attrs)
-            .iter()
-            .any(|macro_| macro_.path == "clap::ValueEnum")
+        if owned(
+            &item.attrs,
+            scopes.get(&name).unwrap_or(&ClapImports::default()),
+        )
+        .iter()
+        .any(|macro_| macro_.path == "clap::ValueEnum")
             && let Ok(values) = value_variants(item)
         {
             enums.insert(name, values);
@@ -714,12 +795,20 @@ fn zero(typ: &Typ, enums: &HashMap<String, &syn::ItemEnum>) -> Result<Expr, Stri
 
 struct Expansion<'a> {
     enums: &'a HashMap<String, &'a syn::ItemEnum>,
+    scopes: &'a HashMap<String, ClapImports>,
     consts: &'a HashMap<String, String>,
     library: &'a HashMap<String, Vec<(usize, String)>>,
+    imports: &'a ClapImports,
     base_dir: &'a Path,
 }
 
 impl Expansion<'_> {
+    /// The imports an enum's module sees, or those of the file when the enum
+    /// is not declared in a module of it.
+    fn imports_of(&self, name: &str) -> &ClapImports {
+        self.scopes.get(name).unwrap_or(self.imports)
+    }
+
     /// The message that refuses an item and says why.
     fn refuse(macro_: &str, item: &str, reason: impl std::fmt::Display) -> String {
         format!("derive `{macro_}` on `{item}`: {reason}")
@@ -836,7 +925,7 @@ impl Expansion<'_> {
                 "the enum depends on cfg predicates that are not decided",
             ));
         }
-        if !owned(&item.attrs)
+        if !owned(&item.attrs, self.imports_of(&name))
             .iter()
             .any(|macro_| macro_.path == "clap::Subcommand")
         {
@@ -1145,7 +1234,7 @@ impl Expansion<'_> {
                 ))
             }
             Some(item)
-                if owned(&item.attrs)
+                if owned(&item.attrs, self.imports_of(name))
                     .iter()
                     .any(|macro_| macro_.path == "clap::ValueEnum") =>
             {
@@ -1507,27 +1596,27 @@ mod tests {
     fn an_unsupported_attribute_is_refused_where_the_item_is_defined() {
         for (source, expected) in [
             (
-                "#[derive(Parser)] struct Cli { #[arg(flatten)] common: Common } struct Common; fn main() {}",
+                "use clap::{Parser};#[derive(Parser)] struct Cli { #[arg(flatten)] common: Common } struct Common; fn main() {}",
                 "derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported",
             ),
             (
-                "#[derive(Parser)] struct Cli { #[arg(long)] count: std::sync::Arc<i64> } fn main() {}",
+                "use clap::{Parser};#[derive(Parser)] struct Cli { #[arg(long)] count: std::sync::Arc<i64> } fn main() {}",
                 "derive `clap::Parser` on `Cli`: field `count` has an unsupported type",
             ),
             (
-                "#[derive(Parser)] #[command(propagate_version)] struct Cli { #[arg(long)] path: String } fn main() {}",
+                "use clap::{Parser};#[derive(Parser)] #[command(propagate_version)] struct Cli { #[arg(long)] path: String } fn main() {}",
                 "derive `clap::Parser` on `Cli`: `propagate_version` is not supported",
             ),
             (
-                "#[derive(Subcommand)] enum Action { Run(String) } #[derive(Parser)] struct Cli { #[command(subcommand)] action: Action } fn main() {}",
+                "use clap::{Parser, Subcommand};#[derive(Subcommand)] enum Action { Run(String) } #[derive(Parser)] struct Cli { #[command(subcommand)] action: Action } fn main() {}",
                 "derive `clap::Subcommand` on `Action::Run`: tuple variants are not supported",
             ),
             (
-                "#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } enum Mode { Fast } fn main() {}",
+                "use clap::{Parser};#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } enum Mode { Fast } fn main() {}",
                 "derive `clap::Parser` on `Cli`: field `mode` of type `Mode` needs `value_enum`",
             ),
             (
-                "#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[derive(ValueEnum)] enum Mode { #[value(skip)] Hidden } fn main() {}",
+                "use clap::{Parser, ValueEnum};#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[derive(ValueEnum)] enum Mode { #[value(skip)] Hidden } fn main() {}",
                 "derive `clap::Parser` on `Cli`: field `mode` of type `Mode` needs a variant that is not skipped",
             ),
         ] {
@@ -1553,7 +1642,7 @@ mod tests {
     #[test]
     fn a_derive_the_compiler_does_not_own_is_left_alone() {
         let module = crate::compiler::rust_front::parse_rust_artifact_source(
-            "#[derive(Serialize, Clone, Debug)] struct Row { value: i64 } #[derive(Parser)] struct Other; fn main() {}",
+            "use clap::{Parser};#[derive(Serialize, Clone, Debug)] struct Row { value: i64 } #[derive(Parser)] struct Other; fn main() {}",
             "unowned",
         )
         .unwrap();
@@ -1566,9 +1655,46 @@ mod tests {
     }
 
     #[test]
+    fn a_derive_written_as_one_name_is_claps_only_when_the_file_imports_it_from_clap() {
+        let names = |source: &str| {
+            let module =
+                crate::compiler::rust_front::parse_rust_artifact_source(source, "imports").unwrap();
+            functions(&module.semantic)
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| name.contains(':'))
+                .collect::<Vec<_>>()
+        };
+        // Imported under that name from another crate, the derive is not
+        // clap's, and it is left alone.
+        assert_eq!(
+            names(
+                "use serde::Deserialize as Parser; #[derive(Parser)] struct Row { value: String } fn main() {}"
+            ),
+            Vec::<String>::new()
+        );
+        // A name that nothing imports has no owner the front can tell.
+        assert_eq!(
+            names("#[derive(Parser)] struct Row { value: String } fn main() {}"),
+            Vec::<String>::new()
+        );
+        // A list, a renamed import and a glob all name clap's derives.
+        for source in [
+            "use clap::{Parser, Subcommand}; #[derive(Parser)] struct Cli { #[command(subcommand)] action: Action } #[derive(Subcommand)] enum Action { Run } fn main() {}",
+            "use clap::Parser as FromArguments; #[derive(FromArguments)] struct Cli { #[arg(long)] path: String } fn main() {}",
+            "use clap::{Parser}; #[derive(Parser)] struct Cli { #[arg(long)] path: String } fn main() {}",
+        ] {
+            assert!(
+                names(source).iter().any(|name| name == "Cli::parse"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn a_float_literal_is_the_default_of_a_float_field() {
         let module = crate::compiler::rust_front::parse_rust_artifact_source(
-            r#"#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 390.0)] width: f32, #[arg(long, default_value_t = 2.5f64)] scale: f64, #[arg(long)] ratio: Option<f32> } fn main() {}"#,
+            r#"use clap::{Parser};#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 390.0)] width: f32, #[arg(long, default_value_t = 2.5f64)] scale: f64, #[arg(long)] ratio: Option<f32> } fn main() {}"#,
             "floats",
         )
         .unwrap();
@@ -1595,8 +1721,8 @@ mod tests {
         // its default only from a float literal.
         let refusal = "derive `clap::Parser` on `Cli`: `default_value_t` must be a literal of the field's type or a variant";
         for source in [
-            r#"#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 390.0)] width: u32 } fn main() {}"#,
-            r#"#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 3)] width: f32 } fn main() {}"#,
+            r#"use clap::{Parser};#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 390.0)] width: u32 } fn main() {}"#,
+            r#"use clap::{Parser};#[derive(Parser)] struct Cli { #[arg(long, default_value_t = 3)] width: f32 } fn main() {}"#,
         ] {
             let module =
                 crate::compiler::rust_front::parse_rust_artifact_source(source, "refused").unwrap();
@@ -1657,7 +1783,7 @@ mod tests {
     #[test]
     fn an_enum_that_is_not_compiled_does_not_hide_one_that_is() {
         let module = crate::compiler::rust_front::parse_rust_artifact_source(
-            r#"#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[cfg(any())] enum Mode { Hidden } #[derive(ValueEnum)] enum Mode { Fast, Slow } fn main() {}"#,
+            r#"use clap::{Parser, ValueEnum};#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[cfg(any())] enum Mode { Hidden } #[derive(ValueEnum)] enum Mode { Fast, Slow } fn main() {}"#,
             "shadowed",
         )
         .unwrap();
@@ -1678,11 +1804,11 @@ mod tests {
     fn an_enum_whose_presence_is_not_decided_is_refused_when_a_field_asks_for_it() {
         for (source, expected) in [
             (
-                r#"#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[cfg(feature = "maybe")] enum Mode { Fast } fn main() {}"#,
+                r#"use clap::{Parser};#[derive(Parser)] struct Cli { #[arg(long)] mode: Mode } #[cfg(feature = "maybe")] enum Mode { Fast } fn main() {}"#,
                 "field `mode` of type `Mode` needs `value_enum`: derive `clap::ValueEnum` on `Mode`: the enum depends on cfg predicates that are not decided",
             ),
             (
-                r#"#[derive(Parser)] struct Cli { #[command(subcommand)] action: Action } #[cfg(feature = "maybe")] #[derive(Subcommand)] enum Action { Run } fn main() {}"#,
+                r#"use clap::{Parser, Subcommand};#[derive(Parser)] struct Cli { #[command(subcommand)] action: Action } #[cfg(feature = "maybe")] #[derive(Subcommand)] enum Action { Run } fn main() {}"#,
                 "the enum depends on cfg predicates that are not decided",
             ),
         ] {
@@ -1712,7 +1838,7 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
         // Every setting beside `subcommand` on a field is checked.
         let module = crate::compiler::rust_front::parse_rust_artifact_source(
-            r#"#[derive(Parser)] struct Cli { #[command(subcommand, arg_required_else_help = true)] action: Action } #[derive(Subcommand)] enum Action { Run } fn main() {}"#,
+            r#"use clap::{Parser, Subcommand};#[derive(Parser)] struct Cli { #[command(subcommand, arg_required_else_help = true)] action: Action } #[derive(Subcommand)] enum Action { Run } fn main() {}"#,
             "setting",
         )
         .unwrap();
