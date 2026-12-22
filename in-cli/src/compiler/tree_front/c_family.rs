@@ -16,7 +16,22 @@ pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModu
         let mut cursor = root.walk();
         for node in root.named_children(&mut cursor) {
             match node.kind() {
-                "comment" | "struct_specifier" | "type_definition" | "preproc_include" => continue,
+                "comment" | "struct_specifier" | "preproc_include" => continue,
+                "type_definition" => {
+                    // We do not resolve typedefs. A local alias must not change
+                    // the ABI of a name we otherwise treat as a machine word.
+                    for alias in node.children_by_field_name("declarator", &mut node.walk()) {
+                        if alias.kind() != "type_identifier"
+                            || matches!(node_txt(src, alias), "size_t" | "ssize_t")
+                        {
+                            return Err(format!(
+                                "unsupported C header typedef `{}`",
+                                node_txt(src, alias)
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 "preproc_call" if node_txt(src, node).trim() == "#pragma once" => continue,
                 "declaration" => {}
                 kind => return Err(format!("unsupported C header item: {kind}")),
@@ -44,6 +59,26 @@ pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModu
                 return Err("expected a C function prototype".into());
             }
             let name = node_txt(src, *id);
+            let mut modifiers = Vec::new();
+            collect_kinds(
+                node,
+                &[
+                    "attribute_specifier",
+                    "attribute_declaration",
+                    "ms_call_modifier",
+                    "ms_declspec_modifier",
+                    "ms_based_modifier",
+                    "ms_pointer_modifier",
+                    "gnu_asm_expression",
+                ],
+                &mut modifiers,
+            );
+            if let Some(modifier) = modifiers.first() {
+                return Err(format!(
+                    "unsupported C header modifier `{}` for `{name}`",
+                    node_txt(src, *modifier)
+                ));
+            }
             if !names.insert(name) {
                 return Err(format!("duplicate C prototype `{name}`"));
             }
@@ -73,10 +108,11 @@ pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModu
             };
             if (prefix.is_empty() && !word(node))
                 || arguments.any(|arg| {
-                    !word(arg)
-                        && !arg
-                            .child_by_field_name("declarator")
-                            .is_some_and(|d| d.kind() == "pointer_declarator")
+                    match arg.child_by_field_name("declarator").map(|d| d.kind()) {
+                        None | Some("identifier") => !word(arg),
+                        Some("pointer_declarator" | "abstract_pointer_declarator") => false,
+                        _ => true,
+                    }
                 })
             {
                 return Err(format!("unsupported C header ABI for `{name}`"));
@@ -102,6 +138,13 @@ fn c_header_rejects_non_prototypes_and_unsupported_abis() {
         "long draw(struct Surface surface);",
         "char draw(long x);",
         "long draw(double scale);",
+        "__attribute__((ms_abi)) long draw(long x);",
+        "long draw(long x) __attribute__((ms_abi));",
+        "long __stdcall draw(long x);",
+        "long draw(long x) __asm__(\"actual_f\");",
+        "typedef double ssize_t; ssize_t measure(ssize_t x);",
+        "typedef double Other, size_t; size_t measure(void);",
+        "long draw(long (*callback)(long));",
         "long draw(void); long draw(long x);",
         "long draw(void); long broken(;",
     ] {
@@ -579,7 +622,10 @@ fn c_one_parameter(src: &[u8], pd: Node<'_>, idx: usize) -> Option<(String, Typ)
     } else if spine.iter().any(|node| {
         matches!(
             node.kind(),
-            "pointer_declarator" | "array_declarator" | "function_declarator"
+            "pointer_declarator"
+                | "abstract_pointer_declarator"
+                | "array_declarator"
+                | "function_declarator"
         )
     }) {
         Typ::Int

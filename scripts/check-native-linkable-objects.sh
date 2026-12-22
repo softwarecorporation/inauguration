@@ -95,7 +95,7 @@ cat > "$TMP/graphics.h" <<'SRC'
 #pragma once
 typedef struct { long width, height; } Surface;
 const Surface *current_surface(void);
-long pixel_index(const Surface *surface, long x, long y);
+long pixel_index(const Surface *, long x, long y);
 SRC
 cat > "$TMP/frame.in" <<'SRC'
 import "graphics.h";
