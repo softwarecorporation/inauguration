@@ -106,7 +106,7 @@ pub(crate) fn find_field_offset<'a>(
 /// (`N == 1`) and `LS` (`C == 0 || Z == 1`) are both false. `>`, `>=`, `==`, and
 /// `!=` agree between the two, so NaN compares false and `!=` true, as IEEE 754
 /// requires.
-fn comparison_cond(op: &str, is_float: bool) -> Result<u8, String> {
+pub(super) fn comparison_cond(op: &str, is_float: bool) -> Result<u8, String> {
     Ok(match op {
         "==" | "===" => 0,
         "!=" | "!==" => 1,

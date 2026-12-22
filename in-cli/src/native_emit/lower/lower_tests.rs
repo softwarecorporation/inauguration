@@ -1419,8 +1419,7 @@ fn c_program_calling(source: &str, program: &str) -> String {
     let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
     let signatures =
         crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
-    let dir = std::env::temp_dir().join(format!("inauguration-c-call-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_executable("c-call");
     std::fs::create_dir_all(&dir).unwrap();
     let library = dir.join("libcalled.a");
     let outcome = {
@@ -1466,6 +1465,128 @@ fn c_program_calling(source: &str, program: &str) -> String {
     }
     std::fs::remove_dir_all(&dir).ok();
     panic!("the program did not link: {text}");
+}
+
+#[test]
+fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
+    let mut module = crate::in_lang_parse::parse_in_library_source(
+        "fn chain(a: f32, b: f32) -> f32 {\n  let sum: f32 = a + b;\n  let delta: f32 = sum - a;\n  return (delta * b) / a;\n}\nfn wide(a: Float, b: Float) -> f32 { return a - b; }",
+    ).unwrap();
+    let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
+    let lowered = lower_native_module(&module, "chain", NativeLinkage::StaticLib).unwrap();
+    let instructions = |name: &str| {
+        let start = lowered.function_offsets[name] as usize;
+        lowered.code[start..]
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .take_while(|&insn| insn != aarch64::ret())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        instructions("chain"),
+        [
+            aarch64::fadd_s(16, 0, 1),
+            aarch64::fsub_s(17, 16, 0),
+            aarch64::fmul_s(18, 17, 1),
+            aarch64::fdiv_s(19, 18, 0),
+            aarch64::fmov_s(0, 19),
+        ]
+    );
+    // Rounding the result must not round the inputs before subtraction.
+    assert!(instructions("wide").contains(&aarch64::fsub_d(0, 0, 1)));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_f32_branches_compare_unordered_values_and_preserve_selected_bits() {
+    let mut source = String::from(
+        "fn flip(a: f32) -> f32 { return f32_from_bits(a.to_bits() ^ 2147483648); }\n",
+    );
+    for (i, op) in ["==", "!=", "<", "<=", ">", ">="].iter().enumerate() {
+        source.push_str(&format!("fn choose{i}(a: f32, b: f32) -> f32 {{\n  if a {op} b {{ return a; }}\n  return b;\n}}\n"));
+    }
+    let output = c_program_calling(
+        &source,
+        r#"
+#include <stdio.h>
+#include <string.h>
+extern float flip(float);
+extern float choose0(float,float), choose1(float,float), choose2(float,float),
+             choose3(float,float), choose4(float,float), choose5(float,float);
+static unsigned bits(float x) { unsigned b; memcpy(&b,&x,4); return b; }
+int main(void) {
+    float (*choose[])(float,float) = {choose0,choose1,choose2,choose3,choose4,choose5};
+    unsigned values[] = {0,0x80000000,1,0xbf800000,0x7f800000,0x7f800123};
+    for (int i=0;i<6;i++) {
+        float a; memcpy(&a,&values[i],4);
+        printf("%08x\n", bits(flip(a)));
+        for (int j=0;j<6;j++) {
+            float b; memcpy(&b,&values[j],4);
+            for (int k=0;k<6;k++) printf("%08x\n",bits(choose[k](a,b)));
+        }
+    }
+    return 0;
+}"#,
+    );
+    let values = [0, 0x80000000, 1, 0xbf800000, 0x7f800000, 0x7f800123].map(f32::from_bits);
+    let mut results = output
+        .lines()
+        .map(|line| u32::from_str_radix(line, 16).unwrap());
+    for a in values {
+        assert_eq!(results.next(), Some((-a).to_bits()));
+        for b in values {
+            for take in [a == b, a != b, a < b, a <= b, a > b, a >= b] {
+                assert_eq!(results.next(), Some(if take { a } else { b }.to_bits()));
+            }
+        }
+    }
+    assert_eq!(results.next(), None);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_f32_conversions_saturate_at_the_requested_width() {
+    let source = "fn signed32(a: f32) -> Int { return a.to_i32(); }\nfn unsigned32(a: f32) -> Int { return a.to_u32(); }\nfn whole(a: f32) -> Int { return a.to_int(); }\nfn single(a: Int) -> f32 { return a; }";
+    let output = c_program_calling(
+        source,
+        r#"
+#include <stdio.h>
+#include <string.h>
+extern long long signed32(float);
+extern long long unsigned32(float), whole(float);
+extern float single(long long);
+int main(void) {
+    unsigned centers[] = {0,0x3f800000,0x4f000000,0x4f800000,0x5f000000,0x7f800000};
+    for (int i=0;i<6;i++) for (int j=-2;j<=2;j++) for (int sign=0;sign<=1;sign++) {
+        unsigned bits = (centers[i]+j) ^ ((unsigned)sign<<31);
+        float a; memcpy(&a,&bits,4);
+        long long n = whole(a);
+        float back = single(n);
+        unsigned b; memcpy(&b,&back,4);
+        printf("%u %lld %lld %lld %u\n",bits,signed32(a),unsigned32(a),n,b);
+    }
+    return 0;
+}"#,
+    );
+    assert_eq!(output.lines().count(), 60);
+    for row in output.lines() {
+        let values = row
+            .split_whitespace()
+            .map(|v| v.parse::<i64>().unwrap())
+            .collect::<Vec<_>>();
+        let a = f32::from_bits(values[0] as u32);
+        assert_eq!(
+            values[1..],
+            [
+                a as i32 as i64,
+                a as u32 as i64,
+                a as i64,
+                (a as i64 as f32).to_bits() as i64
+            ],
+            "{a}"
+        );
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3928,4 +4049,31 @@ fn arm_vector_arity_checks_preserve_defined_scalar_overrides() {
             assert!(error.contains(expected), "{error}");
         }
     }
+}
+
+/// A word read straight through a pointer is accepted where a local that
+/// holds a word is. A static library for the Mac refused the first.
+#[test]
+fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
+    let mut module = crate::in_lang_parse::parse_in_library_source(
+        "fn take(words: Int) -> Float {\n  let value: f32 = f32_from_bits(words[2])\n  return value\n}\nfn named(words: Int) -> Float {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value\n}\n",
+    )
+    .unwrap();
+    crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let lowered = lower_native_module(&module, "take", NativeLinkage::StaticLib)
+        .expect("a word read through a pointer has the type of a word");
+    assert!(lowered.exports.iter().any(|export| export.name == "take"));
+    let artifact = crate::native_emit::object::emit_native_object(
+        &crate::native_emit::object::NativeObjectRequest {
+            target_triple: "aarch64-apple-darwin",
+            linkage: NativeLinkage::StaticLib,
+            entry: "take",
+            exit_code: 0,
+            module: &module,
+            module_id: "App",
+            base: None,
+        },
+    )
+    .expect("an archive for the Mac");
+    assert!(artifact.bytes.starts_with(b"!<arch>\n"));
 }
