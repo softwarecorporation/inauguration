@@ -2386,7 +2386,10 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 .collect();
             let ret = match &f.sig.output {
                 syn::ReturnType::Default => Typ::Void,
-                syn::ReturnType::Type(_, ty) => map_type(ty),
+                syn::ReturnType::Type(_, ty) => {
+                    let _inputs = type_aliases::return_inputs(&f.sig, &params);
+                    map_type(ty)
+                }
             };
             let mut local_types = HashMap::new();
             // Add self type to local types for method dispatch
@@ -2600,7 +2603,7 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
     let name = f.sig.ident.to_string();
     let signature_locals = signature_length_locals(&f.sig);
     let _length_shadows = LengthShadowScope::new(&signature_locals);
-    let params = f
+    let params: Vec<_> = f
         .sig
         .inputs
         .iter()
@@ -2619,7 +2622,10 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
         .collect();
     let ret = match &f.sig.output {
         syn::ReturnType::Default => Typ::Void,
-        syn::ReturnType::Type(_, ty) => map_type(ty),
+        syn::ReturnType::Type(_, ty) => {
+            let _inputs = type_aliases::return_inputs(&f.sig, &params);
+            map_type(ty)
+        }
     };
     let mut body = lower_block_with_types(&f.block, local_types);
     match type_aliases::source_callable_signature(&f.sig) {
