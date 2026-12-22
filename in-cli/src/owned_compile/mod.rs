@@ -642,6 +642,17 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     if let parser_registry::ResolvedBuildParser::CoreIr(parser_id) = resolved
         && crate::typecheck::uses_family_normalization(parser_id)
     {
+        let _fields = if parser_id == parser_registry::ParserId::Rust
+            && std::env::var_os("IN_CARGO_LINK").is_none_or(|v| v != "0")
+            && let Some(project) = crate::cargo_linker::find_crate_dir(primary_path)
+        {
+            let target = (request.target == CompileTarget::Native)
+                .then(|| request.target_triple.clone())
+                .flatten();
+            Some(crate::cargo_linker::dependency_field_scope(project, target))
+        } else {
+            None
+        };
         module = crate::typecheck::normalize_module_with_semantics(
             parser_id,
             &module,

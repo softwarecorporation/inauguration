@@ -7,6 +7,108 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+struct DependencyFields {
+    project: PathBuf,
+    metadata: std::cell::OnceCell<Option<Arc<serde_json::Value>>>,
+    target: Option<String>,
+    target_cfg: std::cell::OnceCell<Option<Vec<String>>>,
+    remaining: usize,
+    owners: HashMap<String, HashMap<String, crate::core_ir::Typ>>,
+}
+
+thread_local! {
+    static FIELDS: std::cell::RefCell<Option<DependencyFields>> = const { std::cell::RefCell::new(None) };
+}
+
+#[must_use]
+pub(crate) struct FieldScope(
+    Option<DependencyFields>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
+
+impl Drop for FieldScope {
+    fn drop(&mut self) {
+        FIELDS.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
+pub(crate) fn dependency_field_scope(project: PathBuf, target: Option<String>) -> FieldScope {
+    let fields = DependencyFields {
+        project,
+        metadata: std::cell::OnceCell::new(),
+        target,
+        target_cfg: std::cell::OnceCell::new(),
+        remaining: 2 * 1024 * 1024,
+        owners: HashMap::new(),
+    };
+    FieldScope(
+        FIELDS.with(|slot| slot.replace(Some(fields))),
+        std::marker::PhantomData,
+    )
+}
+
+pub(crate) fn dependency_field(owner: &str, field: &str) -> Option<crate::core_ir::Typ> {
+    let (alias, name) = owner.split_once("::")?;
+    if name.contains("::") {
+        return None;
+    }
+    FIELDS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let fields = slot.as_mut()?;
+        if !fields.owners.contains_key(owner) {
+            let schema = fields.load(alias, name).unwrap_or_default();
+            fields.owners.insert(owner.to_owned(), schema);
+        }
+        fields.owners.get(owner)?.get(field).cloned()
+    })
+}
+
+impl DependencyFields {
+    fn load(&mut self, alias: &str, name: &str) -> Option<HashMap<String, crate::core_ir::Typ>> {
+        let metadata = self
+            .metadata
+            .get_or_init(|| get_cargo_metadata(&self.project))
+            .as_ref()?;
+        let resolve = &metadata["resolve"];
+        let nodes = resolve["nodes"].as_array()?;
+        let root = nodes.iter().find(|node| node["id"] == resolve["root"])?;
+        let mut edges = root["deps"]
+            .as_array()?
+            .iter()
+            .filter(|dep| dep["name"] == alias);
+        let edge = edges.next()?;
+        if edges.next().is_some()
+            || !edge["dep_kinds"]
+                .as_array()?
+                .iter()
+                .any(|kind| kind["kind"].is_null() && kind["target"].is_null())
+        {
+            return None;
+        }
+        let package = metadata["packages"]
+            .as_array()?
+            .iter()
+            .find(|p| p["id"] == edge["pkg"])?;
+        let lib = package["targets"]
+            .as_array()?
+            .iter()
+            .find(|t| t["kind"][0] == "lib")?;
+        // Most compilations never need a foreign field. Query the target only
+        // for a resolved library and cache even a failed query for this scope.
+        let cfg = self
+            .target_cfg
+            .get_or_init(|| rust_target_cfg(self.target.as_deref()));
+        rust_front::dependency_fields::read(
+            Path::new(lib["src_path"].as_str()?),
+            alias,
+            name,
+            &resolved_features(nodes, edge["pkg"].as_str()?),
+            cfg.as_deref(),
+            &mut self.remaining,
+        )
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct CargoManifest {
     pub package_name: Option<String>,
