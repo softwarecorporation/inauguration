@@ -432,7 +432,11 @@ impl Scope {
                 };
                 let value_only = matches!(&binding, Binding::Value | Binding::Constant(..));
                 let binding = if presence == Presence::Conditional {
-                    Binding::Conditional
+                    if value_only {
+                        Binding::Visible(Box::new(Binding::Conditional), visibility.clone())
+                    } else {
+                        Binding::Conditional
+                    }
                 } else {
                     Binding::Visible(Box::new(binding), visibility.clone())
                 };
@@ -630,15 +634,24 @@ pub(super) fn current() -> Option<Frame> {
     CURRENT.with(|value| value.borrow().clone())
 }
 
-/// Variant value lookup is separate from type lookup: enum globs export no types.
-pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path).ok().flatten()
+#[derive(Clone, Copy)]
+pub(super) enum VariantUse {
+    Expression,
+    ValuePattern,
+    StructPattern,
 }
 
-pub(super) fn enum_pattern_variant(
+pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
+    enum_variants::resolve(path, VariantUse::Expression)
+        .ok()
+        .flatten()
+}
+
+pub(super) fn resolve_enum_variant(
     path: &syn::Path,
+    usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path)
+    enum_variants::resolve(path, usage)
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {

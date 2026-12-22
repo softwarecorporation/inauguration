@@ -1173,6 +1173,16 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "struct Row{tag:bool}impl Row{fn is_some(&self)->bool{!self.tag}}fn main()->i64{let x=Row{tag:false};if x.is_some(){42}else{9}}",
         "use core::option::Option::{Some as Present,None as Empty};type Maybe=Option<u32>;fn read()->Maybe{Present(42)}fn main()->i64{match read(){Empty=>9,Present(value)=>value as i64,_=>0}}",
         "fn read()->Option<Option<u32>>{Some(Some(42))}fn main()->i64{match read(){Some(Some(value))=>value as i64,_=>9}}",
+        "fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((None,x))=&v{f(x)}else{42}}",
+        "fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((None,true));if let Some((None,x))=&v{f(x)}else{7}}",
+        "const flag:bool=false;fn main()->i64{let v:Option<bool>=Some(true);if let Some(FLAG)=&v{if *FLAG && !flag{42}else{9}}else{0}}",
+        "mod hidden{const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{if *flag{42}else{9}}else{0}}",
+        "mod hidden{#[cfg(custom)]const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{if *flag{42}else{9}}else{0}}",
+        "struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:FLAG}=>if FLAG{42}else{9},_=>7}}",
+        "const S:bool=false;struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:x}=>if x{42}else{7},_=>7}}",
+        "struct Wrapper{inner:Option<Option<i64>>}fn main()->i64{let v=Wrapper{inner:Some(Some(1))};match v{Wrapper{inner:Some(Some(1))}=>42,_=>7}}",
+        "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(Some(1),true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{42}}",
+        "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(None,true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{7}}",
         "fn id<T>(value:Option<T>)->Option<T>{value}fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=id(read())else{return 9;};value as i64}",
         "fn read(value:Option<u32>)->i64{match value{Some(value)=>value as i64,_=>9}}fn main()->i64{read(Some(42))}",
         "use core::option::Option::*;fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
@@ -1213,6 +1223,11 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
     }
     for source in [
         "fn main()->i64{let (0,value)=(1,9)else{(0,42)};value}",
+        "const FLAG:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((Some(x),FLAG))=&v{f(x)}else{42}}",
+        "const flag:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),false));if let Some((Some(x),flag))=&v{f(x)}else{42}}",
+        "mod hidden{pub const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{7}else{0}}",
+        "mod hidden{#[cfg(custom)]pub const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{7}else{0}}",
+        "const FLAG:bool=false;struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:FLAG}=>7,_=>42}}",
         "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{match First::Tag{Tag=>9,_=>42}}",
         "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{if false{match First::Tag{Tag=>9,_=>42};}42}",
         "fn read()->Option<u32>{Some(42u64)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
@@ -14018,4 +14033,149 @@ fn two_packages_may_not_offer_the_same_name() {
             .is_some_and(|error| error.contains("`demo_f` is offered by two packages")),
         "{report:?}"
     );
+}
+/// A manifest that makes a package depend on a crate of Rust.
+const RUST_PACKAGE_MANIFEST: &str = "name: sample\nversion: 0.1.0\ndependencies:\n  inuit-abi:\n    kind: rust\n    version: 0.1.0\n";
+
+#[test]
+fn nine_argument_c_externs_work_with_and_without_a_rust_dependency() {
+    let folder = temp_path("rust-package-interface");
+    fs::create_dir_all(&folder).unwrap();
+    for (rust, manifest) in [
+        (false, "name: sample\nversion: 0.1.0\n"),
+        (true, RUST_PACKAGE_MANIFEST),
+    ] {
+        fs::write(folder.join("inauguration.package"), manifest).unwrap();
+        for (result, expected) in [
+            ("42", 42),
+            ("ninth(1, 2, 3, 4, 5, 6, 7, 8, 123456789)", 123456789),
+        ] {
+            let source = folder.join(format!("probe-{rust}.in"));
+            fs::write(&source, format!(
+                "extern c fn ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int\n\
+                 fn probe() -> Int {{ return {result}; }}\n"
+            )).unwrap();
+            let out = folder.join("probe.o");
+            let mut request = default_request(
+                source,
+                CompileTarget::Native,
+                Some("probe"),
+                Some(out.clone()),
+            );
+            request.linkage = NativeLinkage::StaticLib;
+            request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+            let report = compile_owned(&request);
+            assert!(
+                report.success && report.rust_crate == rust,
+                "expected {expected}: {report:?}"
+            );
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            {
+                let harness = folder.join("check.c");
+                let program = folder.join("check");
+                fs::write(
+                    &harness,
+                    r#"
+extern long probe(void);
+long ninth(long a, long b, long c, long d, long e, long f, long g, long h, long i) { return i; }
+int main(void) { return probe() != EXPECTED; }
+"#,
+                )
+                .unwrap();
+                assert!(
+                    std::process::Command::new("cc")
+                        .arg(format!("-DEXPECTED={expected}L"))
+                        .arg(harness)
+                        .arg(&out)
+                        .arg("-o")
+                        .arg(&program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert!(
+                    std::process::Command::new(program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
+    const PLAIN: &str = "name: sample\nversion: 0.1.0\n";
+    let workspace = temp_path("rust-package-project");
+    let folder = workspace.join("sample");
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("call.in");
+    let manifest = folder.join("inauguration.package");
+    let out = workspace.join("sample.o");
+    let request = |path: PathBuf| {
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.linkage = NativeLinkage::StaticLib;
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        request
+    };
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+    fs::write(&source, "fn main( -> Int { return 1; }").unwrap();
+    for path in [&source, &folder] {
+        let failed = compile_owned(&request(path.clone()));
+        assert_eq!(failed.reason_code.as_deref(), Some("frontend-parse-failed"));
+        assert!(!failed.success && failed.rust_crate, "{failed:?}");
+    }
+
+    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
+    for contents in [
+        "name: sample\nversion: 0.1.0\ndependencies:\n  serde:\n    kind: cargo\n    version: 1.0\n",
+        PLAIN,
+        "this is not a manifest",
+    ] {
+        fs::write(&manifest, contents).unwrap();
+        let report = compile_owned(&request(source.clone()));
+        assert!(report.success, "{contents}: {:?}", report.reason);
+        assert!(!report.rust_crate);
+    }
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+    let mut missing_out = request(source.clone());
+    missing_out.out = None;
+    let rejected = compile_owned(&missing_out);
+    assert!(!rejected.success && rejected.rust_crate);
+    fs::write(&manifest, PLAIN).unwrap();
+    let plain = compile_owned(&missing_out);
+    assert!(!plain.cache_hit && !plain.rust_crate);
+    assert_eq!(
+        plain.reason.as_deref(),
+        Some("native compile requires --out executable path")
+    );
+
+    // Successful builds can reuse the artifact as the manifest changes.
+    for path in [source, folder] {
+        let request = request(path);
+        let plain = compile_owned(&request);
+        assert!(plain.success && !plain.rust_crate, "{plain:?}");
+        fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+        let linked = compile_owned(&request);
+        assert!(
+            linked.success && linked.cache_hit && linked.rust_crate,
+            "{linked:?}"
+        );
+        assert!(
+            serde_json::to_value(&linked)
+                .unwrap()
+                .get("rust_crate")
+                .is_none()
+        );
+        fs::write(&manifest, PLAIN).unwrap();
+        let plain = compile_owned(&request);
+        assert!(
+            plain.success && plain.cache_hit && !plain.rust_crate,
+            "{plain:?}"
+        );
+    }
+    fs::remove_dir_all(workspace).unwrap();
 }

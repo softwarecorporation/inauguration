@@ -17,6 +17,48 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# SysV requires rsp % 16 == 8 at entry, including calls made with a spilled
+# left operand. Read rsp before any C compiler prologue can change it.
+cat > "$TMP/alignment.in" <<'SRC'
+extern C fn entry_offset() -> Int
+extern C fn register_offset(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int
+fn standalone() -> Int { return entry_offset(); }
+fn nested() -> Int { return 1 + entry_offset(); }
+fn registers() -> Int { return 1 + register_offset(1, 2, 3, 4, 5, 6); }
+fn main() -> void { return; }
+SRC
+cat > "$TMP/alignment.S" <<'SRC'
+.text
+.globl entry_offset, register_offset
+entry_offset:
+    mov %rsp, %rax
+    and $15, %rax
+    ret
+register_offset:
+    mov %rsp, %rax
+    and $15, %rax
+    add %rdi, %rax
+    add %rsi, %rax
+    add %rdx, %rax
+    add %rcx, %rax
+    add %r8, %rax
+    add %r9, %rax
+    ret
+.section .note.GNU-stack,"",@progbits
+SRC
+cat > "$TMP/alignment.c" <<'SRC'
+#include <stdio.h>
+extern long standalone(void), nested(void), registers(void);
+int main(void) {
+    long a = standalone(), b = nested(), c = registers();
+    printf("SysV alignment: standalone=%ld nested=%ld registers=%ld\n", a, b, c);
+    return a != 8 || b != 9 || c != 30;
+}
+SRC
+env in compile --path "$TMP/alignment.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry standalone --out "$TMP/alignment.o" --json > "$TMP/alignment.json"
+cc -no-pie "$TMP/alignment.c" "$TMP/alignment.S" "$TMP/alignment.o" -o "$TMP/alignment"
+"$TMP/alignment"
+
 cat > "$TMP/answer.in" <<'SRC'
 fn answer() -> Int { return 42; }
 fn main() -> void { return; }

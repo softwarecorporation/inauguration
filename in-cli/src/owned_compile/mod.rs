@@ -106,6 +106,10 @@ pub struct OwnedCompileReport {
     pub module_id: String,
     #[serde(default)]
     pub package_name: Option<String>,
+    /// Whether a static-library input declares a Rust dependency. The linker
+    /// compares this with the package it prepared, even on a cache hit.
+    #[serde(skip)]
+    pub rust_crate: bool,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -187,6 +191,25 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         }
     }
 
+    let mut report = base_report(request, jobs, started);
+    // Resolve dependencies before parsing. A failed frontend and a cache hit
+    // both need the current manifest, which can change independently of source.
+    report.rust_crate = request.target == CompileTarget::Native
+        && request.linkage == NativeLinkage::StaticLib
+        && std::iter::once(request.path.as_path())
+            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "in"))
+            .filter_map(crate::package_manifest::discover_package_root)
+            .filter_map(|root| {
+                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
+            })
+            .any(|manifest| {
+                manifest
+                    .dependencies
+                    .values()
+                    .any(crate::package_manifest::PackageDependency::is_rust)
+            });
+
     let source = if is_multi {
         multi_sources[0].1.clone()
     } else {
@@ -197,7 +220,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     reason_code: Some("frontend-read-failed".to_string()),
                     reason: Some(err.to_string()),
                     error: Some(err.to_string()),
-                    ..base_report(request, jobs, started)
+                    ..report
                 };
             }
         }
@@ -207,7 +230,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         request.target != CompileTarget::Jit && request.profile == EmitProfile::Default;
     let _guard = ExternalInvocationGuard::enter();
 
-    let mut report = base_report(request, jobs, started);
     report.timing_micros = 0;
     report.frontend_hash = Some(frontend_hash.clone());
 
@@ -732,7 +754,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.call_edge_count = verify_report.call_edges.len();
     }
 
-    if reuse_cache && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+    if reuse_cache
+        && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+        && cached.success
     {
         let requested_out = request.out.as_ref().map(|path| path.display().to_string());
         let cached_out = cached
@@ -755,6 +779,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 .unwrap_or(true);
             if artifact_present {
                 cached.cache_hit = true;
+                cached.rust_crate = report.rust_crate;
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
