@@ -1468,6 +1468,36 @@ fn c_program_calling(source: &str, program: &str) -> String {
     panic!("the program did not link: {text}");
 }
 
+#[test]
+fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
+    let mut module = crate::in_lang_parse::parse_in_library_source(
+        "fn chain(a: f32, b: f32) -> f32 {\n  let sum: f32 = a + b;\n  let delta: f32 = sum - a;\n  return (delta * b) / a;\n}\nfn wide(a: Float, b: Float) -> f32 { return a - b; }",
+    ).unwrap();
+    let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
+    let lowered = lower_native_module(&module, "chain", NativeLinkage::StaticLib).unwrap();
+    let instructions = |name: &str| {
+        let start = lowered.function_offsets[name] as usize;
+        lowered.code[start..]
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .take_while(|&insn| insn != aarch64::ret())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        instructions("chain"),
+        [
+            aarch64::fadd_s(16, 0, 1),
+            aarch64::fsub_s(17, 16, 0),
+            aarch64::fmul_s(18, 17, 1),
+            aarch64::fdiv_s(19, 18, 0),
+            aarch64::fmov_s(0, 19),
+        ]
+    );
+    // Rounding the result must not round the inputs before subtraction.
+    assert!(instructions("wide").contains(&aarch64::fsub_d(0, 0, 1)));
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn floats_pass_between_a_library_and_a_program_in_c() {

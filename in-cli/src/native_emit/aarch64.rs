@@ -225,6 +225,10 @@ pub fn fmov_s_to_gp(rd_w: u8, rn_s: u8) -> u32 {
     0x1E26_0000 | ((rn_s as u32) << 5) | (rd_w as u32)
 }
 
+pub fn fmov_s(rd: u8, rn: u8) -> u32 {
+    0x1E20_4000 | ((rn as u32) << 5) | rd as u32
+}
+
 pub fn scvtf_d(rd_v: u8, rn_x: u8) -> u32 {
     0x9E62_0000 | ((rn_x as u32) << 5) | (rd_v as u32)
 }
