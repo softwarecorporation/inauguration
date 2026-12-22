@@ -586,7 +586,10 @@ fn lower_module_impl(
     // in software, the runtime functions that were called follow, and those
     // that they call, until none is left, so a module holds only what it uses.
     let mut lowered = 0usize;
-    let mut runtime_added = false;
+    // The functions of the runtime by the names they have in the module, read
+    // once the lowering has called one of them: only then does a module
+    // compiled in software pay for them.
+    let mut float_runtime: Option<HashMap<String, FunctionInfo>> = None;
     loop {
         let name = match names.get(lowered) {
             Some(name) => {
@@ -594,27 +597,38 @@ fn lower_module_impl(
                 name.clone()
             }
             None if soft_float => {
+                if float_runtime.is_none() {
+                    // The runtime is read only when the lowering has called it.
+                    if !all_pending_calls
+                        .iter()
+                        .any(|call| super::soft_float::call_target(&call.target).is_some())
+                    {
+                        break;
+                    }
+                    float_runtime = Some(add_software_float_runtime(&mut functions)?);
+                }
+                // The next function of the runtime that is called, by the
+                // lowering or by a function of the runtime, and not lowered.
                 let next = all_pending_calls
                     .iter()
-                    .map(|call| call.target.as_str())
-                    .find(|target| {
-                        super::soft_float::is_runtime_function(target)
-                            && !function_offsets.contains_key(*target)
+                    .filter_map(|call| {
+                        super::soft_float::call_target(&call.target)
+                            .map(super::soft_float::private_name)
+                            .or_else(|| Some(call.target.clone()))
+                    })
+                    .find(|name| {
+                        float_runtime
+                            .as_ref()
+                            .is_some_and(|runtime| runtime.contains_key(name))
+                            && !function_offsets.contains_key(name)
                     });
-                match next {
-                    Some(target) => target.to_string(),
-                    None => break,
-                }
+                let Some(target) = next else {
+                    break;
+                };
+                target
             }
             None => break,
         };
-        if !runtime_added && super::soft_float::is_runtime_function(&name) {
-            let runtime = collect_functions(&super::soft_float::runtime()?)?;
-            for (name, function) in runtime {
-                functions.entry(name).or_insert(function);
-            }
-            runtime_added = true;
-        }
         let func = &functions[&name];
         // Skip extern functions (empty body) — they become undefined syms
         if func.body.is_empty() {
@@ -710,6 +724,19 @@ fn lower_module_impl(
             // A routine the executable embeds, reached only through the JIT's
             // wrapper selection and never through a name the module declares.
             extern_calls.push((call.target.clone(), call.site));
+        } else if let Some(name) = super::soft_float::call_target(&call.target) {
+            // A call that the lowering made to the software float runtime.
+            match function_offsets.get(&super::soft_float::private_name(name)) {
+                Some(&target_offset) => {
+                    let rel_offset = target_offset as i32 - call.site as i32 - 5; // call is 5 bytes
+                    emitter.patch_u32(call.site + 1, rel_offset as u32);
+                }
+                None => {
+                    return Err(format!(
+                        "x86_64-lower: unresolved function of the software float runtime `{name}`"
+                    ));
+                }
+            }
         } else if let Some(&target_offset) = function_offsets.get(&call.target) {
             let rel_offset = target_offset as i32 - call.site as i32 - 5; // call is 5 bytes
             emitter.patch_u32(call.site + 1, rel_offset as u32);
@@ -766,10 +793,10 @@ fn lower_module_impl(
     }
 
     let entry_offset = function_offsets.get(entry).copied().unwrap_or(0);
-    // The software float runtime is the module's own business.
+    // The functions of the software float runtime are the module's own business.
     let mut exports: Vec<(String, u32)> = function_offsets
         .iter()
-        .filter(|(name, _)| !super::soft_float::is_runtime_function(name))
+        .filter(|(name, _)| !super::soft_float::is_private(name))
         .map(|(name, offset)| (name.clone(), *offset))
         .collect();
     exports.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
@@ -822,6 +849,33 @@ fn lower_module_impl(
         extern_calls,
         degradations,
     })
+}
+
+/// Reads the functions of the software float runtime, gives each the name it
+/// has in a module, and puts them into `functions`. The calls between them
+/// follow their new names. It gives them by their new names.
+fn add_software_float_runtime(
+    functions: &mut HashMap<String, FunctionInfo>,
+) -> Result<HashMap<String, FunctionInfo>, String> {
+    let runtime = collect_functions(&super::soft_float::runtime()?)?;
+    let names: HashMap<String, String> = runtime
+        .keys()
+        .map(|name| (name.clone(), super::soft_float::private_name(name)))
+        .collect();
+    let runtime: HashMap<String, FunctionInfo> = runtime
+        .into_iter()
+        .map(|(name, mut function)| {
+            rename_calls(&mut function.body, &names);
+            function.name = super::soft_float::private_name(&name);
+            (function.name.clone(), function)
+        })
+        .collect();
+    functions.extend(
+        runtime
+            .iter()
+            .map(|(name, function)| (name.clone(), function.clone())),
+    );
+    Ok(runtime)
 }
 
 fn collect_functions(module: &UnifiedModule) -> Result<HashMap<String, FunctionInfo>, String> {
@@ -5188,7 +5242,7 @@ fn emit_soft_float_call(
     emitter.emit_insns(&x86_64::call_rel32(0));
     pending_calls.push(PendingCall {
         site,
-        target: name.to_string(),
+        target: super::soft_float::call(name),
     });
 }
 
@@ -9190,6 +9244,10 @@ mod software_float_tests {
             0x41f0_0000_0000_0000,
             0x003e_7ad7_f29a_bca9,
             0x4009_21fb_5444_2d18,
+            // Halfway between two subnormals of 32 bits.
+            0x3800_0000_2000_0000,
+            0x37f0_0000_4000_0000,
+            0x3690_0000_0000_0000,
         ];
         let mut pairs: Vec<(i64, i64)> = edges
             .iter()
@@ -9258,6 +9316,77 @@ mod software_float_tests {
         assert_eq!(software.exports, registers.exports);
     }
 
+    /// A module with a function that has the name of a function of the
+    /// runtime: declared without a body, or defined to give another answer.
+    fn named_after_the_runtime(defined: bool) -> UnifiedModule {
+        let own = if defined {
+            "fn in_soft_add(a: Int, b: Int) -> Int { return 0; }\n"
+        } else {
+            "extern c fn in_soft_add(a: Int, b: Int) -> Int;\n"
+        };
+        crate::in_lang_parse::parse_in_source(&format!(
+            "{own}\nfn probe(a: Int, b: Int) -> Int {{ return (f64_from_bits(a) + f64_from_bits(b)).to_bits(); }}\nfn main() -> Int {{ return 0; }}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_function_of_a_module_with_the_name_of_one_of_the_runtime_is_no_obstacle() {
+        for defined in [false, true] {
+            let module = named_after_the_runtime(defined);
+            let software = lower_module_in_software(&module, "main", 0x1000, 0x8000)
+                .unwrap_or_else(|error| panic!("defined {defined}: {error}"));
+            // The floats use the runtime, which is the module's own business,
+            // and the functions of the module keep their names.
+            assert!(software.externs.is_empty(), "defined {defined}");
+            let expected: Vec<&str> = if defined {
+                vec!["main", "in_soft_add", "probe"]
+            } else {
+                vec!["main", "probe"]
+            };
+            assert_eq!(names(&software.exports), expected, "defined {defined}");
+        }
+    }
+
+    #[test]
+    fn functions_of_a_module_keep_their_names_in_every_mode() {
+        let module = crate::in_lang_parse::parse_in_source(
+            "fn in_soft_add(a: Int, b: Int) -> Int { return a + b; }\nfn in_soft_helper(x: Int) -> Int { return x + 1; }\nfn main() -> Int { return in_soft_add(in_soft_helper(41), 0); }",
+        )
+        .unwrap();
+        for result in [
+            lower_module_with_bases(&module, "main", 0x1000, 0x8000).unwrap(),
+            lower_module_in_software(&module, "main", 0x1000, 0x8000).unwrap(),
+            lower_module(&module, "main").unwrap(),
+        ] {
+            assert_eq!(
+                names(&result.exports),
+                ["main", "in_soft_add", "in_soft_helper"]
+            );
+            assert!(result.externs.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_runtime_is_read_only_when_floats_are_computed_in_software() {
+        let whole = crate::in_lang_parse::parse_in_source(
+            "fn in_soft_helper(x: Int) -> Int { return x + 1; }\nfn main() -> Int { return in_soft_helper(41); }",
+        )
+        .unwrap();
+        let floats = named_after_the_runtime(false);
+        let before = super::super::soft_float::reads();
+        lower_module(&whole, "main").unwrap();
+        lower_module_with_bases(&whole, "main", 0x1000, 0x8000).unwrap();
+        lower_module_in_software(&whole, "main", 0x1000, 0x8000).unwrap();
+        assert_eq!(
+            super::super::soft_float::reads(),
+            before,
+            "a module of whole numbers does not read the runtime"
+        );
+        lower_module_in_software(&floats, "main", 0x1000, 0x8000).unwrap();
+        assert_eq!(super::super::soft_float::reads(), before + 1);
+    }
+
     #[cfg(all(target_arch = "x86_64", unix))]
     fn load(result: &X86_64CompileResult) -> crate::jit_runtime::JitRuntime {
         let offsets: Vec<_> = result
@@ -9282,6 +9411,27 @@ mod software_float_tests {
             )
             .unwrap();
         runtime
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn floats_still_come_from_the_runtime_beside_a_function_with_its_name() {
+        for defined in [false, true] {
+            let module = named_after_the_runtime(defined);
+            let software =
+                load(&lower_module_in_software(&module, "main", 0x1000, 0x8000).unwrap());
+            assert_eq!(
+                unsafe {
+                    software.invoke("probe", &[1.0f64.to_bits() as i64, 2.5f64.to_bits() as i64])
+                },
+                Some(3.5f64.to_bits() as i64),
+                "defined {defined}"
+            );
+            if defined {
+                // The function of the module keeps its own meaning: it gives 0.
+                assert_eq!(unsafe { software.invoke("main", &[]) }, Some(0));
+            }
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", unix))]
