@@ -1614,7 +1614,7 @@ mod implicit_argument_tests {
         assert!(!check());
         {
             let _fields = crate::cargo_linker::dependency_field_scope(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
                 None,
             );
             assert!(check());

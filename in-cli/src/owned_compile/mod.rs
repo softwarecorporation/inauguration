@@ -647,9 +647,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             && let Some(project) = crate::cargo_linker::find_crate_dir(primary_path)
         {
             let target = (request.target == CompileTarget::Native)
-                .then_some(request.target_triple.as_deref())
+                .then(|| request.target_triple.clone())
                 .flatten();
-            Some(crate::cargo_linker::dependency_field_scope(&project, target))
+            Some(crate::cargo_linker::dependency_field_scope(project, target))
         } else {
             None
         };
