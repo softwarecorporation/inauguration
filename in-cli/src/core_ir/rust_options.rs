@@ -176,6 +176,11 @@ pub(crate) fn pattern(
         };
         if matches!(name.as_str(), SOME_PATTERN | NONE_PATTERN) {
             let Typ::Named(owner) = typ else { return };
+            // Resolve the variant on the source referent. typed_bindings still
+            // needs the original reference to borrow the payload correctly.
+            if let Some(reference) = super::rust_references::decode(owner) {
+                return walk(pattern, &reference.referent, schema);
+            }
             let Some(payload) = payload(owner) else {
                 return;
             };
