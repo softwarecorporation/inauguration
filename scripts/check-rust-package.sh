@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# A program in `.in` calls a function of a crate of Rust. Cargo finds the crate
+# by a folder of the same repository, by crates.io and by a repository at a
+# revision, and `in build` links each with the program.
+#
+# crates.io is replaced by a folder, so that the check needs no network: Cargo
+# resolves the crate as it does from the registry and reads its checksum file.
+# Pass --online to fetch a crate from crates.io itself as well.
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+IN=${IN_BIN:-in}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/in-rust-package.XXXXXXXX")
+# shellcheck disable=SC2064
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+    echo "rust packages: $1" >&2
+    exit 1
+}
+
+# Runs a program and requires that it ends with the second code.
+exits() {
+    local code=0
+    "$1" || code=$?
+    [[ $code == "$2" ]] || fail "$1 ended with $code, not $2"
+}
+
+program=$tmp/main.in
+cat > "$program" <<'EOF'
+extern c fn fixture_add(a: Int, b: Int) -> Int;
+
+fn main() -> Int { return fixture_add(19, 23); }
+EOF
+
+if [[ ${1:-} == --online ]]; then
+    online=$tmp/online
+    mkdir "$online"
+    cat > "$online/inauguration.package" <<'EOF'
+name: online
+version: 0.1.0
+entry: main.in
+dependencies:
+  libz-rs-sys:
+    kind: rust
+    version: =0.5.2
+    build:
+      features: export-symbols
+EOF
+    cat > "$online/main.in" <<'EOF'
+extern c fn adler32_combine(a: Int, b: Int, len: Int) -> Int;
+
+fn main() -> Int { return adler32_combine(19, 24, 0); }
+EOF
+    "$IN" build --path "$online"
+    exits "$online/.build/rust/app" 42
+    echo "crates.io: libz-rs-sys returned 42"
+fi
+
+# One copy of the crate for each of the three places it is found by. The copy
+# that a path names is edited below, so the fixture in the repository stays.
+crate=$ROOT/fixtures/rust-crate
+for place in path-crate vendor/fixture-add-0.1.0 repository; do
+    mkdir -p "$tmp/$place"
+    cp -R "$crate/Cargo.toml" "$crate/src" "$tmp/$place/"
+done
+echo '{"files":{},"package":null}' > "$tmp/vendor/fixture-add-0.1.0/.cargo-checksum.json"
+git -C "$tmp/repository" init -q -b main
+git -C "$tmp/repository" add Cargo.toml src
+git -C "$tmp/repository" -c user.name=in -c user.email=in@example.invalid \
+    -c commit.gpgsign=false commit -qm fixture-add
+rev=$(git -C "$tmp/repository" rev-parse HEAD)
+
+export CARGO_HOME="$tmp/cargo-home"
+mkdir "$CARGO_HOME"
+cat > "$CARGO_HOME/config.toml" <<EOF
+[source.crates-io]
+replace-with = "fixture"
+[source.fixture]
+directory = "$tmp/vendor"
+EOF
+
+for mode in path registry git; do
+    dir=$tmp/$mode
+    mkdir "$dir"
+    cp "$program" "$dir/main.in"
+    manifest=$dir/inauguration.package
+    cat > "$manifest" <<EOF
+name: demo
+version: 0.1.0
+entry: main.in
+dependencies:
+  fixture-add:
+    kind: rust
+    version: =0.1.0
+EOF
+    case $mode in
+        path) echo "    source: path:$tmp/path-crate" >> "$manifest" ;;
+        git) printf '    source: file://%s/repository\n    rev: %s\n' "$tmp" "$rev" >> "$manifest" ;;
+    esac
+
+    "$IN" build --path "$dir" --out "$dir/demo"
+    exits "$dir/demo" 42
+
+    # A second build, from the entry and to the default output, compiles no
+    # Rust: Cargo kept what the first build made.
+    "$IN" build --path "$dir/main.in" > "$dir/second.log" 2>&1
+    if grep -E 'Compiling|Building' "$dir/second.log"; then
+        fail "the second $mode build compiled Rust again"
+    fi
+    exits "$dir/.build/rust/app" 42
+    echo "$mode: 42, and a second build compiled no Rust"
+done
+
+# A crate that changed is compiled again.
+sed -i.bak 's/a + b$/a + b + 1/' "$tmp/path-crate/src/lib.rs"
+"$IN" build --path "$tmp/path"
+exits "$tmp/path/.build/rust/app" 43
+echo "path: an edited crate returns 43"
+
+# A dependency must name one commit of a repository.
+sed -i.bak "s/rev: .*/rev: main/" "$tmp/git/inauguration.package"
+if "$IN" build --path "$tmp/git" > "$tmp/git/refused.log" 2>&1; then
+    fail "a revision that is not a commit was accepted"
+fi
+grep -q 'all 40 digits of a commit' "$tmp/git/refused.log" ||
+    fail "a revision that is not a commit was refused without saying why"
+echo "git: a revision that is not a commit is refused"
+
+# A function that no crate exports fails the link.
+sed -i.bak "s/fixture_add/fixture_subtract/g" "$tmp/path/main.in"
+if "$IN" build --path "$tmp/path" > "$tmp/path/unlinked.log" 2>&1; then
+    fail "a function that no crate exports was linked"
+fi
+grep -Eq 'Undefined symbols|undefined reference' "$tmp/path/unlinked.log" ||
+    fail "the linker did not name the missing function"
+echo "link: a function that no crate exports fails the link"
+
+echo "rust packages: a crate by path, by crates.io and by a revision each returns 42"

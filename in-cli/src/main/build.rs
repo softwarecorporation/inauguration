@@ -1,6 +1,7 @@
 use crate::util::{run_cmd, run_cmd_silent};
 use crate::{InError, Result};
 use inauguration::owned_compile::{CompileTarget, OwnedCompileRequest, OwnedEmit, compile_owned};
+use inauguration::package_rust::RustPackage;
 use inauguration::parser_registry::ParserCli;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -154,6 +155,14 @@ fn resolve_source_path(path: &Path) -> Result<PathBuf> {
         if foreign.is_file() {
             return Ok(foreign);
         }
+        let manifest = path.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
+        if manifest.is_file()
+            && let Some(entry) = inauguration::package_manifest::load_package_manifest(&manifest)
+                .map_err(InError::Message)?
+                .entry
+        {
+            return Ok(path.join(entry));
+        }
         let cargo_toml = path.join("Cargo.toml");
         if cargo_toml.exists() {
             return resolve_cargo_root(&cargo_toml);
@@ -210,7 +219,7 @@ fn resolve_cargo_root(cargo_toml: &Path) -> Result<PathBuf> {
 fn run_pipeline_for_path(
     path: &Path,
     out: Option<String>,
-    _release: bool,
+    release: bool,
     profile: inauguration::emit_profile::EmitProfile,
     module_id: &str,
     verbose: bool,
@@ -219,6 +228,17 @@ fn run_pipeline_for_path(
 ) -> Result<()> {
     let source_path = resolve_source_path(path)?;
     let is_rust = source_path.extension().is_some_and(|e| e == "rs");
+    let package = RustPackage::discover(&source_path).map_err(InError::Message)?;
+    if package.is_some() && result_channel {
+        return Err(InError::Message(
+            "a program with Rust dependencies does not support --result-channel".into(),
+        ));
+    }
+    let out = out.or_else(|| {
+        package
+            .as_ref()
+            .map(|package| package.default_output().display().to_string())
+    });
 
     if let Some(out_path_str) = out {
         let out_path = if Path::new(&out_path_str).is_absolute() {
@@ -242,7 +262,7 @@ fn run_pipeline_for_path(
         }
 
         let start = std::time::Instant::now();
-        let request = OwnedCompileRequest {
+        let mut request = OwnedCompileRequest {
             path: source_path.clone(),
             module_id: module_id.to_string(),
             parser,
@@ -257,8 +277,12 @@ fn run_pipeline_for_path(
             emit: result_channel.then_some(OwnedEmit::ResultChannel),
             base: None,
         };
+        let _build_lock = package
+            .as_ref()
+            .map(|package| package.prepare(&mut request))
+            .transpose()
+            .map_err(InError::Message)?;
         let report = compile_owned(&request);
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if !report.success {
             let reason = report.reason_code.as_deref().unwrap_or("unknown");
             // The reason code alone hides the cause; the report carries the
@@ -272,7 +296,11 @@ fn run_pipeline_for_path(
                 "in build: native compilation failed ({reason}): {detail}"
             )));
         }
+        if let Some(package) = &package {
+            package.link(&out_path, release).map_err(InError::Message)?;
+        }
         if verbose {
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             println!("in built {} in {:.1}ms", out_path.display(), elapsed_ms);
             println!("  backend: {}", report.backend_level);
         }

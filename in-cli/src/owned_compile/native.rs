@@ -38,6 +38,18 @@ pub fn compile_native(
     // resolve them from the object (e.g. assembly capsules calling `.in`
     // handlers). Do not drop functions that are unreachable from `entry`.
     let native_module = match request.linkage {
+        NativeLinkage::StaticLib
+            if request.target_triple.as_deref() == Some("aarch64-apple-darwin")
+                && path_extension_is(&request.path, "in") =>
+        {
+            // The Mach-O lowerer treats every function in its map as a definition.
+            // Keep extern signatures through type checking, then let ld bind them.
+            let mut module = module.clone();
+            module
+                .decls
+                .retain(|decl| !matches!(decl, Decl::Function { body, .. } if body.is_empty()));
+            module
+        }
         NativeLinkage::StaticLib => module.clone(),
         _ => native_entry_module(module, entry),
     };

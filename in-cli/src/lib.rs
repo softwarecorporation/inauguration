@@ -77,6 +77,7 @@ pub mod package_lock;
 pub mod package_manifest;
 pub mod package_ref;
 pub mod package_runtime;
+pub mod package_rust;
 pub mod parser_registry;
 pub mod region_facts;
 pub mod target;

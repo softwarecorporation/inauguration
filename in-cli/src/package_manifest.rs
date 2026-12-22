@@ -243,6 +243,12 @@ pub fn format_package_manifest(manifest: &PackageManifest) -> String {
             if let Some(install_path) = &dependency.install_path {
                 out.push_str(&format!("    install_path: {install_path}\n"));
             }
+            if !dependency.build.is_empty() {
+                out.push_str("    build:\n");
+                for (option, value) in &dependency.build {
+                    out.push_str(&format!("      {option}: {value}\n"));
+                }
+            }
         }
     }
     if !manifest.capabilities.is_empty() {
@@ -1644,6 +1650,8 @@ dependencies:
             postgres.build.get("features").map(String::as_str),
             Some("gpu")
         );
+        let rewritten = parse_package_manifest_source(&format_package_manifest(&manifest)).unwrap();
+        assert_eq!(rewritten.dependencies["postgres"].build, postgres.build);
     }
 
     #[test]

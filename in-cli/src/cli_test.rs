@@ -170,9 +170,10 @@ fn in_compile_jit_command(root: &Path, path: &str) -> TestCommand {
     }
 }
 
-fn toolchain_test_step_names() -> [&'static str; 2] {
+fn toolchain_test_step_names() -> [&'static str; 3] {
     [
         "protocol models (scripts/check-protocol-models.sh)",
+        "rust packages (scripts/check-rust-package.sh)",
         "in-cli (cargo test)",
     ]
 }
@@ -250,13 +251,18 @@ fn external_parity_test_groups(root: &Path) -> Vec<TestGroup> {
 }
 
 fn toolchain_test_groups(root: &Path) -> Vec<TestGroup> {
+    let [models, rust_packages, tests] = toolchain_test_step_names();
     vec![
         TestGroup {
-            name: toolchain_test_step_names()[0],
+            name: models,
             commands: vec![bash_command(root, "scripts/check-protocol-models.sh")],
         },
         TestGroup {
-            name: toolchain_test_step_names()[1],
+            name: rust_packages,
+            commands: vec![bash_command(root, "scripts/check-rust-package.sh")],
+        },
+        TestGroup {
+            name: tests,
             commands: vec![TestCommand {
                 program: "cargo".to_string(),
                 args: vec!["test".to_string()],

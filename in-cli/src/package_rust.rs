@@ -1,0 +1,519 @@
+//! Rust crates that a package in `.in` depends on.
+//!
+//! Cargo fetches the crates that the `inauguration.package` of a package names
+//! with `kind: rust`, and compiles them into one static library, so that they
+//! share one Rust runtime. `in build` compiles the program of the package to an
+//! object for the same target, links the two with `cc`, and an `extern c fn` of
+//! the program calls a function that a crate exports with a C interface.
+
+use crate::native_emit::NativeLinkage;
+use crate::owned_compile::OwnedCompileRequest;
+use crate::package_manifest::{PackageDependency, discover_package_root, load_package_manifest};
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The `kind` of a dependency that is a crate of Rust.
+pub const RUST: &str = "rust";
+
+/// The folder of a package where Cargo and the linker write.
+const BUILD_DIR: &str = ".build/rust";
+
+/// True when a dependency is a crate of Rust. Cargo fetches and compiles it
+/// when the package is built, so nothing of it is installed before.
+pub fn is_rust(dependency: &PackageDependency) -> bool {
+    dependency.kind.as_deref() == Some(RUST)
+}
+
+/// True when the package that holds `source` depends on a crate of Rust. The
+/// dependencies are not checked here: a program that depends on one is refused
+/// before it runs in the hosted JIT, which has no crate to call.
+pub fn depends_on_rust(source: &Path) -> bool {
+    if !source.extension().is_some_and(|ext| ext == "in") {
+        return false;
+    }
+    discover_package_root(source).is_some_and(|root| {
+        load_package_manifest(&root.manifest_path)
+            .is_ok_and(|manifest| manifest.dependencies.values().any(is_rust))
+    })
+}
+
+/// The Rust dependencies of one package.
+pub struct RustPackage {
+    root: PathBuf,
+    name: String,
+    crates: Vec<Crate>,
+}
+
+/// One crate that a package depends on. Its name is the key of the dependency.
+struct Crate {
+    name: String,
+    /// The requirement of Cargo, as `0.1.0` or `=0.1.0`.
+    version: String,
+    source: Source,
+    features: Vec<String>,
+}
+
+enum Source {
+    /// crates.io.
+    Registry,
+    /// A folder of the same repository.
+    Path(PathBuf),
+    /// A repository, at one commit.
+    Git { url: String, rev: String },
+}
+
+impl Crate {
+    fn new(key: &str, dependency: &PackageDependency, root: &Path) -> Result<Self, String> {
+        if key.contains(':') {
+            return Err(format!(
+                "Rust dependency `{key}` must be named after its crate, as `serde` is, without an ecosystem"
+            ));
+        }
+        if dependency.version.is_empty() {
+            return Err(format!(
+                "Rust dependency `{key}` needs `version`, a requirement of Cargo"
+            ));
+        }
+        let source = match (dependency.source.as_deref(), dependency.rev.as_deref()) {
+            (None, None) => Source::Registry,
+            (Some(source), None) if source.starts_with("path:") => {
+                let path = root.join(&source["path:".len()..]);
+                Source::Path(path.canonicalize().map_err(|err| {
+                    format!(
+                        "Rust dependency `{key}` is not in {}: {err}",
+                        path.display()
+                    )
+                })?)
+            }
+            (Some(url), Some(rev)) if !url.starts_with("path:") && is_commit(rev) => Source::Git {
+                url: url.to_string(),
+                rev: rev.to_string(),
+            },
+            _ => {
+                return Err(format!(
+                    "Rust dependency `{key}` needs `version` alone for crates.io, `source: path:<folder>` for a folder of this repository, or `source: <repository>` with `rev: <commit>`, all 40 digits of a commit"
+                ));
+            }
+        };
+        let mut features = Vec::new();
+        for (option, value) in &dependency.build {
+            if option != "features" {
+                return Err(format!(
+                    "Rust dependency `{key}` takes `features` under `build`, not `{option}`"
+                ));
+            }
+            features.extend(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|feature| !feature.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        Ok(Self {
+            name: key.to_string(),
+            version: dependency.version.clone(),
+            source,
+            features,
+        })
+    }
+}
+
+fn is_commit(rev: &str) -> bool {
+    rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The triple of the machine `in` runs on, when its backend writes an object
+/// that the linker can bind to a static library of Rust.
+fn host_target() -> Result<&'static str, String> {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => Ok("aarch64-apple-darwin"),
+        ("x86_64", "linux") => Ok("x86_64-unknown-linux-gnu"),
+        (arch, os) => Err(format!(
+            "a program with Rust dependencies links on Apple Silicon macOS and on x86-64 Linux, not on {arch} {os}"
+        )),
+    }
+}
+
+impl RustPackage {
+    /// The Rust dependencies of the package that holds `source`. The answer is
+    /// `None` when `source` is not a file in `.in`, when no package holds it,
+    /// or when its package depends on no crate of Rust.
+    pub fn discover(source: &Path) -> Result<Option<Self>, String> {
+        if !source.extension().is_some_and(|ext| ext == "in") {
+            return Ok(None);
+        }
+        let Some(root) = discover_package_root(source) else {
+            return Ok(None);
+        };
+        let manifest = load_package_manifest(&root.manifest_path)?;
+        let mut crates = Vec::new();
+        for (key, dependency) in &manifest.dependencies {
+            if is_rust(dependency) {
+                crates.push(Crate::new(key, dependency, &root.root)?);
+            }
+        }
+        Ok((!crates.is_empty()).then_some(Self {
+            root: root.root,
+            name: manifest.name,
+            crates,
+        }))
+    }
+
+    /// Where the program is written when `in build` names no output.
+    pub fn default_output(&self) -> PathBuf {
+        self.root.join(BUILD_DIR).join("app")
+    }
+
+    /// The manifest of the Cargo package that depends on every crate. Cargo
+    /// writes its lockfile beside it and keeps what it compiled under it.
+    pub fn cargo_manifest(&self) -> String {
+        let mut manifest = String::from(
+            "[workspace]\n\n\
+             [package]\n\
+             name = \"in-package-deps\"\n\
+             version = \"0.0.0\"\n\
+             edition = \"2021\"\n\n\
+             [lib]\n\
+             path = \"lib.rs\"\n\
+             crate-type = [\"staticlib\"]\n",
+        );
+        for (index, dependency) in self.crates.iter().enumerate() {
+            writeln!(
+                manifest,
+                "\n[dependencies.dep{index}]\npackage = {:?}\nversion = {:?}",
+                dependency.name, dependency.version
+            )
+            .unwrap();
+            match &dependency.source {
+                Source::Registry => {}
+                Source::Path(path) => {
+                    writeln!(manifest, "path = {path:?}").unwrap();
+                }
+                Source::Git { url, rev } => {
+                    writeln!(manifest, "git = {url:?}\nrev = {rev:?}").unwrap();
+                }
+            }
+            if !dependency.features.is_empty() {
+                writeln!(manifest, "features = {:?}", dependency.features).unwrap();
+            }
+        }
+        manifest
+    }
+
+    /// The source of that package's library. Each crate is named, so that Rust
+    /// keeps the code of each one in the static library.
+    fn lib_source(&self) -> String {
+        let mut lib = String::new();
+        for index in 0..self.crates.len() {
+            writeln!(lib, "pub extern crate dep{index};").unwrap();
+        }
+        lib
+    }
+
+    fn object(&self) -> PathBuf {
+        self.root
+            .join(BUILD_DIR)
+            .join(if cfg!(target_os = "macos") {
+                "main.a"
+            } else {
+                "main.o"
+            })
+    }
+
+    /// Hold the returned lock through linking: builds share the native object
+    /// as well as the generated Cargo package.
+    pub fn prepare(&self, request: &mut OwnedCompileRequest) -> Result<File, String> {
+        request.target_triple = Some(host_target()?.to_string());
+        request.linkage = NativeLinkage::StaticLib;
+        request.out = Some(self.object());
+        let dir = self.root.join(BUILD_DIR);
+        fs::create_dir_all(&dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("build.lock"))
+            .map_err(|err| format!("open build lock in {}: {err}", dir.display()))?;
+        lock.lock()
+            .map_err(|err| format!("lock {}: {err}", dir.display()))?;
+        Ok(lock)
+    }
+
+    /// Compiles the crates with Cargo, then links them with the program's
+    /// object into the executable `out`. A dependency that was not changed is
+    /// not compiled a second time.
+    pub fn link(&self, out: &Path, release: bool) -> Result<(), String> {
+        let target = host_target()?;
+        let dir = self.root.join(BUILD_DIR);
+        let io = |err: std::io::Error| {
+            format!(
+                "build the Rust dependencies of `{}` in {}: {err}",
+                self.name,
+                dir.display()
+            )
+        };
+        let manifest = self.cargo_manifest();
+        let lib = self.lib_source();
+        for (file, text) in [("Cargo.toml", manifest.as_str()), ("lib.rs", lib.as_str())] {
+            if fs::read_to_string(dir.join(file)).ok().as_deref() != Some(text) {
+                fs::write(dir.join(file), text).map_err(io)?;
+            }
+        }
+        let mut cargo = Command::new("cargo");
+        cargo.current_dir(&dir).args([
+            "build",
+            "--lib",
+            "--target",
+            target,
+            "--target-dir",
+            "target",
+        ]);
+        if release {
+            cargo.arg("--release");
+        }
+        // A Cargo that runs inside another one must not share its job server,
+        // which this process did not pass on.
+        for variable in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+            cargo.env_remove(variable);
+        }
+        let status = cargo.status().map_err(|err| {
+            format!(
+                "run Cargo for the Rust dependencies of `{}`: {err}. Cargo must be on the PATH",
+                self.name
+            )
+        })?;
+        if !status.success() {
+            return Err(format!(
+                "Cargo did not build the Rust dependencies of `{}`: {status}",
+                self.name
+            ));
+        }
+        let archive = dir
+            .join("target")
+            .join(target)
+            .join(if release { "release" } else { "debug" })
+            .join("libin_package_deps.a");
+        let mut cc = Command::new("cc");
+        cc.arg(self.object()).arg(archive);
+        if cfg!(target_os = "linux") {
+            // The program's object holds absolute addresses, and Rust's
+            // runtime calls into these libraries.
+            cc.args(["-no-pie", "-ldl", "-lpthread", "-lm"]);
+        }
+        let status = cc.arg("-o").arg(out).status().map_err(|err| {
+            format!(
+                "run cc to link the Rust dependencies of `{}`: {err}",
+                self.name
+            )
+        })?;
+        if !status.success() {
+            return Err(format!(
+                "the linker did not bind the program of `{}` to its Rust dependencies: {status}",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("in-rust-package-{unique}"));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn manifest(dependencies: &str) -> String {
+        format!("name: demo\nversion: 0.1.0\nentry: main.in\ndependencies:\n{dependencies}")
+    }
+
+    /// Writes a package with the dependencies of `dependencies`, a crate at
+    /// `adder` beside it and an entry, and finds its Rust dependencies. The
+    /// folder is returned too, because it is removed when it is dropped.
+    fn package(dependencies: &str) -> (Folder, Result<RustPackage, String>) {
+        let folder = Folder::new();
+        fs::create_dir_all(folder.0.join("adder")).unwrap();
+        fs::write(
+            folder.0.join("inauguration.package"),
+            manifest(dependencies),
+        )
+        .unwrap();
+        fs::write(
+            folder.0.join("main.in"),
+            "fn main() -> Int { return 42; }\n",
+        )
+        .unwrap();
+        let found = RustPackage::discover(&folder.0.join("main.in"))
+            .and_then(|package| package.ok_or_else(|| "no crate of Rust".to_string()));
+        (folder, found)
+    }
+
+    const ADDER: &str = "  adder:\n    kind: rust\n    version: =0.1.0\n    source: path:./adder\n";
+    const INUIT: &str = "  inuit-abi:\n    kind: rust\n    version: 0.1.0\n    source: https://github.com/softwarecorporation/inuit\n    rev: f49ac3d2281dbafb5cef4351730b6a8ea5516f3e\n";
+    const ZLIB: &str = "  zlib:\n    kind: rust\n    version: 0.5.2\n    build:\n      features: thin, export-symbols\n";
+    const HEAD: &str = "[workspace]\n\n[package]\nname = \"in-package-deps\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\ncrate-type = [\"staticlib\"]\n";
+
+    #[test]
+    fn a_folder_of_the_repository_becomes_a_path_dependency() {
+        let (_folder, found) = package(ADDER);
+        let package = found.unwrap();
+        let path = package.root.join("adder").canonicalize().unwrap();
+        assert_eq!(
+            package.cargo_manifest(),
+            format!(
+                "{HEAD}\n[dependencies.dep0]\npackage = \"adder\"\nversion = \"=0.1.0\"\npath = {path:?}\n"
+            )
+        );
+        assert_eq!(package.lib_source(), "pub extern crate dep0;\n");
+    }
+
+    #[test]
+    fn a_version_alone_names_crates_io_and_a_repository_takes_a_commit() {
+        let (_folder, found) = package(&format!("{ZLIB}{INUIT}{ADDER}"));
+        let package = found.unwrap();
+        let path = package.root.join("adder").canonicalize().unwrap();
+        // The dependencies are kept in the order of their names.
+        assert_eq!(
+            package.cargo_manifest(),
+            format!(
+                "{HEAD}\
+                 \n[dependencies.dep0]\npackage = \"adder\"\nversion = \"=0.1.0\"\npath = {path:?}\
+                 \n\n[dependencies.dep1]\npackage = \"inuit-abi\"\nversion = \"0.1.0\"\ngit = \"https://github.com/softwarecorporation/inuit\"\nrev = \"f49ac3d2281dbafb5cef4351730b6a8ea5516f3e\"\
+                 \n\n[dependencies.dep2]\npackage = \"zlib\"\nversion = \"0.5.2\"\nfeatures = [\"thin\", \"export-symbols\"]\n"
+            )
+        );
+        assert_eq!(
+            package.lib_source(),
+            "pub extern crate dep0;\npub extern crate dep1;\npub extern crate dep2;\n"
+        );
+    }
+
+    #[test]
+    fn a_dependency_that_names_no_place_is_refused() {
+        for (dependencies, complaint) in [
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    rev: f49ac3d2281dbafb5cef4351730b6a8ea5516f3e\n",
+                "needs `version` alone for crates.io",
+            ),
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    source: https://github.com/softwarecorporation/inuit\n",
+                "needs `version` alone for crates.io",
+            ),
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    source: https://github.com/softwarecorporation/inuit\n    rev: main\n",
+                "all 40 digits of a commit",
+            ),
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./nowhere\n",
+                "Rust dependency `adder` is not in",
+            ),
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n    build:\n      default-features: \"false\"\n",
+                "takes `features` under `build`, not `default-features`",
+            ),
+            (
+                "  cargo:adder:\n    kind: rust\n    version: 0.1.0\n",
+                "without an ecosystem",
+            ),
+        ] {
+            let (_folder, found) = package(dependencies);
+            let error = found.err().expect(dependencies);
+            assert!(error.contains(complaint), "{dependencies}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_crate_without_a_requirement_is_refused() {
+        // A manifest makes `version` a required field. A dependency that came
+        // from somewhere else is checked here.
+        let error = Crate::new("adder", &PackageDependency::default(), Path::new("/"))
+            .err()
+            .expect("a dependency without a version");
+        assert!(
+            error.contains("Rust dependency `adder` needs `version`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_program_without_a_rust_dependency_builds_as_before() {
+        let folder = Folder::new();
+        fs::write(
+            folder.0.join("inauguration.package"),
+            manifest("  lodash:\n    version: 4.17.21\n"),
+        )
+        .unwrap();
+        fs::write(
+            folder.0.join("plain.in"),
+            "fn main() -> Int { return 42; }\n",
+        )
+        .unwrap();
+        fs::write(folder.0.join("plain.rs"), "fn main() {}\n").unwrap();
+        for source in [
+            folder.0.join("plain.in"),
+            folder.0.join("plain.rs"),
+            folder.0.join("nowhere.in"),
+        ] {
+            assert!(RustPackage::discover(&source).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_rust_package_is_found_from_the_entry_of_the_package() {
+        let (folder, found) = package(ADDER);
+        let entry = folder.0.join("main.in");
+        let from_entry = found.unwrap();
+        assert_eq!(
+            from_entry.default_output(),
+            folder.0.join(".build/rust/app")
+        );
+        assert_eq!(
+            RustPackage::discover(&entry)
+                .unwrap()
+                .map(|package| package.cargo_manifest()),
+            Some(from_entry.cargo_manifest())
+        );
+    }
+
+    #[test]
+    fn a_program_that_depends_on_rust_is_known_before_it_runs() {
+        let (folder, _) = package(ADDER);
+        let entry = folder.0.join("main.in");
+        assert!(depends_on_rust(&entry));
+        // A crate that cannot be found still makes the program one that
+        // depends on Rust.
+        fs::write(
+            folder.0.join("inauguration.package"),
+            manifest("  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./nowhere\n"),
+        )
+        .unwrap();
+        assert!(depends_on_rust(&entry));
+        fs::write(
+            folder.0.join("inauguration.package"),
+            manifest("  lodash:\n    version: 4.17.21\n"),
+        )
+        .unwrap();
+        assert!(!depends_on_rust(&entry));
+        fs::write(folder.0.join("plain.rs"), "fn main() {}\n").unwrap();
+        assert!(!depends_on_rust(&folder.0.join("plain.rs")));
+    }
+}
