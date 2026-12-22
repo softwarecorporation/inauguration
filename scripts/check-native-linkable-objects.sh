@@ -180,4 +180,96 @@ PYREPORT
 cc -O1 -ffp-contract=off -static "$TMP/floats-harness.c" "$TMP/floats.o" -o "$TMP/floats-harness"
 "$TMP/floats-harness"
 
+# Memory the caller lends: a function takes bytes from a block that the caller
+# gives, allocates nothing, and says how much was needed when it runs out.
+cat > "$TMP/lends.in" <<'SRC'
+// Takes `want` bytes aligned to `align` from the block that starts at `block`
+// and has `len` bytes, of which `used[0]` are taken already. Returns the
+// address of the bytes and counts them as taken. When the room is too small
+// it writes the size the block needed into `needed[0]` and returns 0.
+fn inauguration_take(block: Int, len: Int, used: Int, want: Int, align: Int, needed: Int) -> Int {
+    if align <= 0 || (align & (align - 1)) != 0 {
+        needed[0] = -1;
+        return 0;
+    }
+    let next: Int = used[0];
+    let skip: Int = (0 - (block + next)) & (align - 1);
+    let total: Int = next + skip + want;
+    if want < 0 || total > len {
+        needed[0] = total;
+        return 0;
+    }
+    used[0] = total;
+    return block + next + skip;
+}
+SRC
+
+cat > "$TMP/lends-harness.c" <<'SRC'
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+extern int64_t inauguration_take(int64_t block, int64_t len, int64_t used, int64_t want, int64_t align, int64_t needed);
+
+/* The same rule in C, beside it. */
+static int64_t take(unsigned char *block, int64_t len, int64_t *used, int64_t want, int64_t align, int64_t *needed) {
+    if (align <= 0 || (align & (align - 1)) != 0) {
+        *needed = -1;
+        return 0;
+    }
+    int64_t next = *used;
+    int64_t skip = (-(int64_t)(uintptr_t)(block + next)) & (align - 1);
+    int64_t total = next + skip + want;
+    if (want < 0 || total > len) {
+        *needed = total;
+        return 0;
+    }
+    *used = total;
+    return (int64_t)(uintptr_t)(block + next + skip);
+}
+
+static uint32_t state = 20261222u;
+static uint32_t next_random(void) {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+}
+
+int main(void) {
+    _Alignas(64) unsigned char block[4096];
+    int64_t used_inauguration = 0, used_c = 0;
+    long taken = 0, refused = 0;
+    for (int i = 0; i < 4000; i++) {
+        int64_t want = next_random() % 16 == 0 ? -(int64_t)(next_random() % 9) : (int64_t)(next_random() % 700);
+        int64_t aligns[] = {0, 1, 2, 3, 4, 8, 16, 32, 64, 128};
+        int64_t align = aligns[next_random() % (sizeof aligns / sizeof *aligns)];
+        int64_t needed_inauguration = -12345, needed_c = -12345;
+        int64_t got = inauguration_take((int64_t)(uintptr_t)block, (int64_t)sizeof block, (int64_t)(uintptr_t)&used_inauguration, want, align, (int64_t)(uintptr_t)&needed_inauguration);
+        int64_t expected = take(block, (int64_t)sizeof block, &used_c, want, align, &needed_c);
+        if (got != expected || needed_inauguration != needed_c || used_inauguration != used_c) {
+            fprintf(stderr, "native-linkable-objects: memory the caller lends differs at take %d: %lld against %lld\n", i, (long long)got, (long long)expected);
+            return 1;
+        }
+        if (got == 0) refused++; else taken++;
+        /* The caller lends a fresh block after a refusal. */
+        used_inauguration = used_c = 0;
+    }
+    printf("native-linkable-objects: %ld takes from memory the caller lends agree and %ld refusals name the size needed\n", taken, refused);
+    return 0;
+}
+SRC
+
+env in compile --path "$TMP/lends.in" --target native --target-triple x86_64-unknown-none \
+  --linkage static-lib --profile lean --out "$TMP/lends.o" --json > "$TMP/lends.json"
+python3 - "$TMP/lends.json" "$TMP/lends.o" <<'PYREPORT'
+import json
+import subprocess
+import sys
+report = json.load(open(sys.argv[1]))
+assert report.get("success") and not report.get("degradations"), report
+# Nothing is allocated: the code calls no function outside itself.
+undefined = [line for line in subprocess.run(["nm", sys.argv[2]], capture_output=True, text=True).stdout.splitlines() if line.startswith("                 U ")]
+assert not undefined, undefined
+PYREPORT
+cc -O1 -ffp-contract=off -static "$TMP/lends-harness.c" "$TMP/lends.o" -o "$TMP/lends-harness"
+"$TMP/lends-harness"
+
 echo "native linkable object checks passed"
