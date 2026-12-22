@@ -4192,6 +4192,16 @@ fn native_cache_tracks_shared_transitive_imports_and_package_identity() {
     let renamed = compile_owned(&request);
     assert!(renamed.success && !renamed.cache_hit, "{renamed:?}");
     assert_eq!(renamed.package_name.as_deref(), Some("renamed"));
+    fs::remove_file(&manifest).unwrap();
+    let unpackaged = compile_owned(&request);
+    assert!(
+        unpackaged.success && !unpackaged.cache_hit,
+        "{unpackaged:?}"
+    );
+    assert_eq!(unpackaged.package_name, None);
+    assert!(compile_owned(&request).cache_hit);
+    fs::write(&manifest, "name: renamed\nversion: 1.0.0\n").unwrap();
+    assert!(!compile_owned(&request).cache_hit);
     fs::write(&manifest, "name: renamed\nversion: 1.0.0\nentry: main\n").unwrap();
     let entry = compile_owned(&request);
     assert!(entry.success && !entry.cache_hit, "{entry:?}");
