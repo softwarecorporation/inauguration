@@ -3424,15 +3424,70 @@ fn opaque_macro_dependencies(mac: &syn::Macro, local_types: &HashMap<String, Str
         });
     }
     crate::core_bindings::normalize_function(&mut [], &mut temporary, &locals);
-    let dependencies = crate::lower_core::collect_free_vars(&temporary, &[])
+    let dependencies: Vec<Expr> = crate::lower_core::collect_free_vars(&temporary, &[])
         .into_iter()
         .filter(|name| locals.contains(name))
         .map(Expr::Ident)
         .collect();
-    Expr::Call {
+    let unsupported = || Expr::Call {
         callee: Box::new(Expr::Ident(crate::core_ir::UNSUPPORTED_DEFINED_BODY.into())),
-        args: dependencies,
+        args: dependencies.clone(),
+    };
+    match assembly_outputs(mac).as_slice() {
+        [] => unsupported(),
+        // The assembly assigns each of its output variables.
+        written => Expr::Block {
+            body: written
+                .iter()
+                .map(|name| Stmt::Assign(name.clone(), unsupported()))
+                .collect(),
+            result: None,
+        },
     }
+}
+
+/// The variables an `asm!` macro assigns: the place of each `out`, `lateout`,
+/// `inout` or `inlateout` operand.
+fn assembly_outputs(mac: &syn::Macro) -> Vec<String> {
+    if !mac
+        .path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "asm")
+    {
+        return Vec::new();
+    }
+    let tokens: Vec<proc_macro2::TokenTree> = mac.tokens.clone().into_iter().collect();
+    let mut written = Vec::new();
+    for index in 0..tokens.len().saturating_sub(2) {
+        // `lateout("x0") result` or `out("x27") _`
+        let [
+            proc_macro2::TokenTree::Ident(operand),
+            proc_macro2::TokenTree::Group(register),
+            place,
+        ] = &tokens[index..index + 3]
+        else {
+            continue;
+        };
+        // A field or an element of a variable is not the variable.
+        let field_or_element = tokens.get(index + 3).is_some_and(|token| {
+            matches!(
+                token,
+                proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '.' || punct.as_char() == '['
+            )
+        });
+        if matches!(
+            operand.to_string().as_str(),
+            "out" | "lateout" | "inout" | "inlateout"
+        ) && register.delimiter() == proc_macro2::Delimiter::Parenthesis
+            && !field_or_element
+            && let proc_macro2::TokenTree::Ident(place) = place
+            && *place != "_"
+        {
+            written.push(place.to_string());
+        }
+    }
+    written
 }
 
 fn vector_value_initializer(expr: &syn::Expr) -> bool {
@@ -4350,6 +4405,13 @@ fn lower_expr_stmt(
         syn::Expr::Binary(assign) if assign_op_from_binop(&assign.op).is_some() => {
             assignment::lower_compound(assign, out, local_types)
         }
+        syn::Expr::Macro(mac) => match lower_expr_with_types(expr, local_types) {
+            // An output operand of `asm!` assigns its variable.
+            Expr::Block { body, result: None } if !assembly_outputs(&mac.mac).is_empty() => {
+                out.extend(body)
+            }
+            expr => out.push(Stmt::Expr(expr)),
+        },
         _ => out.push(Stmt::Expr(lower_expr_with_types(expr, local_types))),
     }
 }
@@ -8315,6 +8377,60 @@ mod opaque_macro_dependency_tests {
             );
         }
     }
+}
+
+#[test]
+fn an_assembly_output_assigns_its_variable() {
+    let is_unsupported = |callee: &Expr| {
+        matches!(
+            callee,
+            Expr::Ident(name) if name == crate::core_ir::UNSUPPORTED_DEFINED_BODY
+        )
+    };
+    for (source, written) in [
+        (
+            "std::arch::asm!(\"mov x0, #1\", lateout(\"x0\") result)",
+            vec!["result"],
+        ),
+        (
+            "asm!(\"\", out(\"x1\") first, in(\"x0\") value, out(\"x27\") _, clobber_abi(\"C\"))",
+            vec!["first"],
+        ),
+        ("asm!(\"\", in(\"x0\") value)", vec![]),
+        ("asm!(\"\", out(\"x1\") row.value)", vec![]),
+        ("opaque!(\"\", out(\"x1\") first)", vec![]),
+    ] {
+        let syn::Expr::Macro(mac) = syn::parse_str(source).unwrap() else {
+            panic!()
+        };
+        let lowered = opaque_macro_dependencies(&mac.mac, &HashMap::new());
+        let assigned: Vec<String> = match &lowered {
+            Expr::Call { callee, .. } => {
+                assert!(
+                    written.is_empty() && is_unsupported(callee),
+                    "{source}: {lowered:?}"
+                );
+                vec![]
+            }
+            Expr::Block { body, result: None } => body
+                .iter()
+                .map(|stmt| match stmt {
+                    Stmt::Assign(name, Expr::Call { callee, .. }) if is_unsupported(callee) => {
+                        name.clone()
+                    }
+                    _ => panic!("{source}: {lowered:?}"),
+                })
+                .collect(),
+            _ => panic!("{source}: {lowered:?}"),
+        };
+        assert_eq!(assigned, written, "{source}");
+    }
+    // The initialization proof sees the assignment.
+    let module = parse_rust_source(
+        "fn output(value:i64)->i64{let result:i64;unsafe{std::arch::asm!(\"\",in(\"x0\") value,lateout(\"x0\") result);}result}",
+    )
+    .unwrap();
+    assert!(crate::core_ir_verifier::initialization_errors_by_function(&module.decls).is_empty());
 }
 
 #[cfg(test)]
