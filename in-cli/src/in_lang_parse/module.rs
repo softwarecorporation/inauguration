@@ -5,7 +5,7 @@ use super::decl::{
 use super::expr::parse_module_expr;
 use super::lexer::{is_core_decl_item, normalize_human_in_source, split_top_level_items};
 use super::surface::{
-    binding_decl, in_standard_import_bindings, normalize_import_path, parse_in_surface_info,
+    InSurfaceInfo, binding_decl, in_standard_import_bindings, normalize_import_path,
     parse_in_surface_info_with_items,
 };
 use super::types::{parse_fn_header, parse_in_type};
@@ -215,23 +215,21 @@ fn is_skipped_topology_block(line: &str) -> bool {
         || line.starts_with("startup ")
 }
 
-fn parse_in_module_without_validation(
-    source: &str,
-    source_path: Option<&std::path::Path>,
-) -> Result<ParsedInModule, String> {
-    let items = split_top_level_items(source)?;
-    parse_in_module_from_items(&items, source_path, None)
+fn parse_in_module_without_validation(source: &str) -> Result<ParsedInModule, String> {
+    let items = split_top_level_items(&normalize_human_in_source(source))?;
+    let surface = parse_in_surface_info_with_items(&items)?;
+    parse_in_module_from_items(&items, surface, None, None)
 }
 
 fn parse_in_module_from_items(
     items: &[(usize, String)],
-    source_path: Option<&std::path::Path>,
+    surface: InSurfaceInfo,
+    source_path: Option<&Path>,
     counts: Option<&mut Vec<usize>>,
 ) -> Result<ParsedInModule, String> {
-    let surface = parse_in_surface_info_with_items(items)?;
     let identity = CoreModuleIdentity {
-        package: surface.package.clone(),
-        module: surface.module.clone(),
+        package: surface.package,
+        module: surface.module,
     };
     let ParsedInModule {
         mut module,
@@ -489,7 +487,7 @@ pub(crate) fn validate_module(module: &UnifiedModule, require_main: bool) -> Res
 
 /// Parse and validate `.in` v0.2 source; returns human-readable errors as strings.
 pub fn parse_in_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source), None)?;
+    let parsed = parse_in_module_without_validation(source)?;
     finalize_in_module(parsed, true)
 }
 
@@ -505,8 +503,9 @@ pub(crate) struct CanonicalSource {
 pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSource, String> {
     let normalized = normalize_human_in_source(source);
     let items = split_top_level_items(&normalized)?;
+    let surface = parse_in_surface_info_with_items(&items)?;
     let mut counts = Vec::new();
-    let parsed = parse_in_module_from_items(&items, None, Some(&mut counts))?;
+    let parsed = parse_in_module_from_items(&items, surface, None, Some(&mut counts))?;
     let user_count: usize = counts.iter().sum();
     let generated_count = parsed
         .module
@@ -525,7 +524,7 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
 
 /// Parse library source without requiring a `main` entry point.
 pub fn parse_in_library_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source), None)?;
+    let parsed = parse_in_module_without_validation(source)?;
     finalize_in_module(parsed, false)
 }
 
@@ -572,15 +571,16 @@ fn parse_in_file_inner(
             },
         )]);
     }
-    let source = normalize_human_in_source(&source);
-    let surface = parse_in_surface_info(&source)?;
+    let items = split_top_level_items(&normalize_human_in_source(&source))?;
+    drop(source);
+    let surface = parse_in_surface_info_with_items(&items)?;
     let mut files = Vec::new();
     let mut emitted = HashSet::new();
     let mut scheduled = HashSet::new();
     let imports: Vec<_> = surface
         .imports
-        .into_iter()
-        .filter_map(|import| local_in_import_path(path, &import))
+        .iter()
+        .filter_map(|import| local_in_import_path(path, import))
         .filter(|import| {
             let key = import.canonicalize().unwrap_or_else(|_| import.clone());
             !seen.contains(&key) && scheduled.insert(key)
@@ -620,7 +620,7 @@ fn parse_in_file_inner(
     }
     files.push((
         key,
-        parse_in_module_without_validation(&source, Some(path))?,
+        parse_in_module_from_items(&items, surface, Some(path), None)?,
     ));
     Ok(files)
 }
