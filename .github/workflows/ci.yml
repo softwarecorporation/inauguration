@@ -44,7 +44,8 @@ jobs:
           INUIT_LIB_DIR: ${{ github.workspace }}/in-cli/target/release
         run: |
           cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked
-          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --lib inuit_render_draws
+          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --lib inuit
+          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --bin in inuit
       - name: Execute i386 and i686 writable boot data
         run: python3 scripts/check-i386-boot-data.py --compiler in-cli/target/debug/in
 
