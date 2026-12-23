@@ -4163,6 +4163,37 @@ fn report_defaults_identity_metadata_without_source_identity() {
 }
 
 #[test]
+fn native_cache_tracks_imported_float_widths() {
+    let dir = temp_path("imported-width");
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.in");
+    let out = dir.join("out.o");
+    fs::write(
+        &source,
+        "import \"./helper.in\"; fn answer() -> Int { return 42; }",
+    )
+    .unwrap();
+    let mut request = default_request(source, CompileTarget::Native, None, Some(out.clone()));
+    request.linkage = NativeLinkage::StaticLib;
+    request.target_triple = Some(crate::target::ANDROID_X86_64.into());
+    let compile = |width: &str| {
+        fs::write(
+            dir.join("helper.in"),
+            format!("fn identity(x: {width}) -> {width} {{ return x; }}"),
+        )
+        .unwrap();
+        let report = compile_owned(&request);
+        assert!(report.success && !report.cache_hit, "{report:?}");
+        assert!(compile_owned(&request).cache_hit);
+        fs::read(&out).unwrap()
+    };
+    let single = compile("f32");
+    assert_ne!(single, compile("Float"));
+    assert_eq!(single, compile("f32"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn jit_execution_does_not_reuse_report_cache() {
     if !native_backend::native_subset_host_available() {
         return;

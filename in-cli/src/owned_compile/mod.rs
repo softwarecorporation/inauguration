@@ -651,6 +651,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         }
     }
 
+    // Hash resolved imports before lowering erases f32 widths and record layouts.
+    if request.target != CompileTarget::Jit {
+        let context = format!(
+            "resolved-abi-v1:{frontend_hash}:{:?}:{:?}:{:?}",
+            request.profile, request.emit, request.base
+        );
+        frontend_hash = compile_cache::resolved_artifact_hash(&context, &module, &unary_methods);
+        report.frontend_hash = Some(frontend_hash.clone());
+    }
+
     let integer_semantics = if request.target == CompileTarget::Jit {
         crate::integer_semantics::IntegerSemantics::Word64
     } else {
@@ -722,14 +732,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.reason = Some(error.clone());
         report.error = Some(error);
         return finalize_report(report, started, &cwd, &frontend_hash);
-    }
-    if request.target != CompileTarget::Jit {
-        let context = format!(
-            "{frontend_hash}:{:?}:{:?}:{:?}",
-            request.profile, request.emit, request.base
-        );
-        frontend_hash = compile_cache::resolved_artifact_hash(&context, &module, &unary_methods);
-        report.frontend_hash = Some(frontend_hash.clone());
     }
 
     report.frontend_level = "core-ir-direct".to_string();
