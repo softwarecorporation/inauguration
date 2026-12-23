@@ -1,3 +1,5 @@
+use crate::target::AppleArm64;
+
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const CPU_TYPE_ARM64: i32 = 0x0100_000C;
 const CPU_SUBTYPE_ARM64_ALL: i32 = 0;
@@ -61,15 +63,22 @@ pub fn write_image(
     out: &mut Vec<u8>,
 ) {
     match linkage {
-        MachOLinkage::StaticLib => write_static_archive(image, install_name, out),
+        MachOLinkage::StaticLib => {
+            write_static_archive(image, install_name, AppleArm64::MacOS, out)
+        }
         MachOLinkage::Executable | MachOLinkage::Dylib => {
             write_macho_image(image, linkage, install_name, out)
         }
     }
 }
 
-fn write_static_archive(image: &MachOImage, member_name: &str, out: &mut Vec<u8>) {
-    let object = write_relocatable_object(image);
+pub(super) fn write_static_archive(
+    image: &MachOImage,
+    member_name: &str,
+    target: AppleArm64,
+    out: &mut Vec<u8>,
+) {
+    let object = relocatable_object(image, target);
     let name = if member_name.is_empty() {
         "object.o".to_string()
     } else if member_name.ends_with(".o") {
@@ -489,6 +498,10 @@ fn write_fixed_name(out: &mut Vec<u8>, name: &str) {
 /// Write a Mach-O relocatable object (.o) suitable for linking with `ld`.
 /// Includes proper ARM64_RELOC_BRANCH26 relocation entries for external symbols.
 pub fn write_relocatable_object(image: &MachOImage) -> Vec<u8> {
+    relocatable_object(image, AppleArm64::MacOS)
+}
+
+fn relocatable_object(image: &MachOImage, target: AppleArm64) -> Vec<u8> {
     let mut out = Vec::new();
     let code = &image.code;
     let code_size = code.len();
@@ -613,11 +626,18 @@ pub fn write_relocatable_object(image: &MachOImage) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
 
     // LC_BUILD_VERSION (must come before SYMTAB per Apple linker convention)
+    // Match Rust's arm64 deployment floors. Cross-emission uses no SDK.
+    let (platform, minimum, sdk): (u32, u32, u32) = match target {
+        AppleArm64::MacOS => (PLATFORM_MACOS, 14, 14),
+        AppleArm64::Ios => (2, 10, 0),
+        AppleArm64::MacCatalyst => (6, 14, 0),
+        AppleArm64::IosSimulator => (7, 14, 0),
+    };
     out.extend_from_slice(&LC_BUILD_VERSION.to_le_bytes());
     out.extend_from_slice(&build_version_cmd_size.to_le_bytes());
-    out.extend_from_slice(&PLATFORM_MACOS.to_le_bytes());
-    out.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // minos 14.0
-    out.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // sdk 14.0
+    out.extend_from_slice(&platform.to_le_bytes());
+    out.extend_from_slice(&(minimum << 16).to_le_bytes());
+    out.extend_from_slice(&(sdk << 16).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // ntools
 
     // LC_SYMTAB

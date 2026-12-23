@@ -11,6 +11,24 @@ pub(crate) fn android_static_target(target: &str) -> bool {
     matches!(target, ANDROID_ARM64 | ANDROID_X86_64)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppleArm64 {
+    MacOS,
+    Ios,
+    IosSimulator,
+    MacCatalyst,
+}
+
+pub(crate) fn apple_arm64(triple: &str) -> Option<AppleArm64> {
+    match triple {
+        "aarch64-apple-darwin" => Some(AppleArm64::MacOS),
+        "aarch64-apple-ios" => Some(AppleArm64::Ios),
+        "aarch64-apple-ios-sim" => Some(AppleArm64::IosSimulator),
+        "aarch64-apple-ios-macabi" => Some(AppleArm64::MacCatalyst),
+        _ => None,
+    }
+}
+
 /// Integer carriers used by the implemented native target paths.
 pub fn integer_semantics(triple: Option<&str>) -> crate::integer_semantics::IntegerSemantics {
     use crate::integer_semantics::IntegerSemantics;
@@ -426,6 +444,8 @@ fn build_target_registry() -> Vec<TargetSpec> {
                 "inauguration owns ELF64 AArch64 relocatable object emission for const-evaluable scalar entry functions on this target"
             } else if target == "aarch64-apple-darwin" {
                 "inauguration owns Mach-O static archive and .app bundle emission for const-evaluable scalar entry functions on this target"
+            } else if apple_arm64(target).is_some() {
+                "inauguration emits arm64 Mach-O static archives only on this target"
             } else if target == "x86_64-pc-windows-msvc" {
                 "inauguration emits AMD64 COFF static archives for self-contained scalar functions and PE32+ executables for constant scalar entries"
             } else if target == "armv7-unknown-linux-gnueabihf" {
@@ -444,6 +464,8 @@ fn build_target_registry() -> Vec<TargetSpec> {
                 "elf-relocatable-object"
             } else if target == "aarch64-apple-darwin" {
                 "mach-o-static-archive+app-bundle"
+            } else if apple_arm64(target).is_some() {
+                "mach-o-static-archive"
             } else if target == "x86_64-pc-windows-msvc" {
                 "coff-static-archive+pe-executable"
             } else if target == "armv7-unknown-linux-gnueabihf" {
@@ -464,11 +486,11 @@ fn build_target_registry() -> Vec<TargetSpec> {
 
 fn implemented_target(target: &str) -> bool {
     android_static_target(target)
+        || apple_arm64(target).is_some()
         || matches!(
             target,
             "x86_64-unknown-linux-gnu"
                 | "aarch64-unknown-linux-gnu"
-                | "aarch64-apple-darwin"
                 | "armv7-unknown-linux-gnueabihf"
                 | "thumbv8m.main-none-eabi"
                 | "x86_64-pc-windows-msvc"

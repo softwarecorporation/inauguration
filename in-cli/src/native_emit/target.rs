@@ -160,6 +160,14 @@ const ANDROID_ARM64_TARGET: NativeEmitTargetStatus = NativeEmitTargetStatus {
     artifact_kind: "elf-relocatable-object",
 };
 
+const fn apple_mobile_archive(triple: &'static str) -> NativeEmitTargetStatus {
+    NativeEmitTargetStatus {
+        triple,
+        artifact_kind: "mach-o-static-archive",
+        ..AARCH64_MACHO_STATICLIB_TARGET
+    }
+}
+
 const NATIVE_EMIT_TARGETS: &[NativeEmitTargetStatus] = &[
     MACHO_TARGET,
     AARCH64_MACHO_STATICLIB_TARGET,
@@ -178,6 +186,9 @@ const NATIVE_EMIT_TARGETS: &[NativeEmitTargetStatus] = &[
         triple: crate::target::ANDROID_X86_64,
         ..ANDROID_ARM64_TARGET
     },
+    apple_mobile_archive("aarch64-apple-ios"),
+    apple_mobile_archive("aarch64-apple-ios-sim"),
+    apple_mobile_archive("aarch64-apple-ios-macabi"),
 ];
 
 pub fn all_native_emit_targets() -> &'static [NativeEmitTargetStatus] {
@@ -231,10 +242,21 @@ mod tests {
     #[test]
     fn registry_lists_macho_and_elf_targets() {
         let targets = all_native_emit_targets();
-        assert_eq!(targets.len(), 14);
+        assert_eq!(targets.len(), 17);
         for triple in ["aarch64-linux-android", "x86_64-linux-android"] {
             let target = targets.iter().find(|t| t.triple == triple).unwrap();
             assert_eq!(target.artifact_kind, "elf-relocatable-object");
+        }
+        for triple in [
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "aarch64-apple-ios-macabi",
+        ] {
+            let target = targets.iter().find(|t| t.triple == triple).unwrap();
+            let spec = crate::target::target_spec_by_name(triple).unwrap();
+            assert!(target.implemented && spec.implemented);
+            assert_eq!(target.artifact_kind, "mach-o-static-archive");
+            assert_eq!(spec.artifact_kind, target.artifact_kind);
         }
         assert_eq!(targets[0].format, "mach-o");
         assert_eq!(targets[1].artifact_kind, "mach-o-static-archive+app-bundle");

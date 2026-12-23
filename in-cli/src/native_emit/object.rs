@@ -10,14 +10,14 @@ use crate::native_emit::elf::{
     write_aarch64_object_with_calls, write_arm32_executable, write_arm32_relocatable_object,
     write_thumb_relocatable_object, write_x86_data_object,
 };
-use crate::native_emit::macho::{MachOImage, MachOLinkage, write_image};
+use crate::native_emit::macho::{MachOImage, write_static_archive};
 use crate::native_emit::target::AARCH64_NONE_TRIPLE;
 use crate::native_emit::thumb_lower;
 use crate::native_emit::wasm::{WASM32_UNKNOWN_TRIPLE, WasmModule, write_scalar_i32_module};
 use crate::native_emit::x86_64_lower::{
     X86_64_TRIPLE, lower_module_in_software, lower_module_with_bases, lower_native_module,
 };
-use crate::target::{ANDROID_ARM64, ANDROID_X86_64};
+use crate::target::{ANDROID_ARM64, ANDROID_X86_64, AppleArm64, apple_arm64};
 
 pub const NATIVE_OBJECT_SUBSET: &str = "native-object-subset";
 
@@ -85,7 +85,6 @@ pub(crate) fn try_emit_native_object(
         (AARCH64_LINUX_TRIPLE, NativeLinkage::Executable) => {
             Ok(Some(emit_aarch64_elf_executable(request)))
         }
-        ("aarch64-apple-darwin", NativeLinkage::StaticLib) => emit_aarch64_macho_archive(request),
         (ARMV7_LINUX_GNUEABIHF_TRIPLE, NativeLinkage::StaticLib) => {
             Ok(emit_arm32_elf_object(request))
         }
@@ -100,6 +99,10 @@ pub(crate) fn try_emit_native_object(
         (THUMBV8M_MAIN_NONE_EABI_TRIPLE, NativeLinkage::StaticLib) => {
             emit_thumbv8m_freestanding_object(request).map(Some)
         }
+        (triple, NativeLinkage::StaticLib) => match apple_arm64(triple) {
+            Some(target) => emit_aarch64_macho_archive(request, target),
+            None => Ok(None),
+        },
         _ => Ok(None),
     }
 }
@@ -360,6 +363,7 @@ fn emit_arm32_elf_executable(request: &NativeObjectRequest<'_>) -> NativeObjectA
 
 fn emit_aarch64_macho_archive(
     request: &NativeObjectRequest<'_>,
+    target: AppleArm64,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     let lowered = crate::native_emit::lower::lower_native_module(
         request.module,
@@ -382,7 +386,7 @@ fn emit_aarch64_macho_archive(
         internal_refs: lowered.internal_refs,
     };
     let mut bytes = Vec::new();
-    write_image(&image, MachOLinkage::StaticLib, request.entry, &mut bytes);
+    write_static_archive(&image, request.entry, target, &mut bytes);
     Ok(Some(NativeObjectArtifact {
         bytes,
         artifact_kind: "mach-o-static-archive",
@@ -895,22 +899,40 @@ mod tests {
     }
 
     #[test]
-    fn dispatches_aarch64_apple_darwin_staticlib_archive() {
+    fn apple_arm64_archives_identify_their_link_platform() {
         let module = scalar_answer_module();
-        let request = NativeObjectRequest {
-            target_triple: "aarch64-apple-darwin",
-            linkage: NativeLinkage::StaticLib,
-            entry: "answer",
-            exit_code: 42,
-            module: &module,
-            module_id: "App",
-            base: None,
-        };
-        let artifact = emit_native_object(&request).expect("macho archive artifact");
-        assert_eq!(artifact.artifact_kind, "mach-o-static-archive");
-        assert_eq!(artifact.reason_code, NATIVE_OBJECT_SUBSET);
-        assert_eq!(&artifact.bytes[..8], b"!<arch>\n");
-        assert!(artifact.bytes.windows(7).any(|window| window == b"_answer"));
+        for (target_triple, platform, minos, sdk) in [
+            ("aarch64-apple-darwin", 1, 0xe0000, 0xe0000),
+            ("aarch64-apple-ios", 2, 0xa0000, 0),
+            ("aarch64-apple-ios-sim", 7, 0xe0000, 0),
+            ("aarch64-apple-ios-macabi", 6, 0xe0000, 0),
+        ] {
+            let request = NativeObjectRequest {
+                target_triple,
+                linkage: NativeLinkage::StaticLib,
+                entry: "answer",
+                exit_code: 42,
+                module: &module,
+                module_id: "App",
+                base: None,
+            };
+            let artifact = emit_native_object(&request).expect("macho archive artifact");
+            assert_eq!(artifact.artifact_kind, "mach-o-static-archive");
+            assert_eq!(artifact.reason_code, NATIVE_OBJECT_SUBSET);
+            assert_eq!(&artifact.bytes[..8], b"!<arch>\n");
+            assert!(artifact.bytes.windows(7).any(|window| window == b"_answer"));
+            let command: Vec<u8> = [0x32u32, 24, platform, minos, sdk, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert!(
+                artifact.bytes.windows(command.len()).any(|w| w == command),
+                "{target_triple}"
+            );
+            for linkage in [NativeLinkage::Executable, NativeLinkage::Dylib] {
+                assert!(emit_native_object(&NativeObjectRequest { linkage, ..request }).is_none());
+            }
+        }
     }
 
     #[test]

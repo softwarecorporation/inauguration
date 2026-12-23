@@ -28,6 +28,9 @@ All languages including Swift go through the unified Core IR pipeline. The old `
 |------|---------------|---------|---------------|-----------------|
 | `aarch64-apple-darwin` host executable | `true` | `owned-native-subset` | `native-aarch64-subset` | `mach-o-executable` |
 | `aarch64-apple-darwin` staticlib | `true` | `owned-native-subset-aarch64-static` | `native-object-subset` | `mach-o-static-archive` |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-apple-ios-macabi` staticlib | `true` | `owned-native-subset-aarch64-static` | `native-object-subset` | `mach-o-static-archive` |
+| `aarch64-linux-android` staticlib | `true` | `owned-native-subset-aarch64-static` | `native-object-subset` | `elf-relocatable-object` |
+| `x86_64-linux-android` staticlib | `true` | `owned-object-subset` | `native-object-subset` | `elf-relocatable-object` |
 | `aarch64-apple-darwin` app bundle | `true` | `owned-native-subset-aarch64-app` | `native-aarch64-darwin-app-subset` | `.app` bundle |
 | `x86_64-unknown-linux-gnu` staticlib | `true` | `owned-object-subset` | `native-object-subset` | `elf-relocatable-object` |
 | `x86_64-unknown-linux-gnu` executable | `true` | `owned-native-subset-x86_64` | `native-x86_64-linux-exit-subset` | `elf-executable` |
@@ -102,6 +105,10 @@ contract is refused, a function the program defines keeps its own body, and a
 wrapper with no embedded routine, such as `read-file`, is refused by name as an
 unresolved runtime import. The runtime's own names, such as `__inrt_print`, are
 not wrapper calls and are refused the same way.
+
+For iOS, its simulator and Mac Catalyst, use `--linkage static-lib` and select the exact target triple. The archive records the link platform, so a device archive cannot substitute for a simulator archive even on the same CPU. Link it into the application with the platform toolchain.
+
+For 64-bit Android, `--linkage static-lib` produces a position-independent ELF object for the NDK linker. The compiler rejects absolute text relocations. On x86-64, scalar float exports use the System V ABI; imported float signatures are unsupported. Neither mobile backend builds the final application or shared library. ARMv7 Android is unsupported.
 
 `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf` also emit minimal Linux executables for the same const-evaluated scalar subset. They use target-native Linux `exit` syscalls and are checked structurally on all hosts, with QEMU runtime checks when `qemu-aarch64` or `qemu-arm` is installed.
 
