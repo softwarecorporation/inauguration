@@ -244,9 +244,10 @@ a dependency decides who compiles it.
    one Rust runtime. It reads local crates or fetches them from crates.io or a
    pinned Git commit, then builds one static library for the host. Cargo keeps
    its lockfile and build cache in `.build/rust`.
-3. **Link.** `cc` links the object and the static library into one executable
-   and binds each `extern c fn` to a function of a crate. A function that no
-   crate exports fails the link.
+3. **Link.** `cc` resolves calls against the Cargo archive and native libraries
+   using the search paths and flags that Cargo and rustc report. A call with
+   no provider fails the link. On Linux, the linker's cross-reference table
+   identifies calls that resolve to the archive for the eight-argument check.
 4. **Run.** The executable needs neither `in` nor a JIT.
 
 The hosted JIT does not take this route: `in execute` refuses a program of a

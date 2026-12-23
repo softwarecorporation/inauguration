@@ -175,7 +175,7 @@ fn validate_dependencies(
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
     for (name, dependency) in &manifest.dependencies {
-        if crate::package_rust::is_rust(dependency) {
+        if dependency.is_rust() {
             continue;
         }
         match locked.get(name) {

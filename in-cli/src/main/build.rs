@@ -296,8 +296,17 @@ fn run_pipeline_for_path(
                 "in build: native compilation failed ({reason}): {detail}"
             )));
         }
+        if request.linkage == inauguration::native_emit::NativeLinkage::StaticLib
+            && report.rust_crate != package.is_some()
+        {
+            return Err(InError::Message(
+                "Rust dependencies changed during compilation; rebuild the package".into(),
+            ));
+        }
         if let Some(package) = &package {
-            package.link(&out_path, release).map_err(InError::Message)?;
+            package
+                .link(&out_path, release, &report.wide_externs)
+                .map_err(InError::Message)?;
         }
         if verbose {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

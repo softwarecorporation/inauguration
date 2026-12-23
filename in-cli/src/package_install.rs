@@ -131,7 +131,7 @@ pub fn install_dependencies(
     for (key, dependency) in &manifest.dependencies {
         // Cargo fetches and compiles a crate of Rust when the package is
         // built, so there is nothing to install for it here.
-        if crate::package_rust::is_rust(dependency) {
+        if dependency.is_rust() {
             continue;
         }
         let entry = install_one_dependency(&root.root, &packages_root, key, dependency, options)?;

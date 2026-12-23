@@ -90,7 +90,10 @@ done
 # Cargo's build-script output, even when Cargo reuses the entire archive.
 probe="$tmp/path-crate/native libraries"
 mkdir "$probe"
-echo 'long probe_value(void) { return 23; }' | cc -x c -c -o "$probe/value.o" -
+cc -x c -c -o "$probe/value.o" - <<'EOF'
+long probe_value(void) { return 23; }
+long c_ninth(long a,long b,long c,long d,long e,long f,long g,long h,long i) { return i; }
+EOF
 ar crs "$probe/libin_path_probe.a" "$probe/value.o"
 cat > "$tmp/path-crate/build.rs" <<'EOF'
 fn main() {
@@ -218,18 +221,27 @@ pub extern "C" fn ninth(_: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, 
 EOF
 cat > "$tmp/path/main.in" <<'EOF'
 extern c fn eighth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int;
+extern c fn c_ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int;
+extern c fn ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int;
 fn main() -> Int { return eighth(1, 2, 3, 4, 5, 6, 7, 42); }
 EOF
 "$IN" build --path "$tmp/path"
 exits "$tmp/path/.build/rust/app" 42
+if [[ $(uname -s) == Linux ]]; then
+    sed -i.bak 's/return eighth(1, 2, 3, 4, 5, 6, 7, 42)/return c_ninth(1, 2, 3, 4, 5, 6, 7, 8, 42)/' "$tmp/path/main.in"
+    "$IN" build --path "$tmp/path"
+    exits "$tmp/path/.build/rust/app" 42
+    echo 'mixed: external C argument nine returned 42; unused Rust declaration allowed'
+fi
 cat > "$tmp/path/main.in" <<'EOF'
 extern c fn ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int;
 fn main() -> Int { return ninth(1, 2, 3, 4, 5, 6, 7, 8, 42); }
 EOF
-if "$IN" build --path "$tmp/path" > "$tmp/arity.log" 2>&1; then
+if "$IN" build --path "$tmp/path" --out "$tmp/refused" > "$tmp/arity.log" 2>&1; then
     fail "accepted nine arguments to ninth"
 fi
-grep -q 'ninth.*at most eight arguments' "$tmp/arity.log" || fail "missing arity diagnostic for ninth"
+[[ ! -e "$tmp/refused" ]] || fail 'published an invalid executable'
+grep -Eq 'ninth.*(at most|more than) eight arguments' "$tmp/arity.log" || fail "missing arity diagnostic for ninth"
 echo "ABI: eighth returned 42 and ninth was refused"
 
 echo "rust packages: a crate by path, by crates.io and by a revision each returns 42"

@@ -228,6 +228,10 @@ fn main() -> Int { return adder_add(19, 23); }
 
 `./demo` exits with 42. Match the order and the width of the arguments to the
 Rust export. On every target a crate function takes at most eight arguments.
+On Linux x86-64, `in build` uses the linker's cross-reference table (`--cref`)
+to enforce this limit on calls resolved from the Cargo archive. Unused
+declarations and calls to separate C libraries do not count. Apple Silicon
+currently limits all external calls to eight arguments.
 Each argument and the result must be an `Int`, which carries an `i64` or an
 address on these 64-bit targets. This package calling convention does not pass
 floats in floating-point registers, so a crate function must neither take nor

@@ -14,17 +14,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The `kind` of a dependency that is a crate of Rust.
-pub const RUST: &str = "rust";
-
 /// The folder of a package where Cargo and the linker write.
 const BUILD_DIR: &str = ".build/rust";
-
-/// True when a dependency is a crate of Rust. Cargo fetches and compiles it
-/// when the package is built, so nothing of it is installed before.
-pub fn is_rust(dependency: &PackageDependency) -> bool {
-    dependency.kind.as_deref() == Some(RUST)
-}
 
 /// True when the package that holds `source` depends on a crate of Rust. The
 /// dependencies are not checked here: a program that depends on one is refused
@@ -34,8 +25,12 @@ pub fn depends_on_rust(source: &Path) -> bool {
         return false;
     }
     discover_package_root(source).is_some_and(|root| {
-        load_package_manifest(&root.manifest_path)
-            .is_ok_and(|manifest| manifest.dependencies.values().any(is_rust))
+        load_package_manifest(&root.manifest_path).is_ok_and(|manifest| {
+            manifest
+                .dependencies
+                .values()
+                .any(PackageDependency::is_rust)
+        })
     })
 }
 
@@ -165,7 +160,7 @@ impl RustPackage {
         let manifest = load_package_manifest(&root.manifest_path)?;
         let mut crates = Vec::new();
         for (key, dependency) in &manifest.dependencies {
-            if is_rust(dependency) {
+            if dependency.is_rust() {
                 crates.push(Crate::new(key, dependency, &root.root)?);
             }
         }
@@ -276,7 +271,12 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
     /// Compiles the crates with Cargo, then links them with the program's
     /// object into the executable `out`. A dependency that was not changed is
     /// not compiled a second time.
-    pub fn link(&self, out: &Path, release: bool) -> Result<(), String> {
+    pub fn link(
+        &self,
+        out: &Path,
+        release: bool,
+        wide_externs: &[(String, usize)],
+    ) -> Result<(), String> {
         let target = host_target()?;
         let dir = self.root.join(BUILD_DIR);
         let io = |err: std::io::Error| {
@@ -356,12 +356,37 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
                 }
             }
         }
-        cc.arg(self.object())
-            .arg(profile.join("libin_package_deps.a"))
-            .args(libs.split_whitespace());
+        let archive = profile.join("libin_package_deps.a");
+        let object = self.object();
+        cc.arg(&object).arg(&archive).args(libs.split_whitespace());
         if cfg!(target_os = "linux") {
             // The program's object holds absolute addresses.
             cc.arg("-no-pie");
+            if !wide_externs.is_empty() {
+                // Check the actual link before publishing an executable. A
+                // declaration alone proves neither use nor archive ownership.
+                let staged = out.with_file_name(format!(".in-link-{}", std::process::id()));
+                File::create_new(&staged).map_err(io)?;
+                let output = cc
+                    .env("LC_ALL", "C")
+                    .arg("-Wl,--cref")
+                    .arg("-o")
+                    .arg(&staged)
+                    .stderr(Stdio::inherit())
+                    .output();
+                let result = output.map_err(io).and_then(|output| {
+                    if !output.status.success() {
+                        return Err(format!("link package `{}`: {}", self.name, output.status));
+                    }
+                    let table = String::from_utf8_lossy(&output.stdout);
+                    check_providers(&table, &object, &archive, wide_externs)?;
+                    fs::rename(&staged, out).map_err(io)
+                });
+                if result.is_err() {
+                    let _ = fs::remove_file(staged);
+                }
+                return result;
+            }
         }
         let status = cc.arg("-o").arg(out).status().map_err(|err| {
             format!(
@@ -377,6 +402,42 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         }
         Ok(())
     }
+}
+
+// GNU ld lists the definition first and the referring files on indented lines.
+fn check_providers(
+    table: &str,
+    object: &Path,
+    archive: &Path,
+    wide: &[(String, usize)],
+) -> Result<(), String> {
+    let (_, rows) = table
+        .split_once("Cross Reference Table")
+        .ok_or("linker did not report the cross-reference table for wide externs")?;
+    let provider = format!("{}(", archive.display());
+    let mut current: Option<&(String, usize)> = None;
+    for line in rows.lines() {
+        if line.starts_with(char::is_whitespace) {
+            if let Some((name, count)) = current
+                && Path::new(line.trim_start()) == object
+            {
+                return Err(format!(
+                    "Rust archive function `{name}` takes at most eight arguments, got {count}"
+                ));
+            }
+        } else {
+            current = line
+                .split_once(char::is_whitespace)
+                .and_then(|(symbol, file)| {
+                    if file.trim_start().starts_with(&provider) {
+                        wide.iter().find(|(name, _)| name == symbol)
+                    } else {
+                        None
+                    }
+                });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
