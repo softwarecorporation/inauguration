@@ -5432,6 +5432,70 @@ fn lower_float_binary_in_software(
     Ok(())
 }
 
+/// Keep internal calls on the word ABI. Only the exported ELF symbols enter
+/// through SysV, which assigns integer and floating arguments independently.
+pub(super) fn adapt_android_exports(result: &mut X86_64CompileResult) -> Result<(), String> {
+    let signatures = crate::core_ir::float32::lent_signatures();
+    if result
+        .externs
+        .iter()
+        .any(|name| signatures.get(name).is_some())
+    {
+        return Err("Android x86_64 does not yet support imported float signatures".into());
+    }
+    let regs = [RDI, RSI, RDX, RCX, x86_64::R8, x86_64::R9];
+    for (name, offset) in &mut result.exports {
+        let Some((widths, ret)) = signatures.get(name) else {
+            continue;
+        };
+        let mut code = CodeEmitter::new();
+        code.emit_insns(&x86_64::prologue());
+        // Stage in source order before reassigning registers. Popping the first
+        // six leaves the remaining arguments in place at the aligned call site.
+        let words = widths.len() + widths.len().saturating_sub(regs.len()) % 2;
+        code.emit_insns(&x86_64::sub_rsp_i32((words * 8) as i32));
+        let (mut gp, mut fp, mut stack) = (0, 0, 16);
+        for (index, &width) in widths.iter().enumerate() {
+            if width == 0 && gp < regs.len() {
+                code.emit_insns(&x86_64::mov_rr(RAX, regs[gp]));
+                gp += 1;
+            } else if width != 0 && fp < 8 {
+                code.emit_insns(&x86_64::movq_xmm_gpr(fp, RAX, false));
+                fp += 1;
+            } else {
+                code.emit_insns(&x86_64::mov_r_m(RAX, RBP, stack));
+                stack += 8;
+            }
+            if width == 32 {
+                emit_native_f32_bit_cast(&mut code, false);
+            }
+            code.emit_insns(&x86_64::mov_m_r(x86_64::RSP, (index * 8) as i32, RAX));
+        }
+        for reg in regs.into_iter().take(widths.len()) {
+            code.emit_insns(&x86_64::pop_r(reg));
+        }
+        let start = result.code.len();
+        let displacement = i64::from(*offset) - start as i64 - i64::from(code.len()) - 5;
+        code.emit_insns(&x86_64::call_rel32(
+            displacement
+                .try_into()
+                .map_err(|_| "Android float export exceeds rel32 range")?,
+        ));
+        if let Some(width) = ret {
+            if *width == 32 {
+                emit_native_f32_bit_cast(&mut code, true);
+            }
+            code.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
+        }
+        code.emit_insns(&x86_64::epilogue());
+        *offset = start
+            .try_into()
+            .map_err(|_| "Android export offset overflow")?;
+        result.code.extend(code.bytes);
+    }
+    Ok(())
+}
+
 // RAX carries the source bits. NaNs use integer-only paths so signaling,
 // payload and sign survive transfers; only non-NaNs use numeric conversion.
 fn emit_f32_bit_cast(

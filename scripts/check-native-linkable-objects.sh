@@ -17,6 +17,54 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# Android's scalar C ABI can be exercised on Linux without an Android SDK.
+# A floating identity alone can pass by leaving the incoming XMM register alone.
+cat > "$TMP/android.in" <<'SRC'
+extern c fn _adjust(value: Int) -> Int;
+fn adjusted(value: Int) -> Int { return _adjust(value) + 5; }
+fn probe(value: f32) -> f32 { return value; }
+fn difference(a: f32, b: f32) -> f32 { return probe(a) - b; }
+fn mixed(a: f32, b: Int, c: f32, d: Int, e: Int, f: Int, g: f32) -> f32 {
+  if b == 41 { return a - c + g; }
+  return 0.0;
+}
+fn pair(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, left: Int, right: Int) -> Int {
+  left[0] = g + e;
+  right[0] = h - f;
+  return a - b;
+}
+SRC
+cat > "$TMP/android.c" <<'SRC'
+long _adjust(long n) { return n * 2; }
+extern long adjusted(long);
+extern float probe(float), difference(float, float);
+extern float mixed(float, long, float, long, long, long, float);
+extern long pair(long, long, long, long, long, long, long, long, long *, long *);
+int main(void) {
+    static long out[] = {71, -101, 73, -203, 75};
+    if (pair(1, 3, 5, 7, 9, 11, 13, 17, out + 1, out + 3) != -2 ||
+        out[0] != 71 || out[1] != 22 || out[2] != 73 || out[3] != 6 || out[4] != 75) return 2;
+    return adjusted(17) != 39 || probe(-1.25f) != -1.25f ||
+           difference(7.25f, 3.5f) != 3.75f || mixed(1.5f, 41, 3.25f, 2, 3, 4, 8.0f) != 6.25f;
+}
+#ifdef __aarch64__
+__asm__(".global _start\n_start: mov x18,#735\nbl main\ncmp x18,#735\nb.eq 1f\nmov x0,#3\n1: mov x8,#93\nsvc #0");
+#endif
+SRC
+for arch in x86_64 aarch64; do
+  env in compile --path "$TMP/android.in" --target native --target-triple "$arch-linux-android" \
+    --linkage static-lib --profile lean --out "$TMP/$arch.o" --json > "$TMP/$arch.json"
+done
+readelf -Wr "$TMP/aarch64.o" | grep -q 'R_AARCH64_CALL26 .* _adjust + 0'
+cc -fPIC -shared -Wl,-z,text,-z,defs "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android.so"
+cc "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android"
+"$TMP/android"
+if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
+  clang --target=aarch64-linux-android24 -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+    "$TMP/android.c" "$TMP/aarch64.o" -o "$TMP/android-arm64"
+  qemu-aarch64 "$TMP/android-arm64"
+fi
+
 # SysV requires rsp % 16 == 8 at entry, including calls made with a spilled
 # left operand. Read rsp before any C compiler prologue can change it.
 cat > "$TMP/alignment.in" <<'SRC'

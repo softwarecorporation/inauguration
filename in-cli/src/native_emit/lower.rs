@@ -690,8 +690,17 @@ pub(crate) fn lower_native_module(
     entry: &str,
     linkage: NativeLinkage,
 ) -> Result<LoweredModule, String> {
+    lower_native_module_for_target(module, entry, linkage, TARGET_TRIPLE)
+}
+
+pub(super) fn lower_native_module_for_target(
+    module: &UnifiedModule,
+    entry: &str,
+    linkage: NativeLinkage,
+    target: &str,
+) -> Result<LoweredModule, String> {
     let previous_mode = TL_NATIVE_MODE.with(|mode| mode.replace(true));
-    let lowered = lower_module(module, entry, linkage);
+    let lowered = lower_for_target(module, entry, linkage, 1, target);
     TL_NATIVE_MODE.with(|mode| *mode.borrow_mut() = previous_mode);
     lowered
 }
@@ -709,6 +718,16 @@ pub fn lower_module_with_jobs(
     entry: &str,
     linkage: NativeLinkage,
     jobs: usize,
+) -> Result<LoweredModule, String> {
+    lower_for_target(module, entry, linkage, jobs, TARGET_TRIPLE)
+}
+
+fn lower_for_target(
+    module: &UnifiedModule,
+    entry: &str,
+    linkage: NativeLinkage,
+    jobs: usize,
+    target: &str,
 ) -> Result<LoweredModule, String> {
     // A library exports every function, so each one must satisfy its
     // contracts and not only those the entry can reach.
@@ -1053,6 +1072,9 @@ pub fn lower_module_with_jobs(
     pending_inrt_calls.extend(trap_calls);
 
     if !pending_inrt_calls.is_empty() {
+        if target == crate::target::ANDROID_ARM64 {
+            return Err("Android objects cannot embed the Darwin syscall runtime".into());
+        }
         let (runtime_blob, runtime_offsets) = inrt::build_runtime_blob();
         let runtime_base = emitter.len();
         emitter.bytes.extend_from_slice(&runtime_blob);

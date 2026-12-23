@@ -83,6 +83,13 @@ pub fn select_backend(spec: &ComponentSpec) -> Result<BackendKind, BackendError>
     let triple = spec.target.to_lowercase();
     let kind = spec.artifact_kind;
 
+    if triple.contains("-android")
+        && (kind != ArtifactKind::StaticLibrary
+            || !crate::target::android_static_target(&spec.target))
+    {
+        return Err(BackendError::UnsupportedTarget(triple, kind));
+    }
+
     match spec.object_format() {
         "mach-o" => {
             if triple.contains("aarch64") || triple.contains("arm64") {
@@ -156,10 +163,15 @@ pub struct BackendCapabilities {
 }
 
 pub fn backend_capabilities(triple: &str) -> BackendCapabilities {
+    let static_only = crate::target::android_static_target(triple);
     let spec = ComponentSpec {
         name: "query".into(),
         target: triple.to_string(),
-        artifact_kind: ArtifactKind::Executable,
+        artifact_kind: if static_only {
+            ArtifactKind::StaticLibrary
+        } else {
+            ArtifactKind::Executable
+        },
         deterministic: false,
         checkpoint: String::new(),
         optimization_level: super::metadata::OptimizationLevel::Default,
@@ -175,8 +187,8 @@ pub fn backend_capabilities(triple: &str) -> BackendCapabilities {
         Ok(kind) => BackendCapabilities {
             kind,
             object_format,
-            supports_executable: true,
-            supports_shared_library: kind != BackendKind::RawBinary,
+            supports_executable: !static_only,
+            supports_shared_library: !static_only && kind != BackendKind::RawBinary,
             supports_static_library: kind != BackendKind::Wasm32 && kind != BackendKind::RawBinary,
             supports_wasm_module: kind == BackendKind::Wasm32,
             supports_raw_binary: kind == BackendKind::RawBinary,
@@ -227,6 +239,30 @@ mod tests {
             exports: vec![],
             capabilities: vec![],
             capabilities_exported: vec![],
+        }
+    }
+
+    #[test]
+    fn android_only_selects_the_two_static_elf_targets() {
+        for (target, backend) in [
+            ("aarch64-linux-android", BackendKind::AArch64Elf),
+            ("x86_64-linux-android", BackendKind::X86_64Elf),
+        ] {
+            let caps = backend_capabilities(target);
+            assert_eq!(caps.kind, backend);
+            assert!(caps.implemented && caps.supports_static_library);
+            assert!(!caps.supports_executable && !caps.supports_shared_library);
+            assert!(select_backend(&spec(target, Executable)).is_err());
+            let registered = crate::target::target_spec_by_name(target).unwrap();
+            assert!(registered.implemented);
+            assert_eq!(registered.artifact_kind, "elf-relocatable-object");
+        }
+        for other in [
+            "arm64-linux-android",
+            "armv7-linux-androideabi",
+            "x86_64-linux-android24",
+        ] {
+            assert!(select_backend(&spec(other, StaticLibrary)).is_err());
         }
     }
 

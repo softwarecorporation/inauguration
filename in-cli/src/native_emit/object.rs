@@ -7,7 +7,7 @@ use crate::native_emit::elf::{
     AARCH64_LINUX_TRIPLE, ARMV7_LINUX_GNUEABIHF_TRIPLE, ELF_LINUX_TRIPLE, ElfExecutable, ElfObject,
     THUMBV8M_MAIN_NONE_EABI_TRIPLE, X86RelocatableObject, aarch64_linux_exit_code,
     arm32_linux_exit_code, arm32_return_i32_object_code, write_aarch64_executable,
-    write_aarch64_relocatable_object, write_arm32_executable, write_arm32_relocatable_object,
+    write_aarch64_object_with_calls, write_arm32_executable, write_arm32_relocatable_object,
     write_thumb_relocatable_object, write_x86_data_object,
 };
 use crate::native_emit::macho::{MachOImage, MachOLinkage, write_image};
@@ -17,6 +17,7 @@ use crate::native_emit::wasm::{WASM32_UNKNOWN_TRIPLE, WasmModule, write_scalar_i
 use crate::native_emit::x86_64_lower::{
     X86_64_TRIPLE, lower_module_in_software, lower_module_with_bases, lower_native_module,
 };
+use crate::target::{ANDROID_ARM64, ANDROID_X86_64};
 
 pub const NATIVE_OBJECT_SUBSET: &str = "native-object-subset";
 
@@ -56,7 +57,9 @@ pub(crate) fn try_emit_native_object(
     }
     let _width = WidthGuard(crate::native_emit::x86_64::is_32bit());
     match (request.target_triple, request.linkage) {
-        (ELF_LINUX_TRIPLE, NativeLinkage::StaticLib) => emit_x86_64_elf_object(request),
+        (ELF_LINUX_TRIPLE | ANDROID_X86_64, NativeLinkage::StaticLib) => {
+            emit_x86_64_elf_object(request)
+        }
         (ELF_LINUX_TRIPLE, NativeLinkage::Executable) => {
             emit_x86_64_elf_executable(request).map(Some)
         }
@@ -76,7 +79,9 @@ pub(crate) fn try_emit_native_object(
                 abi_manifest: Some(object_abi_manifest(request)),
             }))
         }
-        (AARCH64_LINUX_TRIPLE, NativeLinkage::StaticLib) => emit_aarch64_elf_object(request),
+        (AARCH64_LINUX_TRIPLE | ANDROID_ARM64, NativeLinkage::StaticLib) => {
+            emit_aarch64_elf_object(request)
+        }
         (AARCH64_LINUX_TRIPLE, NativeLinkage::Executable) => {
             Ok(Some(emit_aarch64_elf_executable(request)))
         }
@@ -186,7 +191,13 @@ fn emit_x86_64_elf_object(
     request: &NativeObjectRequest<'_>,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     crate::native_emit::x86_64::set_32bit(false);
-    let result = lower_native_module(request.module, request.entry)?;
+    let mut result = lower_native_module(request.module, request.entry)?;
+    if request.target_triple == ANDROID_X86_64 {
+        if !result.absolute_refs.is_empty() {
+            return Err("Android shared objects cannot contain absolute text relocations".into());
+        }
+        crate::native_emit::x86_64_lower::adapt_android_exports(&mut result)?;
+    }
     // A program links a library by the names of its functions, so every
     // function is exported, as the other writers of static libraries do.
     // A program has a `main` of its own, and the linker refuses a second.
@@ -211,15 +222,15 @@ fn emit_x86_64_elf_object(
 fn emit_aarch64_elf_object(
     request: &NativeObjectRequest<'_>,
 ) -> Result<Option<NativeObjectArtifact>, String> {
-    let mut lowered = crate::native_emit::lower::lower_native_module(
+    let mut lowered = crate::native_emit::lower::lower_native_module_for_target(
         request.module,
         request.entry,
         NativeLinkage::StaticLib,
+        request.target_triple,
     )?;
-    // ponytail: add data and CALL26 relocations before accepting globals or external calls.
     if !lowered.global_relocs.is_empty()
         || !lowered.data_relocations.is_empty()
-        || !lowered.external_refs.is_empty()
+        || (request.target_triple != ANDROID_ARM64 && !lowered.external_refs.is_empty())
         || !lowered.degradations.is_empty()
     {
         return Ok(None);
@@ -229,8 +240,19 @@ fn emit_aarch64_elf_object(
     };
     let base = first.offset;
     let export_name = first.name.clone();
+    let mut undefs = Vec::new();
+    for (site, symbol) in &mut lowered.external_refs {
+        *site -= base;
+        // native_link_name adds one Mach-O prefix, even for C names starting with '_'.
+        if symbol.starts_with('_') {
+            symbol.remove(0);
+        }
+        if !undefs.contains(symbol) {
+            undefs.push(symbol.clone());
+        }
+    }
     // ELF's primary export starts at zero; remove the unused executable-entry prefix.
-    // All remaining references are PC-relative, so a uniform shift preserves them.
+    // Internal references are PC-relative, so a uniform shift preserves them.
     let object = ElfObject {
         code: lowered.code.split_off(base as usize),
         export_name: export_name.clone(),
@@ -240,13 +262,13 @@ fn emit_aarch64_elf_object(
             .filter(|export| export.name != export_name)
             .map(|export| (export.name, export.offset - base))
             .collect(),
-        undefs: vec![],
+        undefs,
         thumb_calls: vec![],
         thumb_addr_refs: vec![],
         x86_plt_relocs: vec![],
     };
     let mut bytes = Vec::new();
-    write_aarch64_relocatable_object(&object, &mut bytes);
+    write_aarch64_object_with_calls(&object, &lowered.external_refs, &mut bytes);
     let freestanding = request.target_triple == AARCH64_NONE_TRIPLE;
     Ok(Some(NativeObjectArtifact {
         bytes,
@@ -724,6 +746,43 @@ mod tests {
             base: None,
         };
         assert!(emit_native_object(&request).is_none());
+    }
+
+    #[test]
+    fn android_only_emits_position_independent_static_objects() {
+        let module = scalar_answer_module();
+        for (target_triple, machine) in [(ANDROID_ARM64, 183), (ANDROID_X86_64, 62)] {
+            let mut request = NativeObjectRequest {
+                target_triple,
+                linkage: NativeLinkage::StaticLib,
+                entry: "answer",
+                exit_code: 42,
+                module: &module,
+                module_id: "App",
+                base: None,
+            };
+            let object = emit_native_object(&request).unwrap();
+            assert_eq!(&object.bytes[16..20], &[1, 0, machine, 0]);
+            for linkage in [NativeLinkage::Executable, NativeLinkage::Dylib] {
+                request.linkage = linkage;
+                assert!(emit_native_object(&request).is_none());
+            }
+            for source in [
+                "var count: Int = 3;\nfn answer() -> Int { return count; }",
+                "fn answer() -> void { print(\"hello\"); }",
+            ] {
+                let bad = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+                assert!(
+                    emit_native_object(&NativeObjectRequest {
+                        module: &bad,
+                        linkage: NativeLinkage::StaticLib,
+                        ..request
+                    })
+                    .is_none(),
+                    "{target_triple}: {source}"
+                );
+            }
+        }
     }
 
     #[test]

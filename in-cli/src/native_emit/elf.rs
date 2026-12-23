@@ -103,11 +103,19 @@ pub fn arm32_linux_exit_code(status: u8) -> Vec<u8> {
 }
 
 pub fn write_x86_64_relocatable_object(object: &ElfObject, out: &mut Vec<u8>) {
-    write_elf64_relocatable_object(object, EM_X86_64, out);
+    write_elf64_relocatable_object(object, EM_X86_64, &object.x86_plt_relocs, out);
 }
 
 pub fn write_aarch64_relocatable_object(object: &ElfObject, out: &mut Vec<u8>) {
-    write_elf64_relocatable_object(object, EM_AARCH64, out);
+    write_aarch64_object_with_calls(object, &[], out);
+}
+
+pub(super) fn write_aarch64_object_with_calls(
+    object: &ElfObject,
+    calls: &[(u32, String)],
+    out: &mut Vec<u8>,
+) {
+    write_elf64_relocatable_object(object, EM_AARCH64, calls, out);
 }
 
 fn build_elf64_exports(object: &ElfObject) -> Vec<(&str, u64)> {
@@ -145,9 +153,8 @@ fn build_elf64_strtab(
     (strtab, name_indices, undef_indices)
 }
 
-fn write_elf64_header(out: &mut Vec<u8>, machine: u16, shoff: u64) {
+fn write_elf64_header(out: &mut Vec<u8>, machine: u16, shoff: u64, shnum: u16) {
     let shentsize = 64u16;
-    let shnum = 5u16;
     let shstrndx = 4u16;
 
     out.clear();
@@ -171,8 +178,13 @@ fn write_elf64_header(out: &mut Vec<u8>, machine: u16, shoff: u64) {
     out.extend_from_slice(&shstrndx.to_le_bytes());
 }
 
-fn write_elf64_relocatable_object(object: &ElfObject, machine: u16, out: &mut Vec<u8>) {
-    let rela_section = !object.x86_plt_relocs.is_empty();
+fn write_elf64_relocatable_object(
+    object: &ElfObject,
+    machine: u16,
+    calls: &[(u32, String)],
+    out: &mut Vec<u8>,
+) {
+    let rela_section = !calls.is_empty();
     let shstrtab: &[u8] = if rela_section {
         b"\0.text\0.symtab\0.strtab\0.shstrtab\0.rela.text\0"
     } else {
@@ -189,19 +201,20 @@ fn write_elf64_relocatable_object(object: &ElfObject, machine: u16, out: &mut Ve
     let symtab_name = 7u32;
     let strtab_name = 15u32;
     let shstrtab_name = 23u32;
-    let rela_text_name = 34u32;
+    let rela_text_name = 33u32;
     let rela_entry_size = 24u64;
-    let rela_size = (object.x86_plt_relocs.len() as u64) * rela_entry_size;
+    let rela_size = (calls.len() as u64) * rela_entry_size;
     let text_offset = EHDR_SIZE;
-    let symtab_offset = text_offset + object.code.len() as u64;
+    let symtab_offset = (text_offset + object.code.len() as u64).next_multiple_of(8);
     let strtab_offset = symtab_offset + symtab_size;
     let shstrtab_offset = strtab_offset + strtab.len() as u64;
-    let rela_offset = shstrtab_offset + shstrtab.len() as u64;
+    let rela_offset = (shstrtab_offset + shstrtab.len() as u64).next_multiple_of(8);
     let shoff = rela_offset + rela_size;
 
-    write_elf64_header(out, machine, shoff);
+    write_elf64_header(out, machine, shoff, 5 + u16::from(rela_section));
 
     out.extend_from_slice(&object.code);
+    out.resize(symtab_offset as usize, 0);
 
     // Null symbol
     write_symbol(out, 0, 0, 0, 0, 0, 0);
@@ -226,25 +239,28 @@ fn write_elf64_relocatable_object(object: &ElfObject, machine: u16, out: &mut Ve
 
     out.extend_from_slice(&strtab);
     out.extend_from_slice(shstrtab);
+    out.resize(rela_offset as usize, 0);
 
-    // R_X86_64_PLT32 call relocations: { r_offset, r_info, r_addend } where
-    // r_offset points at the disp32 inside .text, the symbol index selects
-    // the undefined extern, and addend -4 accounts for the disp32 being
-    // relative to the next instruction.
     if rela_section {
+        // BL is relative to its own instruction; x86 disp32 to the next instruction.
+        let (kind, addend) = match machine {
+            EM_AARCH64 => (283u64, 0i64), // R_AARCH64_CALL26
+            EM_X86_64 => (4, -4),         // R_X86_64_PLT32
+            _ => unreachable!(),
+        };
         let undef_base = 1u32 + all_exports.len() as u32;
-        for (site, symbol) in &object.x86_plt_relocs {
+        for (site, symbol) in calls {
             let sym_index = undef_base
                 + object
                     .undefs
                     .iter()
                     .position(|name| name == symbol)
-                    .unwrap_or_else(|| panic!("PLT32 relocation against unknown symbol `{symbol}`"))
+                    .unwrap_or_else(|| panic!("call relocation against unknown symbol `{symbol}`"))
                     as u32;
-            let r_info = ((sym_index as u64) << 32) | 4u64; // R_X86_64_PLT32
+            let r_info = ((sym_index as u64) << 32) | kind;
             out.extend_from_slice(&(*site as u64).to_le_bytes());
             out.extend_from_slice(&r_info.to_le_bytes());
-            out.extend_from_slice(&(-4i64).to_le_bytes());
+            out.extend_from_slice(&addend.to_le_bytes());
         }
     }
 
@@ -313,9 +329,9 @@ fn write_elf64_relocatable_object(object: &ElfObject, machine: u16, out: &mut Ve
             rela_offset,
             rela_size,
             8,
+            24,
             2,
             1,
-            24,
         );
     }
 }

@@ -4,6 +4,12 @@ use std::sync::OnceLock;
 pub const NATIVE_BACKEND_NOT_IMPLEMENTED: &str = "native-backend-not-implemented";
 pub const NATIVE_AARCH64_SUBSET: &str = "native-aarch64-subset";
 pub const NATIVE_OBJECT_SUBSET: &str = "native-object-subset";
+pub(crate) const ANDROID_ARM64: &str = "aarch64-linux-android";
+pub(crate) const ANDROID_X86_64: &str = "x86_64-linux-android";
+
+pub(crate) fn android_static_target(target: &str) -> bool {
+    matches!(target, ANDROID_ARM64 | ANDROID_X86_64)
+}
 
 /// Integer carriers used by the implemented native target paths.
 pub fn integer_semantics(triple: Option<&str>) -> crate::integer_semantics::IntegerSemantics {
@@ -414,6 +420,8 @@ fn build_target_registry() -> Vec<TargetSpec> {
             },
             reason: if target == "x86_64-unknown-linux-gnu" {
                 "inauguration owns ELF64 relocatable object emission and a Linux syscall-exit executable subset for const-evaluable scalar entry functions on this target"
+            } else if android_static_target(target) {
+                "Android static libraries use position-independent ELF64 relocatable objects; executables are unsupported"
             } else if target == "aarch64-unknown-linux-gnu" {
                 "inauguration owns ELF64 AArch64 relocatable object emission for const-evaluable scalar entry functions on this target"
             } else if target == "aarch64-apple-darwin" {
@@ -432,7 +440,7 @@ fn build_target_registry() -> Vec<TargetSpec> {
             input_stage: "core-ir-or-textual-sil",
             artifact_kind: if target == "x86_64-unknown-linux-gnu" {
                 "elf-relocatable-object+elf-executable"
-            } else if target == "aarch64-unknown-linux-gnu" {
+            } else if target == "aarch64-unknown-linux-gnu" || android_static_target(target) {
                 "elf-relocatable-object"
             } else if target == "aarch64-apple-darwin" {
                 "mach-o-static-archive+app-bundle"
@@ -455,16 +463,17 @@ fn build_target_registry() -> Vec<TargetSpec> {
 }
 
 fn implemented_target(target: &str) -> bool {
-    matches!(
-        target,
-        "x86_64-unknown-linux-gnu"
-            | "aarch64-unknown-linux-gnu"
-            | "aarch64-apple-darwin"
-            | "armv7-unknown-linux-gnueabihf"
-            | "thumbv8m.main-none-eabi"
-            | "x86_64-pc-windows-msvc"
-            | "wasm32-unknown-unknown"
-    )
+    android_static_target(target)
+        || matches!(
+            target,
+            "x86_64-unknown-linux-gnu"
+                | "aarch64-unknown-linux-gnu"
+                | "aarch64-apple-darwin"
+                | "armv7-unknown-linux-gnueabihf"
+                | "thumbv8m.main-none-eabi"
+                | "x86_64-pc-windows-msvc"
+                | "wasm32-unknown-unknown"
+        )
 }
 
 #[cfg(test)]
