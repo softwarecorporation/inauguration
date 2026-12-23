@@ -5,7 +5,7 @@ use crate::inrt;
 use crate::native_emit::aarch64::{self, CodeEmitter, REG_FP};
 use crate::native_emit::macho::{ExportSymbol, MachOLinkage};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// Stable code for a function the native lowerer could not compile.
@@ -17,15 +17,24 @@ pub const DEGRADATION_UNRESOLVED_CALL: &str = "IN3002";
 /// blob small and the `movz` length immediate exact.
 const MAX_TRAP_MESSAGE: usize = 400;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeMode {
+    Jit,
+    NativeWithRuntime,
+    Android,
+}
+
+fn is_native_mode() -> bool {
+    TL_NATIVE_MODE.get() != NativeMode::Jit
+}
+
 thread_local! {
     /// Collector for external symbol references during lowering.
     /// `lower_call` pushes (instruction_offset, symbol_name) when a function
     /// is not in the table and native mode is active.
     pub(crate) static TL_EXTERNAL_REFS: RefCell<Vec<(u32, String)>> = const { RefCell::new(Vec::new()) };
-    /// Set true before native binary compilation (false for JIT).
-    /// Controls whether unknown functions emit external symbol references
-    /// or use dlsym.
-    pub(crate) static TL_NATIVE_MODE: RefCell<bool> = const { RefCell::new(false) };
+    /// Native targets share the C ABI, but Android cannot use Darwin syscalls.
+    static TL_NATIVE_MODE: Cell<NativeMode> = const { Cell::new(NativeMode::Jit) };
     /// Offsets where `adr x27, <error slot>` must be emitted symbolically.
     /// Only populated when the assembly path provides a writable error slot.
     /// Sites are per-function and translated to code offsets once functions are
@@ -699,9 +708,14 @@ pub(super) fn lower_native_module_for_target(
     linkage: NativeLinkage,
     target: &str,
 ) -> Result<LoweredModule, String> {
-    let previous_mode = TL_NATIVE_MODE.with(|mode| mode.replace(true));
-    let lowered = lower_for_target(module, entry, linkage, 1, target);
-    TL_NATIVE_MODE.with(|mode| *mode.borrow_mut() = previous_mode);
+    let mode = if target == crate::target::ANDROID_ARM64 {
+        NativeMode::Android
+    } else {
+        NativeMode::NativeWithRuntime
+    };
+    let previous_mode = TL_NATIVE_MODE.replace(mode);
+    let lowered = lower_module(module, entry, linkage);
+    TL_NATIVE_MODE.set(previous_mode);
     lowered
 }
 
@@ -718,16 +732,6 @@ pub fn lower_module_with_jobs(
     entry: &str,
     linkage: NativeLinkage,
     jobs: usize,
-) -> Result<LoweredModule, String> {
-    lower_for_target(module, entry, linkage, jobs, TARGET_TRIPLE)
-}
-
-fn lower_for_target(
-    module: &UnifiedModule,
-    entry: &str,
-    linkage: NativeLinkage,
-    jobs: usize,
-    target: &str,
 ) -> Result<LoweredModule, String> {
     // A library exports every function, so each one must satisfy its
     // contracts and not only those the entry can reach.
@@ -748,7 +752,7 @@ fn lower_for_target(
     // throw/try/catch writes through x27, so x27 must hold a writable error slot
     // before any of them runs. The JIT runtime provides one; a native executable
     // gets one from the generated assembly, which only the as+ld path emits.
-    let slot_mode = if !TL_NATIVE_MODE.with(|m| *m.borrow()) {
+    let slot_mode = if !is_native_mode() {
         ErrorSlotMode::RuntimeProvided
     } else if linkage == NativeLinkage::Executable && cfg!(target_os = "macos") {
         ErrorSlotMode::AssemblyProvided
@@ -826,13 +830,13 @@ fn lower_for_target(
     names.sort();
     // A function without a body is a declaration. Native code does not define
     // it: a call refers to the library that defines it.
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if is_native_mode() {
         names.retain(|name| !functions[name].body.is_empty());
     }
     // The convention of C has eight registers of floats for arguments. A
     // ninth would reach a register that a caller in C does not use, so such a
     // function stops the lowering here, before its body would be skipped.
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if is_native_mode() {
         let too_many: Vec<&String> = names
             .iter()
             .filter(|name| {
@@ -1072,7 +1076,7 @@ fn lower_for_target(
     pending_inrt_calls.extend(trap_calls);
 
     if !pending_inrt_calls.is_empty() {
-        if target == crate::target::ANDROID_ARM64 {
+        if TL_NATIVE_MODE.get() == NativeMode::Android {
             return Err("Android objects cannot embed the Darwin syscall runtime".into());
         }
         let (runtime_blob, runtime_offsets) = inrt::build_runtime_blob();
@@ -1157,7 +1161,7 @@ fn lower_function(
     reject_unsupported_function(func, structs)?;
 
     if noalias.is_empty()
-        && TL_NATIVE_MODE.with(|mode| *mode.borrow())
+        && is_native_mode()
         && let Some((code, calls)) = lower_f32::lower(func, functions)
     {
         let start = emitter.len();
@@ -1184,7 +1188,7 @@ fn lower_function(
         &func.name,
     )?;
     ctx.ret_typ = func.ret.clone();
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if is_native_mode() {
         // C passes a float in a register of floats and returns one there.
         ctx.pass_floats_in_float_registers(&func.float_params);
         ctx.float_result = func.float_result;

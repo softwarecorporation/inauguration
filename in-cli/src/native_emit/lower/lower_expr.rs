@@ -1064,7 +1064,7 @@ pub(crate) fn lower_array_copy(
             );
         }
         emitter.emit_insns(&aarch64::load_i64(1, count as i64));
-        if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        if super::is_native_mode() {
             let target = if count == 0 {
                 // Empty copies still own a distinct allocation; vector clone canonicalizes empties.
                 emitter.emit_insns(&aarch64::load_i64(0, 1));
@@ -1214,7 +1214,7 @@ pub(crate) fn lower_unary(
             pending_calls,
             fn_name,
         )?;
-        if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        if super::is_native_mode() {
             let site = emitter.len();
             emitter.emit_u32(aarch64::bl(0));
             ctx.pending_inrt_calls.push(super::PendingInrtCall {
@@ -2008,7 +2008,7 @@ fn lower_string_concat(
     fn_name: &str,
 ) -> Result<(), String> {
     let wrapper = "in_str_concat";
-    let is_native = super::TL_NATIVE_MODE.with(|m| *m.borrow());
+    let is_native = super::is_native_mode();
     let temp = ctx.acquire_binop_temp(fn_name)?;
     lower_expr_into(emitter, ctx, lhs, 0, functions, pending_calls, fn_name)?;
     emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, temp));
@@ -2659,7 +2659,8 @@ mod scalar_array_preservation_tests {
             }
             assert_eq!(ctx.scalar_array_depth, 0);
             let mut native_empty = CodeEmitter::new();
-            let previous = super::super::TL_NATIVE_MODE.with(|mode| mode.replace(true));
+            let previous =
+                super::super::TL_NATIVE_MODE.replace(super::super::NativeMode::NativeWithRuntime);
             let previous_error = super::super::TL_ERROR_SLOT_MODE
                 .with(|mode| mode.replace(super::super::ErrorSlotMode::Unsupported));
             let lowered = lower_array_copy(
@@ -2673,7 +2674,7 @@ mod scalar_array_preservation_tests {
                 &mut calls,
                 "test",
             );
-            super::super::TL_NATIVE_MODE.with(|mode| *mode.borrow_mut() = previous);
+            super::super::TL_NATIVE_MODE.set(previous);
             super::super::TL_ERROR_SLOT_MODE.with(|mode| *mode.borrow_mut() = previous_error);
             lowered.expect("zero copies need no writable error slot");
             assert_eq!(
@@ -2784,15 +2785,14 @@ mod scalar_array_register_runtime_tests {
 
     #[test]
     fn jit_scalar_array_literal_preserves_other_gp_registers() {
-        struct NativeModeGuard(bool);
+        use super::super::{NativeMode, TL_NATIVE_MODE};
+        struct NativeModeGuard(NativeMode);
         impl Drop for NativeModeGuard {
             fn drop(&mut self) {
-                super::super::TL_NATIVE_MODE.with(|mode| {
-                    mode.replace(self.0);
-                });
+                TL_NATIVE_MODE.set(self.0);
             }
         }
-        let _mode = NativeModeGuard(super::super::TL_NATIVE_MODE.with(|mode| mode.replace(false)));
+        let _mode = NativeModeGuard(TL_NATIVE_MODE.replace(NativeMode::Jit));
         for rd in [0u8, 1, 7] {
             let structs = HashMap::new();
             let strings = HashMap::new();

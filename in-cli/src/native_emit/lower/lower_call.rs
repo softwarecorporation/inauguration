@@ -6,7 +6,7 @@ use super::lower_stmt::lower_struct_expr_into_slots;
 use super::lower_util::pick_scratch;
 use super::{
     FunctionInfo, LocalSlot, LowerCtx, PendingCall, PendingInrtCall, TL_EXTERNAL_REFS,
-    TL_NATIVE_MODE, base_struct_name, find_field_offset, is_native_scalar_type, native_link_name,
+    base_struct_name, find_field_offset, is_native_mode, is_native_scalar_type, native_link_name,
     native_param_abi_slots, native_struct_fields,
 };
 use crate::core_ir::{Expr, Typ};
@@ -234,7 +234,7 @@ pub(crate) fn lower_call(
     let declared = functions
         .get(target)
         .filter(|function| function.body.is_empty());
-    let is_native = TL_NATIVE_MODE.with(|m| *m.borrow());
+    let is_native = is_native_mode();
     if !functions.contains_key(target) || (is_native && declared.is_some()) {
         let width = |index: usize| {
             declared
@@ -344,7 +344,7 @@ pub(crate) fn lower_call(
     let max_args = args.len().min(target_info.params.len());
 
     let temp_base = ctx.acquire_call_arg_slots(fn_name, abi_arg_count.max(8))?;
-    let c_abi = TL_NATIVE_MODE.with(|mode| *mode.borrow());
+    let c_abi = is_native_mode();
     let mut words = 0usize;
     // A float argument: its word among the arguments and the width of the float.
     let mut float_words: Vec<(usize, u8)> = Vec::new();
@@ -555,7 +555,7 @@ fn lower_box_allocation(
             emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, ctx.call_arg_temps[base]));
         }
         // Use the runtime's owned allocation arena; no Rust allocator or parser ABI is imported.
-        if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        if is_native_mode() {
             emitter.emit_insns(&aarch64::load_i64(0, words as i64));
             let site = emitter.len();
             emitter.emit_u32(aarch64::bl(0));
@@ -684,7 +684,7 @@ pub(crate) fn lower_inrt_call(
     }
     ctx.release_call_arg_temps();
 
-    if !TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if !is_native_mode() {
         let wrapper = match target {
             crate::inrt::INRT_PRINT => Some("in_jit_print_bytes"),
             crate::inrt::INRT_PRINT_INT => Some("in_print_int"),

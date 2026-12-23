@@ -1716,7 +1716,7 @@ pub(crate) fn lower_owned_word_storage(
         emitter.emit_insns(&aarch64::load_i64(1, 0));
         return Ok(());
     }
-    if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if super::is_native_mode() {
         // Runtime allocation must not bind to same-named user functions.
         let runtime_functions = HashMap::new();
         super::lower_call::lower_call(

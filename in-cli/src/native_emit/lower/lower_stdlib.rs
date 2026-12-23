@@ -7,7 +7,7 @@
 use super::lower_expr::lower_expr_into;
 use super::lower_stmt::lower_struct_expr_into_slots;
 use super::{
-    FunctionInfo, LocalSlot, LowerCtx, PendingCall, TL_NATIVE_MODE, find_field_offset,
+    FunctionInfo, LocalSlot, LowerCtx, PendingCall, find_field_offset, is_native_mode,
     lower_comparison_result, native_param_abi_slots, pick_scratch,
 };
 use crate::core_ir::{Expr, Stmt, Typ};
@@ -93,7 +93,7 @@ pub(crate) fn emit_stdlib_wrapper_register_call(
     wrapper: &str,
     rd: u8,
 ) -> Result<(), String> {
-    let is_native = TL_NATIVE_MODE.with(|m| *m.borrow());
+    let is_native = is_native_mode();
     if is_native {
         let Some(builtin) = native_inrt_builtin(wrapper) else {
             return Err(format!(
@@ -902,7 +902,7 @@ fn shorthand_applies(
     let floats = functions.get(&target).is_some_and(|function| {
         function.float_params.iter().any(|width| *width != 0) || function.float_result.is_some()
     });
-    !(floats && super::TL_NATIVE_MODE.with(|mode| *mode.borrow()))
+    !(floats && super::is_native_mode())
 }
 
 pub(crate) fn try_emit_closure_call(
