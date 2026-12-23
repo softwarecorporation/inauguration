@@ -11,6 +11,8 @@ compile() {
   if [[ ! -s $1.lib ]]; then cat "$1.json" >&2; return 1; fi
 }
 cat > scalar.in <<'EOF'
+fn answer() -> Int { return 42; }
+fn main() -> void { return; }
 fn probe(value: f32) -> f32 { return value; }
 fn twice(value: Int) -> Int { return value * 2; }
 fn ten-words(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, left: Int, right: Int) -> Int {
@@ -41,6 +43,12 @@ fn outbound(a: Int) -> Int { return 3 + host_function(a, 7, 8, 9); }
 EOF
 compile scalar
 compile imported
+echo 'fn bad() -> void { return; }' > bad.in
+if compile bad 2>/dev/null; then exit 1; fi
+grep -q 'unsupported Microsoft x64 signature for `bad`' bad.json
+echo 'extern c fn main() -> void; fn answer() -> Int { return 42; }' > bad.in
+if compile bad 2>/dev/null; then exit 1; fi
+grep -q 'unsupported Microsoft x64 signature for `main`' bad.json
 echo 'fn bad(a: String) -> String { return a; }' > bad.in
 if compile bad 2>/dev/null; then exit 1; fi
 grep -q 'unsupported Microsoft x64 signature' bad.json
@@ -53,6 +61,7 @@ typedef long long I;
 typedef struct { float x,y; } Pair;
 typedef struct { float x,y,w,h; } Quad;
 #define MS __attribute__((ms_abi))
+MS I answer(void);
 MS float probe(float);
 MS I ten(I,I,I,I,I,I,I,I,I*,I*) __asm__("ten-words");
 MS I eight(unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,I*) __asm__("eight-bits");
@@ -66,6 +75,7 @@ MS I outbound(I);
 MS I host_function(I a,I b,I c,I d) { return a + 2*b + 3*c + 4*d; }
 #endif
 int main(void) {
+  if (answer()!=42) return 8;
   unsigned bits[] = {0x80000000,1,0x7f800000,0x7f812345,0xffc54321,0x3fc00000};
   for (unsigned i=0;i<sizeof(bits)/sizeof(*bits);++i) {
     union { unsigned u; float f; } value = {.u=bits[i]};

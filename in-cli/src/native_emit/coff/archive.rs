@@ -60,10 +60,11 @@ pub(crate) fn static_archive(module: &UnifiedModule, entry: &str) -> Result<Vec<
         let result = widths
             .and_then(|(_, ret)| *ret)
             .unwrap_or_else(|| float32::width(ret));
+        let private_void_main = name == "main" && !body.is_empty() && *ret == Typ::Void;
         if !type_params.is_empty()
             || is_interrupt_fn(name)
             || params.len() > 16
-            || (*ret != Typ::Int && result == 0)
+            || (*ret != Typ::Int && result == 0 && !private_void_main)
             || (body.is_empty()
                 && (args.len() > 4 || args.iter().any(|a| *a != Arg::Word) || result != 0))
             || name.is_empty()
