@@ -164,6 +164,7 @@ struct FunctionInfo {
 enum RuntimeAbi {
     Jit,
     Linux,
+    Windows,
     Freestanding,
     Sci,
 }
@@ -514,6 +515,22 @@ pub(crate) fn lower_sci_module(
         data_base,
         X86StringLayout::Cstring,
         RuntimeAbi::Sci,
+        false,
+        false,
+    )
+}
+
+pub(super) fn lower_windows_module(
+    module: &UnifiedModule,
+    entry: &str,
+) -> Result<X86_64CompileResult, String> {
+    lower_module_impl(
+        module,
+        entry,
+        0,
+        0,
+        X86StringLayout::Instring,
+        RuntimeAbi::Windows,
         false,
         false,
     )
@@ -1515,6 +1532,12 @@ fn lower_function(
     }
     if ctx.frame_size > u16::MAX as u32 {
         return Err("x86_64-lower: stack frame exceeds supported slot offsets".into());
+    }
+    if runtime == RuntimeAbi::Windows && ctx.frame_reserve() >= 4096 {
+        return Err(format!(
+            "Microsoft x64 frame in `{}` requires stack probing",
+            func.name
+        ));
     }
     for site in &ctx.frame_size_sites {
         emitter.patch_u32(*site, ctx.frame_reserve());
@@ -2591,7 +2614,7 @@ fn store_local_error_type(
 }
 
 fn error_slot_offset(ctx: &LowerCtx<'_>, name: &str) -> Result<i32, String> {
-    if matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+    if !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
         || x86_64::is_32bit()
         || ctx.is_interrupt
     {
@@ -3392,7 +3415,7 @@ fn lower_builtin_call(
     if target_name == crate::inrt::INRT_STR_CONCAT {
         if x86_64::is_32bit()
             || ctx.string_layout != X86StringLayout::Instring
-            || matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+            || !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
             || ctx.is_interrupt
         {
             return Err(
@@ -4237,7 +4260,9 @@ fn lower_builtin_call(
             for (slot, reg) in staged[1..].iter().zip([RDI, RSI]) {
                 emitter.emit_insns(&x86_64::ldr64(reg, *slot as u16));
             }
-            if raw_native {
+            if raw_native && ctx.runtime == RuntimeAbi::Windows {
+                emit_windows_call(emitter, |e| e.emit_insns(&[0xFF, 0xD0]));
+            } else if raw_native {
                 emit_aligned_indirect_host_call(emitter);
             } else {
                 emitter.emit_insns(&[0xFF, 0xD0]);
@@ -4517,6 +4542,20 @@ fn emit_aligned_host_call(emitter: &mut CodeEmitter, ptr: *const u8) {
 /// Call the native SysV target in RAX without any language error-page contract.
 fn emit_aligned_indirect_host_call(emitter: &mut CodeEmitter) {
     emit_aligned_register_call(emitter, |emitter| emitter.emit_insns(&[0xFF, 0xD0]));
+}
+
+// A Windows callee owns the four home slots, so allocate them below the
+// aligned call's saved stack pointer. Move the last two words first.
+fn emit_windows_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut CodeEmitter)) {
+    emitter.emit_insns(&x86_64::mov_rr(9, RCX));
+    emitter.emit_insns(&x86_64::mov_rr(8, RDX));
+    emitter.emit_insns(&x86_64::mov_rr(RDX, RSI));
+    emitter.emit_insns(&x86_64::mov_rr(RCX, RDI));
+    emit_aligned_register_call(emitter, |e| {
+        e.emit_insns(&x86_64::sub_rsp_i8(32));
+        call(e);
+        e.emit_insns(&x86_64::add_rmi8(x86_64::RSP, 32));
+    });
 }
 
 fn emit_aligned_register_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut CodeEmitter)) {
@@ -4932,7 +4971,12 @@ fn lower_call_expr(
             target: target_name,
         });
     };
-    if align {
+    if ctx.runtime == RuntimeAbi::Windows && function.is_none_or(|f| f.body.is_empty()) {
+        if args.len() > 4 || function.is_none_or(|f| f.params.len() != args.len()) {
+            return Err("Microsoft x64 external calls require a matching declaration with up to four Int arguments".into());
+        }
+        emit_windows_call(emitter, call);
+    } else if align {
         emit_aligned_register_call(emitter, call);
     } else {
         call(emitter);
@@ -5405,6 +5449,10 @@ fn emit_f32_bit_cast(
         emit_soft_float_call(emitter, &[(RAX, RDI)], name, pending_calls);
         return;
     }
+    emit_native_f32_bit_cast(emitter, from_float);
+}
+
+pub(super) fn emit_native_f32_bit_cast(emitter: &mut CodeEmitter, from_float: bool) {
     emitter.emit_insns(&x86_64::push_r(RCX));
     emitter.emit_insns(&x86_64::push_r(RDX));
     let (exponent, fraction) = if from_float {
@@ -6052,7 +6100,7 @@ fn lower_array_copy(
         emitter.emit_insns(&x86_64::jcc_near(0x03, 0));
         emitter.patch_u32(null + 2, emitter.len() - null - 6);
         emitter.patch_u32(unaligned + 2, emitter.len() - unaligned - 6);
-        if !matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+        if matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
             || !matches!(
                 ctx.ret_typ.canonical(),
                 Typ::String | Typ::Array(_) | Typ::Vector(_) | Typ::Named(_)
@@ -6125,6 +6173,9 @@ fn lower_array_allocation(
 ) -> Result<(), String> {
     if x86_64::is_32bit() || ctx.is_interrupt {
         return Err("x86_64-lower: escaping arrays require the 64-bit hosted ABI".into());
+    }
+    if ctx.runtime == RuntimeAbi::Windows {
+        return Err("Microsoft x64 array allocation requires a Windows allocator ABI".into());
     }
     if ctx.runtime == RuntimeAbi::Sci {
         return Err(format!(

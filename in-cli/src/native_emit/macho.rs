@@ -117,7 +117,7 @@ fn write_static_archive(image: &MachOImage, member_name: &str, out: &mut Vec<u8>
     write_ar_member(out, &name, &object);
 }
 
-fn write_ar_member(out: &mut Vec<u8>, name: &str, payload: &[u8]) {
+pub(super) fn write_ar_member(out: &mut Vec<u8>, name: &str, payload: &[u8]) {
     if out.is_empty() {
         out.extend_from_slice(b"!<arch>\n");
     }

@@ -33,6 +33,7 @@ All languages including Swift go through the unified Core IR pipeline. The old `
 | `x86_64-unknown-linux-gnu` executable | `true` | `owned-native-subset-x86_64` | `native-x86_64-linux-exit-subset` | `elf-executable` |
 | `x86_64-unknown-linux-gnu` AppDir | `true` | `owned-native-subset-x86_64-appdir` | `native-x86_64-linux-appdir-subset` | `AppDir` |
 | `x86_64-pc-windows-msvc` executable | `true` | `owned-native-subset-x86_64` | `native-x86_64-windows-exe-subset` | `pe-executable` |
+| `x86_64-pc-windows-msvc` staticlib | `true` | `owned-object-subset` | `native-object-subset` | `coff-static-archive` |
 | `aarch64-unknown-linux-gnu` staticlib | `true` | `owned-native-subset-aarch64-static` | `native-object-subset` | `elf-relocatable-object` |
 | `aarch64-unknown-linux-gnu` executable | `true` | `owned-native-subset-aarch64` | `native-aarch64-linux-exit-subset` | `elf-executable` |
 | `armv7-unknown-linux-gnueabihf` staticlib | `true` | `owned-object-subset` | `native-object-subset` | `elf32-relocatable-object` |
@@ -104,7 +105,11 @@ not wrapper calls and are refused the same way.
 
 `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf` also emit minimal Linux executables for the same const-evaluated scalar subset. They use target-native Linux `exit` syscalls and are checked structurally on all hosts, with QEMU runtime checks when `qemu-aarch64` or `qemu-arm` is installed.
 
-`in compile --target native --target-triple x86_64-pc-windows-msvc --linkage executable --entry answer --out target/answer.exe` emits a PE32+ AMD64 console executable whose entry imports `kernel32.dll!ExitProcess` and exits with the const-evaluated scalar value. It does not link a CRT, emit unwind metadata, or claim Windows ABI/runtime coverage beyond this minimal process-exit artifact.
+`in compile --target native --target-triple x86_64-pc-windows-msvc --linkage executable --entry answer --out target/answer.exe` emits a PE32+ AMD64 console executable whose entry imports `kernel32.dll!ExitProcess` and exits with the const-evaluated scalar value.
+
+With `--linkage static-lib --profile lean --out target/example.lib`, the compiler writes an indexed archive containing one AMD64 COFF object. Microsoft x64 callers can use up to 16 `Int`, `Bool`, `f32` or `Float` arguments and an `Int`, `f32` or `Float` result. Records of two or four `f32` fields are accepted as arguments when the stack arguments and widened records fit in 120 bytes. Defined functions other than `main` are exported. Declared external functions can take up to four `Int` arguments and return `Int`. The caller supplies their definitions. Data relocations, frames requiring stack probes and unwinding across generated code are unsupported.
+
+Run `scripts/check-native-windows-static.sh` with the built `in`, Clang and `lld-link` on `PATH`. It links the archives directly, runs the PE if `wine64` is available, and independently tests the relocation-free code with a Linux x86-64 `ms_abi` caller using GNU binutils.
 
 `in compile --target native --target-triple aarch64-apple-darwin --linkage executable --entry answer --out target/Answer.app` emits a macOS `.app` bundle containing the owned AArch64 Mach-O executable plus `Info.plist` and `PkgInfo`. A normal host executable path without `.app` remains the host native route.
 

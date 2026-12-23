@@ -99,9 +99,9 @@ const X86_64_WINDOWS_TARGET: NativeEmitTargetStatus = NativeEmitTargetStatus {
     triple: "x86_64-pc-windows-msvc",
     format: "pe",
     implemented: true,
-    stage: "owned-native-subset",
+    stage: "owned-native-and-object-subset",
     reason_code: NATIVE_EMIT_IMPLEMENTED,
-    artifact_kind: "pe-executable",
+    artifact_kind: "coff-static-archive+pe-executable",
 };
 
 const X86_64_FREESTANDING_TARGET: NativeEmitTargetStatus = NativeEmitTargetStatus {

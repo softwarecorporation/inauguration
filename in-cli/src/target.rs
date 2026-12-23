@@ -400,10 +400,8 @@ fn build_target_registry() -> Vec<TargetSpec> {
         specs.push(TargetSpec {
             name: target,
             implemented: implemented_target(target),
-            stage: if target == "x86_64-unknown-linux-gnu" {
+            stage: if matches!(target, "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc") {
                 "owned-native-and-object-subset"
-            } else if target == "x86_64-pc-windows-msvc" {
-                "owned-native-subset"
             } else if implemented_target(target) {
                 "owned-object-subset"
             } else {
@@ -421,7 +419,7 @@ fn build_target_registry() -> Vec<TargetSpec> {
             } else if target == "aarch64-apple-darwin" {
                 "inauguration owns Mach-O static archive and .app bundle emission for const-evaluable scalar entry functions on this target"
             } else if target == "x86_64-pc-windows-msvc" {
-                "inauguration owns PE32+ .exe emission for const-evaluable scalar entry functions on this target"
+                "inauguration emits AMD64 COFF static archives for self-contained scalar functions and PE32+ executables for constant scalar entries"
             } else if target == "armv7-unknown-linux-gnueabihf" {
                 "inauguration owns ELF32 ARM relocatable object emission for const-evaluable scalar entry functions on this target"
             } else if target == "thumbv8m.main-none-eabi" {
@@ -439,7 +437,7 @@ fn build_target_registry() -> Vec<TargetSpec> {
             } else if target == "aarch64-apple-darwin" {
                 "mach-o-static-archive+app-bundle"
             } else if target == "x86_64-pc-windows-msvc" {
-                "pe-executable"
+                "coff-static-archive+pe-executable"
             } else if target == "armv7-unknown-linux-gnueabihf" {
                 "elf32-relocatable-object"
             } else if target == "thumbv8m.main-none-eabi" {
@@ -514,8 +512,8 @@ mod tests {
             }
             if target == "x86_64-pc-windows-msvc" {
                 assert!(spec.implemented, "{target}");
-                assert_eq!(spec.stage, "owned-native-subset");
-                assert_eq!(spec.artifact_kind, "pe-executable");
+                assert_eq!(spec.stage, "owned-native-and-object-subset");
+                assert_eq!(spec.artifact_kind, "coff-static-archive+pe-executable");
                 assert!(spec.backend_artifact_supported);
                 continue;
             }

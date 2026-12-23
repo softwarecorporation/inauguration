@@ -63,6 +63,19 @@ pub(crate) fn try_emit_native_object(
         (COFF_WINDOWS_TRIPLE, NativeLinkage::Executable) => {
             Ok(Some(emit_x86_64_pe_executable(request)))
         }
+        (COFF_WINDOWS_TRIPLE, NativeLinkage::StaticLib) => {
+            crate::native_emit::x86_64::set_32bit(false);
+            let bytes = super::coff::static_archive(request.module, request.entry)?;
+            Ok(Some(NativeObjectArtifact {
+                bytes,
+                artifact_kind: "coff-static-archive",
+                backend_level: "owned-object-subset",
+                runtime_level: "none",
+                reason_code: NATIVE_OBJECT_SUBSET,
+                reason: "AMD64 COFF archive with Microsoft x64 exports and external call relocations",
+                abi_manifest: Some(object_abi_manifest(request)),
+            }))
+        }
         (AARCH64_LINUX_TRIPLE, NativeLinkage::StaticLib) => emit_aarch64_elf_object(request),
         (AARCH64_LINUX_TRIPLE, NativeLinkage::Executable) => {
             Ok(Some(emit_aarch64_elf_executable(request)))

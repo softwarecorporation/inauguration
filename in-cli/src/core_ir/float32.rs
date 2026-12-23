@@ -154,6 +154,8 @@ pub(crate) fn unary_result(op: &str) -> Option<Typ> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FloatSignatures {
     functions: HashMap<String, (Vec<u8>, Option<u8>)>,
+    /// Preserve packed record widths before the carrier erases field types.
+    pub(crate) f32_records: HashMap<String, usize>,
 }
 
 impl FloatSignatures {
@@ -262,7 +264,10 @@ pub(crate) fn lower_module(
                 pass.expr(init, Some(typ), &env, &Typ::Void)?;
                 store_as_float(typ);
             }
-            Decl::Struct { fields, .. } => {
+            Decl::Struct { name, fields, .. } => {
+                if fields.iter().all(|(_, typ)| is_f32(typ)) {
+                    signatures.f32_records.insert(name.clone(), fields.len());
+                }
                 for (_, typ) in fields {
                     store_as_float(typ);
                 }
