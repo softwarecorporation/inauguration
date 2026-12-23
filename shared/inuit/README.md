@@ -16,21 +16,38 @@ Both are linked into `in` by one archive. Neither runs a child process.
 The bindings require the opt-in `inuit` Cargo feature and a hosted 64-bit
 macOS or Linux JIT. They are not available in standalone binaries or guests.
 
-From the repository root, build the static archive and link it into `in`:
+For required linkage, build the compiler from this checkout first. Keep a
+copy on `PATH` so the hosted binary never overwrites its own compiler. Run
+these commands from the repository root:
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/in-cli/target"
-cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked
-export INUIT_LIB_DIR="$CARGO_TARGET_DIR/release"
-cargo build --manifest-path in-cli/Cargo.toml --features inuit --locked --bin in
-cargo test --manifest-path in-cli/Cargo.toml --features inuit --locked --lib inuit
-cargo test --manifest-path in-cli/Cargo.toml --features inuit --locked --bin in inuit
+unset INUIT_LIB_DIR
+cargo build --manifest-path in-cli/Cargo.toml --locked --features extended --bin in
+mkdir -p "$CARGO_TARGET_DIR/bootstrap"
+cp "$CARGO_TARGET_DIR/debug/in" "$CARGO_TARGET_DIR/bootstrap/in"
+export PATH="$CARGO_TARGET_DIR/bootstrap:$PATH"
+export INUIT_INAUGURATION=required
+cargo build --manifest-path in-cli/Cargo.toml --locked --features extended,inuit --bin in
+cargo test --manifest-path in-cli/Cargo.toml --locked --features extended,inuit --lib --bin in inuit
+"$CARGO_TARGET_DIR/debug/in" inuit render --help
 ```
 
-The archive `libinuit_for_inauguration.a` builds from a pinned revision of
-Inuit. Cargo fetches it only for the separate host build. Default builds need
-neither Inuit nor the archive. The tests use the checked-in screen from that
-revision and the system's DejaVu Sans (Ubuntu) or Arial (macOS).
+In required mode the `inuit` feature builds the locked host for the target in
+a private Cargo directory. It rejects `INUIT_LIB_DIR`: a prebuilt archive
+cannot prove which compiler, revision or fallback mode produced it. The
+pinned Inuit build fails on missing or partial linkage. This checks linkage
+only. It does not say which edge painter a frame uses at runtime.
+
+Cargo checks the bootstrap compiler's modification time. When replacing it,
+use `cp` as above without preserving timestamps, or use a fresh target directory.
+
+To allow fallback, unset `INUIT_INAUGURATION`, build the archive separately
+with `cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked`
+and set `INUIT_LIB_DIR="$CARGO_TARGET_DIR/release"` in the environment of
+the hosted build and tests. Default builds need neither Inuit nor the archive.
+The tests use DejaVu Sans (Ubuntu) or Arial (macOS). Run `bash scripts/check-inuit-host.sh`
+to exercise both rejection paths and the required host as CI does.
 
 Only run trusted programs with these bindings. The JIT checks argument types
 and counts but cannot check the memory behind a pointer.
@@ -206,7 +223,11 @@ View IR or a template with no `include` and no component file beside it. It
 does not print the count of nodes and of drawing records that Inuit's program
 prints.
 
-Without the feature, the command runs Inuit's own `inuit` program, which it
+With `INUIT_INAUGURATION=required` at runtime, `in inuit render` refuses
+both external programs and hosts built without required mode. Use the
+hosted binary at `in-cli/target/debug/in`, not the bootstrap copy on `PATH`.
+
+Otherwise, without the feature, the command runs Inuit's own `inuit` program, which it
 finds through `INUIT_BIN` or on the `PATH`. The plugin `in plugin run inuit`
 does the same for every `.inui` file in a directory, and also writes the View
 IR of each file when a `crepus` program is available.
