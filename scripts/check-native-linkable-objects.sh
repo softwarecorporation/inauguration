@@ -152,8 +152,10 @@ fn take(p: Point, flag: Bool) -> Int {
   return -2;
 }
 fn take_stack(p: Point, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, flag: Bool) -> Int {
-  if p.x < p.y { return plain(flag); }
-  return -2;
+  if p.x >= p.y { return -2; }
+  if flag == false { return 0; }
+  if flag == true { return 1; }
+  return -1;
 }
 fn plain(flag: Bool) -> Int {
   if flag == false { return 0; }
@@ -161,7 +163,9 @@ fn plain(flag: Bool) -> Int {
   return -1;
 }
 fn plain_stack(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, flag: Bool) -> Int {
-  return plain(flag);
+  if flag == false { return 0; }
+  if flag == true { return 1; }
+  return -1;
 }
 SRC
 cat > "$TMP/bool.c" <<'SRC'
