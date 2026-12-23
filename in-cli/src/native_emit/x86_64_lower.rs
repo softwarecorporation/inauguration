@@ -5519,24 +5519,27 @@ pub(super) fn adapt_sysv_exports(
             }
         }
     }
-    if result
-        .externs
-        .iter()
-        .any(|name| signatures.get(name).is_some() || unrecorded.contains(name.as_str()))
-    {
-        return Err("x86_64 SysV does not yet support imported float signatures".into());
+    let by_value = |typ: &Typ| {
+        matches!(
+            typ.canonical(),
+            Typ::Named(_) | Typ::Array(_) | Typ::Vector(_) | Typ::Generic(_)
+        ) && crate::core_ir::rust_references::aggregate_referent(typ).is_none()
+    };
+    for name in &result.externs {
+        if signatures.get(name).is_some() || unrecorded.contains(name.as_str()) {
+            return Err("x86_64 SysV does not yet support imported float signatures".into());
+        }
+        if let Some(&(params, ret)) = functions.get(name.as_str())
+            && (by_value(ret) || params.iter().any(|(_, typ)| by_value(typ)))
+        {
+            return Err(format!("x86_64 SysV unsupported by-value import `{name}`"));
+        }
     }
     let regs = [RDI, RSI, RDX, RCX, x86_64::R8, x86_64::R9];
     for (name, offset) in &mut result.exports {
         let &(params, ret) = functions
             .get(name.as_str())
             .ok_or_else(|| format!("x86_64 SysV missing declaration for export `{name}`"))?;
-        let by_value = |typ: &Typ| {
-            matches!(
-                typ.canonical(),
-                Typ::Named(_) | Typ::Array(_) | Typ::Vector(_) | Typ::Generic(_)
-            ) && crate::core_ir::rust_references::aggregate_referent(typ).is_none()
-        };
         if by_value(ret) {
             return Err(format!(
                 "x86_64 SysV unsupported by-value return for export `{name}`"

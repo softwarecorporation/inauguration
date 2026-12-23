@@ -681,10 +681,27 @@ mod tests {
     fn sysv_objects_reject_by_value_records_even_without_float_slots() {
         use crate::core_ir::float32::{SignatureGuard, lower_module};
         use crate::in_lang_parse::parse_in_library_source;
-        for params in ["row: Row", "row: Row, scale: f32"] {
-            let source =
-                format!("struct Row {{ Int x }}\nfn take({params}) -> Int {{ return row.x; }}");
-            let mut module = parse_in_library_source(&source).unwrap();
+        let export = "by-value parameter `row` for export `take`";
+        let import = "by-value import `foreign`";
+        for (source, expected) in [
+            (
+                "struct Row { Int x }\nfn take(row: Row) -> Int { return row.x; }",
+                export,
+            ),
+            (
+                "struct Row { Int x }\nfn take(row: Row, scale: f32) -> Int { return row.x; }",
+                export,
+            ),
+            (
+                "struct Row { Int x }\nextern c fn foreign(p: Row) -> Int;\nfn take() -> Int { let p = Row { x: 42 }; return foreign(p); }",
+                import,
+            ),
+            (
+                "struct Point { f32 x; f32 y }\nextern c fn foreign(p: Point) -> Int;\nfn take() -> Int { let p = Point { x: 1.25, y: -2.5 }; return foreign(p); }",
+                import,
+            ),
+        ] {
+            let mut module = parse_in_library_source(source).unwrap();
             let _guard = SignatureGuard::lend(lower_module(&mut module, false).unwrap());
             for target_triple in [ANDROID_X86_64, "x86_64-apple-darwin"] {
                 let error = try_emit_native_object(&NativeObjectRequest {
@@ -697,11 +714,8 @@ mod tests {
                     base: None,
                 })
                 .err()
-                .expect("unsafe record export");
-                assert!(
-                    error.contains("by-value parameter `row` for export `take`"),
-                    "{error}"
-                );
+                .expect("unsafe record ABI");
+                assert!(error.contains(expected), "{source}: {error}");
             }
         }
 
