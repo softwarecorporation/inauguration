@@ -21,7 +21,7 @@ const MAX_TRAP_MESSAGE: usize = 400;
 enum NativeMode {
     Jit,
     NativeWithRuntime,
-    Android,
+    Elf,
 }
 
 fn is_native_mode() -> bool {
@@ -33,7 +33,7 @@ thread_local! {
     /// `lower_call` pushes (instruction_offset, symbol_name) when a function
     /// is not in the table and native mode is active.
     pub(crate) static TL_EXTERNAL_REFS: RefCell<Vec<(u32, String)>> = const { RefCell::new(Vec::new()) };
-    /// Native targets share the C ABI, but Android cannot use Darwin syscalls.
+    /// ELF targets cannot use the Darwin syscall runtime.
     static TL_NATIVE_MODE: Cell<NativeMode> = const { Cell::new(NativeMode::Jit) };
     /// Offsets where `adr x27, <error slot>` must be emitted symbolically.
     /// Only populated when the assembly path provides a writable error slot.
@@ -713,10 +713,10 @@ pub(super) fn lower_native_module_for_target(
     linkage: NativeLinkage,
     target: &str,
 ) -> Result<LoweredModule, String> {
-    let mode = if target == crate::target::ANDROID_ARM64 {
-        NativeMode::Android
-    } else {
+    let mode = if crate::target::apple_target(target).is_some() {
         NativeMode::NativeWithRuntime
+    } else {
+        NativeMode::Elf
     };
     let previous_mode = TL_NATIVE_MODE.replace(mode);
     let lowered = lower_module(module, entry, linkage);
@@ -843,14 +843,17 @@ pub fn lower_module_with_jobs(
             }
             // AAPCS64 assigns consecutive SIMD registers to the members of
             // an HFA. Only the pre-carrier signature distinguishes f32 from f64.
+            let imported = func.body.is_empty();
             let record = |ty: &Typ| match ty {
+                _ if crate::core_ir::rust_references::aggregate_referent(ty).is_some() => None,
                 Typ::Named(record) => {
                     structs
                         .get_key_value(base_struct_name(record))
                         .filter(|(_, fields)| {
-                            fields
-                                .iter()
-                                .any(|(_, t)| matches!(t.canonical(), Typ::Float | Typ::Named(_)))
+                            imported
+                                || fields.iter().any(|(_, t)| {
+                                    matches!(t.canonical(), Typ::Float | Typ::Named(_))
+                                })
                         })
                 }
                 _ => None,
@@ -865,7 +868,7 @@ pub fn lower_module_with_jobs(
                 let Some((key, fields)) = record(ty) else {
                     continue;
                 };
-                if func.body.is_empty()
+                if imported
                     || param == "self"
                     || !matches!(ty, Typ::Named(n) if n == key)
                     || !matches!(fields.len(), 2 | 4)
@@ -1148,8 +1151,8 @@ pub fn lower_module_with_jobs(
     pending_inrt_calls.extend(trap_calls);
 
     if !pending_inrt_calls.is_empty() {
-        if TL_NATIVE_MODE.get() == NativeMode::Android {
-            return Err("Android objects cannot embed the Darwin syscall runtime".into());
+        if TL_NATIVE_MODE.get() == NativeMode::Elf {
+            return Err("AArch64 ELF objects cannot embed the Darwin syscall runtime".into());
         }
         let (runtime_blob, runtime_offsets) = inrt::build_runtime_blob();
         let runtime_base = emitter.len();

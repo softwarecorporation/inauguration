@@ -1014,6 +1014,10 @@ mod tests {
         for (source, hosted_ok) in [
             ("fn answer() -> Int { return labs(-42); }", true),
             (
+                "extern c fn foreign(x: Int, y: Int) -> Int;\nfn answer() -> Int { return foreign(17, 29); }",
+                true,
+            ),
+            (
                 "var count: Int = 3;\nfn answer() -> Int { return count; }",
                 false,
             ),
@@ -1035,6 +1039,57 @@ mod tests {
                     "{target}: {source}"
                 );
             }
+        }
+    }
+
+    fn assert_arm64_elf_refusal(source: &str, targets: &[&str], expected: &str) {
+        let module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+        for &target_triple in targets {
+            let error = try_emit_native_object(&NativeObjectRequest {
+                target_triple,
+                linkage: NativeLinkage::StaticLib,
+                entry: "answer",
+                exit_code: 0,
+                module: &module,
+                module_id: "App",
+                base: None,
+            })
+            .err();
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains(expected)),
+                "{target_triple}: {source}: expected {expected}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aarch64_elf_rejects_darwin_runtime_with_or_without_an_import() {
+        for source in [
+            "fn answer() -> Int { return __inrt_str_len(\"abc\"); }",
+            "extern c fn foreign(x: Int) -> Int;\nfn answer() -> Int { return foreign(__inrt_str_len(\"abc\")); }",
+        ] {
+            assert_arm64_elf_refusal(
+                source,
+                &[AARCH64_LINUX_TRIPLE, ANDROID_ARM64, AARCH64_NONE_TRIPLE],
+                "AArch64 ELF objects cannot embed the Darwin syscall runtime",
+            );
+        }
+    }
+
+    #[test]
+    fn aarch64_elf_rejects_two_word_integer_record_imports() {
+        for (call, expected) in [
+            (
+                "extern c fn foreign(p: Pair) -> Int;\nfn answer() -> Int { let p = Pair { x: 17, y: 29 }; return foreign(p); }",
+                "unsupported record parameter `p` for `foreign`",
+            ),
+            (
+                "extern c fn foreign() -> Pair;\nfn answer() -> Int { let p = foreign(); return p.y; }",
+                "unsupported record return for `foreign`",
+            ),
+        ] {
+            let source = format!("struct Pair {{ Int x; Int y }}\n{call}");
+            assert_arm64_elf_refusal(&source, &[AARCH64_LINUX_TRIPLE, ANDROID_ARM64], expected);
         }
     }
 

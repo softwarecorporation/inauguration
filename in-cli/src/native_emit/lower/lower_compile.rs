@@ -253,7 +253,7 @@ mod tests {
         );
         assert_eq!(
             result.err().as_deref(),
-            Some("Android objects cannot embed the Darwin syscall runtime")
+            Some("AArch64 ELF objects cannot embed the Darwin syscall runtime")
         );
         assert_eq!(TL_NATIVE_MODE.get(), NativeMode::Jit);
         let darwin = lower_native_module(&module, "show", NativeLinkage::StaticLib).unwrap();
