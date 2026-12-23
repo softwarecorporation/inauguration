@@ -1492,16 +1492,20 @@ fn lower_function(
                     emitter.emit_insns(&x86_64::str64(RAX, pointer_slot as u16));
                 }
                 struct_params.push((pointer_slot, fields));
-            } else if i < param_regs.len() {
-                if let Some(StackSlot::Scalar(offset)) = ctx.locals.get(name) {
-                    emitter.emit_insns(&x86_64::str64(param_regs[i], *offset as u16));
-                }
             } else if let Some(StackSlot::Scalar(offset)) = ctx.locals.get(name) {
-                // Stack params: load from caller's argument area and store to the
-                // local slot so the body can reload via ldr64.
-                let stack_offset = (stack_arg_base + (i - param_regs.len()) * stack_word) as i32;
-                emitter.emit_insns(&x86_64::mov_r_m(RAX, RBP, stack_offset));
-                emitter.emit_insns(&x86_64::str64(RAX, *offset as u16));
+                let mut source = if i < param_regs.len() {
+                    param_regs[i]
+                } else {
+                    let stack_offset = stack_arg_base + (i - param_regs.len()) * stack_word;
+                    emitter.emit_insns(&x86_64::mov_r_m(RAX, RBP, stack_offset as i32));
+                    RAX
+                };
+                // SysV defines only the low byte of a Bool, even in a stack slot.
+                if !x86_64::is_32bit() && typ.canonical() == Typ::Bool {
+                    emitter.emit_insns(&x86_64::movzx_r8(RAX, source));
+                    source = RAX;
+                }
+                emitter.emit_insns(&x86_64::str64(source, *offset as u16));
             }
         }
     } else {

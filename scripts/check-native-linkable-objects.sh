@@ -142,6 +142,55 @@ env in compile --path "$TMP/records.in" --target native --target-triple x86_64-l
 cc "$TMP/records.c" "$TMP/records.o" -o "$TMP/records"
 "$TMP/records"
 
+# SysV only defines the low byte of a Bool argument. Use unsigned long at
+# the C call site to put known garbage above it, including in stack slots.
+cat > "$TMP/bool.in" <<'SRC'
+struct Point { f32 x; f32 y }
+fn take(p: Point, flag: Bool) -> Int {
+  if flag { return 1; }
+  if p.x < p.y { return 0; }
+  return -2;
+}
+fn take_stack(p: Point, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, flag: Bool) -> Int {
+  if p.x < p.y { return plain(flag); }
+  return -2;
+}
+fn plain(flag: Bool) -> Int {
+  if flag == false { return 0; }
+  if flag == true { return 1; }
+  return -1;
+}
+fn plain_stack(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, flag: Bool) -> Int {
+  return plain(flag);
+}
+SRC
+cat > "$TMP/bool.c" <<'SRC'
+#include <stdio.h>
+typedef struct { float x, y; } Point;
+extern long take(Point, unsigned long), plain(unsigned long);
+extern long take_stack(Point, long, long, long, long, long, long, unsigned long);
+extern long plain_stack(long, long, long, long, long, long, unsigned long);
+int main(void) {
+    const Point p = {-1, 2};
+    int failed = 0;
+    for (long expected = 0; expected <= 1; ++expected) {
+        unsigned long word = expected ? 0x101UL : 0x100000000UL;
+        long a = take(p, word), b = take_stack(p, 1, 2, 3, 4, 5, 6, word);
+        long c = plain(word), d = plain_stack(1, 2, 3, 4, 5, 6, word);
+        if (a != expected || b != expected || c != expected || d != expected) {
+            fprintf(stderr, "SysV Bool %#lx: Point reg/stack=%ld/%ld plain reg/stack=%ld/%ld expected=%ld\n",
+                    word, a, b, c, d, expected);
+            failed = 1;
+        }
+    }
+    return failed;
+}
+SRC
+env in compile --path "$TMP/bool.in" --target native --target-triple x86_64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/bool.o"
+cc "$TMP/bool.c" "$TMP/bool.o" -o "$TMP/bool"
+"$TMP/bool"
+
 for target in aarch64-linux-android aarch64-unknown-linux-gnu; do
   env in compile --path "$TMP/hfa.in" --target native --target-triple "$target" \
     --linkage static-lib --profile lean --out "$TMP/$target.o"
