@@ -38,6 +38,14 @@ pub(crate) fn static_archive(module: &UnifiedModule, entry: &str) -> Result<Vec<
         };
         let unsupported = || format!("unsupported Microsoft x64 signature for `{name}`");
         let widths = signatures.get(name);
+        // Rust skips width recording. Its Float carrier alone cannot distinguish f32 from f64.
+        let scalar_width = |typ: &Typ, recorded: Option<u8>| match recorded {
+            Some(width @ (32 | 64)) => Ok(width),
+            _ if typ.canonical() == Typ::Float => {
+                Err(format!("missing Microsoft x64 float width for `{name}`"))
+            }
+            _ => Ok(0),
+        };
         let mut args = Vec::new();
         for (i, (_, typ)) in params.iter().enumerate() {
             args.push(match typ {
@@ -46,20 +54,14 @@ pub(crate) fn static_archive(module: &UnifiedModule, entry: &str) -> Result<Vec<
                 Typ::Named(record) if matches!(signatures.f32_records.get(record), Some(2 | 4)) => {
                     Arg::Record(signatures.f32_records[record])
                 }
-                _ => match widths
-                    .and_then(|(args, _)| args.get(i))
-                    .copied()
-                    .unwrap_or_else(|| float32::width(typ))
-                {
+                _ => match scalar_width(typ, widths.and_then(|(args, _)| args.get(i)).copied())? {
                     32 => Arg::Single,
                     64 => Arg::Double,
                     _ => return Err(unsupported()),
                 },
             });
         }
-        let result = widths
-            .and_then(|(_, ret)| *ret)
-            .unwrap_or_else(|| float32::width(ret));
+        let result = scalar_width(ret, widths.and_then(|(_, ret)| *ret))?;
         let private_void_main = name == "main" && !body.is_empty() && *ret == Typ::Void;
         if !type_params.is_empty()
             || is_interrupt_fn(name)

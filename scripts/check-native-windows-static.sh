@@ -6,7 +6,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 cd "$out"
 compile() {
-  env in compile --path "$1.in" --target native --target-triple x86_64-pc-windows-msvc \
+  env in compile --path "$1.${2:-in}" --target native --target-triple x86_64-pc-windows-msvc \
     --linkage static-lib --profile lean --out "$1.lib" --json > "$1.json"
   if [[ ! -s $1.lib ]]; then cat "$1.json" >&2; return 1; fi
 }
@@ -43,6 +43,15 @@ fn outbound(a: Int) -> Int { return 3 + host_function(a, 7, 8, 9); }
 EOF
 compile scalar
 compile imported
+# Rust skips float width recording. A double adapter would read 1.5f as zero.
+echo 'pub fn answer(x: f32) -> i64 { x as i64 }' > input.rs
+echo 'pub fn answer() -> f32 { 1.5f32 }' > result.rs
+echo 'extern "C" { fn answer(x: f32) -> i64; }
+pub fn call() -> i64 { unsafe { answer(1.5f32) } }' > foreign.rs
+for fixture in input result foreign; do
+  if compile "$fixture" rs 2>/dev/null; then exit 1; fi
+  grep -q 'missing Microsoft x64 float width for `answer`' "$fixture.json"
+done
 echo 'fn bad() -> void { return; }' > bad.in
 if compile bad 2>/dev/null; then exit 1; fi
 grep -q 'unsupported Microsoft x64 signature for `bad`' bad.json
