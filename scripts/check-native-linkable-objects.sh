@@ -83,6 +83,42 @@ done
 cc -fPIC -shared -Wl,-z,text,-z,defs "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android.so"
 cc "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android"
 "$TMP/android"
+
+# The Inuit clip helper passes packed records by value. With seven SSE
+# arguments a quad spills intact, leaving xmm7 free for the trailing scalar.
+cat > "$TMP/records.in" <<'SRC'
+struct Quad { f32 a; f32 b; f32 c; f32 d }
+struct Point { f32 x; f32 y }
+fn ordered(p: Point) -> Int {
+  if p.x < p.y { return 1; }
+  return 0;
+}
+fn clip(q: Quad, p: Point, flag: Int) -> f32 {
+  if flag == 41 { return q.a - q.b + q.c - q.d + p.x - p.y; }
+  return 0.0;
+}
+fn spill(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, q: Quad, h: f32) -> f32 {
+  return g + q.b - q.d + h;
+}
+SRC
+cat > "$TMP/records.c" <<'SRC'
+typedef struct { float a, b, c, d; } Quad;
+typedef struct { float x, y; } Point;
+extern long ordered(Point);
+extern float clip(Quad, Point, long);
+extern float spill(float, float, float, float, float, float, float, Quad, float);
+int main(void) {
+    Quad q = {1.25f, 2, 4, 8};
+    if (!ordered((Point){-1, 2}) || ordered((Point){3, 1})) return 2;
+    if (clip(q, (Point){16, 32}, 41) != -20.75f) return 1;
+    return spill(1, 2, 3, 4, 5, 6, 7, q, 9.5f) != 10.5f;
+}
+SRC
+env in compile --path "$TMP/records.in" --target native --target-triple x86_64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/records.o"
+cc "$TMP/records.c" "$TMP/records.o" -o "$TMP/records"
+"$TMP/records"
+
 if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
   clang --target=aarch64-linux-android24 -fuse-ld=lld -nostdlib -static -fno-stack-protector \
     "$TMP/android.c" "$TMP/aarch64.o" -o "$TMP/android-arm64"

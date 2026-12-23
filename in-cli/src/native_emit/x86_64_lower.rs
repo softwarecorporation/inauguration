@@ -5504,15 +5504,19 @@ pub(super) fn adapt_sysv_exports(
     // Rust bypasses float32 lowering. Its Core IR can identify float slots
     // but cannot recover the source widths needed to adapt them.
     let mut unrecorded = std::collections::HashSet::new();
+    let mut functions = HashMap::new();
     for decl in &module.decls {
         if let Decl::Function {
             name, params, ret, ..
         } = decl
-            && signatures.get(name).is_none()
-            && (ret.canonical() == Typ::Float
-                || params.iter().any(|(_, typ)| typ.canonical() == Typ::Float))
         {
-            unrecorded.insert(name.as_str());
+            functions.insert(name.as_str(), (params, ret));
+            if signatures.get(name).is_none()
+                && (ret.canonical() == Typ::Float
+                    || params.iter().any(|(_, typ)| typ.canonical() == Typ::Float))
+            {
+                unrecorded.insert(name.as_str());
+            }
         }
     }
     if result
@@ -5524,23 +5528,82 @@ pub(super) fn adapt_sysv_exports(
     }
     let regs = [RDI, RSI, RDX, RCX, x86_64::R8, x86_64::R9];
     for (name, offset) in &mut result.exports {
-        let Some((widths, ret)) = signatures.get(name) else {
-            if unrecorded.contains(name.as_str()) {
-                return Err(format!(
-                    "x86_64 SysV missing float signature for export `{name}`"
-                ));
-            }
-            continue;
+        let &(params, ret) = functions
+            .get(name.as_str())
+            .ok_or_else(|| format!("x86_64 SysV missing declaration for export `{name}`"))?;
+        let by_value = |typ: &Typ| {
+            matches!(
+                typ.canonical(),
+                Typ::Named(_) | Typ::Array(_) | Typ::Vector(_) | Typ::Generic(_)
+            ) && crate::core_ir::rust_references::aggregate_referent(typ).is_none()
         };
+        if by_value(ret) {
+            return Err(format!(
+                "x86_64 SysV unsupported by-value return for export `{name}`"
+            ));
+        }
+        let record_fields = |typ: &Typ| match typ {
+            Typ::Named(record) => signatures.f32_records.get(record).copied().unwrap_or(0),
+            _ => 0,
+        };
+        let mut extra = 0;
+        for (param, typ) in params {
+            if by_value(typ) {
+                let fields = record_fields(typ);
+                if !matches!(fields, 2 | 4) {
+                    return Err(format!(
+                        "x86_64 SysV unsupported by-value parameter `{param}` for export `{name}`"
+                    ));
+                }
+                extra += fields;
+            }
+        }
+        if unrecorded.contains(name.as_str()) {
+            return Err(format!(
+                "x86_64 SysV missing float signature for export `{name}`"
+            ));
+        }
+        let signature = signatures.get(name);
+        if signature.is_none() && extra == 0 {
+            continue;
+        }
         let mut code = CodeEmitter::new();
         code.emit_insns(&x86_64::prologue());
         // Stage in source order before reassigning registers. Popping the first
         // six leaves the remaining arguments in place at the aligned call site.
-        let words = widths.len() + widths.len().saturating_sub(regs.len()) % 2;
-        code.emit_insns(&x86_64::sub_rsp_i32((words * 8) as i32));
+        let words = params.len() + params.len().saturating_sub(regs.len()) % 2;
+        let mut scratch = words * 8;
+        code.emit_insns(&x86_64::sub_rsp_i32(((words + extra) * 8) as i32));
         let (mut gp, mut fp, mut stack) = (0, 0, 16);
-        for (index, &width) in widths.iter().enumerate() {
-            if width == 0 && gp < regs.len() {
+        for (index, (_, typ)) in params.iter().enumerate() {
+            let width = signature.map_or(0, |(widths, _)| widths[index]);
+            let fields = record_fields(typ);
+            if fields != 0 {
+                // SysV packs two f32 fields per SSE eightbyte. The private ABI
+                // takes a pointer to widened words. A record spills as a whole.
+                let pairs = (fields / 2) as u8;
+                let in_regs = fp + pairs <= 8;
+                for _ in 0..pairs {
+                    if in_regs {
+                        code.emit_insns(&x86_64::movq_xmm_gpr(fp, x86_64::R10, false));
+                        fp += 1;
+                    } else {
+                        code.emit_insns(&x86_64::mov_r_m(x86_64::R10, RBP, stack));
+                        stack += 8;
+                    }
+                    for half in 0..2 {
+                        code.emit_insns(&x86_64::mov_rr(RAX, x86_64::R10));
+                        if half == 1 {
+                            code.emit_insns(&x86_64::shr_reg_imm(RAX, 32));
+                        }
+                        emit_native_f32_bit_cast(&mut code, false);
+                        code.emit_insns(&x86_64::mov_m_r(x86_64::RSP, scratch as i32, RAX));
+                        scratch += 8;
+                    }
+                }
+                code.emit_insns(&x86_64::load_i64(RAX, (scratch - fields * 8) as i64));
+                code.emit_insns(&x86_64::add_rr(RAX, x86_64::RSP));
+            } else if width == 0 && gp < regs.len() {
                 code.emit_insns(&x86_64::mov_rr(RAX, regs[gp]));
                 gp += 1;
             } else if width != 0 && fp < 8 {
@@ -5555,7 +5618,7 @@ pub(super) fn adapt_sysv_exports(
             }
             code.emit_insns(&x86_64::mov_m_r(x86_64::RSP, (index * 8) as i32, RAX));
         }
-        for reg in regs.into_iter().take(widths.len()) {
+        for reg in regs.into_iter().take(params.len()) {
             code.emit_insns(&x86_64::pop_r(reg));
         }
         let start = result.code.len();
@@ -5565,8 +5628,8 @@ pub(super) fn adapt_sysv_exports(
                 .try_into()
                 .map_err(|_| "SysV float export exceeds rel32 range")?,
         ));
-        if let Some(width) = ret {
-            if *width == 32 {
+        if let Some(width) = signature.and_then(|(_, ret)| *ret) {
+            if width == 32 {
                 emit_native_f32_bit_cast(&mut code, true);
             }
             code.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));

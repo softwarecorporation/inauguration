@@ -678,6 +678,50 @@ mod tests {
     }
 
     #[test]
+    fn sysv_objects_reject_by_value_records_even_without_float_slots() {
+        use crate::core_ir::float32::{SignatureGuard, lower_module};
+        use crate::in_lang_parse::parse_in_library_source;
+        for params in ["row: Row", "row: Row, scale: f32"] {
+            let source =
+                format!("struct Row {{ Int x }}\nfn take({params}) -> Int {{ return row.x; }}");
+            let mut module = parse_in_library_source(&source).unwrap();
+            let _guard = SignatureGuard::lend(lower_module(&mut module, false).unwrap());
+            for target_triple in [ANDROID_X86_64, "x86_64-apple-darwin"] {
+                let error = try_emit_native_object(&NativeObjectRequest {
+                    target_triple,
+                    linkage: NativeLinkage::StaticLib,
+                    entry: "take",
+                    exit_code: 0,
+                    module: &module,
+                    module_id: "App",
+                    base: None,
+                })
+                .err()
+                .expect("unsafe record export");
+                assert!(
+                    error.contains("by-value parameter `row` for export `take`"),
+                    "{error}"
+                );
+            }
+        }
+
+        // Record construction can fail earlier in lowering. Exercise the return
+        // guard independently using an already lowered scalar body.
+        let scalar = parse_in_library_source("fn make(x: Int) -> Int { return x; }").unwrap();
+        let mut result = lower_native_module(&scalar, "make").unwrap();
+        let record = parse_in_library_source(
+            "struct Row { Int x }\nfn make(x: Int) -> Row { return Row { x: x }; }",
+        )
+        .unwrap();
+        let error =
+            crate::native_emit::x86_64_lower::adapt_sysv_exports(&record, &mut result).unwrap_err();
+        assert!(
+            error.contains("by-value return for export `make`"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn sysv_objects_require_recorded_float_exports_and_refuse_float_imports() {
         use crate::core_ir::float32::{SignatureGuard, lower_module};
         for (source, imported) in [
