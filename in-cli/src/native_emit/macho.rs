@@ -1,8 +1,10 @@
-use crate::target::AppleArm64;
+use crate::target::AppleTarget;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const CPU_TYPE_ARM64: i32 = 0x0100_000C;
 const CPU_SUBTYPE_ARM64_ALL: i32 = 0;
+const CPU_TYPE_X86_64: i32 = 0x0100_0007;
+const CPU_SUBTYPE_X86_64_ALL: i32 = 3;
 const MH_OBJECT: u32 = 1;
 const MH_EXECUTE: u32 = 2;
 const MH_DYLIB: u32 = 6;
@@ -20,6 +22,7 @@ const N_SECT: u8 = 0x0e;
 const N_EXT: u8 = 0x01;
 const N_UNDF: u8 = 0x00;
 const ARM64_RELOC_BRANCH26: u32 = 2;
+const X86_64_RELOC_BRANCH: u32 = 2;
 
 const VM_PROT_NONE: i32 = 0;
 const VM_PROT_READ: i32 = 1;
@@ -64,7 +67,7 @@ pub fn write_image(
 ) {
     match linkage {
         MachOLinkage::StaticLib => {
-            write_static_archive(image, install_name, AppleArm64::MacOS, out)
+            write_static_archive(image, install_name, AppleTarget::MacOS, out)
         }
         MachOLinkage::Executable | MachOLinkage::Dylib => {
             write_macho_image(image, linkage, install_name, out)
@@ -75,7 +78,7 @@ pub fn write_image(
 pub(super) fn write_static_archive(
     image: &MachOImage,
     member_name: &str,
-    target: AppleArm64,
+    target: AppleTarget,
     out: &mut Vec<u8>,
 ) {
     let object = relocatable_object(image, target);
@@ -498,10 +501,10 @@ fn write_fixed_name(out: &mut Vec<u8>, name: &str) {
 /// Write a Mach-O relocatable object (.o) suitable for linking with `ld`.
 /// Includes proper ARM64_RELOC_BRANCH26 relocation entries for external symbols.
 pub fn write_relocatable_object(image: &MachOImage) -> Vec<u8> {
-    relocatable_object(image, AppleArm64::MacOS)
+    relocatable_object(image, AppleTarget::MacOS)
 }
 
-fn relocatable_object(image: &MachOImage, target: AppleArm64) -> Vec<u8> {
+fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
     let mut out = Vec::new();
     let code = &image.code;
     let code_size = code.len();
@@ -590,12 +593,19 @@ fn relocatable_object(image: &MachOImage, target: AppleArm64) -> Vec<u8> {
 
     // Mach-O 64 header: magic + cputype + cpusubtype + filetype + ncmds + sizeofcmds + flags + reserved = 32 bytes
     out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
-    out.extend_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
-    out.extend_from_slice(&CPU_SUBTYPE_ARM64_ALL.to_le_bytes());
+    // Intel internal calls and SysV entry thunks already have relative displacements.
+    // Keep the whole section together instead of allowing dead stripping by symbol.
+    let (cpu, subtype, flags) = if target.is_intel() {
+        (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL, 0u32)
+    } else {
+        (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, 0x2000) // MH_SUBSECTIONS_VIA_SYMBOLS
+    };
+    out.extend_from_slice(&cpu.to_le_bytes());
+    out.extend_from_slice(&subtype.to_le_bytes());
     out.extend_from_slice(&MH_OBJECT.to_le_bytes());
     out.extend_from_slice(&num_cmds.to_le_bytes());
     out.extend_from_slice(&sizeofcmds.to_le_bytes());
-    out.extend_from_slice(&0x2000u32.to_le_bytes()); // flags: MH_SUBSECT_VIA_SYMBOLS
+    out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // reserved
 
     // Segment (MH_OBJECT: segname should be empty, only section has segname)
@@ -626,18 +636,21 @@ fn relocatable_object(image: &MachOImage, target: AppleArm64) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
 
     // LC_BUILD_VERSION (must come before SYMTAB per Apple linker convention)
-    // Match Rust's arm64 deployment floors. Cross-emission uses no SDK.
+    // LC_BUILD_VERSION packs major, minor and patch into 16, 8 and 8 bits.
     let (platform, minimum, sdk): (u32, u32, u32) = match target {
-        AppleArm64::MacOS => (PLATFORM_MACOS, 14, 14),
-        AppleArm64::Ios => (2, 10, 0),
-        AppleArm64::MacCatalyst => (6, 14, 0),
-        AppleArm64::IosSimulator => (7, 14, 0),
+        AppleTarget::MacOS => (PLATFORM_MACOS, 14 << 16, 14 << 16),
+        AppleTarget::Ios => (2, 10 << 16, 0),
+        AppleTarget::MacCatalyst => (6, 14 << 16, 0),
+        AppleTarget::IosSimulator => (7, 14 << 16, 0),
+        AppleTarget::IntelMacOS => (PLATFORM_MACOS, (10 << 16) | (12 << 8), 0),
+        AppleTarget::IntelMacCatalyst => (6, (13 << 16) | (1 << 8), 0),
+        AppleTarget::IntelIosSimulator => (7, 10 << 16, 0),
     };
     out.extend_from_slice(&LC_BUILD_VERSION.to_le_bytes());
     out.extend_from_slice(&build_version_cmd_size.to_le_bytes());
     out.extend_from_slice(&platform.to_le_bytes());
-    out.extend_from_slice(&(minimum << 16).to_le_bytes());
-    out.extend_from_slice(&(sdk << 16).to_le_bytes());
+    out.extend_from_slice(&minimum.to_le_bytes());
+    out.extend_from_slice(&sdk.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // ntools
 
     // LC_SYMTAB
@@ -708,9 +721,14 @@ fn relocatable_object(image: &MachOImage, target: AppleArm64) -> Vec<u8> {
 
     // Relocation entries (generic relocation_info format)
     // r_symbolnum(24), r_pcrel(1), r_length(2), r_extern(1), r_type(4)
+    let branch = if target.is_intel() {
+        X86_64_RELOC_BRANCH
+    } else {
+        ARM64_RELOC_BRANCH26
+    };
     for &(site, sym_idx) in &reloc_data {
         out.extend_from_slice(&site.to_le_bytes());
-        let info = sym_idx | (1 << 24) | (2 << 25) | (1 << 27) | (ARM64_RELOC_BRANCH26 << 28);
+        let info = sym_idx | (1 << 24) | (2 << 25) | (1 << 27) | (branch << 28);
         out.extend_from_slice(&info.to_le_bytes());
     }
 

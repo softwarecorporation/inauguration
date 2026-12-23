@@ -17,7 +17,7 @@ use crate::native_emit::wasm::{WASM32_UNKNOWN_TRIPLE, WasmModule, write_scalar_i
 use crate::native_emit::x86_64_lower::{
     X86_64_TRIPLE, lower_module_in_software, lower_module_with_bases, lower_native_module,
 };
-use crate::target::{ANDROID_ARM64, ANDROID_X86_64, AppleArm64, apple_arm64};
+use crate::target::{ANDROID_ARM64, ANDROID_X86_64, AppleTarget, apple_target};
 
 pub const NATIVE_OBJECT_SUBSET: &str = "native-object-subset";
 
@@ -99,7 +99,8 @@ pub(crate) fn try_emit_native_object(
         (THUMBV8M_MAIN_NONE_EABI_TRIPLE, NativeLinkage::StaticLib) => {
             emit_thumbv8m_freestanding_object(request).map(Some)
         }
-        (triple, NativeLinkage::StaticLib) => match apple_arm64(triple) {
+        (triple, NativeLinkage::StaticLib) => match apple_target(triple) {
+            Some(target) if target.is_intel() => emit_x86_64_macho_archive(request, target),
             Some(target) => emit_aarch64_macho_archive(request, target),
             None => Ok(None),
         },
@@ -199,7 +200,7 @@ fn emit_x86_64_elf_object(
         if !result.absolute_refs.is_empty() {
             return Err("Android shared objects cannot contain absolute text relocations".into());
         }
-        crate::native_emit::x86_64_lower::adapt_android_exports(&mut result)?;
+        crate::native_emit::x86_64_lower::adapt_sysv_exports(&mut result)?;
     }
     // A program links a library by the names of its functions, so every
     // function is exported, as the other writers of static libraries do.
@@ -361,9 +362,65 @@ fn emit_arm32_elf_executable(request: &NativeObjectRequest<'_>) -> NativeObjectA
     }
 }
 
+fn emit_x86_64_macho_archive(
+    request: &NativeObjectRequest<'_>,
+    target: AppleTarget,
+) -> Result<Option<NativeObjectArtifact>, String> {
+    crate::native_emit::x86_64::set_32bit(false);
+    let mut lowered = lower_native_module(request.module, request.entry)?;
+    if !lowered.relocations.is_empty()
+        || !lowered.absolute_refs.is_empty()
+        || !lowered.global_relocs.is_empty()
+        || !lowered.data_relocations.is_empty()
+        || !lowered.data.is_empty()
+    {
+        return Err("x86_64 Mach-O does not support absolute relocations or writable data".into());
+    }
+    if lowered.exports.is_empty() || !lowered.degradations.is_empty() {
+        return Err("x86_64 Mach-O requires fully lowered exports".into());
+    }
+    crate::native_emit::x86_64_lower::adapt_sysv_exports(&mut lowered)?;
+    let mut external_refs = Vec::new();
+    for (name, site) in lowered.extern_calls {
+        // X86_64_RELOC_BRANCH addresses the displacement, not the E8 opcode.
+        let start = site as usize;
+        if name.starts_with('@')
+            || site >= i32::MAX as u32
+            || lowered.code.get(start..start + 5) != Some(&[0xe8, 0, 0, 0, 0])
+        {
+            return Err(format!(
+                "unsupported x86_64 Mach-O call relocation for {name} at {site}"
+            ));
+        }
+        external_refs.push((site + 1, format!("_{name}")));
+    }
+    let image = MachOImage {
+        code: lowered.code,
+        entry_offset: None,
+        exports: lowered
+            .exports
+            .into_iter()
+            .map(|(name, offset)| super::ExportSymbol { name, offset })
+            .collect(),
+        external_refs,
+        internal_refs: Vec::new(),
+    };
+    let mut bytes = Vec::new();
+    write_static_archive(&image, request.entry, target, &mut bytes);
+    Ok(Some(NativeObjectArtifact {
+        bytes,
+        artifact_kind: "mach-o-static-archive",
+        backend_level: "owned-native-subset-x86_64-static",
+        runtime_level: "none",
+        reason_code: NATIVE_OBJECT_SUBSET,
+        reason: "x86_64 Mach-O static archive with SysV scalar exports and external call relocations",
+        abi_manifest: Some(object_abi_manifest(request)),
+    }))
+}
+
 fn emit_aarch64_macho_archive(
     request: &NativeObjectRequest<'_>,
-    target: AppleArm64,
+    target: AppleTarget,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     let lowered = crate::native_emit::lower::lower_native_module(
         request.module,
@@ -680,6 +737,67 @@ mod tests {
                 .any(|bytes| bytes == b".rela.text")
         );
         assert!(artifact.bytes.windows(2).any(|bytes| bytes == b"hi"));
+        assert!(matches!(try_emit_native_object(&NativeObjectRequest {
+            target_triple: "x86_64-apple-ios",
+            ..request
+        }), Err(reason) if reason.contains("absolute relocations")));
+    }
+
+    #[test]
+    fn intel_macho_rejects_writable_globals() {
+        let module = crate::in_lang_parse::parse_in_library_source(
+            "var count: Int = 3;\nfn answer() -> Int { return count; }",
+        )
+        .unwrap();
+        let result = try_emit_native_object(&NativeObjectRequest {
+            target_triple: "x86_64-apple-darwin",
+            linkage: NativeLinkage::StaticLib,
+            entry: "answer",
+            exit_code: 0,
+            module: &module,
+            module_id: "App",
+            base: None,
+        });
+        assert!(matches!(result, Err(reason) if reason.contains("writable data")));
+    }
+
+    #[test]
+    fn intel_macho_relocates_the_call_displacement_and_preserves_c_names() {
+        let module = crate::in_lang_parse::parse_in_library_source(
+            "extern c fn _add(a: Int, b: Int) -> Int;\nfn answer() -> Int { return _add(5, 37); }",
+        )
+        .unwrap();
+        let archive = emit_native_object(&NativeObjectRequest {
+            target_triple: "x86_64-apple-ios-macabi",
+            linkage: NativeLinkage::StaticLib,
+            entry: "answer",
+            exit_code: 0,
+            module: &module,
+            module_id: "App",
+            base: None,
+        })
+        .unwrap()
+        .bytes;
+        let start = archive
+            .windows(4)
+            .position(|w| w == 0xfeedfacfu32.to_le_bytes())
+            .unwrap();
+        let object = &archive[start..];
+        let word = |at: usize| u32::from_le_bytes(object[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            word(24) & 0x2000,
+            0,
+            "keep internal calls in one linker atom"
+        );
+        let section = 32 + 72;
+        let text = word(section + 48) as usize;
+        let rel = word(section + 56) as usize;
+        assert_eq!(word(section + 60), 1);
+        assert_eq!(word(rel + 4), 0x2d000001); // external PC-relative branch, symbol 1
+        let disp = text + word(rel) as usize;
+        assert_eq!(object[disp - 1], 0xe8);
+        assert_eq!(word(disp), 0);
+        assert!(object.windows(7).any(|w| w == b"\0__add\0"));
     }
 
     #[test]
@@ -906,13 +1024,16 @@ mod tests {
     }
 
     #[test]
-    fn apple_arm64_archives_identify_their_link_platform() {
+    fn apple_archives_identify_their_link_platform() {
         let module = scalar_answer_module();
         for (target_triple, platform, minos, sdk) in [
             ("aarch64-apple-darwin", 1, 0xe0000, 0xe0000),
             ("aarch64-apple-ios", 2, 0xa0000, 0),
             ("aarch64-apple-ios-sim", 7, 0xe0000, 0),
             ("aarch64-apple-ios-macabi", 6, 0xe0000, 0),
+            ("x86_64-apple-darwin", 1, 0xa0c00, 0),
+            ("x86_64-apple-ios", 7, 0xa0000, 0),
+            ("x86_64-apple-ios-macabi", 6, 0xd0100, 0),
         ] {
             let request = NativeObjectRequest {
                 target_triple,
@@ -928,6 +1049,16 @@ mod tests {
             assert_eq!(artifact.reason_code, NATIVE_OBJECT_SUBSET);
             assert_eq!(&artifact.bytes[..8], b"!<arch>\n");
             assert!(artifact.bytes.windows(7).any(|window| window == b"_answer"));
+            let (cpu, subtype) = if target_triple.starts_with("x86_64") {
+                (0x01000007, 3)
+            } else {
+                (0x0100000c, 0)
+            };
+            let header: Vec<u8> = [0xfeedfacfu32, cpu, subtype, 1]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert!(artifact.bytes.windows(header.len()).any(|w| w == header));
             let command: Vec<u8> = [0x32u32, 24, platform, minos, sdk, 0]
                 .into_iter()
                 .flat_map(u32::to_le_bytes)

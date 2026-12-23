@@ -168,6 +168,7 @@ pub fn print_backends() {
     for kind in BackendKind::ALL {
         let triple = match kind {
             BackendKind::AArch64MachO => "aarch64-apple-darwin",
+            BackendKind::X86_64MachO => "x86_64-apple-darwin",
             BackendKind::AArch64Elf => "aarch64-unknown-linux-gnu",
             BackendKind::X86_64Elf => "x86_64-unknown-linux-gnu",
             BackendKind::Arm32Elf => "armv7-unknown-linux-gnueabihf",

@@ -43,6 +43,7 @@ pub struct BackendOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum BackendKind {
     AArch64MachO,
+    X86_64MachO,
     AArch64Elf,
     X86_64Elf,
     Arm32Elf,
@@ -55,6 +56,7 @@ pub enum BackendKind {
 impl BackendKind {
     pub const ALL: &'static [BackendKind] = &[
         BackendKind::AArch64MachO,
+        BackendKind::X86_64MachO,
         BackendKind::AArch64Elf,
         BackendKind::X86_64Elf,
         BackendKind::Arm32Elf,
@@ -67,6 +69,7 @@ impl BackendKind {
     pub fn description(&self) -> &'static str {
         match self {
             BackendKind::AArch64MachO => "AArch64 Mach-O (Apple silicon)",
+            BackendKind::X86_64MachO => "x86_64 Mach-O (static libraries)",
             BackendKind::AArch64Elf => "AArch64 ELF (Linux, freestanding)",
             BackendKind::X86_64Elf => "x86_64 ELF (Linux, freestanding)",
             BackendKind::Arm32Elf => "ARMv7 ELF (Linux)",
@@ -80,8 +83,8 @@ impl BackendKind {
 
 fn static_only(triple: &str) -> bool {
     crate::target::android_static_target(triple)
-        || crate::target::apple_arm64(triple)
-            .is_some_and(|target| target != crate::target::AppleArm64::MacOS)
+        || crate::target::apple_target(triple)
+            .is_some_and(|target| target != crate::target::AppleTarget::MacOS)
 }
 
 /// Select the [`BackendKind`] for a [`ComponentSpec`].
@@ -99,6 +102,8 @@ pub fn select_backend(spec: &ComponentSpec) -> Result<BackendKind, BackendError>
         "mach-o" => {
             if triple.contains("aarch64") || triple.contains("arm64") {
                 Ok(BackendKind::AArch64MachO)
+            } else if crate::target::apple_target(&triple).is_some_and(|target| target.is_intel()) {
+                Ok(BackendKind::X86_64MachO)
             } else {
                 Err(BackendError::UnsupportedTarget(triple, kind))
             }
@@ -131,7 +136,10 @@ pub fn select_backend(spec: &ComponentSpec) -> Result<BackendKind, BackendError>
 /// Map a [`BackendKind`] to its default output file extension.
 pub fn backend_extension(kind: BackendKind, is_dylib: bool, is_staticlib: bool) -> &'static str {
     match kind {
-        BackendKind::AArch64MachO | BackendKind::X86_64Coff | BackendKind::AArch64Coff => {
+        BackendKind::AArch64MachO
+        | BackendKind::X86_64MachO
+        | BackendKind::X86_64Coff
+        | BackendKind::AArch64Coff => {
             if is_dylib {
                 "dylib"
             } else if is_staticlib {
@@ -272,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_macho_for_apple_silicon() {
+    fn selects_macho_for_apple_targets() {
         let kind = select_backend(&spec("aarch64-apple-darwin", Executable)).unwrap();
         assert_eq!(kind, BackendKind::AArch64MachO);
         let mac = backend_capabilities("aarch64-apple-darwin");
@@ -282,9 +290,17 @@ mod tests {
             "aarch64-apple-ios",
             "aarch64-apple-ios-sim",
             "aarch64-apple-ios-macabi",
+            "x86_64-apple-darwin",
+            "x86_64-apple-ios",
+            "x86_64-apple-ios-macabi",
         ] {
             let caps = backend_capabilities(triple);
-            assert_eq!(caps.kind, BackendKind::AArch64MachO);
+            let expected = if triple.starts_with("x86_64") {
+                BackendKind::X86_64MachO
+            } else {
+                BackendKind::AArch64MachO
+            };
+            assert_eq!(caps.kind, expected);
             assert!(caps.implemented && caps.supports_static_library);
             assert!(!caps.supports_executable && !caps.supports_shared_library);
             assert!(select_backend(&spec(triple, Executable)).is_err());

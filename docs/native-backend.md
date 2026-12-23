@@ -29,6 +29,7 @@ All languages including Swift go through the unified Core IR pipeline. The old `
 | `aarch64-apple-darwin` host executable | `true` | `owned-native-subset` | `native-aarch64-subset` | `mach-o-executable` |
 | `aarch64-apple-darwin` staticlib | `true` | `owned-native-subset-aarch64-static` | `native-object-subset` | `mach-o-static-archive` |
 | `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-apple-ios-macabi` staticlib | `true` | `owned-native-subset-aarch64-static` | `native-object-subset` | `mach-o-static-archive` |
+| `x86_64-apple-darwin`, `x86_64-apple-ios`, `x86_64-apple-ios-macabi` staticlib | `true` | `owned-native-subset-x86_64-static` | `native-object-subset` | `mach-o-static-archive` |
 | `aarch64-linux-android` staticlib | `true` | `owned-native-subset-aarch64-static` | `native-object-subset` | `elf-relocatable-object` |
 | `x86_64-linux-android` staticlib | `true` | `owned-object-subset` | `native-object-subset` | `elf-relocatable-object` |
 | `aarch64-apple-darwin` app bundle | `true` | `owned-native-subset-aarch64-app` | `native-aarch64-darwin-app-subset` | `.app` bundle |
@@ -109,6 +110,8 @@ unresolved runtime import. The runtime's own names, such as `__inrt_print`, are
 not wrapper calls and are refused the same way.
 
 For iOS, its simulator and Mac Catalyst, use `--linkage static-lib` and select the exact target triple. The archive records the link platform, so a device archive cannot substitute for a simulator archive even on the same CPU. Link it into the application with the platform toolchain.
+
+On Intel, `x86_64-apple-ios` selects the simulator, `x86_64-apple-ios-macabi` selects Mac Catalyst and `x86_64-apple-darwin` selects macOS. All three support static libraries only. Scalar exports use the System V ABI. The linker resolves direct external calls; the compiler rejects imported float signatures, absolute references and writable data.
 
 For 64-bit Android, `--linkage static-lib` produces a position-independent ELF object for the NDK linker. The compiler rejects absolute text relocations. On x86-64, scalar float exports use the System V ABI; imported float signatures are unsupported. Neither mobile backend builds the final application or shared library. ARMv7 Android is unsupported.
 

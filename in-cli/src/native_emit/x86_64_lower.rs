@@ -5432,16 +5432,16 @@ fn lower_float_binary_in_software(
     Ok(())
 }
 
-/// Keep internal calls on the word ABI. Only the exported ELF symbols enter
+/// Keep internal calls on the word ABI. Only the exported symbols enter
 /// through SysV, which assigns integer and floating arguments independently.
-pub(super) fn adapt_android_exports(result: &mut X86_64CompileResult) -> Result<(), String> {
+pub(super) fn adapt_sysv_exports(result: &mut X86_64CompileResult) -> Result<(), String> {
     let signatures = crate::core_ir::float32::lent_signatures();
     if result
         .externs
         .iter()
         .any(|name| signatures.get(name).is_some())
     {
-        return Err("Android x86_64 does not yet support imported float signatures".into());
+        return Err("x86_64 SysV does not yet support imported float signatures".into());
     }
     let regs = [RDI, RSI, RDX, RCX, x86_64::R8, x86_64::R9];
     for (name, offset) in &mut result.exports {
@@ -5479,7 +5479,7 @@ pub(super) fn adapt_android_exports(result: &mut X86_64CompileResult) -> Result<
         code.emit_insns(&x86_64::call_rel32(
             displacement
                 .try_into()
-                .map_err(|_| "Android float export exceeds rel32 range")?,
+                .map_err(|_| "SysV float export exceeds rel32 range")?,
         ));
         if let Some(width) = ret {
             if *width == 32 {
@@ -5490,7 +5490,7 @@ pub(super) fn adapt_android_exports(result: &mut X86_64CompileResult) -> Result<
         code.emit_insns(&x86_64::epilogue());
         *offset = start
             .try_into()
-            .map_err(|_| "Android export offset overflow")?;
+            .map_err(|_| "SysV export offset overflow")?;
         result.code.extend(code.bytes);
     }
     Ok(())

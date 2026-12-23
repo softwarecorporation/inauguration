@@ -12,19 +12,34 @@ pub(crate) fn android_static_target(target: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppleArm64 {
+pub(crate) enum AppleTarget {
     MacOS,
     Ios,
     IosSimulator,
     MacCatalyst,
+    IntelMacOS,
+    IntelIosSimulator,
+    IntelMacCatalyst,
 }
 
-pub(crate) fn apple_arm64(triple: &str) -> Option<AppleArm64> {
+impl AppleTarget {
+    pub(crate) fn is_intel(self) -> bool {
+        matches!(
+            self,
+            Self::IntelMacOS | Self::IntelIosSimulator | Self::IntelMacCatalyst
+        )
+    }
+}
+
+pub(crate) fn apple_target(triple: &str) -> Option<AppleTarget> {
     match triple {
-        "aarch64-apple-darwin" => Some(AppleArm64::MacOS),
-        "aarch64-apple-ios" => Some(AppleArm64::Ios),
-        "aarch64-apple-ios-sim" => Some(AppleArm64::IosSimulator),
-        "aarch64-apple-ios-macabi" => Some(AppleArm64::MacCatalyst),
+        "aarch64-apple-darwin" => Some(AppleTarget::MacOS),
+        "aarch64-apple-ios" => Some(AppleTarget::Ios),
+        "aarch64-apple-ios-sim" => Some(AppleTarget::IosSimulator),
+        "aarch64-apple-ios-macabi" => Some(AppleTarget::MacCatalyst),
+        "x86_64-apple-darwin" => Some(AppleTarget::IntelMacOS),
+        "x86_64-apple-ios" => Some(AppleTarget::IntelIosSimulator),
+        "x86_64-apple-ios-macabi" => Some(AppleTarget::IntelMacCatalyst),
         _ => None,
     }
 }
@@ -444,8 +459,8 @@ fn build_target_registry() -> Vec<TargetSpec> {
                 "inauguration owns ELF64 AArch64 relocatable object emission for const-evaluable scalar entry functions on this target"
             } else if target == "aarch64-apple-darwin" {
                 "inauguration owns Mach-O static archive and .app bundle emission for const-evaluable scalar entry functions on this target"
-            } else if apple_arm64(target).is_some() {
-                "inauguration emits arm64 Mach-O static archives only on this target"
+            } else if apple_target(target).is_some() {
+                "inauguration emits Mach-O static archives only on this target"
             } else if target == "x86_64-pc-windows-msvc" {
                 "inauguration emits AMD64 COFF static archives for self-contained scalar functions and PE32+ executables for constant scalar entries"
             } else if target == "armv7-unknown-linux-gnueabihf" {
@@ -464,7 +479,7 @@ fn build_target_registry() -> Vec<TargetSpec> {
                 "elf-relocatable-object"
             } else if target == "aarch64-apple-darwin" {
                 "mach-o-static-archive+app-bundle"
-            } else if apple_arm64(target).is_some() {
+            } else if apple_target(target).is_some() {
                 "mach-o-static-archive"
             } else if target == "x86_64-pc-windows-msvc" {
                 "coff-static-archive+pe-executable"
@@ -486,7 +501,7 @@ fn build_target_registry() -> Vec<TargetSpec> {
 
 fn implemented_target(target: &str) -> bool {
     android_static_target(target)
-        || apple_arm64(target).is_some()
+        || apple_target(target).is_some()
         || matches!(
             target,
             "x86_64-unknown-linux-gnu"
