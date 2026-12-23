@@ -208,6 +208,8 @@ PYREPORT
   fi
 done
 
+python3 scripts/check-guest-tables.py "$TMP"
+
 # The guest x86_64-unknown-none has no vector registers. Its floats are
 # computed in software and give the bits that the registers of this machine
 # give.

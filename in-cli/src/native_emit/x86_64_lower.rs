@@ -191,9 +191,9 @@ struct LowerCtx<'a> {
     functions: &'a HashMap<String, FunctionInfo>,
     /// Current function name (for error messages)
     fn_name: String,
-    /// Global variable offsets: name → offset within the data section.
-    /// Absolute addresses are patched after code and data layout are known.
+    /// Global offsets within the module's storage, in .data or the guest text pool.
     globals: HashMap<String, u64>,
+    text_globals: bool,
     /// Sites in the emitted code that reference a global variable.
     pending_globals: Vec<PendingGlobal>,
     /// JIT and Linux startup supply R15; only JIT may embed process-local calls.
@@ -257,6 +257,7 @@ impl<'a> LowerCtx<'a> {
             functions,
             fn_name: fn_name.to_string(),
             globals,
+            text_globals: false,
             pending_globals: Vec::new(),
             runtime: RuntimeAbi::Freestanding,
             soft_float: false,
@@ -587,6 +588,27 @@ fn lower_module_impl(
         }
     }
     let globals = collect_globals(module, &structs)?;
+    // The guest copies .text alone. Keep the existing layout as one unit:
+    // a mutable slot or a pointer-bearing value still needs the normal linker.
+    let text_globals = soft_float
+        && !x86_64::is_32bit()
+        && !globals.is_empty()
+        && module.decls.iter().all(|decl| match decl {
+            Decl::Global {
+                constant_value: false,
+                mutable,
+                typ,
+                ..
+            } => {
+                !mutable
+                    && match typ.canonical() {
+                        Typ::Int => true,
+                        Typ::Array(elem) => elem.canonical() == Typ::Int,
+                        _ => false,
+                    }
+            }
+            _ => true,
+        });
     let global_types: HashMap<String, Typ> = module
         .decls
         .iter()
@@ -685,6 +707,7 @@ fn lower_module_impl(
             &functions,
             &globals,
             &global_types,
+            text_globals,
             &mut all_pending_calls,
             is_interrupt,
             runtime,
@@ -811,6 +834,29 @@ fn lower_module_impl(
         }
     }
 
+    let crate::native_emit::global_data::DataSection {
+        bytes: mut data,
+        pointer_fixups: data_relocations,
+    } = build_data_section(module, &globals, layout)?;
+    if text_globals {
+        if !data_relocations.is_empty() {
+            return Err("x86_64-lower: guest table contains pointers".into());
+        }
+        while !emitter.len().is_multiple_of(8) {
+            emitter.bytes.push(0x90);
+        }
+        let pool = u64::from(emitter.len());
+        for pg in all_pending_globals.drain(..) {
+            if pg.width != 4 || pg.offset >= data.len() as u64 {
+                return Err("x86_64-lower: invalid guest table reference".into());
+            }
+            let displacement = i32::try_from(pool + pg.offset - (u64::from(pg.site) + 4))
+                .map_err(|_| "x86_64-lower: guest table outside RIP-relative range")?;
+            emitter.patch_u32(pg.site, displacement as u32);
+        }
+        emitter.bytes.append(&mut data);
+    }
+
     // Patch global-variable references now that the data section address is known.
     let mut global_relocs: Vec<(u32, u64)> = Vec::new();
     for pg in &all_pending_globals {
@@ -837,10 +883,6 @@ fn lower_module_impl(
         .map(|(name, offset)| (name.clone(), *offset))
         .collect();
     exports.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
-    let crate::native_emit::global_data::DataSection {
-        bytes: mut data,
-        pointer_fixups: data_relocations,
-    } = build_data_section(module, &globals, layout)?;
     for reference in &absolute_refs {
         let target_len = match reference.target_section {
             NativeSection::Code => emitter.bytes.len(),
@@ -1330,6 +1372,7 @@ fn lower_function(
     functions: &HashMap<String, FunctionInfo>,
     globals: &HashMap<String, u64>,
     global_types: &HashMap<String, Typ>,
+    text_globals: bool,
     pending_calls: &mut Vec<PendingCall>,
     is_interrupt: bool,
     runtime: RuntimeAbi,
@@ -1376,6 +1419,7 @@ fn lower_function(
     ctx.is_interrupt = is_interrupt;
     ctx.runtime = runtime;
     ctx.soft_float = soft_float;
+    ctx.text_globals = text_globals;
     ctx.ret_typ = func.ret.clone();
     // Pre-allocate locals for let bindings
     alloc_declared_locals(&mut ctx, &func.body)?;
@@ -2675,6 +2719,21 @@ fn lower_ident_ref(
             .ok_or("x86_64-lower: struct has no addressable storage")?;
         emitter.emit_insns(&x86_64::mov_rr(target_reg, RBP));
         emitter.emit_insns(&x86_64::sub_rmi32(target_reg, base as i32 + 8));
+        return Ok(());
+    }
+    if ctx.text_globals
+        && !ctx.locals.contains_key(name)
+        && let Some(&offset) = ctx.globals.get(name)
+    {
+        emitter.emit_insns(&x86_64::lea_rip(target_reg));
+        ctx.pending_globals.push(PendingGlobal {
+            site: emitter.len() - 4,
+            width: 4,
+            offset,
+        });
+        if ctx.scalar_types.get(name).map(Typ::canonical) == Some(Typ::Int) {
+            emitter.emit_insns(&x86_64::mov_r_m(target_reg, target_reg, 0));
+        }
         return Ok(());
     }
     if !ctx.locals.contains_key(name)
