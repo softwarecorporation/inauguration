@@ -97,6 +97,16 @@ fn clip(q: Quad, p: Point, flag: Int) -> f32 {
   if flag == 41 { return q.a - q.b + q.c - q.d + p.x - p.y; }
   return 0.0;
 }
+SRC
+cp "$TMP/records.in" "$TMP/hfa.in"
+cat >> "$TMP/hfa.in" <<'SRC'
+fn tag(p: Point) -> Int { return p.y.to_bits(); }
+fn nested(left: f32, q: Quad, flag: Int, p: Point, right: f32, check: Int) -> f32 {
+  if check == 17 { return left + clip(q, p, flag + ordered(p)) - right; }
+  return 0.0;
+}
+SRC
+cat >> "$TMP/records.in" <<'SRC'
 fn spill(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, q: Quad, h: f32) -> f32 {
   return g + q.b - q.d + h;
 }
@@ -106,18 +116,41 @@ typedef struct { float a, b, c, d; } Quad;
 typedef struct { float x, y; } Point;
 extern long ordered(Point);
 extern float clip(Quad, Point, long);
+#ifdef __aarch64__
+extern long tag(Point);
+extern float nested(float, Quad, long, Point, float, long);
+#else
 extern float spill(float, float, float, float, float, float, float, Quad, float);
+#endif
 int main(void) {
     Quad q = {1.25f, 2, 4, 8};
     if (!ordered((Point){-1, 2}) || ordered((Point){3, 1})) return 2;
     if (clip(q, (Point){16, 32}, 41) != -20.75f) return 1;
+#ifdef __aarch64__
+    if (tag((Point){3, -9.5f}) != 0xc1180000L) return 3;
+    return nested(10, q, 40, (Point){16, 32}, 0.5f, 17) != -11.25f;
+#else
     return spill(1, 2, 3, 4, 5, 6, 7, q, 9.5f) != 10.5f;
+#endif
 }
+#ifdef __aarch64__
+__asm__(".global _start\n_start: bl main\nmov x8,#93\nsvc #0");
+#endif
 SRC
 env in compile --path "$TMP/records.in" --target native --target-triple x86_64-linux-android \
   --linkage static-lib --profile lean --out "$TMP/records.o"
 cc "$TMP/records.c" "$TMP/records.o" -o "$TMP/records"
 "$TMP/records"
+
+for target in aarch64-linux-android aarch64-unknown-linux-gnu; do
+  env in compile --path "$TMP/hfa.in" --target native --target-triple "$target" \
+    --linkage static-lib --profile lean --out "$TMP/$target.o"
+  if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
+    clang --target="$target" -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+      "$TMP/records.c" "$TMP/$target.o" -o "$TMP/$target"
+    qemu-aarch64 "$TMP/$target"
+  fi
+done
 
 if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
   clang --target=aarch64-linux-android24 -fuse-ld=lld -nostdlib -static -fno-stack-protector \

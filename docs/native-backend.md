@@ -117,6 +117,8 @@ On Intel, `x86_64-apple-ios` selects the simulator, `x86_64-apple-ios-macabi` se
 
 On Intel Apple and x86-64 Android, C callers can also pass records of two or four `f32` fields by value. Two fields share one SSE register. If the remaining registers cannot hold the entire record, the caller passes it on the stack. The compiler rejects other by-value record parameters and record results on these exports.
 
+On ARM64, a record of two or four `f32` fields takes one consecutive S register per field. The record and any other float arguments must fit in `s0` through `s7`. Integer arguments use a separate set of eight registers. The compiler rejects calls to imported functions that take these records, and rejects returning them by value.
+
 The `.in` and `.icore` frontends record scalar float widths before lowering. If a frontend leaves only a `Float` carrier, the ARM64, Microsoft x64 and Intel Apple or Android static library backends reject the export. For example, a Rust `f32` parameter without width metadata cannot safely be read as a C `double`.
 
 For 64-bit Android, `--linkage static-lib` produces a position-independent ELF object for the NDK linker. The compiler rejects absolute text relocations. On x86-64, scalar float exports use the System V ABI; imported float signatures are unsupported. Neither mobile backend builds the final application or shared library. ARMv7 Android is unsupported.

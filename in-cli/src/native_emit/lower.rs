@@ -603,8 +603,7 @@ pub(crate) struct FunctionInfo {
     pub(crate) ret: Typ,
     pub(crate) body: Vec<Stmt>,
     pub(crate) may_throw: bool,
-    /// The width in bits of each parameter that is a float, and zero for any
-    /// other parameter.
+    /// Float width per parameter (per member for a homogeneous record), or zero.
     pub(crate) float_params: Vec<u8>,
     /// The width in bits of a result that is a float.
     pub(crate) float_result: Option<u8>,
@@ -769,7 +768,7 @@ pub fn lower_module_with_jobs(
     // The compiler pipeline lends the widths of the floats in signatures,
     // which a signature carries no longer.
     let signatures = crate::core_ir::float32::lent_signatures();
-    let functions = collect_functions(module, &signatures)?;
+    let mut functions = collect_functions(module, &signatures)?;
     let structs = collect_structs(module);
     let strings = collect_strings(module);
     let noalias = module.noalias_params();
@@ -838,9 +837,57 @@ pub fn lower_module_with_jobs(
     // width a C call would silently use an integer register instead of S/D.
     if is_native_mode() && linkage == NativeLinkage::StaticLib {
         for name in &names {
-            let func = &functions[name];
+            let func = functions.get_mut(name).unwrap();
             if func.body.is_empty() && !called.contains(name) {
                 continue;
+            }
+            // AAPCS64 assigns consecutive SIMD registers to the members of
+            // an HFA. Only the pre-carrier signature distinguishes f32 from f64.
+            let record = |ty: &Typ| match ty {
+                Typ::Named(record) => {
+                    structs
+                        .get_key_value(base_struct_name(record))
+                        .filter(|(_, fields)| {
+                            fields
+                                .iter()
+                                .any(|(_, t)| matches!(t.canonical(), Typ::Float | Typ::Named(_)))
+                        })
+                }
+                _ => None,
+            };
+            if record(&func.ret).is_some() {
+                return Err(format!(
+                    "native-lower: AArch64 unsupported record return for `{name}`"
+                ));
+            }
+            let mut extra_members = 0;
+            for (i, (param, ty)) in func.params.iter().enumerate() {
+                let Some((key, fields)) = record(ty) else {
+                    continue;
+                };
+                if func.body.is_empty()
+                    || param == "self"
+                    || !matches!(ty, Typ::Named(n) if n == key)
+                    || !matches!(fields.len(), 2 | 4)
+                    || signatures.f32_records.get(key) != Some(&fields.len())
+                    || !fields.iter().all(|(_, t)| *t == Typ::Float)
+                {
+                    return Err(format!(
+                        "native-lower: AArch64 unsupported record parameter `{param}` for `{name}`"
+                    ));
+                }
+                func.float_params.resize(func.params.len(), 0);
+                func.float_params[i] = 32;
+                extra_members += fields.len() - 1;
+            }
+            if extra_members != 0 {
+                let floats = extra_members + func.float_params.iter().filter(|w| **w != 0).count();
+                if floats > 8 || native_param_abi_slots(&func.params, &structs, name)? > floats + 8
+                {
+                    return Err(format!(
+                        "native-lower: AArch64 record arguments exceed register capacity for `{name}`"
+                    ));
+                }
             }
             if (func.ret == Typ::Float && func.float_result.is_none())
                 || func.params.iter().enumerate().any(|(i, (_, ty))| {

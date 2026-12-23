@@ -387,6 +387,9 @@ pub(crate) fn lower_call(
                     fn_name,
                 )?;
             }
+            if c_abi && target_info.float_params.get(index) == Some(&32) {
+                float_words.extend((words..words + count).map(|word| (word, 32)));
+            }
             words += count;
         } else {
             let count = lower_call_arg(

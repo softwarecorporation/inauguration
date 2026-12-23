@@ -899,7 +899,9 @@ fn shorthand_applies(
     let function = &functions[&target];
     !is_native_mode()
         || function.float_params.is_empty()
-        || (!function.body.is_empty() && function.params.len() <= 1)
+        || (!function.body.is_empty()
+            && function.params.len() <= 1
+            && !matches!(function.params.first(), Some((_, Typ::Named(_)))))
 }
 
 pub(crate) fn try_emit_closure_call(

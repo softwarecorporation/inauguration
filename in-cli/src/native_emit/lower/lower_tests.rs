@@ -1856,6 +1856,51 @@ fn arm64_static_libraries_require_recorded_float_widths() {
     }
 }
 
+#[test]
+fn arm64_static_records_require_known_layouts_and_enough_registers() {
+    for (source, message) in [
+        (
+            "struct P { f32 x; Int y } fn take(p: P) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { Float x; Float y } fn take(p: P) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y; f32 z } fn take(p: P) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y } fn take(p: P) -> P { return p; }",
+            "unsupported record return",
+        ),
+        (
+            "struct P { f32 x; f32 y } struct Pair { P a; P b } fn take(p: Pair) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y } extern c fn other(p: P) -> Int; fn take(p: P) -> Int { return other(p); }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y } fn take(a: P, b: P, c: P, d: P, e: f32) -> Int { return 1; }",
+            "exceed register capacity",
+        ),
+        (
+            "struct P { f32 x; f32 y } fn take(p: P, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int { return 1; }",
+            "exceed register capacity",
+        ),
+    ] {
+        let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+        let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+        let _guard = crate::core_ir::float32::SignatureGuard::lend(signatures);
+        let error =
+            lower_native_module(&module, "take", NativeLinkage::StaticLib).expect_err(source);
+        assert!(error.contains(message), "{source}: {error}");
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn a_ninth_float_or_a_ninth_argument_is_refused() {
