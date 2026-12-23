@@ -14069,6 +14069,7 @@ fn nine_argument_c_externs_work_with_and_without_a_rust_dependency() {
                 report.success && report.rust_crate == rust,
                 "expected {expected}: {report:?}"
             );
+            assert_eq!(report.wide_externs, [("ninth".to_string(), 9)]);
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             {
                 let harness = folder.join("check.c");
@@ -14129,7 +14130,12 @@ fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
         assert!(!failed.success && failed.rust_crate, "{failed:?}");
     }
 
-    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
+    fs::write(&source, r#"
+extern c fn eight(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int
+extern c fn ten(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int
+fn local(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int { return i; }
+fn main() -> Int { return 1; }
+"#).unwrap();
     for contents in [
         "name: sample\nversion: 0.1.0\ndependencies:\n  serde:\n    kind: cargo\n    version: 1.0\n",
         PLAIN,
@@ -14164,18 +14170,17 @@ fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
             linked.success && linked.cache_hit && linked.rust_crate,
             "{linked:?}"
         );
-        assert!(
-            serde_json::to_value(&linked)
-                .unwrap()
-                .get("rust_crate")
-                .is_none()
-        );
+        assert_eq!(linked.wide_externs, [("ten".to_string(), 10)]);
+        let json = serde_json::to_value(&linked).unwrap();
+        assert!(json.get("rust_crate").is_none());
+        assert!(json.get("wide_externs").is_none());
         fs::write(&manifest, PLAIN).unwrap();
         let plain = compile_owned(&request);
         assert!(
             plain.success && plain.cache_hit && !plain.rust_crate,
             "{plain:?}"
         );
+        assert_eq!(plain.wide_externs, linked.wide_externs);
     }
     fs::remove_dir_all(workspace).unwrap();
 }
