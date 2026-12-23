@@ -5434,18 +5434,40 @@ fn lower_float_binary_in_software(
 
 /// Keep internal calls on the word ABI. Only the exported symbols enter
 /// through SysV, which assigns integer and floating arguments independently.
-pub(super) fn adapt_sysv_exports(result: &mut X86_64CompileResult) -> Result<(), String> {
+pub(super) fn adapt_sysv_exports(
+    module: &UnifiedModule,
+    result: &mut X86_64CompileResult,
+) -> Result<(), String> {
     let signatures = crate::core_ir::float32::lent_signatures();
+    // Rust bypasses float32 lowering. Its Core IR can identify float slots
+    // but cannot recover the source widths needed to adapt them.
+    let mut unrecorded = std::collections::HashSet::new();
+    for decl in &module.decls {
+        if let Decl::Function {
+            name, params, ret, ..
+        } = decl
+            && signatures.get(name).is_none()
+            && (ret.canonical() == Typ::Float
+                || params.iter().any(|(_, typ)| typ.canonical() == Typ::Float))
+        {
+            unrecorded.insert(name.as_str());
+        }
+    }
     if result
         .externs
         .iter()
-        .any(|name| signatures.get(name).is_some())
+        .any(|name| signatures.get(name).is_some() || unrecorded.contains(name.as_str()))
     {
         return Err("x86_64 SysV does not yet support imported float signatures".into());
     }
     let regs = [RDI, RSI, RDX, RCX, x86_64::R8, x86_64::R9];
     for (name, offset) in &mut result.exports {
         let Some((widths, ret)) = signatures.get(name) else {
+            if unrecorded.contains(name.as_str()) {
+                return Err(format!(
+                    "x86_64 SysV missing float signature for export `{name}`"
+                ));
+            }
             continue;
         };
         let mut code = CodeEmitter::new();

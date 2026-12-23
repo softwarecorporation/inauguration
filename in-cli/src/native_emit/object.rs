@@ -196,22 +196,15 @@ fn emit_x86_64_elf_object(
 ) -> Result<Option<NativeObjectArtifact>, String> {
     crate::native_emit::x86_64::set_32bit(false);
     let mut result = lower_native_module(request.module, request.entry)?;
+    // The program supplies its own main. Adapt only symbols the library exports.
+    result.exports.retain(|(name, _)| name != "main");
     if request.target_triple == ANDROID_X86_64 {
         if !result.absolute_refs.is_empty() {
             return Err("Android shared objects cannot contain absolute text relocations".into());
         }
-        crate::native_emit::x86_64_lower::adapt_sysv_exports(&mut result)?;
+        crate::native_emit::x86_64_lower::adapt_sysv_exports(request.module, &mut result)?;
     }
-    // A program links a library by the names of its functions, so every
-    // function is exported, as the other writers of static libraries do.
-    // A program has a `main` of its own, and the linker refuses a second.
-    let exports: Vec<(String, u32)> = result
-        .exports
-        .iter()
-        .filter(|(name, _)| name != "main")
-        .cloned()
-        .collect();
-    let bytes = x86_object_bytes(&result, &exports, true)?;
+    let bytes = x86_object_bytes(&result, &result.exports, true)?;
     Ok(Some(NativeObjectArtifact {
         bytes,
         artifact_kind: "elf-relocatable-object",
@@ -378,7 +371,7 @@ fn emit_x86_64_macho_archive(
     if lowered.exports.is_empty() || !lowered.degradations.is_empty() {
         return Err("x86_64 Mach-O requires fully lowered exports".into());
     }
-    crate::native_emit::x86_64_lower::adapt_sysv_exports(&mut lowered)?;
+    crate::native_emit::x86_64_lower::adapt_sysv_exports(request.module, &mut lowered)?;
     let mut external_refs = Vec::new();
     for (name, site) in lowered.extern_calls {
         // X86_64_RELOC_BRANCH addresses the displacement, not the E8 opcode.
@@ -682,6 +675,58 @@ mod tests {
                 .any(|w| w == [0x48, 0xB8, 42, 0, 0, 0, 0, 0])
         );
         assert!(artifact.abi_manifest.is_some());
+    }
+
+    #[test]
+    fn sysv_objects_require_recorded_float_exports_and_refuse_float_imports() {
+        use crate::core_ir::float32::{SignatureGuard, lower_module};
+        for (source, imported) in [
+            ("fn answer(x: Float) -> Int { return 1; }", false),
+            ("fn answer() -> Float { return 2.5; }", false),
+            (
+                "extern c fn foreign(x: Float) -> Int;\nfn answer() -> Int { return foreign(2.5); }",
+                true,
+            ),
+            (
+                "extern c fn foreign() -> Float;\nfn answer() -> Float { return foreign(); }",
+                true,
+            ),
+        ] {
+            let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+            let signatures = lower_module(&mut module, false).unwrap();
+            for target_triple in [ANDROID_X86_64, "x86_64-apple-darwin", ELF_LINUX_TRIPLE] {
+                let request = NativeObjectRequest {
+                    target_triple,
+                    linkage: NativeLinkage::StaticLib,
+                    entry: "answer",
+                    exit_code: 0,
+                    module: &module,
+                    module_id: "App",
+                    base: None,
+                };
+                if target_triple == ELF_LINUX_TRIPLE {
+                    assert!(emit_native_object(&request).is_some(), "{source}");
+                    continue;
+                }
+                let error = try_emit_native_object(&request)
+                    .err()
+                    .expect("unrecorded float ABI");
+                assert!(
+                    error.contains(if imported {
+                        "imported float"
+                    } else {
+                        "`answer`"
+                    }),
+                    "{error}"
+                );
+                let _guard = SignatureGuard::lend(signatures.clone());
+                assert_eq!(
+                    emit_native_object(&request).is_some(),
+                    !imported,
+                    "{target_triple}: {source}"
+                );
+            }
+        }
     }
 
     #[test]
