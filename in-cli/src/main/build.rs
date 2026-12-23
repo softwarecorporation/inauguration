@@ -155,6 +155,10 @@ fn resolve_source_path(path: &Path) -> Result<PathBuf> {
         if foreign.is_file() {
             return Ok(foreign);
         }
+        let cargo_toml = path.join("Cargo.toml");
+        if cargo_toml.exists() {
+            return resolve_cargo_root(&cargo_toml);
+        }
         let manifest = path.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
         if manifest.is_file()
             && let Some(entry) = inauguration::package_manifest::load_package_manifest(&manifest)
@@ -162,10 +166,6 @@ fn resolve_source_path(path: &Path) -> Result<PathBuf> {
                 .entry
         {
             return Ok(path.join(entry));
-        }
-        let cargo_toml = path.join("Cargo.toml");
-        if cargo_toml.exists() {
-            return resolve_cargo_root(&cargo_toml);
         }
         for candidate in &["src/main.rs", "src/lib.rs", "main.rs", "lib.rs"] {
             let candidate_path = path.join(candidate);
@@ -592,4 +592,105 @@ fn staging_emit_note(summary: &StageSummary, swift_products_dir: Option<&Path>) 
         parts.push(format!(".build/artifacts [{hint}]"));
     }
     format!(" -> {}", parts.join("; "))
+}
+
+#[cfg(test)]
+mod build_source_resolution {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn with_mixed_project(test: impl FnOnce(&Path)) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "in-build-source-resolution-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("src/main.in"), "fn main() {}\n").unwrap();
+        test(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_projects_preserve_precedence_and_explicit_paths() {
+        with_mixed_project(|dir| {
+            for manifest in [
+                "name: mixed\nversion: 0.1.0\nentry: src/main.in\n",
+                "not a valid manifest\n",
+                "name: mixed\nversion: 0.1.0\nentry: missing.in\n",
+            ] {
+                fs::write(
+                    dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE),
+                    manifest,
+                )
+                .unwrap();
+                let foreign = dir.join(inauguration::foreign_stage::FOREIGN_STAGE_FILE);
+                for has_foreign in [false, true] {
+                    if has_foreign {
+                        fs::write(&foreign, "[project]\nname = \"mixed\"\nentry = \"main\"\n")
+                            .unwrap();
+                    }
+                    for (input, expected) in [
+                        (
+                            dir.to_path_buf(),
+                            if has_foreign {
+                                foreign.clone()
+                            } else {
+                                dir.join("src/main.rs")
+                            },
+                        ),
+                        (dir.join("Cargo.toml"), dir.join("src/main.rs")),
+                        (dir.join("src/main.in"), dir.join("src/main.in")),
+                    ] {
+                        assert_eq!(
+                            resolve_source_path(&input).unwrap(),
+                            expected,
+                            "input={}, has_foreign={has_foreign}, manifest={manifest:?}",
+                            input.display()
+                        );
+                    }
+                }
+                fs::remove_file(foreign).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn directory_without_cargo_uses_package_entry() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            fs::write(
+                dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE),
+                "name: mixed\nversion: 0.1.0\nentry: src/main.in\n",
+            )
+            .unwrap();
+            assert_eq!(resolve_source_path(dir).unwrap(), dir.join("src/main.in"));
+        });
+    }
+
+    #[test]
+    fn cargo_resolution_error_does_not_fall_back_to_package_entry() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("src/main.rs")).unwrap();
+            fs::write(
+                dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE),
+                "name: mixed\nversion: 0.1.0\nentry: src/main.in\n",
+            )
+            .unwrap();
+            let error = resolve_source_path(dir).unwrap_err().to_string();
+            assert!(
+                error.contains("no src/main.rs or src/lib.rs found"),
+                "{error}"
+            );
+        });
+    }
 }

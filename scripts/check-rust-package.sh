@@ -86,6 +86,23 @@ for place in path-crate vendor/fixture-add-0.1.0 repository; do
     mkdir -p "$tmp/$place"
     cp -R "$crate/Cargo.toml" "$crate/src" "$tmp/$place/"
 done
+# The library is outside the system search path. It must reach cc through
+# Cargo's build-script output, even when Cargo reuses the entire archive.
+probe="$tmp/path-crate/native libraries"
+mkdir "$probe"
+echo 'long probe_value(void) { return 23; }' | cc -x c -c -o "$probe/value.o" -
+ar crs "$probe/libin_path_probe.a" "$probe/value.o"
+cat > "$tmp/path-crate/build.rs" <<'EOF'
+fn main() {
+    println!("cargo:rustc-link-search=native={}/native libraries", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo:rustc-link-lib=in_path_probe");
+}
+EOF
+cat >> "$tmp/path-crate/src/lib.rs" <<'EOF'
+extern "C" { fn probe_value() -> i64; }
+#[no_mangle]
+pub extern "C" fn fixture_probe() -> i64 { unsafe { probe_value() } }
+EOF
 echo '{"files":{},"package":null}' > "$tmp/vendor/fixture-add-0.1.0/.cargo-checksum.json"
 git -C "$tmp/repository" init -q -b main
 git -C "$tmp/repository" add Cargo.toml src
@@ -117,7 +134,14 @@ dependencies:
     version: =0.1.0
 EOF
     case $mode in
-        path) echo "    source: path:$tmp/path-crate" >> "$manifest" ;;
+        path)
+            echo "    source: path:$tmp/path-crate" >> "$manifest"
+            cat > "$dir/main.in" <<'EOF'
+extern c fn fixture_add(a: Int, b: Int) -> Int;
+extern c fn fixture_probe() -> Int;
+fn main() -> Int { return fixture_add(19, fixture_probe()); }
+EOF
+            ;;
         git) printf '    source: file://%s/repository\n    rev: %s\n' "$tmp" "$rev" >> "$manifest" ;;
     esac
 

@@ -152,7 +152,9 @@ compiles them into one static library, `in build` links that library with the
 program it compiles, and the program calls a function of a crate through
 `extern c fn`.
 
-Run `in build --path . --out ./demo` in a directory with this `inauguration.package`:
+Run `in build --path . --out ./demo` in a directory with this `inauguration.package`.
+If the directory also contains `Cargo.toml`, the directory build selects Cargo.
+Pass `--path main.in` to build the `.in` program instead.
 
 ```yaml
 name: demo

@@ -201,8 +201,9 @@ feature of `in` and no archive built by hand, and it is not limited to Inuit:
 describes it. The fixture `fixtures/rust-package` draws a field survey
 this way.
 
-The package links `inuit-abi` into the program itself. The `inuit` feature of
-the CLI controls hosted rendering in `in inuit`, independently of that link.
+The package links `inuit-abi` into the program itself. The CLI's `inuit`
+feature enables the hosted JIT bindings. The `in inuit` command is available
+with or without that feature, as described below.
 
 ## The command and the plugin
 

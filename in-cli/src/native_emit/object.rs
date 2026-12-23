@@ -41,12 +41,13 @@ pub struct NativeObjectArtifact {
 }
 
 pub fn emit_native_object(request: &NativeObjectRequest<'_>) -> Option<NativeObjectArtifact> {
-    try_emit_native_object(request).ok().flatten()
+    try_emit_native_object(request, false).ok().flatten()
 }
 
 /// Distinguish unsupported target selection from a selected backend's failure.
 pub(crate) fn try_emit_native_object(
     request: &NativeObjectRequest<'_>,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     struct WidthGuard(bool);
     impl Drop for WidthGuard {
@@ -56,7 +57,9 @@ pub(crate) fn try_emit_native_object(
     }
     let _width = WidthGuard(crate::native_emit::x86_64::is_32bit());
     match (request.target_triple, request.linkage) {
-        (ELF_LINUX_TRIPLE, NativeLinkage::StaticLib) => emit_x86_64_elf_object(request),
+        (ELF_LINUX_TRIPLE, NativeLinkage::StaticLib) => {
+            emit_x86_64_elf_object(request, package_program)
+        }
         (ELF_LINUX_TRIPLE, NativeLinkage::Executable) => {
             emit_x86_64_elf_executable(request).map(Some)
         }
@@ -171,18 +174,21 @@ fn x86_object_bytes(
 
 fn emit_x86_64_elf_object(
     request: &NativeObjectRequest<'_>,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     crate::native_emit::x86_64::set_32bit(false);
     let result = lower_native_module(request.module, request.entry)?;
-    // A program links a library by the names of its functions, so every
-    // function is exported, as the other writers of static libraries do.
-    // A program has a `main` of its own, and the linker refuses a second.
-    let exports: Vec<(String, u32)> = result
-        .exports
-        .iter()
-        .filter(|(name, _)| name != "main")
-        .cloned()
-        .collect();
+    // A library leaves main to its caller. The program object is that caller.
+    let exports = if package_program {
+        vec![(request.entry.to_string(), result.entry_offset)]
+    } else {
+        result
+            .exports
+            .iter()
+            .filter(|(name, _)| name != "main")
+            .cloned()
+            .collect()
+    };
     let bytes = x86_object_bytes(&result, &exports, true)?;
     Ok(Some(NativeObjectArtifact {
         bytes,
@@ -1093,7 +1099,7 @@ mod detailed_object_failure_tests {
                 module_id: "diagnostics",
                 base: None,
             };
-            let error = match try_emit_native_object(&request) {
+            let error = match try_emit_native_object(&request, false) {
                 Err(error) => error,
                 _ => panic!("selected backend must retain its Float ABI failure"),
             };
@@ -1124,7 +1130,7 @@ mod detailed_object_failure_tests {
                 module_id: "diagnostics",
                 base: None,
             };
-            let artifact = try_emit_native_object(&request).unwrap();
+            let artifact = try_emit_native_object(&request, false).unwrap();
             assert_eq!(artifact.is_some(), supported, "{target}");
             if let Some(artifact) = artifact {
                 assert_eq!(&artifact.bytes[..4], b"\x7fELF");

@@ -34,7 +34,7 @@ pub fn compile_native(
         .as_deref()
         .filter(|name| !name.is_empty())
         .unwrap_or("main");
-    // Check the portable crate ABI before the Mach-O path drops extern signatures.
+    // Check the portable crate ABI before lowering.
     if request.linkage == NativeLinkage::StaticLib
         && crate::package_rust::depends_on_rust(&request.path)
     {
@@ -56,18 +56,6 @@ pub fn compile_native(
     // resolve them from the object (e.g. assembly capsules calling `.in`
     // handlers). Do not drop functions that are unreachable from `entry`.
     let native_module = match request.linkage {
-        NativeLinkage::StaticLib
-            if request.target_triple.as_deref() == Some("aarch64-apple-darwin")
-                && path_extension_is(&request.path, "in") =>
-        {
-            // The Mach-O lowerer treats every function in its map as a definition.
-            // Keep extern signatures through type checking, then let ld bind them.
-            let mut module = module.clone();
-            module
-                .decls
-                .retain(|decl| !matches!(decl, Decl::Function { body, .. } if body.is_empty()));
-            module
-        }
         NativeLinkage::StaticLib => module.clone(),
         _ => native_entry_module(module, entry),
     };
@@ -178,7 +166,8 @@ pub fn compile_native(
             module_id,
             base: request.base,
         };
-        let artifact = native_emit::try_emit_native_object(&object_request).map_err(|error| {
+        let package_program = matches!(request.emit, Some(super::OwnedEmit::PackageProgram));
+        let artifact = native_emit::try_emit_native_object(&object_request, package_program).map_err(|error| {
             format!(
                 "native-target-not-implemented: target `{target_triple}` with linkage `{}` could not be emitted by the owned backend; backend: {error}",
                 super::util::linkage_label(request.linkage)

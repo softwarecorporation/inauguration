@@ -7,12 +7,12 @@
 //! the program calls a function that a crate exports with a C interface.
 
 use crate::native_emit::NativeLinkage;
-use crate::owned_compile::OwnedCompileRequest;
+use crate::owned_compile::{OwnedCompileRequest, OwnedEmit};
 use crate::package_manifest::{PackageDependency, discover_package_root, load_package_manifest};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// The `kind` of a dependency that is a crate of Rust.
 pub const RUST: &str = "rust";
@@ -259,6 +259,7 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
     pub fn prepare(&self, request: &mut OwnedCompileRequest) -> Result<File, String> {
         request.target_triple = Some(host_target()?.to_string());
         request.linkage = NativeLinkage::StaticLib;
+        request.emit = Some(OwnedEmit::PackageProgram);
         request.out = Some(self.object());
         let dir = self.root.join(BUILD_DIR);
         fs::create_dir_all(&dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
@@ -305,6 +306,7 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         let mut cargo = Command::new("cargo");
         cargo.current_dir(&dir).args([
             "rustc",
+            "--message-format=json-render-diagnostics",
             "--lib",
             "--target",
             target,
@@ -320,21 +322,40 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         for variable in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
             cargo.env_remove(variable);
         }
-        let status = cargo.status().map_err(|err| {
+        let output = cargo.stderr(Stdio::inherit()).output().map_err(|err| {
             format!(
                 "run Cargo for the Rust dependencies of `{}`: {err}. Cargo must be on the PATH",
                 self.name
             )
         })?;
-        if !status.success() {
+        if !output.status.success() {
             return Err(format!(
-                "Cargo did not build the Rust dependencies of `{}`: {status}",
-                self.name
+                "Cargo did not build the Rust dependencies of `{}`: {}",
+                self.name, output.status
             ));
         }
         let libs =
             fs::read_to_string(&flags).map_err(|err| format!("read {}: {err}", flags.display()))?;
         let mut cc = Command::new("cc");
+        // Cargo replays build-script messages on cache hits. Keep each path
+        // intact, including spaces, and leave Rust-only search paths to rustc.
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if message["reason"] == "build-script-executed"
+                && let Some(paths) = message["linked_paths"].as_array()
+            {
+                for path in paths.iter().filter_map(|value| value.as_str()) {
+                    match path.split_once('=') {
+                        Some(("crate" | "dependency", _)) => continue,
+                        Some(("framework", dir)) => cc.arg("-F").arg(dir),
+                        Some(("native" | "all", dir)) => cc.arg("-L").arg(dir),
+                        _ => cc.arg("-L").arg(path),
+                    };
+                }
+            }
+        }
         cc.arg(self.object())
             .arg(profile.join("libin_package_deps.a"))
             .args(libs.split_whitespace());
