@@ -231,9 +231,10 @@ fn emit_aarch64_elf_object(
         NativeLinkage::StaticLib,
         request.target_triple,
     )?;
+    let freestanding = request.target_triple == AARCH64_NONE_TRIPLE;
     if !lowered.global_relocs.is_empty()
         || !lowered.data_relocations.is_empty()
-        || (request.target_triple != ANDROID_ARM64 && !lowered.external_refs.is_empty())
+        || (freestanding && !lowered.external_refs.is_empty())
         || !lowered.degradations.is_empty()
     {
         return Ok(None);
@@ -272,7 +273,6 @@ fn emit_aarch64_elf_object(
     };
     let mut bytes = Vec::new();
     write_aarch64_object_with_calls(&object, &lowered.external_refs, &mut bytes);
-    let freestanding = request.target_triple == AARCH64_NONE_TRIPLE;
     Ok(Some(NativeObjectArtifact {
         bytes,
         artifact_kind: "elf-relocatable-object",
@@ -790,13 +790,16 @@ mod tests {
     }
 
     #[test]
-    fn aarch64_elf_objects_reject_modules_needing_external_or_data_relocations() {
-        for source in [
-            "fn answer() -> Int { return labs(-42); }",
-            "var count: Int = 3;\nfn answer() -> Int { return count; }",
+    fn aarch64_elf_only_allows_external_calls_on_hosted_targets() {
+        for (source, hosted_ok) in [
+            ("fn answer() -> Int { return labs(-42); }", true),
+            (
+                "var count: Int = 3;\nfn answer() -> Int { return count; }",
+                false,
+            ),
         ] {
             let module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-            for target in [AARCH64_LINUX_TRIPLE, AARCH64_NONE_TRIPLE] {
+            for target in [AARCH64_LINUX_TRIPLE, ANDROID_ARM64, AARCH64_NONE_TRIPLE] {
                 let request = NativeObjectRequest {
                     target_triple: target,
                     linkage: NativeLinkage::StaticLib,
@@ -806,7 +809,11 @@ mod tests {
                     module_id: "App",
                     base: None,
                 };
-                assert!(emit_native_object(&request).is_none(), "{target}: {source}");
+                assert_eq!(
+                    emit_native_object(&request).is_some(),
+                    hosted_ok && target != AARCH64_NONE_TRIPLE,
+                    "{target}: {source}"
+                );
             }
         }
     }

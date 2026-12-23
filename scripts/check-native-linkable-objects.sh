@@ -56,6 +56,9 @@ for arch in x86_64 aarch64; do
     --linkage static-lib --profile lean --out "$TMP/$arch.o" --json > "$TMP/$arch.json"
 done
 readelf -Wr "$TMP/aarch64.o" | grep -q 'R_AARCH64_CALL26 .* _adjust + 0'
+env in compile --path "$TMP/android.in" --target native --target-triple aarch64-unknown-linux-gnu \
+  --linkage static-lib --profile lean --out "$TMP/arm-linux.o" --json > "$TMP/arm-linux.json"
+readelf -Wr "$TMP/arm-linux.o" | grep -q 'R_AARCH64_CALL26 .* _adjust + 0'
 cc -fPIC -shared -Wl,-z,text,-z,defs "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android.so"
 cc "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android"
 "$TMP/android"
@@ -63,6 +66,9 @@ if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qem
   clang --target=aarch64-linux-android24 -fuse-ld=lld -nostdlib -static -fno-stack-protector \
     "$TMP/android.c" "$TMP/aarch64.o" -o "$TMP/android-arm64"
   qemu-aarch64 "$TMP/android-arm64"
+  clang --target=aarch64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+    "$TMP/android.c" "$TMP/arm-linux.o" -o "$TMP/linux-arm64"
+  qemu-aarch64 "$TMP/linux-arm64"
 fi
 
 # SysV requires rsp % 16 == 8 at entry, including calls made with a spilled
