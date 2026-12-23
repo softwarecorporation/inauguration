@@ -2569,6 +2569,28 @@ fn answer_native_artifact_and_const_eval_exit_42() {
     let _ = std::fs::remove_file(path);
 }
 
+#[test]
+fn passing_a_local_record_emits_identical_arm64_code_on_repeated_builds() {
+    let module = crate::in_lang_parse::parse_in_library_source(
+        "struct Box4 { Int x; Int y; Int width; Int height }\n\
+         fn area(b: Box4) -> Int { return b.width * b.height; }\n\
+         fn measure(n: Int) -> Int {\n\
+           let rect = Box4 { x: 1, y: 2, width: n, height: 7 };\n\
+           return area(rect);\n\
+         }",
+    )
+    .unwrap();
+    let emit = || {
+        let lowered = lower_native_module(&module, "measure", NativeLinkage::StaticLib).unwrap();
+        assert!(lowered.degradations.is_empty());
+        lowered.code
+    };
+    let expected = emit();
+    for _ in 0..8 {
+        assert_eq!(emit(), expected);
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn rust_struct_local_copy_executable_preserves_nested_fields() {

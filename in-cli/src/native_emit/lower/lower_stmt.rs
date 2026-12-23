@@ -1377,7 +1377,10 @@ pub(crate) fn lower_struct_expr_into_slots(
                     "native-lower: struct assignment type mismatch: expected `{typ}`, found `{local_typ}` in `{fn_name}`"
                 ));
             }
-            for (field, &dst) in fields {
+            // Emit copies in stack order, independent of the field map's random seed.
+            let mut copies: Vec<_> = fields.iter().collect();
+            copies.sort_unstable_by_key(|&(_, &dst)| dst);
+            for (field, &dst) in copies {
                 let Some(&src) = local_fields.get(field) else {
                     return Err(format!(
                         "native-lower: field `{field}` missing on source struct `{typ}` in `{fn_name}`"
