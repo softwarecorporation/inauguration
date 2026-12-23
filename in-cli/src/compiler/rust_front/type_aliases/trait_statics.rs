@@ -762,9 +762,20 @@ impl Index {
 fn constrained(generics: &syn::Generics) -> bool {
     !generics.params.is_empty() || generics.where_clause.is_some()
 }
+fn trait_target(path: &syn::Path, frame: &Frame) -> Result<Resolved, Failure> {
+    Ok(
+        path_type_with_mode(path, frame, &mut HashSet::new(), false, false, true, false)?
+            .visibility()
+            .0,
+    )
+}
 fn trait_nominal(path: &syn::Path, frame: &Frame) -> Result<Option<(Identity, bool)>, Failure> {
-    let result = path_type_with_mode(path, frame, &mut HashSet::new(), false, false, true, false)?;
-    nominal_result(result, frame)
+    match trait_target(path, frame)? {
+        Resolved::ImportedTrait(name) => {
+            Err(unsupported(format!("unresolved imported type `{name}`")))
+        }
+        result => nominal_result(result, frame),
+    }
 }
 fn nominal(path: &syn::Path, frame: &Frame) -> Result<Option<(Identity, bool)>, Failure> {
     nominal_result(path_type(path, frame, &mut HashSet::new(), false)?, frame)

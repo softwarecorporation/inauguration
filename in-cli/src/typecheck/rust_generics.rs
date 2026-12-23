@@ -1917,6 +1917,100 @@ mod implicit_argument_tests {
         );
     }
     #[test]
+    fn borrowed_option_tuple_tests_the_inner_tag() {
+        use crate::core_ir::{MatchPattern, Stmt};
+        for (pattern, expected) in [("None", false), ("Some(_)", true)] {
+            let mut module = source_module(&format!(
+                r#"
+                fn f<T>(x: &T) -> i64 {{ 42 }}
+                fn read(v: Option<(Option<i64>, bool)>) -> i64 {{
+                    if let Some(({pattern}, x)) = &v {{ return f(x); }}
+                    9
+                }}
+            "#
+            ))
+            .unwrap();
+            normalize(&mut module);
+            let arm = module
+                .decls
+                .iter()
+                .find_map(|decl| match decl {
+                    Decl::Function { name, body, .. } if name == "read" => {
+                        body.iter().find_map(|stmt| match stmt {
+                            Stmt::Match { arms, .. } => arms.first(),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let MatchPattern::StructPat { fields, .. } = MatchPattern::parse(&arm.pattern).unwrap()
+            else {
+                panic!("{}", arm.pattern)
+            };
+            let MatchPattern::TuplePat(items) = &fields[1].1 else {
+                panic!("{}", arm.pattern)
+            };
+            let MatchPattern::StructPat { fields: inner, .. } = &items[0] else {
+                panic!("{}", arm.pattern)
+            };
+            assert_eq!(inner[0], ("tag".into(), MatchPattern::BoolPat(expected)));
+        }
+    }
+
+    #[test]
+    fn borrowed_option_pattern_specializes_only_the_proven_payload() {
+        for (imports, payload, pattern, inner) in [
+            (
+                "",
+                "syn::Path",
+                "path",
+                Some(Typ::Named("syn::Path".into())),
+            ),
+            ("", "(i64, bool, u32)", "(_, path, _)", Some(Typ::Bool)),
+            ("use Other::Some;", "syn::Path", "path", None),
+            ("use Other::*; use Another::*;", "syn::Path", "path", None),
+        ] {
+            let mut module = source_module(&format!(r#"
+                use quote::ToTokens;
+                mod syn {{ pub struct Path {{ pub x: i64 }} }}
+                struct Implementation {{ trait_: Option<{payload}> }}
+                enum Other {{ Some(bool) }}
+                enum Another {{ Some(i64) }}
+                {imports}
+                fn compact_rust_tokens(value: &impl ToTokens) -> String {{ value.to_token_stream().to_string() }}
+                fn caller(input: &Implementation, path: &syn::Type) -> String {{
+                    if let Some({pattern}) = &input.trait_ {{ return compact_rust_tokens(path); }}
+                    compact_rust_tokens(path)
+                }}
+            "#)).unwrap();
+            normalize(&mut module);
+            let mut targets = Vec::new();
+            let caller = module
+                .decls
+                .iter_mut()
+                .find(|d| matches!(d, Decl::Function {name,..} if name == "caller"))
+                .unwrap();
+            crate::core_opt::map_decl_exprs_mut(std::slice::from_mut(caller), &mut |expr| {
+                if let Expr::Call { callee, .. } = expr
+                    && let Expr::Ident(name) = callee.as_ref()
+                    && name.contains("compact_rust_tokens")
+                {
+                    targets.push(name.clone());
+                }
+            });
+            let expected = [inner, Some(Typ::Named("syn::Type".into()))].map(|typ| match typ {
+                Some(typ) => format!(
+                    "#rust-specialization:compact_rust_tokens:{}",
+                    rust_generics::arguments(&[typ])
+                ),
+                None => "compact_rust_tokens".into(),
+            });
+            assert_eq!(targets, expected, "{imports} Option<{payload}>");
+        }
+    }
+
+    #[test]
     fn nested_instances_keep_concrete_callee_targets_before_optimization() {
         let source =
             "fn inner<U>(x:U)->U{x}fn outer<T>(x:T)->T{inner(x)}fn main()->i64{outer(42i64)}";

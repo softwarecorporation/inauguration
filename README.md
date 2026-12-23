@@ -124,7 +124,8 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 | Rust (simple functions, structs, methods) | parse, native binary (as+ld) |
 | Rust (closures, traits, async, unsafe) | parse only / skipped |
 | Rust generic functions and `impl Trait` parameters | specialize when argument types are known; a trait bound is checked where the body uses it |
-| Rust `Option<T>` | `is_some()` and `is_none()` read the tag without consuming the payload, so `Some(0)` differs from `None` |
+| Rust `Result<T, E>` returns | Success returns `T`. Failure uses the error slot. To [identify `T` without its layout](docs/multi-frontend-ir.md#rust-associated-function-lookup), a direct parameter must name the same two-part path as its lowered type, such as `dep::Item`. |
+| Rust `Option<T>` | `is_some()` and `is_none()` read the tag without consuming the payload. Matching `Some(x)` on `&Option<T>` lets generic calls use the known type of `x`. Nested tuple and struct patterns check each `Some` and `None` tag. |
 | 37 other languages (Swift, Go, Zig, etc.) | Tree-sitter parse → Core IR |
 | Native AArch64 backend | JIT + Mach-O binary |
 | Native x86_64 backend | JIT + freestanding boot image |
@@ -132,7 +133,7 @@ Binary: ~8.7MB (release, LTO+strip), no LLVM dependency.
 | Compiler daemon | Unix socket server, eval/build path |
 | Self-hosting (native) | in progress |
 
-A generic function or `impl Trait` parameter specializes when a call's argument types are known. A trait bound is checked where the function body uses it: each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. A bound that the body never uses is accepted without a check, which is a deliberate difference from rustc.
+A generic function or `impl Trait` parameter specializes when a call's argument types are known. For imported traits, an unrelated nested `impl` does not prevent specialization. Each method call on the parameter must resolve to exactly one implementation in the compiled sources, and a call that finds none or several fails with the type and the method. An unused deferred bound is accepted without a check, which is a deliberate difference from rustc. Local trait bounds still require a complete implementation catalog.
 
 ## Procedural macros the compiler expands
 
@@ -146,7 +147,9 @@ Inauguration expands the procedural macros below itself. It never runs a macro's
 
 For what they support, the clap derives reproduce clap's outcome: which value, flag or subcommand each argument produces, the defaults, a short option joined to its value, `--` ending the options, and a usage error, including a repeated option, an option given without its value, a value outside an enumerated option, or text that is not the option's float or integer, that stops the program with exit code 2. Help is printed to the standard output, for the command that was asked. Help and usage text follow clap's layout and the wording of the attributes, without aiming for byte-for-byte agreement.
 
-A derive that is not in the table is left on the item and is not expanded. An attribute or a field type that these three macros do not support is refused where the item is defined, with a message such as: derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported. It is never expanded as something else.
+The compiler expands `#[derive(Parser)]` when the declaring module imports `Parser` directly from `clap`, including a renamed import or `use clap::*`. A local module or another provider named `clap` shadows relative paths. Use `::clap::Parser` to name the external crate explicitly. The compiler leaves other derives and indirect re-exports such as `use api::Parser` unexpanded. Import directly from `clap` instead.
+
+An attribute or a field type that these three macros do not support is refused where the item is defined, with a message such as: derive `clap::Parser` on `Cli`: `flatten` on field `common` is not supported. It is never expanded as something else.
 
 ## Performance
 

@@ -1,5 +1,6 @@
 //! Source-owned enum constructors and discriminant patterns.
 use super::*;
+use type_aliases::VariantUse;
 
 fn zero(typ: &Typ) -> Option<Expr> {
     if let Typ::Named(name) = typ
@@ -97,16 +98,34 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
 }
 
 pub(super) fn pattern(pattern: &syn::Pat) -> String {
+    lower_pattern(pattern)
+        .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()))
+}
+
+fn lower_pattern(
+    pattern: &syn::Pat,
+) -> Result<String, crate::core_ir::type_proofs::ResolutionFailure> {
     let identifier_path;
     let (path, payload) = match pattern {
+        syn::Pat::Paren(value) => return lower_pattern(&value.pat),
+        syn::Pat::Tuple(value) => {
+            let items = value
+                .elems
+                .iter()
+                .map(lower_pattern)
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("({})", items.join(", ")));
+        }
         syn::Pat::TupleStruct(value) => (
             &value.path,
             value
                 .elems
                 .iter()
                 .enumerate()
-                .map(|(index, pattern)| (index.to_string(), self::pattern(pattern)))
-                .collect::<Vec<_>>(),
+                .map(|(index, pattern)| {
+                    lower_pattern(pattern).map(|value| (index.to_string(), value))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         syn::Pat::Struct(value) => (
             &value.path,
@@ -114,24 +133,39 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
                 .fields
                 .iter()
                 .map(|field| {
-                    (
-                        compact_rust_tokens(&field.member),
-                        self::pattern(&field.pat),
-                    )
+                    lower_pattern(&field.pat)
+                        .map(|value| (compact_rust_tokens(&field.member), value))
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         syn::Pat::Path(value) => (&value.path, vec![]),
         syn::Pat::Ident(value) if value.by_ref.is_none() && value.subpat.is_none() => {
             identifier_path = syn::Path::from(value.ident.clone());
             (&identifier_path, vec![])
         }
-        _ => return pattern.to_token_stream().to_string(),
+        _ => return Ok(pattern.to_token_stream().to_string()),
     };
-    let (owner, variant, tag) = match type_aliases::enum_pattern_variant(path) {
-        Ok(Some(value)) => value,
-        Ok(None) => return pattern.to_token_stream().to_string(),
-        Err(failure) => return format!("#unowned-enum-pattern:{}", failure.symbol()),
+    let usage = if matches!(pattern, syn::Pat::Struct(_)) {
+        VariantUse::StructPattern
+    } else {
+        VariantUse::ValuePattern
+    };
+    let Some((owner, variant, tag)) = type_aliases::resolve_enum_variant(path, usage)? else {
+        if let syn::Pat::Struct(value) = pattern {
+            let mut fields = payload
+                .into_iter()
+                .map(|(field, child)| format!("{field}:{child}"))
+                .collect::<Vec<_>>();
+            if value.rest.is_some() {
+                fields.push("..".into());
+            }
+            return Ok(format!(
+                "{}{{{}}}",
+                compact_rust_tokens(path),
+                fields.join(",")
+            ));
+        }
+        return Ok(pattern.to_token_stream().to_string());
     };
     let valid_shape = match (pattern, &variant.fields) {
         (syn::Pat::TupleStruct(pattern), syn::Fields::Unnamed(fields)) => {
@@ -156,7 +190,7 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         _ => false,
     };
     if !valid_shape {
-        return pattern.to_token_stream().to_string();
+        return Ok(pattern.to_token_stream().to_string());
     }
     if owner == crate::core_ir::rust_options::OWNER {
         let marker = if variant.ident == "Some" {
@@ -164,14 +198,14 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         } else {
             crate::core_ir::rust_options::NONE_PATTERN
         };
-        return format!(
+        return Ok(format!(
             "{marker}{{{}}}",
             payload
                 .into_iter()
                 .map(|(field, value)| format!("_{field}:{value}"))
                 .collect::<Vec<_>>()
                 .join(",")
-        );
+        ));
     }
     let mut fields = vec![format!("__discriminant:{tag}")];
     fields.extend(
@@ -179,11 +213,12 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
             .into_iter()
             .map(|(field, value)| format!("{}_{field}:{value}", variant.ident)),
     );
-    format!("{owner}{{{}}}", fields.join(","))
+    Ok(format!("{owner}{{{}}}", fields.join(",")))
 }
 
 pub(super) fn path_value(path: &syn::Path, call_target: bool) -> Option<Expr> {
-    let (owner, variant, _) = match type_aliases::enum_pattern_variant(path) {
+    let (owner, variant, _) = match type_aliases::resolve_enum_variant(path, VariantUse::Expression)
+    {
         Ok(Some(variant)) => variant,
         Ok(None) => return None,
         Err(failure) => return Some(Expr::Ident(failure.symbol())),

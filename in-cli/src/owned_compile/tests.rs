@@ -173,7 +173,10 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
     // `Read` is imported from another crate, so no catalog of this source lists
     // the trait or its implementations. Each bound is proved where it is used.
     let implementation = "struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}";
+    // Like the compiler's own nested impls, this makes the file catalog incomplete.
+    let nested = "fn unrelated(){struct Local;impl Local{fn helper(){}}}";
     for source in [
+        format!("{nested}use other::Read;fn show(row:&impl Read)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         format!("use other::Read;fn show(row:&impl Read)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         format!("use other::Read;fn show<T:Read>(row:&T)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         // A bound that the body never uses is accepted without a check.
@@ -199,6 +202,7 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
     }
     for source in [
         // No implementation provides the method for the concrete type.
+        format!("{nested}use other::Read;fn show(row:&impl Read)->i64{{row.read()}}struct Row{{value:i64}}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
         "use other::Read;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
         // Two traits provide the method for the concrete type. Neither is picked.
         "use other::Read;use other::Peek;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}impl Peek for Row{fn read(&self)->i64{7}}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
@@ -230,7 +234,7 @@ fn clap_derives_parse_arguments_like_clap() {
         return;
     }
     let path = temp_path("clap-derives.rs");
-    let definitions = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let definitions = r#"use clap::{Parser, Subcommand, ValueEnum};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
     let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}if cli.width==100.5f32{score+=128;}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
     let compile = |source: &str, arguments: &[&str]| {
         fs::write(&path, source).unwrap();
@@ -271,7 +275,7 @@ fn clap_derives_parse_arguments_like_clap() {
     }
     // An integer option is read as its type, with its default when it was
     // not given.
-    let integers = r#"#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
+    let integers = r#"use clap::{Parser, Subcommand};#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
     for (arguments, expected) in [(&["run"][..], 3), (&["--count=7", "run"][..], 256)] {
         let report = compile(integers, arguments);
         assert!(
@@ -287,7 +291,7 @@ fn clap_derives_parse_arguments_like_clap() {
     // `--` ends the options: what follows is positional, flags included. The
     // `Vec<String>` positional needs the AArch64 backend's vector runtime.
     if cfg!(target_arch = "aarch64") {
-        let tail = r#"#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
+        let tail = r#"use clap::{Parser};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
         let report = compile(tail, &["--", "--verbose", "-p"]);
         assert!(
             report.success && report.degradations.is_empty(),
@@ -534,6 +538,33 @@ fn javascript_a_statement_the_front_cannot_lower_stops_the_program() {
 }
 
 #[test]
+fn direct_match_binders_preserve_the_scrutinees_string_receiver() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("parse-match-binding.rs");
+    for binder in ["value", "text"] {
+        let source = format!(
+            r#"
+            fn read(value: &str) -> Result<u64, i64> {{
+                match value {{ {binder} => {binder}.parse::<u64>().map_err(|_| 91i64) }}
+            }}
+            fn main() -> Result<i64, i64> {{ Ok(read("42")? as i64) }}
+        "#
+        );
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn while_let_loops_while_the_value_matches() {
     if !super::jit::host_supports_jit() {
         return;
@@ -573,6 +604,84 @@ fn while_let_loops_while_the_value_matches() {
             "{source}"
         );
     }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_loop_in_the_position_of_a_value_runs_its_body() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("loop-values.rs");
+    for (statement, expected) in [
+        ("let _ = while n < 3 { n += 1; };", 3),
+        ("let _ = for index in 0..3 { n += 1; };", 3),
+        ("let _ = loop { n += 1; if n >= 3 { break; } };", 3),
+    ] {
+        // A loop has no value. Used as one, it still runs for its effect.
+        fs::write(
+            &path,
+            format!("fn main() -> i64 {{ let mut n = 0; {statement} n }}"),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{statement}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{statement}"
+        );
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_labelled_jump_is_refused_instead_of_leaving_the_innermost_loop() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("labelled-jump.rs");
+    // A loop carries no label in the intermediate code, so the jump is
+    // refused where the entry reaches it.
+    fs::write(
+        &path,
+        "fn main() -> i64 { 'outer: loop { loop { break 'outer; } } 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    let error = format!("{:?}", report.reason);
+    assert!(!report.success, "{report:?}");
+    assert!(
+        error.contains("labelled `break` is not supported"),
+        "{error}"
+    );
+    // Where the entry cannot reach it, the jump is information only.
+    fs::write(
+        &path,
+        "fn dead() -> i64 { 'outer: loop { loop { continue 'outer; } } 42 } fn main() -> i64 { 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
     fs::remove_file(&path).unwrap();
 }
 
@@ -703,6 +812,8 @@ fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     }
     let path = temp_path("source-trait-bounds-refusal.rs");
     for source in [
+        "fn unrelated(){struct Local;impl Local{}}#[cfg(feature=\"maybe\")]trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "fn unrelated(){struct Local;impl Local{}}use other::Read;trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Read+Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose(row:&impl Mark)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
         "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
@@ -1062,6 +1173,16 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "struct Row{tag:bool}impl Row{fn is_some(&self)->bool{!self.tag}}fn main()->i64{let x=Row{tag:false};if x.is_some(){42}else{9}}",
         "use core::option::Option::{Some as Present,None as Empty};type Maybe=Option<u32>;fn read()->Maybe{Present(42)}fn main()->i64{match read(){Empty=>9,Present(value)=>value as i64,_=>0}}",
         "fn read()->Option<Option<u32>>{Some(Some(42))}fn main()->i64{match read(){Some(Some(value))=>value as i64,_=>9}}",
+        "fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((None,x))=&v{f(x)}else{42}}",
+        "fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((None,true));if let Some((None,x))=&v{f(x)}else{7}}",
+        "const flag:bool=false;fn main()->i64{let v:Option<bool>=Some(true);if let Some(FLAG)=&v{if *FLAG && !flag{42}else{9}}else{0}}",
+        "mod hidden{const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{if *flag{42}else{9}}else{0}}",
+        "mod hidden{#[cfg(custom)]const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{if *flag{42}else{9}}else{0}}",
+        "struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:FLAG}=>if FLAG{42}else{9},_=>7}}",
+        "const S:bool=false;struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:x}=>if x{42}else{7},_=>7}}",
+        "struct Wrapper{inner:Option<Option<i64>>}fn main()->i64{let v=Wrapper{inner:Some(Some(1))};match v{Wrapper{inner:Some(Some(1))}=>42,_=>7}}",
+        "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(Some(1),true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{42}}",
+        "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(None,true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{7}}",
         "fn id<T>(value:Option<T>)->Option<T>{value}fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=id(read())else{return 9;};value as i64}",
         "fn read(value:Option<u32>)->i64{match value{Some(value)=>value as i64,_=>9}}fn main()->i64{read(Some(42))}",
         "use core::option::Option::*;fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
@@ -1102,6 +1223,11 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
     }
     for source in [
         "fn main()->i64{let (0,value)=(1,9)else{(0,42)};value}",
+        "const FLAG:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((Some(x),FLAG))=&v{f(x)}else{42}}",
+        "const flag:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),false));if let Some((Some(x),flag))=&v{f(x)}else{42}}",
+        "mod hidden{pub const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{7}else{0}}",
+        "mod hidden{#[cfg(custom)]pub const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{7}else{0}}",
+        "const FLAG:bool=false;struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:FLAG}=>7,_=>42}}",
         "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{match First::Tag{Tag=>9,_=>42}}",
         "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{if false{match First::Tag{Tag=>9,_=>42};}42}",
         "fn read()->Option<u32>{Some(42u64)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
@@ -13907,4 +14033,149 @@ fn two_packages_may_not_offer_the_same_name() {
             .is_some_and(|error| error.contains("`demo_f` is offered by two packages")),
         "{report:?}"
     );
+}
+/// A manifest that makes a package depend on a crate of Rust.
+const RUST_PACKAGE_MANIFEST: &str = "name: sample\nversion: 0.1.0\ndependencies:\n  inuit-abi:\n    kind: rust\n    version: 0.1.0\n";
+
+#[test]
+fn nine_argument_c_externs_work_with_and_without_a_rust_dependency() {
+    let folder = temp_path("rust-package-interface");
+    fs::create_dir_all(&folder).unwrap();
+    for (rust, manifest) in [
+        (false, "name: sample\nversion: 0.1.0\n"),
+        (true, RUST_PACKAGE_MANIFEST),
+    ] {
+        fs::write(folder.join("inauguration.package"), manifest).unwrap();
+        for (result, expected) in [
+            ("42", 42),
+            ("ninth(1, 2, 3, 4, 5, 6, 7, 8, 123456789)", 123456789),
+        ] {
+            let source = folder.join(format!("probe-{rust}.in"));
+            fs::write(&source, format!(
+                "extern c fn ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int\n\
+                 fn probe() -> Int {{ return {result}; }}\n"
+            )).unwrap();
+            let out = folder.join("probe.o");
+            let mut request = default_request(
+                source,
+                CompileTarget::Native,
+                Some("probe"),
+                Some(out.clone()),
+            );
+            request.linkage = NativeLinkage::StaticLib;
+            request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+            let report = compile_owned(&request);
+            assert!(
+                report.success && report.rust_crate == rust,
+                "expected {expected}: {report:?}"
+            );
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            {
+                let harness = folder.join("check.c");
+                let program = folder.join("check");
+                fs::write(
+                    &harness,
+                    r#"
+extern long probe(void);
+long ninth(long a, long b, long c, long d, long e, long f, long g, long h, long i) { return i; }
+int main(void) { return probe() != EXPECTED; }
+"#,
+                )
+                .unwrap();
+                assert!(
+                    std::process::Command::new("cc")
+                        .arg(format!("-DEXPECTED={expected}L"))
+                        .arg(harness)
+                        .arg(&out)
+                        .arg("-o")
+                        .arg(&program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert!(
+                    std::process::Command::new(program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
+    const PLAIN: &str = "name: sample\nversion: 0.1.0\n";
+    let workspace = temp_path("rust-package-project");
+    let folder = workspace.join("sample");
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("call.in");
+    let manifest = folder.join("inauguration.package");
+    let out = workspace.join("sample.o");
+    let request = |path: PathBuf| {
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.linkage = NativeLinkage::StaticLib;
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        request
+    };
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+    fs::write(&source, "fn main( -> Int { return 1; }").unwrap();
+    for path in [&source, &folder] {
+        let failed = compile_owned(&request(path.clone()));
+        assert_eq!(failed.reason_code.as_deref(), Some("frontend-parse-failed"));
+        assert!(!failed.success && failed.rust_crate, "{failed:?}");
+    }
+
+    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
+    for contents in [
+        "name: sample\nversion: 0.1.0\ndependencies:\n  serde:\n    kind: cargo\n    version: 1.0\n",
+        PLAIN,
+        "this is not a manifest",
+    ] {
+        fs::write(&manifest, contents).unwrap();
+        let report = compile_owned(&request(source.clone()));
+        assert!(report.success, "{contents}: {:?}", report.reason);
+        assert!(!report.rust_crate);
+    }
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+    let mut missing_out = request(source.clone());
+    missing_out.out = None;
+    let rejected = compile_owned(&missing_out);
+    assert!(!rejected.success && rejected.rust_crate);
+    fs::write(&manifest, PLAIN).unwrap();
+    let plain = compile_owned(&missing_out);
+    assert!(!plain.cache_hit && !plain.rust_crate);
+    assert_eq!(
+        plain.reason.as_deref(),
+        Some("native compile requires --out executable path")
+    );
+
+    // Successful builds can reuse the artifact as the manifest changes.
+    for path in [source, folder] {
+        let request = request(path);
+        let plain = compile_owned(&request);
+        assert!(plain.success && !plain.rust_crate, "{plain:?}");
+        fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+        let linked = compile_owned(&request);
+        assert!(
+            linked.success && linked.cache_hit && linked.rust_crate,
+            "{linked:?}"
+        );
+        assert!(
+            serde_json::to_value(&linked)
+                .unwrap()
+                .get("rust_crate")
+                .is_none()
+        );
+        fs::write(&manifest, PLAIN).unwrap();
+        let plain = compile_owned(&request);
+        assert!(
+            plain.success && plain.cache_hit && !plain.rust_crate,
+            "{plain:?}"
+        );
+    }
+    fs::remove_dir_all(workspace).unwrap();
 }

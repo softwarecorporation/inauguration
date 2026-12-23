@@ -40,6 +40,10 @@ pub struct PackageDependency {
 }
 
 impl PackageDependency {
+    pub fn is_rust(&self) -> bool {
+        matches!(&self.kind, Some(kind) if kind == "rust")
+    }
+
     pub fn resolved_source_path(&self) -> Option<PathBuf> {
         if let Some(source) = self.source.as_deref().filter(|value| !value.is_empty())
             && (self.kind.as_deref() == Some("path")
