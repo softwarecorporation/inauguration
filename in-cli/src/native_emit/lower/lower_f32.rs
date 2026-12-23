@@ -1,4 +1,4 @@
-//! Try registers alone first, then four-byte slots across calls and joins.
+//! Try registers alone first, then typed slots across calls and joins.
 //! Discard both instructions and call sites if an operation needs the general path.
 use super::{
     CodeEmitter, Expr, FunctionInfo, FunctionReferenceKind, PendingCall, Stmt, Typ, aarch64,
@@ -11,10 +11,13 @@ pub(super) fn lower(
     func: &FunctionInfo,
     functions: &HashMap<String, FunctionInfo>,
 ) -> Option<(CodeEmitter, Vec<PendingCall>)> {
-    let integer_result = func.ret == Typ::Int && func.float_params.contains(&32);
+    // A bit-preserving C wrapper can have an entirely integer signature.
+    let bits_wrapper = matches!(func.body.as_slice(),
+        [Stmt::Return(Some(Expr::Unary { op, .. }))] if op == "float-to-bits-f32");
+    let integer_result = func.ret == Typ::Int && (func.float_params.contains(&32) || bits_wrapper);
     if (!integer_result && func.float_result != Some(32))
         || func.params.len() > 8
-        || func.float_params.len() != func.params.len()
+        || (!func.float_params.is_empty() && func.float_params.len() != func.params.len())
     {
         return None;
     }
@@ -39,7 +42,7 @@ pub(super) fn lower(
         let mut floats = 0;
         let mut words = 0;
         for (i, param) in func.params.iter().enumerate() {
-            let register = match (&param.1, func.float_params[i]) {
+            let register = match (&param.1, func.float_params.get(i).copied().unwrap_or(0)) {
                 (Typ::Float, 32) => {
                     floats += 1;
                     Register::Single(floats - 1)
@@ -134,6 +137,14 @@ impl<'a> Registers<'a> {
     fn statements(&mut self, body: &'a [Stmt]) -> Option<()> {
         for stmt in body {
             match stmt {
+                Stmt::Let(name, Some(Typ::Int), value)
+                | Stmt::Let(name, None, value @ (Expr::Index { .. } | Expr::IntLit(_)))
+                    if self.framed =>
+                {
+                    self.word(value)?;
+                    let location = self.spill(Register::Word(9))?;
+                    self.names.insert(name, location);
+                }
                 Stmt::Let(name, None | Some(Typ::Float), value) => {
                     let reg = self.value(value)?;
                     let mut location = Register::Single(reg);
@@ -143,11 +154,17 @@ impl<'a> Registers<'a> {
                     self.names.insert(name, location);
                 }
                 Stmt::Assign(name, value) if self.framed => {
-                    let Register::SavedSingle(slot) = *self.names.get(name.as_str())? else {
-                        return None;
-                    };
-                    let reg = self.value(value)?;
-                    self.code.emit_u32(aarch64::str_s(reg, SP, slot));
+                    match *self.names.get(name.as_str())? {
+                        Register::SavedSingle(slot) => {
+                            let reg = self.value(value)?;
+                            self.code.emit_u32(aarch64::str_s(reg, SP, slot));
+                        }
+                        Register::SavedWord(slot) => {
+                            self.word(value)?;
+                            self.code.emit_u32(aarch64::str64(9, SP, slot));
+                        }
+                        _ => return None,
+                    }
                 }
                 Stmt::If {
                     cond: Expr::Binary { op, lhs, rhs },
@@ -194,9 +211,9 @@ impl<'a> Registers<'a> {
         Some(())
     }
 
-    // X9 holds the word and X10 the immediate. Restrict the right operand
+    // X9 holds the word and X10 the immediate or index. Restrict the right operand
     // to a literal so nested expressions never spill a live word.
-    fn word(&mut self, value: &Expr) -> Option<()> {
+    fn word(&mut self, value: &'a Expr) -> Option<()> {
         match value {
             Expr::Ident(name) => match *self.names.get(name.as_str())? {
                 Register::Word(reg) => self.code.emit_u32(aarch64::mov_reg64(9, reg)),
@@ -204,11 +221,18 @@ impl<'a> Registers<'a> {
                 _ => return None,
             },
             Expr::Index { base, index } if matches!(base.as_ref(), Expr::Ident(_)) => {
-                let Expr::IntLit(i @ 0..=4095) = index.as_ref() else {
+                if let Expr::IntLit(i @ 0..=4095) = index.as_ref() {
+                    self.word(base)?;
+                    self.code.emit_u32(aarch64::ldr64(9, 9, *i as u32 * 8));
+                } else if matches!(index.as_ref(), Expr::Ident(_)) {
+                    // Loading the base identifier only touches X9. LDR scales X10 by eight.
+                    self.word(index)?;
+                    self.code.emit_u32(aarch64::mov_reg64(10, 9));
+                    self.word(base)?;
+                    self.code.emit_u32(aarch64::ldr64_reg_offset(9, 9, 10));
+                } else {
                     return None;
-                };
-                self.word(base)?;
-                self.code.emit_u32(aarch64::ldr64(9, 9, *i as u32 * 8));
+                }
             }
             Expr::IntLit(n) => self.code.emit_insns(&aarch64::load_i64(9, *n)),
             // FCVTZ saturates in the destination width and maps NaN to zero.
@@ -255,7 +279,7 @@ impl<'a> Registers<'a> {
         (reg < 32).then_some(reg)
     }
 
-    fn call(&mut self, callee: &Expr, args: &[Expr]) -> Option<u8> {
+    fn call(&mut self, callee: &Expr, args: &'a [Expr]) -> Option<u8> {
         let Expr::Ident(name) = callee else {
             return None;
         };
@@ -319,8 +343,78 @@ impl<'a> Registers<'a> {
         Some(result)
     }
 
-    fn value(&mut self, value: &Expr) -> Option<u8> {
+    fn value(&mut self, value: &'a Expr) -> Option<u8> {
         match value {
+            // min/max expand into scoped temporaries and lazy conditionals. Preserve
+            // their NaN payload and signed-zero rules rather than substituting FMIN.
+            Expr::Block {
+                body,
+                result: Some(result),
+            } if self.framed => {
+                let names = self.names.clone();
+                let saved = self.bytes;
+                for statement in body {
+                    let Stmt::Let(name, None | Some(Typ::Float), expr) = statement else {
+                        return None;
+                    };
+                    let reg = self.value(expr)?;
+                    let location = self.spill(Register::Single(reg))?;
+                    self.names.insert(name, location);
+                }
+                let reg = self.value(result)?;
+                self.names = names;
+                self.bytes = saved;
+                Some(reg)
+            }
+            Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } if self.framed => {
+                if let Expr::BoolLit(test) = cond.as_ref() {
+                    return self.value(if *test { then_expr } else { else_expr });
+                }
+                let Expr::Binary { op, lhs, rhs } = cond.as_ref() else {
+                    return None;
+                };
+                let next = self.next;
+                let compare_words =
+                    matches!(op.as_str(), "==" | "!=") && matches!(rhs.as_ref(), Expr::IntLit(0));
+                if compare_words {
+                    self.word(lhs)?;
+                    self.code.emit_u32(aarch64::cmp_reg64(9, 31));
+                } else {
+                    let left = self.value(lhs)?;
+                    let right = self.value(rhs)?;
+                    self.code.emit_u32(aarch64::fcmp_s(left, right));
+                }
+                let skip = super::lower_util::comparison_cond(op, !compare_words).ok()? ^ 1;
+                let branch = self.code.emit_insn(aarch64::b_cond(skip, 0));
+                self.next = next;
+                let yes = self.value(then_expr)?;
+                if yes != next {
+                    self.code.emit_u32(aarch64::fmov_s(next, yes));
+                }
+                let end = self.code.emit_insn(aarch64::b(0));
+                let offset = self.code.len() - branch;
+                if offset >= 1 << 20 {
+                    return None;
+                }
+                self.code
+                    .patch_u32(branch, aarch64::b_cond(skip, offset as i32));
+                self.next = next;
+                let no = self.value(else_expr)?;
+                if no != next {
+                    self.code.emit_u32(aarch64::fmov_s(next, no));
+                }
+                let offset = self.code.len() - end;
+                if offset >= 1 << 27 {
+                    return None;
+                }
+                self.code.patch_u32(end, aarch64::b(offset as i32));
+                self.next = next;
+                self.allocate()
+            }
             Expr::Ident(name) => match *self.names.get(name.as_str())? {
                 Register::Single(reg) => Some(reg),
                 Register::SavedSingle(slot) => {

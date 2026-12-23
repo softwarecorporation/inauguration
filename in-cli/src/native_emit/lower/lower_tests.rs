@@ -1479,6 +1479,7 @@ fn chain(a: f32, b: f32) -> f32 {
 fn wide(a: Float, b: Float) -> f32 { return a - b; }
 fn root(x: f32) -> f32 { return x.sqrt(); }
 fn bits(x: Int) -> Int { return f32_from_bits(x).sqrt().to_bits(); }
+fn carrier(x: Int) -> Int { let a = f32_from_bits(x); return a.sqrt().to_bits(); }
 "#,
     )
     .unwrap();
@@ -1506,7 +1507,60 @@ fn bits(x: Int) -> Int { return f32_from_bits(x).sqrt().to_bits(); }
     // Rounding the result must not round the inputs before subtraction.
     assert!(instructions("wide").contains(&aarch64::fsub_d(0, 0, 1)));
     assert_eq!(instructions("root"), [0x1E21_C010, aarch64::fmov_s(0, 16)]);
-    assert!(instructions("bits").contains(&aarch64::fsqrt_s(0, 0)));
+    assert!(instructions("bits").contains(&aarch64::fsqrt_s(17, 16)));
+    // A local keeps this function out of the single-return bits fast path.
+    assert!(instructions("carrier").contains(&aarch64::fsqrt_s(0, 0)));
+}
+
+const INDEXED_F32: &str = r#"
+fn pick(a: f32, b: f32, words: Int) -> f32 {
+  let index = 2;
+  if a < b {
+    index = 1;
+    if a < 0.0 { index = 0; }
+  }
+  let bits = words[index];
+  return f32_from_bits(bits).min(b).max(a);
+}
+fn pickbits(a: Int, b: Int, words: Int) -> Int {
+  return pick(f32_from_bits(a), f32_from_bits(b), words).to_bits();
+}
+"#;
+
+#[test]
+fn native_f32_indexed_words_and_bits_wrapper_stay_single_precision() {
+    let mut module = crate::in_lang_parse::parse_in_library_source(INDEXED_F32).unwrap();
+    let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
+    let lowered = lower_native_module(&module, "pick", NativeLinkage::StaticLib).unwrap();
+    let instructions: Vec<_> = lowered
+        .code
+        .chunks_exact(4)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    assert!(instructions.contains(&aarch64::ldr64_reg_offset(9, 9, 10)));
+    assert!(
+        !instructions
+            .iter()
+            .any(|insn| insn & !1023 == aarch64::fcvt_d_s(0, 0))
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_f32_indexed_words_survive_joins_and_min_max() {
+    let output = c_program_calling(
+        INDEXED_F32,
+        r#"
+#include <stdio.h>
+extern long pickbits(long, long, const long *);
+int main(void) {
+    long words[] = {0x1234567880000000, 0x3f800000, 0x40400000};
+    printf("%lx %lx %lx\n", pickbits(0xbf800000, 0x40000000, words),
+        pickbits(0, 0x40000000, words), pickbits(0x7fc00123, 0x40800000, words));
+}"#,
+    );
+    assert_eq!(output.trim(), "80000000 3f800000 40400000");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
