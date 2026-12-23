@@ -1777,7 +1777,7 @@ fn option_map_of_a_function_with_a_float_passes_the_float_in_native_code() {
         rhs: Box::new(right),
     };
     // `Option::map(opt, half)`, with the value of the option a 64-bit float.
-    let module = UnifiedModule::new(vec![
+    let mut module = UnifiedModule::new(vec![
         Decl::Function {
             name: "half".into(),
             params: vec![("value".into(), Typ::Float)],
@@ -1809,6 +1809,8 @@ fn option_map_of_a_function_with_a_float_passes_the_float_in_native_code() {
     // In the JIT the argument and the result pass in integer registers, and
     // in native code in registers of floats. Both must give the same value.
     let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(signatures);
     let native = lower_native_module(&module, "main", NativeLinkage::StaticLib).expect("lower");
     for lowered in [&lowered, &native] {
         assert!(
@@ -1828,6 +1830,29 @@ fn option_map_of_a_function_with_a_float_passes_the_float_in_native_code() {
         let option: [i64; 2] = [1, (7.5_f64).to_bits() as i64];
         let actual = unsafe { rt.invoke("main", &[option.as_ptr() as i64]) };
         assert_eq!(actual, Some(1 + (3.75_f64).to_bits() as i64));
+    }
+}
+
+#[test]
+fn arm64_static_libraries_require_recorded_float_widths() {
+    for source in [
+        "pub fn answer(x: f32) -> i64 { x as i64 }",
+        "pub fn answer() -> f64 { 1.5 }",
+    ] {
+        let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        for target in [
+            "aarch64-linux-android",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+        ] {
+            let error =
+                lower_native_module_for_target(&module, "answer", NativeLinkage::StaticLib, target)
+                    .expect_err(source);
+            assert!(
+                error.contains("missing float signature for `answer`"),
+                "{target}: {error}"
+            );
+        }
     }
 }
 
@@ -4190,7 +4215,8 @@ fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
         "fn take(words: Int) -> Float {\n  let value: f32 = f32_from_bits(words[2])\n  return value\n}\nfn named(words: Int) -> Float {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value\n}\n",
     )
     .unwrap();
-    crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(signatures);
     let lowered = lower_native_module(&module, "take", NativeLinkage::StaticLib)
         .expect("a word read through a pointer has the type of a word");
     assert!(lowered.exports.iter().any(|export| export.name == "take"));

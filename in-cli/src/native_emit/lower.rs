@@ -834,6 +834,25 @@ pub fn lower_module_with_jobs(
         !name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry
     });
     names.sort();
+    // Rust's Core IR retains Float but not its ABI width. Without a recorded
+    // width a C call would silently use an integer register instead of S/D.
+    if is_native_mode() && linkage == NativeLinkage::StaticLib {
+        for name in &names {
+            let func = &functions[name];
+            if func.body.is_empty() && !called.contains(name) {
+                continue;
+            }
+            if (func.ret == Typ::Float && func.float_result.is_none())
+                || func.params.iter().enumerate().any(|(i, (_, ty))| {
+                    *ty == Typ::Float && !matches!(func.float_params.get(i), Some(32 | 64))
+                })
+            {
+                return Err(format!(
+                    "native-lower: AArch64 missing float signature for `{name}`"
+                ));
+            }
+        }
+    }
     // A function without a body is a declaration. Native code does not define
     // it: a call refers to the library that defines it.
     if is_native_mode() {

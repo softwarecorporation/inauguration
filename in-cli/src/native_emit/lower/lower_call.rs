@@ -1623,7 +1623,7 @@ pub(crate) fn lower_struct_call_arg(
 /// Puts the carrier in `rd` into the register of floats `fp` as a 32-bit
 /// float. A float that is not a number changes by whole numbers and keeps
 /// every bit. The registers x2 and x3 are borrowed and given back.
-fn carrier_to_f32_register(emitter: &mut CodeEmitter, rd: u8, fp: u8) {
+pub(super) fn carrier_to_f32_register(emitter: &mut CodeEmitter, rd: u8, fp: u8) {
     super::lower_expr::emit_f32_bit_conversion(emitter, rd, true);
     emitter.emit_u32(aarch64::fmov_s_from_gp(fp, rd));
 }
@@ -1631,7 +1631,7 @@ fn carrier_to_f32_register(emitter: &mut CodeEmitter, rd: u8, fp: u8) {
 /// Makes the 32-bit float in the register of floats `fp` the carrier in `rd`,
 /// with every bit of a float that is not a number. The registers x2 and x3
 /// are borrowed and given back.
-fn f32_register_to_carrier(emitter: &mut CodeEmitter, fp: u8, rd: u8) {
+pub(super) fn f32_register_to_carrier(emitter: &mut CodeEmitter, fp: u8, rd: u8) {
     emitter.emit_u32(aarch64::fmov_s_to_gp(rd, fp));
     super::lower_expr::emit_f32_bit_conversion(emitter, rd, false);
 }
