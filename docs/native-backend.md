@@ -115,6 +115,10 @@ For iOS, its simulator and Mac Catalyst, use `--linkage static-lib` and select t
 
 On Intel, `x86_64-apple-ios` selects the simulator, `x86_64-apple-ios-macabi` selects Mac Catalyst and `x86_64-apple-darwin` selects macOS. All three support static libraries only. Scalar exports use the System V ABI. The linker resolves direct external calls; the compiler rejects imported float signatures, absolute references and writable data.
 
+On Intel Apple and x86-64 Android, C callers can also pass records of two or four `f32` fields by value. Two fields share one SSE register. If the remaining registers cannot hold the entire record, the caller passes it on the stack. The compiler rejects other by-value record parameters and record results on these exports.
+
+The `.in` and `.icore` frontends record scalar float widths before lowering. If a frontend leaves only a `Float` carrier, the ARM64, Microsoft x64 and Intel Apple or Android static library backends reject the export. For example, a Rust `f32` parameter without width metadata cannot safely be read as a C `double`.
+
 For 64-bit Android, `--linkage static-lib` produces a position-independent ELF object for the NDK linker. The compiler rejects absolute text relocations. On x86-64, scalar float exports use the System V ABI; imported float signatures are unsupported. Neither mobile backend builds the final application or shared library. ARMv7 Android is unsupported.
 
 `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf` also emit minimal Linux executables for the same const-evaluated scalar subset. They use target-native Linux `exit` syscalls and are checked structurally on all hosts, with QEMU runtime checks when `qemu-aarch64` or `qemu-arm` is installed.

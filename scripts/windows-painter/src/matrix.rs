@@ -4,6 +4,34 @@ use inuit_soft::{paint, scratch_bytes, Target};
 
 const LEN: usize = 32 * 24 * 4;
 
+// Painting calls clip-radius internally, bypassing its exported C adapter.
+// Call that same symbol with packed records to check the platform ABI too.
+fn packed_corners() -> bool {
+    #[repr(C)]
+    struct ClipBox(f32, f32, f32, f32);
+    #[repr(C)]
+    struct ClipPoint(f32, f32);
+    extern "C" {
+        #[link_name = "clip-radius"]
+        fn radius(rect: ClipBox, point: ClipPoint, radii: *const usize) -> f32;
+    }
+    let radii = [1.25_f32, 2.5, 9.0, 3.75].map(|r| r.to_bits() as usize);
+    // The midpoint belongs to the bottom right. Height limits its radius to 4.
+    for (x, y, expected) in [
+        (-2., 8., 1.25),
+        (7., 8., 2.5),
+        (7., 11., 4.),
+        (-2., 11., 3.75),
+    ] {
+        // SAFETY: the pinned helper reads one of the four live radius words.
+        let actual = unsafe { radius(ClipBox(-3., 7., 20., 8.), ClipPoint(x, y), radii.as_ptr()) };
+        if actual != expected {
+            return false;
+        }
+    }
+    true
+}
+
 fn render(records: &[DrawRecord], buf: &mut [u8; LEN + 32]) -> bool {
     buf.fill(19);
     paint(
@@ -24,6 +52,9 @@ fn render(records: &[DrawRecord], buf: &mut [u8; LEN + 32]) -> bool {
 
 // Return the failing fixture and check to no_std callers without a console.
 pub fn verify(corrupt: bool) -> u32 {
+    if !packed_corners() {
+        return 9;
+    }
     let screen = [0., 0., 32., 24.];
     let mut rect = DrawRecord::fill([1.25, 2.5, 27.25, 20.5], screen, 0x3366cc80);
     rect.detail = [11.5, 2.75, 3., 6.25];
