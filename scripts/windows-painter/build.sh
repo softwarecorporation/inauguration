@@ -4,7 +4,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 target=x86_64-pc-windows-msvc
-rev=3c583ac3bf0c21690bff7abfc59767ceccfa95c0
+rev=fd10dd6184791726a89a027e87673c837191322b
 export CARGO_TARGET_DIR="$root/in-cli/target"
 cargo build --manifest-path "$root/in-cli/Cargo.toml" --locked --bin in -j 6
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
@@ -14,7 +14,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 curl -fsSL --retry 3 "https://codeload.github.com/softwarecorporation/inuit/tar.gz/$rev" -o inuit.tar.gz
-echo '387ea3271c25e87e980a6239779a49d767ee967219b50d51dddb7c1d8b6fa04b  inuit.tar.gz' | sha256sum -c -
+echo 'b946e0e9cb75979c8bb29203dba894d217d466d3bf43d121347b86c5ec54830d  inuit.tar.gz' | sha256sum -c -
 mkdir inuit
 tar -xzf inuit.tar.gz --strip-components=1 -C inuit
 cp -r "$root/scripts/windows-painter" painter
