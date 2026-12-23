@@ -1280,13 +1280,16 @@ pub(crate) fn lower_unary(
             // The f64 Float ABI already carries the identical bits in an X register.
             Ok(())
         }
-        "float-cast-f32" | "float-cast-f64" => {
+        "float-cast-f32" | "float-cast-f64" | "float-sqrt-f32" => {
             if native_expr_type(expr, ctx, functions) != Some(Typ::Float) {
-                return Err("native-lower: floating width cast needs Float".into());
+                return Err(format!("native-lower: {op} needs Float"));
             }
-            if op == "float-cast-f32" {
+            if op != "float-cast-f64" {
                 emitter.emit_u32(aarch64::fmov_from_gp(rd, rd));
                 emitter.emit_u32(aarch64::fcvt_s_d(rd, rd));
+                if op == "float-sqrt-f32" {
+                    emitter.emit_u32(aarch64::fsqrt_s(rd, rd));
+                }
                 emitter.emit_u32(aarch64::fcvt_d_s(rd, rd));
                 emitter.emit_u32(aarch64::fmov_to_gp(rd, rd));
             }
@@ -1945,7 +1948,10 @@ fn native_expr_type_with_bindings(
         Expr::Unary { op, .. }
             if crate::core_ir::integer_float_cast_spec(op).is_some()
                 || crate::core_ir::bits_to_float_width(op).is_some()
-                || matches!(op.as_str(), "float-cast-f32" | "float-cast-f64") =>
+                || matches!(
+                    op.as_str(),
+                    "float-cast-f32" | "float-cast-f64" | "float-sqrt-f32"
+                ) =>
         {
             Some(Typ::Float)
         }

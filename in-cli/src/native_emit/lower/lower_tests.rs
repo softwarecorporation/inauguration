@@ -1470,8 +1470,18 @@ fn c_program_calling(source: &str, program: &str) -> String {
 #[test]
 fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
     let mut module = crate::in_lang_parse::parse_in_library_source(
-        "fn chain(a: f32, b: f32) -> f32 {\n  let sum: f32 = a + b;\n  let delta: f32 = sum - a;\n  return (delta * b) / a;\n}\nfn wide(a: Float, b: Float) -> f32 { return a - b; }",
-    ).unwrap();
+        r#"
+fn chain(a: f32, b: f32) -> f32 {
+  let sum: f32 = a + b;
+  let delta: f32 = sum - a;
+  return (delta * b) / a;
+}
+fn wide(a: Float, b: Float) -> f32 { return a - b; }
+fn root(x: f32) -> f32 { return x.sqrt(); }
+fn bits(x: Int) -> Int { return f32_from_bits(x).sqrt().to_bits(); }
+"#,
+    )
+    .unwrap();
     let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
     let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
     let lowered = lower_native_module(&module, "chain", NativeLinkage::StaticLib).unwrap();
@@ -1495,6 +1505,8 @@ fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
     );
     // Rounding the result must not round the inputs before subtraction.
     assert!(instructions("wide").contains(&aarch64::fsub_d(0, 0, 1)));
+    assert_eq!(instructions("root"), [0x1E21_C010, aarch64::fmov_s(0, 16)]);
+    assert!(instructions("bits").contains(&aarch64::fsqrt_s(0, 0)));
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

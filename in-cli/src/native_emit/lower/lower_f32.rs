@@ -331,6 +331,12 @@ impl<'a> Registers<'a> {
                 _ => None,
             },
             Expr::Call { callee, args } if self.framed => self.call(callee, args),
+            Expr::Unary { op, expr } if op == "float-sqrt-f32" => {
+                let source = self.value(expr)?;
+                let reg = self.allocate()?;
+                self.code.emit_u32(aarch64::fsqrt_s(reg, source));
+                Some(reg)
+            }
             Expr::Unary { op, expr } if op == "int-to-float-f32" => {
                 self.word(expr)?;
                 let reg = self.allocate()?;

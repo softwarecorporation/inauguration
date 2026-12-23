@@ -3068,7 +3068,10 @@ fn scalar_expr_type_with_bindings(
         Expr::Unary { op, .. }
             if crate::core_ir::integer_float_cast_spec(op).is_some()
                 || crate::core_ir::bits_to_float_width(op).is_some()
-                || matches!(op.as_str(), "float-cast-f32" | "float-cast-f64") =>
+                || matches!(
+                    op.as_str(),
+                    "float-cast-f32" | "float-cast-f64" | "float-sqrt-f32"
+                ) =>
         {
             Some(Typ::Float)
         }
@@ -5935,15 +5938,24 @@ fn lower_unary_expr(
             emitter.emit_insns(&[0xFF, 0xD0]);
             emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
         }
-        "float-cast-f32" | "float-cast-f64" => {
+        "float-cast-f32" | "float-sqrt-f32" | "float-cast-f64" => {
             if scalar_expr_type(expr, ctx) != Some(Typ::Float) {
-                return Err("x86_64-lower: floating width cast needs Float".into());
+                return Err(format!("x86_64-lower: {op} needs Float"));
             }
-            if op == "float-cast-f32" && ctx.soft_float {
-                emit_soft_float_call(emitter, &[(RAX, RDI)], "in_soft_round_f32", pending_calls);
-            } else if op == "float-cast-f32" {
+            let sqrt = op == "float-sqrt-f32";
+            if op != "float-cast-f64" && ctx.soft_float {
+                let name = if sqrt {
+                    "in_soft_sqrt_f32"
+                } else {
+                    "in_soft_round_f32"
+                };
+                emit_soft_float_call(emitter, &[(RAX, RDI)], name, pending_calls);
+            } else if op != "float-cast-f64" {
                 emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
                 emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, true));
+                if sqrt {
+                    emitter.emit_insns(&[0xF3, 0x0F, 0x51, 0xC0]); // sqrtss xmm0, xmm0
+                }
                 emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, false));
                 emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, false));
             }
@@ -9881,6 +9893,66 @@ mod software_float_tests {
             if defined {
                 // The function of the module keeps its own meaning: it gives 0.
                 assert_eq!(unsafe { software.invoke("main", &[]) }, Some(0));
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn f32_sqrt_matches_rust_in_registers_and_in_the_guest() {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "fn main(x: Int) -> Int { return f32_from_bits(x).sqrt().to_bits(); }",
+        )
+        .unwrap();
+        crate::core_ir::float32::lower_module(&mut module, false).unwrap();
+        let hosted = lower_module(&module, "main").unwrap();
+        let guest = lower_module_in_software(&module, "main", 0x1000, 0x8000).unwrap();
+        assert!(
+            hosted
+                .code
+                .windows(4)
+                .any(|w| w == [0xf3, 0x0f, 0x51, 0xc0])
+        );
+        assert_eq!(scalar_float_instructions(&guest.code), 0);
+        assert!(
+            guest.externs.is_empty()
+                && guest.relocations.is_empty()
+                && guest.absolute_refs.is_empty()
+        );
+
+        let mut cases = vec![
+            0,
+            0x8000_0000,
+            0x7f80_0000,
+            0xff80_0000,
+            0xbf80_0000,
+            0x8000_0001,
+            0x7f80_0001,
+            0xffc0_0123,
+            0x7f7f_ffff,
+            // Nearest rounding boundaries: remainder == root twice, then root + 2.
+            0x3f80_0001,
+            0x407f_ffff,
+            0x3ffc_114a,
+        ];
+        // Include both neighbors of every power of two.
+        for power in (0..23).map(|n| 1 << n).chain((1..255).map(|e| e << 23)) {
+            cases.extend(power - 1..=power + 1);
+        }
+        let mut state = 42u32;
+        for _ in 0..10_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            cases.push(state & 0x7fff_ffff);
+        }
+        for (path, runtime) in [("guest", load(&guest)), ("hosted", load(&hosted))] {
+            for &bits in &cases {
+                let expected = f32::from_bits(bits).sqrt();
+                let result = unsafe { runtime.invoke("main", &[i64::from(bits)]) }.unwrap();
+                if expected.is_nan() {
+                    assert_eq!(result & 0x7fc0_0000, 0x7fc0_0000, "{path}: {bits:#x}");
+                } else {
+                    assert_eq!(result, i64::from(expected.to_bits()), "{path}: {bits:#x}");
+                }
             }
         }
     }

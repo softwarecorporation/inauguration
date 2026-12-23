@@ -177,6 +177,7 @@ fn reach(px: f32, py: f32, w: f32, h: f32) -> f32 {
 | `value.to_bits()` | the 32 bits of the float, as an `Int` |
 | `f32_from_bits(bits)` | the float with these 32 bits |
 | `value.abs()` | the float without its sign |
+| `value.sqrt()` | the square root rounded to `f32`; preserves signed zero and gives NaN for negative inputs |
 | `value.min(other)`, `value.max(other)` | the smaller or the larger; a float that is not a number loses |
 | `value.floor()`, `value.ceil()`, `value.trunc()` | the nearest whole number below, above, or toward zero |
 | `value.round()` | the nearest whole number; halfway goes away from zero |
