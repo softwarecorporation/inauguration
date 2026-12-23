@@ -1525,6 +1525,14 @@ fn pick(a: f32, b: f32, words: Int) -> f32 {
 fn pickbits(a: Int, b: Int, words: Int) -> Int {
   return pick(f32_from_bits(a), f32_from_bits(b), words).to_bits();
 }
+fn guarded(a: f32, b: f32, words: Int) -> f32 {
+  if a <= 0.0 || f32_from_bits(words[0]) <= 0.0 {
+    let bits = b.to_bits();
+    if bits >= 0x20000000 && bits < 0x5f800000 { return b; }
+  }
+  if a > 0.0 && f32_from_bits(words[1]) > 0.0 { return a; }
+  return 0.0;
+}
 "#;
 
 #[test]
@@ -1554,8 +1562,14 @@ fn native_f32_indexed_words_survive_joins_and_min_max() {
         r#"
 #include <stdio.h>
 extern long pickbits(long, long, const long *);
+extern float guarded(float, float, const long *);
 int main(void) {
     long words[] = {0x1234567880000000, 0x3f800000, 0x40400000};
+    // Short-circuited operands must not read the null pointer.
+    if (guarded(-1, 0x1p-63f, NULL) != 0x1p-63f ||
+        guarded(0, 0x1p-64f, NULL) != 0 || guarded(0, 0x1p64f, NULL) != 0 ||
+        guarded(2, 3, words) != 3 || guarded(2, -1, words) != 2 ||
+        guarded(2, 3, words + 1) != 2) return 1;
     printf("%lx %lx %lx\n", pickbits(0xbf800000, 0x40000000, words),
         pickbits(0, 0x40000000, words), pickbits(0x7fc00123, 0x40800000, words));
 }"#,

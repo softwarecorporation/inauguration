@@ -134,12 +134,67 @@ impl<'a> Registers<'a> {
         Some(())
     }
 
+    // Branch to the caller's destination on `when`, otherwise fall through.
+    fn branch_if(&mut self, cond: &'a Expr, when: bool, sites: &mut Vec<(u32, u8)>) -> Option<()> {
+        let Expr::Binary { op, lhs, rhs } = cond else {
+            return None;
+        };
+        if matches!(op.as_str(), "&&" | "||") {
+            let short = op == "||";
+            if short == when {
+                self.branch_if(lhs, when, sites)?;
+                return self.branch_if(rhs, when, sites);
+            }
+            let mut skip = Vec::new();
+            self.branch_if(lhs, short, &mut skip)?;
+            self.branch_if(rhs, when, sites)?;
+            return self.patch_here(skip);
+        }
+        let next = self.next;
+        let flags = if let Expr::IntLit(n) = rhs.as_ref() {
+            self.word(lhs)?;
+            if *n == 0 {
+                self.code.emit_u32(aarch64::cmp_reg64(9, 31));
+            } else {
+                self.code.emit_insns(&aarch64::load_i64(10, *n));
+                self.code.emit_u32(aarch64::cmp_reg64(9, 10));
+            }
+            super::lower_util::comparison_cond(op, false).ok()?
+        } else {
+            let left = self.value(lhs)?;
+            let right = self.value(rhs)?;
+            self.code.emit_u32(aarch64::fcmp_s(left, right));
+            super::lower_util::comparison_cond(op, true).ok()?
+        };
+        self.next = next;
+        sites.push((self.code.emit_insn(0), flags ^ u8::from(!when)));
+        Some(())
+    }
+
+    fn patch_here(&mut self, sites: Vec<(u32, u8)>) -> Option<()> {
+        for (site, flags) in sites {
+            let offset = self.code.len() - site;
+            if offset >= 1 << 20 {
+                return None;
+            }
+            self.code
+                .patch_u32(site, aarch64::b_cond(flags, offset as i32));
+        }
+        Some(())
+    }
+
     fn statements(&mut self, body: &'a [Stmt]) -> Option<()> {
         for stmt in body {
             match stmt {
-                Stmt::Let(name, Some(Typ::Int), value)
-                | Stmt::Let(name, None, value @ (Expr::Index { .. } | Expr::IntLit(_)))
-                    if self.framed =>
+                Stmt::Let(name, ty, value)
+                    if self.framed
+                        && match ty {
+                            Some(ty) => *ty == Typ::Int,
+                            None => {
+                                matches!(value, Expr::Index { .. } | Expr::IntLit(_))
+                                    || matches!(value, Expr::Unary { op, .. } if op == "float-to-bits-f32")
+                            }
+                        } =>
                 {
                     self.word(value)?;
                     let location = self.spill(Register::Word(9))?;
@@ -167,18 +222,14 @@ impl<'a> Registers<'a> {
                     }
                 }
                 Stmt::If {
-                    cond: Expr::Binary { op, lhs, rhs },
+                    cond,
                     then_body,
                     else_body,
                 } if else_body.is_empty() || self.framed => {
-                    let skip = super::lower_util::comparison_cond(op, true).ok()? ^ 1;
+                    let mut skip = Vec::new();
+                    self.branch_if(cond, false, &mut skip)?;
                     let next = self.next;
-                    let left = self.value(lhs)?;
-                    let right = self.value(rhs)?;
-                    self.code.emit_u32(aarch64::fcmp_s(left, right));
-                    let branch = self.code.emit_insn(aarch64::b_cond(skip, 0));
                     let names = self.names.clone();
-                    self.next = next;
                     if matches!(then_body.last(), Some(Stmt::Return(_))) {
                         self.block(then_body)?;
                     } else if self.framed {
@@ -189,12 +240,7 @@ impl<'a> Registers<'a> {
                     self.names.clone_from(&names);
                     self.next = next;
                     let end = (!else_body.is_empty()).then(|| self.code.emit_insn(aarch64::b(0)));
-                    let offset = self.code.len() - branch;
-                    if offset >= 1 << 20 {
-                        return None;
-                    }
-                    self.code
-                        .patch_u32(branch, aarch64::b_cond(skip, offset as i32));
+                    self.patch_here(skip)?;
                     if let Some(end) = end {
                         self.statements(else_body)?;
                         self.names = names;
@@ -374,34 +420,15 @@ impl<'a> Registers<'a> {
                 if let Expr::BoolLit(test) = cond.as_ref() {
                     return self.value(if *test { then_expr } else { else_expr });
                 }
-                let Expr::Binary { op, lhs, rhs } = cond.as_ref() else {
-                    return None;
-                };
+                let mut skip = Vec::new();
+                self.branch_if(cond, false, &mut skip)?;
                 let next = self.next;
-                let compare_words =
-                    matches!(op.as_str(), "==" | "!=") && matches!(rhs.as_ref(), Expr::IntLit(0));
-                if compare_words {
-                    self.word(lhs)?;
-                    self.code.emit_u32(aarch64::cmp_reg64(9, 31));
-                } else {
-                    let left = self.value(lhs)?;
-                    let right = self.value(rhs)?;
-                    self.code.emit_u32(aarch64::fcmp_s(left, right));
-                }
-                let skip = super::lower_util::comparison_cond(op, !compare_words).ok()? ^ 1;
-                let branch = self.code.emit_insn(aarch64::b_cond(skip, 0));
-                self.next = next;
                 let yes = self.value(then_expr)?;
                 if yes != next {
                     self.code.emit_u32(aarch64::fmov_s(next, yes));
                 }
                 let end = self.code.emit_insn(aarch64::b(0));
-                let offset = self.code.len() - branch;
-                if offset >= 1 << 20 {
-                    return None;
-                }
-                self.code
-                    .patch_u32(branch, aarch64::b_cond(skip, offset as i32));
+                self.patch_here(skip)?;
                 self.next = next;
                 let no = self.value(else_expr)?;
                 if no != next {
