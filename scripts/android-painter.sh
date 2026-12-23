@@ -9,7 +9,10 @@ sdkmanager --install emulator "$image" </dev/null
 test -x "$ANDROID_HOME/emulator/emulator"
 test -f "$ANDROID_HOME/system-images/android-35/default/x86_64/system.img"
 sudo setfacl -m "u:$USER:rw" /dev/kvm
-echo no | avdmanager create avd --name painter --package "$image"
+export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+avdmanager create avd --name painter --package "$image" --device pixel --path "$ANDROID_AVD_HOME/painter.avd"
+emulator -list-avds | grep -Fx painter
 emulator -avd painter -port 5554 -accel on -no-window -no-audio -no-boot-anim -no-snapshot -gpu off &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
