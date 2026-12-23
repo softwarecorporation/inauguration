@@ -17,6 +17,203 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# Android's scalar C ABI can be exercised on Linux without an Android SDK.
+# A floating identity alone can pass by leaving the incoming XMM register alone.
+cat > "$TMP/android.in" <<'SRC'
+extern c fn _adjust(value: Int) -> Int;
+fn adjusted(value: Int) -> Int { return _adjust(value) + 5; }
+fn probe(value: f32) -> f32 { return value; }
+fn difference(a: f32, b: f32) -> f32 { return probe(a) - b; }
+fn mixed(a: f32, b: Int, c: f32, d: Int, e: Int, f: Int, g: f32) -> f32 {
+  if b == 41 { return a - c + g; }
+  return 0.0;
+}
+fn pair(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, left: Int, right: Int) -> Int {
+  left[0] = g + e;
+  right[0] = h - f;
+  return a - b;
+}
+SRC
+env in compile --path "$TMP/android.in" --target native --target-triple x86_64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/x86_64.o" --json > "$TMP/x86_64.json"
+
+# AArch64 ELF must keep distinct C names even when they differ only by '-' and '_'.
+cat >> "$TMP/android.in" <<'SRC'
+extern c fn probe-one(value: Int) -> Int;
+extern c fn probe_one(value: Int) -> Int;
+fn dashed(value: Int) -> Int { return probe-one(value); }
+fn underscored(value: Int) -> Int { return probe_one(value); }
+SRC
+cat > "$TMP/android.c" <<'SRC'
+long _adjust(long n) { return n * 2; }
+#ifdef __aarch64__
+long dash(long) __asm__("probe-one");
+long underscore(long) __asm__("probe_one");
+long dash(long n) { return n + 7; }
+long underscore(long n) { return n - 3; }
+extern long dashed(long), underscored(long);
+#endif
+extern long adjusted(long);
+extern float probe(float), difference(float, float);
+extern float mixed(float, long, float, long, long, long, float);
+extern long pair(long, long, long, long, long, long, long, long, long *, long *);
+int main(void) {
+#ifdef __aarch64__
+    if (dashed(11) != 18 || underscored(11) != 8) return 4;
+#endif
+    static long out[] = {71, -101, 73, -203, 75};
+    if (pair(1, 3, 5, 7, 9, 11, 13, 17, out + 1, out + 3) != -2 ||
+        out[0] != 71 || out[1] != 22 || out[2] != 73 || out[3] != 6 || out[4] != 75) return 2;
+    return adjusted(17) != 39 || probe(-1.25f) != -1.25f ||
+           difference(7.25f, 3.5f) != 3.75f || mixed(1.5f, 41, 3.25f, 2, 3, 4, 8.0f) != 6.25f;
+}
+#ifdef __aarch64__
+__asm__(".global _start\n_start: mov x18,#735\nbl main\ncmp x18,#735\nb.eq 1f\nmov x0,#3\n1: mov x8,#93\nsvc #0");
+#endif
+SRC
+env in compile --path "$TMP/android.in" --target native --target-triple aarch64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/aarch64.o" --json > "$TMP/aarch64.json"
+env in compile --path "$TMP/android.in" --target native --target-triple aarch64-unknown-linux-gnu \
+  --linkage static-lib --profile lean --out "$TMP/arm-linux.o" --json > "$TMP/arm-linux.json"
+for object in aarch64 arm-linux; do
+  for symbol in _adjust probe-one probe_one; do
+    readelf -Wr "$TMP/$object.o" | grep -q "R_AARCH64_CALL26 .* $symbol + 0"
+  done
+done
+cc -fPIC -shared -Wl,-z,text,-z,defs "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android.so"
+cc "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android"
+"$TMP/android"
+
+# The Inuit clip helper passes packed records by value. With seven SSE
+# arguments a quad spills intact, leaving xmm7 free for the trailing scalar.
+cat > "$TMP/records.in" <<'SRC'
+struct Quad { f32 a; f32 b; f32 c; f32 d }
+struct Point { f32 x; f32 y }
+fn ordered(p: Point) -> Int {
+  if p.x < p.y { return 1; }
+  return 0;
+}
+fn clip(q: Quad, p: Point, flag: Int) -> f32 {
+  if flag == 41 { return q.a - q.b + q.c - q.d + p.x - p.y; }
+  return 0.0;
+}
+SRC
+cp "$TMP/records.in" "$TMP/hfa.in"
+cat >> "$TMP/hfa.in" <<'SRC'
+fn tag(p: Point) -> Int { return p.y.to_bits(); }
+fn nested(left: f32, q: Quad, flag: Int, p: Point, right: f32, check: Int) -> f32 {
+  if check == 17 { return left + clip(q, p, flag + ordered(p)) - right; }
+  return 0.0;
+}
+SRC
+cat >> "$TMP/records.in" <<'SRC'
+fn spill(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, q: Quad, h: f32) -> f32 {
+  return g + q.b - q.d + h;
+}
+SRC
+cat > "$TMP/records.c" <<'SRC'
+typedef struct { float a, b, c, d; } Quad;
+typedef struct { float x, y; } Point;
+extern long ordered(Point);
+extern float clip(Quad, Point, long);
+#ifdef __aarch64__
+extern long tag(Point);
+extern float nested(float, Quad, long, Point, float, long);
+#else
+extern float spill(float, float, float, float, float, float, float, Quad, float);
+#endif
+int main(void) {
+    Quad q = {1.25f, 2, 4, 8};
+    if (!ordered((Point){-1, 2}) || ordered((Point){3, 1})) return 2;
+    if (clip(q, (Point){16, 32}, 41) != -20.75f) return 1;
+#ifdef __aarch64__
+    if (tag((Point){3, -9.5f}) != 0xc1180000L) return 3;
+    return nested(10, q, 40, (Point){16, 32}, 0.5f, 17) != -11.25f;
+#else
+    return spill(1, 2, 3, 4, 5, 6, 7, q, 9.5f) != 10.5f;
+#endif
+}
+#ifdef __aarch64__
+__asm__(".global _start\n_start: bl main\nmov x8,#93\nsvc #0");
+#endif
+SRC
+env in compile --path "$TMP/records.in" --target native --target-triple x86_64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/records.o"
+cc "$TMP/records.c" "$TMP/records.o" -o "$TMP/records"
+"$TMP/records"
+
+# SysV only defines the low byte of a Bool argument. Use unsigned long at
+# the C call site to put known garbage above it, including in stack slots.
+cat > "$TMP/bool.in" <<'SRC'
+struct Point { f32 x; f32 y }
+fn take(p: Point, flag: Bool) -> Int {
+  if flag { return 1; }
+  if p.x < p.y { return 0; }
+  return -2;
+}
+fn take_stack(p: Point, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, flag: Bool) -> Int {
+  if p.x >= p.y { return -2; }
+  if flag == false { return 0; }
+  if flag == true { return 1; }
+  return -1;
+}
+fn plain(flag: Bool) -> Int {
+  if flag == false { return 0; }
+  if flag == true { return 1; }
+  return -1;
+}
+fn plain_stack(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, flag: Bool) -> Int {
+  if flag == false { return 0; }
+  if flag == true { return 1; }
+  return -1;
+}
+SRC
+cat > "$TMP/bool.c" <<'SRC'
+#include <stdio.h>
+typedef struct { float x, y; } Point;
+extern long take(Point, unsigned long), plain(unsigned long);
+extern long take_stack(Point, long, long, long, long, long, long, unsigned long);
+extern long plain_stack(long, long, long, long, long, long, unsigned long);
+int main(void) {
+    const Point p = {-1, 2};
+    int failed = 0;
+    for (long expected = 0; expected <= 1; ++expected) {
+        unsigned long word = expected ? 0x101UL : 0x100000000UL;
+        long a = take(p, word), b = take_stack(p, 1, 2, 3, 4, 5, 6, word);
+        long c = plain(word), d = plain_stack(1, 2, 3, 4, 5, 6, word);
+        if (a != expected || b != expected || c != expected || d != expected) {
+            fprintf(stderr, "SysV Bool %#lx: Point reg/stack=%ld/%ld plain reg/stack=%ld/%ld expected=%ld\n",
+                    word, a, b, c, d, expected);
+            failed = 1;
+        }
+    }
+    return failed;
+}
+SRC
+env in compile --path "$TMP/bool.in" --target native --target-triple x86_64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/bool.o"
+cc "$TMP/bool.c" "$TMP/bool.o" -o "$TMP/bool"
+"$TMP/bool"
+
+for target in aarch64-linux-android aarch64-unknown-linux-gnu; do
+  env in compile --path "$TMP/hfa.in" --target native --target-triple "$target" \
+    --linkage static-lib --profile lean --out "$TMP/$target.o"
+  if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
+    clang --target="$target" -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+      "$TMP/records.c" "$TMP/$target.o" -o "$TMP/$target"
+    qemu-aarch64 "$TMP/$target"
+  fi
+done
+
+if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
+  clang --target=aarch64-linux-android24 -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+    "$TMP/android.c" "$TMP/aarch64.o" -o "$TMP/android-arm64"
+  qemu-aarch64 "$TMP/android-arm64"
+  clang --target=aarch64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+    "$TMP/android.c" "$TMP/arm-linux.o" -o "$TMP/linux-arm64"
+  qemu-aarch64 "$TMP/linux-arm64"
+fi
+
 # SysV requires rsp % 16 == 8 at entry, including calls made with a spilled
 # left operand. Read rsp before any C compiler prologue can change it.
 cat > "$TMP/alignment.in" <<'SRC'
@@ -132,6 +329,8 @@ PYREPORT
     exit 1
   fi
 done
+
+python3 scripts/check-guest-tables.py "$TMP"
 
 # The guest x86_64-unknown-none has no vector registers. Its floats are
 # computed in software and give the bits that the registers of this machine

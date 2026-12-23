@@ -306,6 +306,10 @@ pub fn fdiv_s(rd: u8, rn: u8, rm: u8) -> u32 {
     0x1E20_1800 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32)
 }
 
+pub fn fsqrt_s(rd: u8, rn: u8) -> u32 {
+    0x1E21_C000 | ((rn as u32) << 5) | (rd as u32)
+}
+
 // The double-precision forms. `Float` values are `f64` and are moved with the
 // 64-bit `fmov` encodings above, so arithmetic on them must be double precision:
 // the single-precision forms read only the low half of the register and produced

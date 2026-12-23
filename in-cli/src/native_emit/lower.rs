@@ -5,7 +5,7 @@ use crate::inrt;
 use crate::native_emit::aarch64::{self, CodeEmitter, REG_FP};
 use crate::native_emit::macho::{ExportSymbol, MachOLinkage};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// Stable code for a function the native lowerer could not compile.
@@ -17,15 +17,24 @@ pub const DEGRADATION_UNRESOLVED_CALL: &str = "IN3002";
 /// blob small and the `movz` length immediate exact.
 const MAX_TRAP_MESSAGE: usize = 400;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeMode {
+    Jit,
+    NativeWithRuntime,
+    Elf,
+}
+
+fn is_native_mode() -> bool {
+    TL_NATIVE_MODE.get() != NativeMode::Jit
+}
+
 thread_local! {
     /// Collector for external symbol references during lowering.
     /// `lower_call` pushes (instruction_offset, symbol_name) when a function
     /// is not in the table and native mode is active.
     pub(crate) static TL_EXTERNAL_REFS: RefCell<Vec<(u32, String)>> = const { RefCell::new(Vec::new()) };
-    /// Set true before native binary compilation (false for JIT).
-    /// Controls whether unknown functions emit external symbol references
-    /// or use dlsym.
-    pub(crate) static TL_NATIVE_MODE: RefCell<bool> = const { RefCell::new(false) };
+    /// ELF targets cannot use the Darwin syscall runtime.
+    static TL_NATIVE_MODE: Cell<NativeMode> = const { Cell::new(NativeMode::Jit) };
     /// Offsets where `adr x27, <error slot>` must be emitted symbolically.
     /// Only populated when the assembly path provides a writable error slot.
     /// Sites are per-function and translated to code offsets once functions are
@@ -594,8 +603,7 @@ pub(crate) struct FunctionInfo {
     pub(crate) ret: Typ,
     pub(crate) body: Vec<Stmt>,
     pub(crate) may_throw: bool,
-    /// The width in bits of each parameter that is a float, and zero for any
-    /// other parameter.
+    /// Float width per parameter (per member for a homogeneous record), or zero.
     pub(crate) float_params: Vec<u8>,
     /// The width in bits of a result that is a float.
     pub(crate) float_result: Option<u8>,
@@ -690,9 +698,29 @@ pub(crate) fn lower_native_module(
     entry: &str,
     linkage: NativeLinkage,
 ) -> Result<LoweredModule, String> {
-    let previous_mode = TL_NATIVE_MODE.with(|mode| mode.replace(true));
+    let mut lowered = lower_native_module_for_target(module, entry, linkage, TARGET_TRIPLE)?;
+    // Only Mach-O uses decorated names. ELF imports must match the original
+    // definition byte for byte, including leading underscores and hyphens.
+    for (_, symbol) in &mut lowered.external_refs {
+        *symbol = native_link_name(symbol);
+    }
+    Ok(lowered)
+}
+
+pub(super) fn lower_native_module_for_target(
+    module: &UnifiedModule,
+    entry: &str,
+    linkage: NativeLinkage,
+    target: &str,
+) -> Result<LoweredModule, String> {
+    let mode = if crate::target::apple_target(target).is_some() {
+        NativeMode::NativeWithRuntime
+    } else {
+        NativeMode::Elf
+    };
+    let previous_mode = TL_NATIVE_MODE.replace(mode);
     let lowered = lower_module(module, entry, linkage);
-    TL_NATIVE_MODE.with(|mode| *mode.borrow_mut() = previous_mode);
+    TL_NATIVE_MODE.set(previous_mode);
     lowered
 }
 
@@ -729,7 +757,7 @@ pub fn lower_module_with_jobs(
     // throw/try/catch writes through x27, so x27 must hold a writable error slot
     // before any of them runs. The JIT runtime provides one; a native executable
     // gets one from the generated assembly, which only the as+ld path emits.
-    let slot_mode = if !TL_NATIVE_MODE.with(|m| *m.borrow()) {
+    let slot_mode = if !is_native_mode() {
         ErrorSlotMode::RuntimeProvided
     } else if linkage == NativeLinkage::Executable && cfg!(target_os = "macos") {
         ErrorSlotMode::AssemblyProvided
@@ -740,7 +768,7 @@ pub fn lower_module_with_jobs(
     // The compiler pipeline lends the widths of the floats in signatures,
     // which a signature carries no longer.
     let signatures = crate::core_ir::float32::lent_signatures();
-    let functions = collect_functions(module, &signatures)?;
+    let mut functions = collect_functions(module, &signatures)?;
     let structs = collect_structs(module);
     let strings = collect_strings(module);
     let noalias = module.noalias_params();
@@ -805,15 +833,85 @@ pub fn lower_module_with_jobs(
         !name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry
     });
     names.sort();
+    // Rust's Core IR retains Float but not its ABI width. Without a recorded
+    // width a C call would silently use an integer register instead of S/D.
+    if is_native_mode() && linkage == NativeLinkage::StaticLib {
+        for name in &names {
+            let func = functions.get_mut(name).unwrap();
+            if func.body.is_empty() && !called.contains(name) {
+                continue;
+            }
+            // AAPCS64 assigns consecutive SIMD registers to the members of
+            // an HFA. Only the pre-carrier signature distinguishes f32 from f64.
+            let imported = func.body.is_empty();
+            let record = |ty: &Typ| match ty {
+                _ if crate::core_ir::rust_references::aggregate_referent(ty).is_some() => None,
+                Typ::Named(record) => {
+                    structs
+                        .get_key_value(base_struct_name(record))
+                        .filter(|(_, fields)| {
+                            imported
+                                || fields.iter().any(|(_, t)| {
+                                    matches!(t.canonical(), Typ::Float | Typ::Named(_))
+                                })
+                        })
+                }
+                _ => None,
+            };
+            if record(&func.ret).is_some() {
+                return Err(format!(
+                    "native-lower: AArch64 unsupported record return for `{name}`"
+                ));
+            }
+            let mut extra_members = 0;
+            for (i, (param, ty)) in func.params.iter().enumerate() {
+                let Some((key, fields)) = record(ty) else {
+                    continue;
+                };
+                if imported
+                    || param == "self"
+                    || !matches!(ty, Typ::Named(n) if n == key)
+                    || !matches!(fields.len(), 2 | 4)
+                    || signatures.f32_records.get(key) != Some(&fields.len())
+                    || !fields.iter().all(|(_, t)| *t == Typ::Float)
+                {
+                    return Err(format!(
+                        "native-lower: AArch64 unsupported record parameter `{param}` for `{name}`"
+                    ));
+                }
+                func.float_params.resize(func.params.len(), 0);
+                func.float_params[i] = 32;
+                extra_members += fields.len() - 1;
+            }
+            if extra_members != 0 {
+                let floats = extra_members + func.float_params.iter().filter(|w| **w != 0).count();
+                if floats > 8 || native_param_abi_slots(&func.params, &structs, name)? > floats + 8
+                {
+                    return Err(format!(
+                        "native-lower: AArch64 record arguments exceed register capacity for `{name}`"
+                    ));
+                }
+            }
+            if (func.ret == Typ::Float && func.float_result.is_none())
+                || func.params.iter().enumerate().any(|(i, (_, ty))| {
+                    *ty == Typ::Float && !matches!(func.float_params.get(i), Some(32 | 64))
+                })
+            {
+                return Err(format!(
+                    "native-lower: AArch64 missing float signature for `{name}`"
+                ));
+            }
+        }
+    }
     // A function without a body is a declaration. Native code does not define
     // it: a call refers to the library that defines it.
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if is_native_mode() {
         names.retain(|name| !functions[name].body.is_empty());
     }
     // The convention of C has eight registers of floats for arguments. A
     // ninth would reach a register that a caller in C does not use, so such a
     // function stops the lowering here, before its body would be skipped.
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if is_native_mode() {
         let too_many: Vec<&String> = names
             .iter()
             .filter(|name| {
@@ -1053,6 +1151,9 @@ pub fn lower_module_with_jobs(
     pending_inrt_calls.extend(trap_calls);
 
     if !pending_inrt_calls.is_empty() {
+        if TL_NATIVE_MODE.get() == NativeMode::Elf {
+            return Err("AArch64 ELF objects cannot embed the Darwin syscall runtime".into());
+        }
         let (runtime_blob, runtime_offsets) = inrt::build_runtime_blob();
         let runtime_base = emitter.len();
         emitter.bytes.extend_from_slice(&runtime_blob);
@@ -1135,7 +1236,7 @@ fn lower_function(
     reject_unsupported_function(func, structs)?;
 
     if noalias.is_empty()
-        && TL_NATIVE_MODE.with(|mode| *mode.borrow())
+        && is_native_mode()
         && let Some((code, calls)) = lower_f32::lower(func, functions)
     {
         let start = emitter.len();
@@ -1162,7 +1263,7 @@ fn lower_function(
         &func.name,
     )?;
     ctx.ret_typ = func.ret.clone();
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if is_native_mode() {
         // C passes a float in a register of floats and returns one there.
         ctx.pass_floats_in_float_registers(&func.float_params);
         ctx.float_result = func.float_result;

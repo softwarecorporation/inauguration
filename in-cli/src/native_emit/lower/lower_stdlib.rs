@@ -7,7 +7,7 @@
 use super::lower_expr::lower_expr_into;
 use super::lower_stmt::lower_struct_expr_into_slots;
 use super::{
-    FunctionInfo, LocalSlot, LowerCtx, PendingCall, TL_NATIVE_MODE, find_field_offset,
+    FunctionInfo, LocalSlot, LowerCtx, PendingCall, find_field_offset, is_native_mode,
     lower_comparison_result, native_param_abi_slots, pick_scratch,
 };
 use crate::core_ir::{Expr, Stmt, Typ};
@@ -93,7 +93,7 @@ pub(crate) fn emit_stdlib_wrapper_register_call(
     wrapper: &str,
     rd: u8,
 ) -> Result<(), String> {
-    let is_native = TL_NATIVE_MODE.with(|m| *m.borrow());
+    let is_native = is_native_mode();
     if is_native {
         let Some(builtin) = native_inrt_builtin(wrapper) else {
             return Err(format!(
@@ -882,10 +882,7 @@ pub(crate) fn resolve_function_name(
 }
 
 /// Whether the shorthand for a call through `Option::map` and its kind may
-/// call the function `expr` names. The shorthand puts the argument in `x0`
-/// and reads the result from `x0`. Native code passes a float as the
-/// convention of C says, so there a function with a float in its signature is
-/// left to the ordinary lowering of a call.
+/// call the function `expr` names. The shorthand has at most one payload.
 fn shorthand_applies(
     expr: &Expr,
     functions: &std::collections::HashMap<String, FunctionInfo>,
@@ -899,10 +896,12 @@ fn shorthand_applies(
     ) else {
         return false;
     };
-    let floats = functions.get(&target).is_some_and(|function| {
-        function.float_params.iter().any(|width| *width != 0) || function.float_result.is_some()
-    });
-    !(floats && super::TL_NATIVE_MODE.with(|mode| *mode.borrow()))
+    let function = &functions[&target];
+    !is_native_mode()
+        || function.float_params.is_empty()
+        || (!function.body.is_empty()
+            && function.params.len() <= 1
+            && !matches!(function.params.first(), Some((_, Typ::Named(_)))))
 }
 
 pub(crate) fn try_emit_closure_call(
@@ -921,9 +920,15 @@ pub(crate) fn try_emit_closure_call(
     if !shorthand_applies(closure_expr, functions) {
         return Ok(false);
     }
+    let native = is_native_mode().then(|| &functions[&target]);
     if let Some(arg) = arg_reg {
         if arg != 0 {
             emitter.emit_u32(aarch64::mov_reg64(0, arg));
+        }
+        match native.and_then(|f| f.float_params.first()) {
+            Some(32) => super::lower_call::carrier_to_f32_register(emitter, 0, 0),
+            Some(64) => emitter.emit_u32(aarch64::fmov_from_gp(0, 0)),
+            _ => {}
         }
     }
     let site = emitter.len();
@@ -933,6 +938,11 @@ pub(crate) fn try_emit_closure_call(
         target,
         kind: super::FunctionReferenceKind::Call,
     });
+    match native.and_then(|f| f.float_result) {
+        Some(32) => super::lower_call::f32_register_to_carrier(emitter, 0, 0),
+        Some(64) => emitter.emit_u32(aarch64::fmov_to_gp(0, 0)),
+        _ => {}
+    }
     Ok(true)
 }
 

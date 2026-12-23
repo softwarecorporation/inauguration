@@ -4,6 +4,45 @@ use std::sync::OnceLock;
 pub const NATIVE_BACKEND_NOT_IMPLEMENTED: &str = "native-backend-not-implemented";
 pub const NATIVE_AARCH64_SUBSET: &str = "native-aarch64-subset";
 pub const NATIVE_OBJECT_SUBSET: &str = "native-object-subset";
+pub(crate) const ANDROID_ARM64: &str = "aarch64-linux-android";
+pub(crate) const ANDROID_X86_64: &str = "x86_64-linux-android";
+
+pub(crate) fn android_static_target(target: &str) -> bool {
+    matches!(target, ANDROID_ARM64 | ANDROID_X86_64)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppleTarget {
+    MacOS,
+    Ios,
+    IosSimulator,
+    MacCatalyst,
+    IntelMacOS,
+    IntelIosSimulator,
+    IntelMacCatalyst,
+}
+
+impl AppleTarget {
+    pub(crate) fn is_intel(self) -> bool {
+        matches!(
+            self,
+            Self::IntelMacOS | Self::IntelIosSimulator | Self::IntelMacCatalyst
+        )
+    }
+}
+
+pub(crate) fn apple_target(triple: &str) -> Option<AppleTarget> {
+    match triple {
+        "aarch64-apple-darwin" => Some(AppleTarget::MacOS),
+        "aarch64-apple-ios" => Some(AppleTarget::Ios),
+        "aarch64-apple-ios-sim" => Some(AppleTarget::IosSimulator),
+        "aarch64-apple-ios-macabi" => Some(AppleTarget::MacCatalyst),
+        "x86_64-apple-darwin" => Some(AppleTarget::IntelMacOS),
+        "x86_64-apple-ios" => Some(AppleTarget::IntelIosSimulator),
+        "x86_64-apple-ios-macabi" => Some(AppleTarget::IntelMacCatalyst),
+        _ => None,
+    }
+}
 
 /// Integer carriers used by the implemented native target paths.
 pub fn integer_semantics(triple: Option<&str>) -> crate::integer_semantics::IntegerSemantics {
@@ -400,10 +439,8 @@ fn build_target_registry() -> Vec<TargetSpec> {
         specs.push(TargetSpec {
             name: target,
             implemented: implemented_target(target),
-            stage: if target == "x86_64-unknown-linux-gnu" {
+            stage: if matches!(target, "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc") {
                 "owned-native-and-object-subset"
-            } else if target == "x86_64-pc-windows-msvc" {
-                "owned-native-subset"
             } else if implemented_target(target) {
                 "owned-object-subset"
             } else {
@@ -416,12 +453,16 @@ fn build_target_registry() -> Vec<TargetSpec> {
             },
             reason: if target == "x86_64-unknown-linux-gnu" {
                 "inauguration owns ELF64 relocatable object emission and a Linux syscall-exit executable subset for const-evaluable scalar entry functions on this target"
+            } else if android_static_target(target) {
+                "Android static libraries use position-independent ELF64 relocatable objects; executables are unsupported"
             } else if target == "aarch64-unknown-linux-gnu" {
                 "inauguration owns ELF64 AArch64 relocatable object emission for const-evaluable scalar entry functions on this target"
             } else if target == "aarch64-apple-darwin" {
                 "inauguration owns Mach-O static archive and .app bundle emission for const-evaluable scalar entry functions on this target"
+            } else if apple_target(target).is_some() {
+                "inauguration emits Mach-O static archives only on this target"
             } else if target == "x86_64-pc-windows-msvc" {
-                "inauguration owns PE32+ .exe emission for const-evaluable scalar entry functions on this target"
+                "inauguration emits AMD64 COFF static archives for self-contained scalar functions and PE32+ executables for constant scalar entries"
             } else if target == "armv7-unknown-linux-gnueabihf" {
                 "inauguration owns ELF32 ARM relocatable object emission for const-evaluable scalar entry functions on this target"
             } else if target == "thumbv8m.main-none-eabi" {
@@ -434,12 +475,14 @@ fn build_target_registry() -> Vec<TargetSpec> {
             input_stage: "core-ir-or-textual-sil",
             artifact_kind: if target == "x86_64-unknown-linux-gnu" {
                 "elf-relocatable-object+elf-executable"
-            } else if target == "aarch64-unknown-linux-gnu" {
+            } else if target == "aarch64-unknown-linux-gnu" || android_static_target(target) {
                 "elf-relocatable-object"
             } else if target == "aarch64-apple-darwin" {
                 "mach-o-static-archive+app-bundle"
+            } else if apple_target(target).is_some() {
+                "mach-o-static-archive"
             } else if target == "x86_64-pc-windows-msvc" {
-                "pe-executable"
+                "coff-static-archive+pe-executable"
             } else if target == "armv7-unknown-linux-gnueabihf" {
                 "elf32-relocatable-object"
             } else if target == "thumbv8m.main-none-eabi" {
@@ -457,16 +500,17 @@ fn build_target_registry() -> Vec<TargetSpec> {
 }
 
 fn implemented_target(target: &str) -> bool {
-    matches!(
-        target,
-        "x86_64-unknown-linux-gnu"
-            | "aarch64-unknown-linux-gnu"
-            | "aarch64-apple-darwin"
-            | "armv7-unknown-linux-gnueabihf"
-            | "thumbv8m.main-none-eabi"
-            | "x86_64-pc-windows-msvc"
-            | "wasm32-unknown-unknown"
-    )
+    android_static_target(target)
+        || apple_target(target).is_some()
+        || matches!(
+            target,
+            "x86_64-unknown-linux-gnu"
+                | "aarch64-unknown-linux-gnu"
+                | "armv7-unknown-linux-gnueabihf"
+                | "thumbv8m.main-none-eabi"
+                | "x86_64-pc-windows-msvc"
+                | "wasm32-unknown-unknown"
+        )
 }
 
 #[cfg(test)]
@@ -514,8 +558,8 @@ mod tests {
             }
             if target == "x86_64-pc-windows-msvc" {
                 assert!(spec.implemented, "{target}");
-                assert_eq!(spec.stage, "owned-native-subset");
-                assert_eq!(spec.artifact_kind, "pe-executable");
+                assert_eq!(spec.stage, "owned-native-and-object-subset");
+                assert_eq!(spec.artifact_kind, "coff-static-archive+pe-executable");
                 assert!(spec.backend_artifact_supported);
                 continue;
             }

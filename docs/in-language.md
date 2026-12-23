@@ -177,6 +177,7 @@ fn reach(px: f32, py: f32, w: f32, h: f32) -> f32 {
 | `value.to_bits()` | the 32 bits of the float, as an `Int` |
 | `f32_from_bits(bits)` | the float with these 32 bits |
 | `value.abs()` | the float without its sign |
+| `value.sqrt()` | the square root rounded to `f32`; preserves signed zero and gives NaN for negative inputs |
 | `value.min(other)`, `value.max(other)` | the smaller or the larger; a float that is not a number loses |
 | `value.floor()`, `value.ceil()`, `value.trunc()` | the nearest whole number below, above, or toward zero |
 | `value.round()` | the nearest whole number; halfway goes away from zero |
@@ -306,7 +307,7 @@ fn main() -> void {
 
 Native code for AArch64, the architecture of the Mac, follows the convention of C for floats. An `f32` is a C `float` and a `Float` is a C `double`, as an argument and as a result of a function, so a program in C or in Rust can call a function written in `.in` that takes or gives a float. A float that is not a number keeps its bits on both sides of the call. The convention passes eight arguments in registers, so a function with more than eight float parameters, or a call with more than eight arguments, is refused with a message. A function that is only declared, like `sqrtf` above, is not defined by native code: a call to it goes to the library that defines it.
 
-Native code for x86_64 does not follow it yet: there a float passes in a register of integers, with its bits inside.
+On x86-64, static libraries for Apple platforms, Android and Windows accept C callers for scalar `.in` float exports. Apple and Android use the System V convention. Windows uses the Microsoft x64 convention. These targets do not support calls to imported functions with float parameters or results. Linux x86-64 and the freestanding guest still pass float bits as integer words. Use an `Int` wrapper with `f32_from_bits` and `to_bits()` there.
 
 A static library compiled for the guest `x86_64-unknown-none` computes its floats in software. Every operation on a float is a call to a function of a runtime that is written in `.in` with whole numbers only, so the code has no instruction for a vector register. Each result is the one that the registers of x86_64 give, and a module holds only the functions of the runtime that it calls. A boot image for the same target does not do this yet: it still uses the instructions of the processor.
 

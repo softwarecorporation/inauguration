@@ -164,6 +164,7 @@ struct FunctionInfo {
 enum RuntimeAbi {
     Jit,
     Linux,
+    Windows,
     Freestanding,
     Sci,
 }
@@ -190,9 +191,9 @@ struct LowerCtx<'a> {
     functions: &'a HashMap<String, FunctionInfo>,
     /// Current function name (for error messages)
     fn_name: String,
-    /// Global variable offsets: name → offset within the data section.
-    /// Absolute addresses are patched after code and data layout are known.
+    /// Global offsets within the module's storage, in .data or the guest text pool.
     globals: HashMap<String, u64>,
+    text_globals: bool,
     /// Sites in the emitted code that reference a global variable.
     pending_globals: Vec<PendingGlobal>,
     /// JIT and Linux startup supply R15; only JIT may embed process-local calls.
@@ -256,6 +257,7 @@ impl<'a> LowerCtx<'a> {
             functions,
             fn_name: fn_name.to_string(),
             globals,
+            text_globals: false,
             pending_globals: Vec::new(),
             runtime: RuntimeAbi::Freestanding,
             soft_float: false,
@@ -519,6 +521,22 @@ pub(crate) fn lower_sci_module(
     )
 }
 
+pub(super) fn lower_windows_module(
+    module: &UnifiedModule,
+    entry: &str,
+) -> Result<X86_64CompileResult, String> {
+    lower_module_impl(
+        module,
+        entry,
+        0,
+        0,
+        X86StringLayout::Instring,
+        RuntimeAbi::Windows,
+        false,
+        false,
+    )
+}
+
 /// Linux startup provides an error slot, but runtime calls must stay relocatable.
 pub(crate) fn lower_linux_module(
     module: &UnifiedModule,
@@ -570,6 +588,27 @@ fn lower_module_impl(
         }
     }
     let globals = collect_globals(module, &structs)?;
+    // The guest copies .text alone. Keep the existing layout as one unit:
+    // a mutable slot or a pointer-bearing value still needs the normal linker.
+    let text_globals = soft_float
+        && !x86_64::is_32bit()
+        && !globals.is_empty()
+        && module.decls.iter().all(|decl| match decl {
+            Decl::Global {
+                constant_value: false,
+                mutable,
+                typ,
+                ..
+            } => {
+                !mutable
+                    && match typ.canonical() {
+                        Typ::Int => true,
+                        Typ::Array(elem) => elem.canonical() == Typ::Int,
+                        _ => false,
+                    }
+            }
+            _ => true,
+        });
     let global_types: HashMap<String, Typ> = module
         .decls
         .iter()
@@ -668,6 +707,7 @@ fn lower_module_impl(
             &functions,
             &globals,
             &global_types,
+            text_globals,
             &mut all_pending_calls,
             is_interrupt,
             runtime,
@@ -794,6 +834,29 @@ fn lower_module_impl(
         }
     }
 
+    let crate::native_emit::global_data::DataSection {
+        bytes: mut data,
+        pointer_fixups: data_relocations,
+    } = build_data_section(module, &globals, layout)?;
+    if text_globals {
+        if !data_relocations.is_empty() {
+            return Err("x86_64-lower: guest table contains pointers".into());
+        }
+        while !emitter.len().is_multiple_of(8) {
+            emitter.bytes.push(0x90);
+        }
+        let pool = u64::from(emitter.len());
+        for pg in all_pending_globals.drain(..) {
+            if pg.width != 4 || pg.offset >= data.len() as u64 {
+                return Err("x86_64-lower: invalid guest table reference".into());
+            }
+            let displacement = i32::try_from(pool + pg.offset - (u64::from(pg.site) + 4))
+                .map_err(|_| "x86_64-lower: guest table outside RIP-relative range")?;
+            emitter.patch_u32(pg.site, displacement as u32);
+        }
+        emitter.bytes.append(&mut data);
+    }
+
     // Patch global-variable references now that the data section address is known.
     let mut global_relocs: Vec<(u32, u64)> = Vec::new();
     for pg in &all_pending_globals {
@@ -820,10 +883,6 @@ fn lower_module_impl(
         .map(|(name, offset)| (name.clone(), *offset))
         .collect();
     exports.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
-    let crate::native_emit::global_data::DataSection {
-        bytes: mut data,
-        pointer_fixups: data_relocations,
-    } = build_data_section(module, &globals, layout)?;
     for reference in &absolute_refs {
         let target_len = match reference.target_section {
             NativeSection::Code => emitter.bytes.len(),
@@ -1313,6 +1372,7 @@ fn lower_function(
     functions: &HashMap<String, FunctionInfo>,
     globals: &HashMap<String, u64>,
     global_types: &HashMap<String, Typ>,
+    text_globals: bool,
     pending_calls: &mut Vec<PendingCall>,
     is_interrupt: bool,
     runtime: RuntimeAbi,
@@ -1359,6 +1419,7 @@ fn lower_function(
     ctx.is_interrupt = is_interrupt;
     ctx.runtime = runtime;
     ctx.soft_float = soft_float;
+    ctx.text_globals = text_globals;
     ctx.ret_typ = func.ret.clone();
     // Pre-allocate locals for let bindings
     alloc_declared_locals(&mut ctx, &func.body)?;
@@ -1431,16 +1492,20 @@ fn lower_function(
                     emitter.emit_insns(&x86_64::str64(RAX, pointer_slot as u16));
                 }
                 struct_params.push((pointer_slot, fields));
-            } else if i < param_regs.len() {
-                if let Some(StackSlot::Scalar(offset)) = ctx.locals.get(name) {
-                    emitter.emit_insns(&x86_64::str64(param_regs[i], *offset as u16));
-                }
             } else if let Some(StackSlot::Scalar(offset)) = ctx.locals.get(name) {
-                // Stack params: load from caller's argument area and store to the
-                // local slot so the body can reload via ldr64.
-                let stack_offset = (stack_arg_base + (i - param_regs.len()) * stack_word) as i32;
-                emitter.emit_insns(&x86_64::mov_r_m(RAX, RBP, stack_offset));
-                emitter.emit_insns(&x86_64::str64(RAX, *offset as u16));
+                let mut source = if i < param_regs.len() {
+                    param_regs[i]
+                } else {
+                    let stack_offset = stack_arg_base + (i - param_regs.len()) * stack_word;
+                    emitter.emit_insns(&x86_64::mov_r_m(RAX, RBP, stack_offset as i32));
+                    RAX
+                };
+                // SysV defines only the low byte of a Bool, even in a stack slot.
+                if !x86_64::is_32bit() && typ.canonical() == Typ::Bool {
+                    emitter.emit_insns(&x86_64::movzx_r8(RAX, source));
+                    source = RAX;
+                }
+                emitter.emit_insns(&x86_64::str64(source, *offset as u16));
             }
         }
     } else {
@@ -1515,6 +1580,12 @@ fn lower_function(
     }
     if ctx.frame_size > u16::MAX as u32 {
         return Err("x86_64-lower: stack frame exceeds supported slot offsets".into());
+    }
+    if runtime == RuntimeAbi::Windows && ctx.frame_reserve() >= 4096 {
+        return Err(format!(
+            "Microsoft x64 frame in `{}` requires stack probing",
+            func.name
+        ));
     }
     for site in &ctx.frame_size_sites {
         emitter.patch_u32(*site, ctx.frame_reserve());
@@ -2591,7 +2662,7 @@ fn store_local_error_type(
 }
 
 fn error_slot_offset(ctx: &LowerCtx<'_>, name: &str) -> Result<i32, String> {
-    if matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+    if !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
         || x86_64::is_32bit()
         || ctx.is_interrupt
     {
@@ -2652,6 +2723,21 @@ fn lower_ident_ref(
             .ok_or("x86_64-lower: struct has no addressable storage")?;
         emitter.emit_insns(&x86_64::mov_rr(target_reg, RBP));
         emitter.emit_insns(&x86_64::sub_rmi32(target_reg, base as i32 + 8));
+        return Ok(());
+    }
+    if ctx.text_globals
+        && !ctx.locals.contains_key(name)
+        && let Some(&offset) = ctx.globals.get(name)
+    {
+        emitter.emit_insns(&x86_64::lea_rip(target_reg));
+        ctx.pending_globals.push(PendingGlobal {
+            site: emitter.len() - 4,
+            width: 4,
+            offset,
+        });
+        if ctx.scalar_types.get(name).map(Typ::canonical) == Some(Typ::Int) {
+            emitter.emit_insns(&x86_64::mov_r_m(target_reg, target_reg, 0));
+        }
         return Ok(());
     }
     if !ctx.locals.contains_key(name)
@@ -2986,7 +3072,10 @@ fn scalar_expr_type_with_bindings(
         Expr::Unary { op, .. }
             if crate::core_ir::integer_float_cast_spec(op).is_some()
                 || crate::core_ir::bits_to_float_width(op).is_some()
-                || matches!(op.as_str(), "float-cast-f32" | "float-cast-f64") =>
+                || matches!(
+                    op.as_str(),
+                    "float-cast-f32" | "float-cast-f64" | "float-sqrt-f32"
+                ) =>
         {
             Some(Typ::Float)
         }
@@ -3392,7 +3481,7 @@ fn lower_builtin_call(
     if target_name == crate::inrt::INRT_STR_CONCAT {
         if x86_64::is_32bit()
             || ctx.string_layout != X86StringLayout::Instring
-            || matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+            || !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
             || ctx.is_interrupt
         {
             return Err(
@@ -4237,7 +4326,9 @@ fn lower_builtin_call(
             for (slot, reg) in staged[1..].iter().zip([RDI, RSI]) {
                 emitter.emit_insns(&x86_64::ldr64(reg, *slot as u16));
             }
-            if raw_native {
+            if raw_native && ctx.runtime == RuntimeAbi::Windows {
+                emit_windows_call(emitter, |e| e.emit_insns(&[0xFF, 0xD0]));
+            } else if raw_native {
                 emit_aligned_indirect_host_call(emitter);
             } else {
                 emitter.emit_insns(&[0xFF, 0xD0]);
@@ -4517,6 +4608,20 @@ fn emit_aligned_host_call(emitter: &mut CodeEmitter, ptr: *const u8) {
 /// Call the native SysV target in RAX without any language error-page contract.
 fn emit_aligned_indirect_host_call(emitter: &mut CodeEmitter) {
     emit_aligned_register_call(emitter, |emitter| emitter.emit_insns(&[0xFF, 0xD0]));
+}
+
+// A Windows callee owns the four home slots, so allocate them below the
+// aligned call's saved stack pointer. Move the last two words first.
+fn emit_windows_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut CodeEmitter)) {
+    emitter.emit_insns(&x86_64::mov_rr(9, RCX));
+    emitter.emit_insns(&x86_64::mov_rr(8, RDX));
+    emitter.emit_insns(&x86_64::mov_rr(RDX, RSI));
+    emitter.emit_insns(&x86_64::mov_rr(RCX, RDI));
+    emit_aligned_register_call(emitter, |e| {
+        e.emit_insns(&x86_64::sub_rsp_i8(32));
+        call(e);
+        e.emit_insns(&x86_64::add_rmi8(x86_64::RSP, 32));
+    });
 }
 
 fn emit_aligned_register_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut CodeEmitter)) {
@@ -4932,7 +5037,12 @@ fn lower_call_expr(
             target: target_name,
         });
     };
-    if align {
+    if ctx.runtime == RuntimeAbi::Windows && function.is_none_or(|f| f.body.is_empty()) {
+        if args.len() > 4 || function.is_none_or(|f| f.params.len() != args.len()) {
+            return Err("Microsoft x64 external calls require a matching declaration with up to four Int arguments".into());
+        }
+        emit_windows_call(emitter, call);
+    } else if align {
         emit_aligned_register_call(emitter, call);
     } else {
         call(emitter);
@@ -5388,6 +5498,158 @@ fn lower_float_binary_in_software(
     Ok(())
 }
 
+/// Keep internal calls on the word ABI. Only the exported symbols enter
+/// through SysV, which assigns integer and floating arguments independently.
+pub(super) fn adapt_sysv_exports(
+    module: &UnifiedModule,
+    result: &mut X86_64CompileResult,
+) -> Result<(), String> {
+    let signatures = crate::core_ir::float32::lent_signatures();
+    // Rust bypasses float32 lowering. Its Core IR can identify float slots
+    // but cannot recover the source widths needed to adapt them.
+    let mut unrecorded = std::collections::HashSet::new();
+    let mut functions = HashMap::new();
+    for decl in &module.decls {
+        if let Decl::Function {
+            name, params, ret, ..
+        } = decl
+        {
+            functions.insert(name.as_str(), (params, ret));
+            if signatures.get(name).is_none()
+                && (ret.canonical() == Typ::Float
+                    || params.iter().any(|(_, typ)| typ.canonical() == Typ::Float))
+            {
+                unrecorded.insert(name.as_str());
+            }
+        }
+    }
+    let by_value = |typ: &Typ| {
+        matches!(
+            typ.canonical(),
+            Typ::Named(_) | Typ::Array(_) | Typ::Vector(_) | Typ::Generic(_)
+        ) && crate::core_ir::rust_references::aggregate_referent(typ).is_none()
+    };
+    for name in &result.externs {
+        if signatures.get(name).is_some() || unrecorded.contains(name.as_str()) {
+            return Err("x86_64 SysV does not yet support imported float signatures".into());
+        }
+        if let Some(&(params, ret)) = functions.get(name.as_str())
+            && (by_value(ret) || params.iter().any(|(_, typ)| by_value(typ)))
+        {
+            return Err(format!("x86_64 SysV unsupported by-value import `{name}`"));
+        }
+    }
+    let regs = [RDI, RSI, RDX, RCX, x86_64::R8, x86_64::R9];
+    for (name, offset) in &mut result.exports {
+        let &(params, ret) = functions
+            .get(name.as_str())
+            .ok_or_else(|| format!("x86_64 SysV missing declaration for export `{name}`"))?;
+        if by_value(ret) {
+            return Err(format!(
+                "x86_64 SysV unsupported by-value return for export `{name}`"
+            ));
+        }
+        let record_fields = |typ: &Typ| match typ {
+            Typ::Named(record) => signatures.f32_records.get(record).copied().unwrap_or(0),
+            _ => 0,
+        };
+        let mut extra = 0;
+        for (param, typ) in params {
+            if by_value(typ) {
+                let fields = record_fields(typ);
+                if !matches!(fields, 2 | 4) {
+                    return Err(format!(
+                        "x86_64 SysV unsupported by-value parameter `{param}` for export `{name}`"
+                    ));
+                }
+                extra += fields;
+            }
+        }
+        if unrecorded.contains(name.as_str()) {
+            return Err(format!(
+                "x86_64 SysV missing float signature for export `{name}`"
+            ));
+        }
+        let signature = signatures.get(name);
+        if signature.is_none() && extra == 0 {
+            continue;
+        }
+        let mut code = CodeEmitter::new();
+        code.emit_insns(&x86_64::prologue());
+        // Stage in source order before reassigning registers. Popping the first
+        // six leaves the remaining arguments in place at the aligned call site.
+        let words = params.len() + params.len().saturating_sub(regs.len()) % 2;
+        let mut scratch = words * 8;
+        code.emit_insns(&x86_64::sub_rsp_i32(((words + extra) * 8) as i32));
+        let (mut gp, mut fp, mut stack) = (0, 0, 16);
+        for (index, (_, typ)) in params.iter().enumerate() {
+            let width = signature.map_or(0, |(widths, _)| widths[index]);
+            let fields = record_fields(typ);
+            if fields != 0 {
+                // SysV packs two f32 fields per SSE eightbyte. The private ABI
+                // takes a pointer to widened words. A record spills as a whole.
+                let pairs = (fields / 2) as u8;
+                let in_regs = fp + pairs <= 8;
+                for _ in 0..pairs {
+                    if in_regs {
+                        code.emit_insns(&x86_64::movq_xmm_gpr(fp, x86_64::R10, false));
+                        fp += 1;
+                    } else {
+                        code.emit_insns(&x86_64::mov_r_m(x86_64::R10, RBP, stack));
+                        stack += 8;
+                    }
+                    for half in 0..2 {
+                        code.emit_insns(&x86_64::mov_rr(RAX, x86_64::R10));
+                        if half == 1 {
+                            code.emit_insns(&x86_64::shr_reg_imm(RAX, 32));
+                        }
+                        emit_native_f32_bit_cast(&mut code, false);
+                        code.emit_insns(&x86_64::mov_m_r(x86_64::RSP, scratch as i32, RAX));
+                        scratch += 8;
+                    }
+                }
+                code.emit_insns(&x86_64::load_i64(RAX, (scratch - fields * 8) as i64));
+                code.emit_insns(&x86_64::add_rr(RAX, x86_64::RSP));
+            } else if width == 0 && gp < regs.len() {
+                code.emit_insns(&x86_64::mov_rr(RAX, regs[gp]));
+                gp += 1;
+            } else if width != 0 && fp < 8 {
+                code.emit_insns(&x86_64::movq_xmm_gpr(fp, RAX, false));
+                fp += 1;
+            } else {
+                code.emit_insns(&x86_64::mov_r_m(RAX, RBP, stack));
+                stack += 8;
+            }
+            if width == 32 {
+                emit_native_f32_bit_cast(&mut code, false);
+            }
+            code.emit_insns(&x86_64::mov_m_r(x86_64::RSP, (index * 8) as i32, RAX));
+        }
+        for reg in regs.into_iter().take(params.len()) {
+            code.emit_insns(&x86_64::pop_r(reg));
+        }
+        let start = result.code.len();
+        let displacement = i64::from(*offset) - start as i64 - i64::from(code.len()) - 5;
+        code.emit_insns(&x86_64::call_rel32(
+            displacement
+                .try_into()
+                .map_err(|_| "SysV float export exceeds rel32 range")?,
+        ));
+        if let Some(width) = signature.and_then(|(_, ret)| *ret) {
+            if width == 32 {
+                emit_native_f32_bit_cast(&mut code, true);
+            }
+            code.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
+        }
+        code.emit_insns(&x86_64::epilogue());
+        *offset = start
+            .try_into()
+            .map_err(|_| "SysV export offset overflow")?;
+        result.code.extend(code.bytes);
+    }
+    Ok(())
+}
+
 // RAX carries the source bits. NaNs use integer-only paths so signaling,
 // payload and sign survive transfers; only non-NaNs use numeric conversion.
 fn emit_f32_bit_cast(
@@ -5405,6 +5667,10 @@ fn emit_f32_bit_cast(
         emit_soft_float_call(emitter, &[(RAX, RDI)], name, pending_calls);
         return;
     }
+    emit_native_f32_bit_cast(emitter, from_float);
+}
+
+pub(super) fn emit_native_f32_bit_cast(emitter: &mut CodeEmitter, from_float: bool) {
     emitter.emit_insns(&x86_64::push_r(RCX));
     emitter.emit_insns(&x86_64::push_r(RDX));
     let (exponent, fraction) = if from_float {
@@ -5742,15 +6008,24 @@ fn lower_unary_expr(
             emitter.emit_insns(&[0xFF, 0xD0]);
             emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
         }
-        "float-cast-f32" | "float-cast-f64" => {
+        "float-cast-f32" | "float-sqrt-f32" | "float-cast-f64" => {
             if scalar_expr_type(expr, ctx) != Some(Typ::Float) {
-                return Err("x86_64-lower: floating width cast needs Float".into());
+                return Err(format!("x86_64-lower: {op} needs Float"));
             }
-            if op == "float-cast-f32" && ctx.soft_float {
-                emit_soft_float_call(emitter, &[(RAX, RDI)], "in_soft_round_f32", pending_calls);
-            } else if op == "float-cast-f32" {
+            let sqrt = op == "float-sqrt-f32";
+            if op != "float-cast-f64" && ctx.soft_float {
+                let name = if sqrt {
+                    "in_soft_sqrt_f32"
+                } else {
+                    "in_soft_round_f32"
+                };
+                emit_soft_float_call(emitter, &[(RAX, RDI)], name, pending_calls);
+            } else if op != "float-cast-f64" {
                 emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, true));
                 emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, true));
+                if sqrt {
+                    emitter.emit_insns(&[0xF3, 0x0F, 0x51, 0xC0]); // sqrtss xmm0, xmm0
+                }
                 emitter.emit_insns(&x86_64::convert_scalar_float(0, 0, false));
                 emitter.emit_insns(&x86_64::movq_xmm_gpr(0, RAX, false));
             }
@@ -6052,7 +6327,7 @@ fn lower_array_copy(
         emitter.emit_insns(&x86_64::jcc_near(0x03, 0));
         emitter.patch_u32(null + 2, emitter.len() - null - 6);
         emitter.patch_u32(unaligned + 2, emitter.len() - unaligned - 6);
-        if !matches!(ctx.runtime, RuntimeAbi::Freestanding | RuntimeAbi::Sci)
+        if matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
             || !matches!(
                 ctx.ret_typ.canonical(),
                 Typ::String | Typ::Array(_) | Typ::Vector(_) | Typ::Named(_)
@@ -6125,6 +6400,9 @@ fn lower_array_allocation(
 ) -> Result<(), String> {
     if x86_64::is_32bit() || ctx.is_interrupt {
         return Err("x86_64-lower: escaping arrays require the 64-bit hosted ABI".into());
+    }
+    if ctx.runtime == RuntimeAbi::Windows {
+        return Err("Microsoft x64 array allocation requires a Windows allocator ABI".into());
     }
     if ctx.runtime == RuntimeAbi::Sci {
         return Err(format!(
@@ -9685,6 +9963,66 @@ mod software_float_tests {
             if defined {
                 // The function of the module keeps its own meaning: it gives 0.
                 assert_eq!(unsafe { software.invoke("main", &[]) }, Some(0));
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn f32_sqrt_matches_rust_in_registers_and_in_the_guest() {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "fn main(x: Int) -> Int { return f32_from_bits(x).sqrt().to_bits(); }",
+        )
+        .unwrap();
+        crate::core_ir::float32::lower_module(&mut module, false).unwrap();
+        let hosted = lower_module(&module, "main").unwrap();
+        let guest = lower_module_in_software(&module, "main", 0x1000, 0x8000).unwrap();
+        assert!(
+            hosted
+                .code
+                .windows(4)
+                .any(|w| w == [0xf3, 0x0f, 0x51, 0xc0])
+        );
+        assert_eq!(scalar_float_instructions(&guest.code), 0);
+        assert!(
+            guest.externs.is_empty()
+                && guest.relocations.is_empty()
+                && guest.absolute_refs.is_empty()
+        );
+
+        let mut cases = vec![
+            0,
+            0x8000_0000,
+            0x7f80_0000,
+            0xff80_0000,
+            0xbf80_0000,
+            0x8000_0001,
+            0x7f80_0001,
+            0xffc0_0123,
+            0x7f7f_ffff,
+            // Nearest rounding boundaries: remainder == root twice, then root + 2.
+            0x3f80_0001,
+            0x407f_ffff,
+            0x3ffc_114a,
+        ];
+        // Include both neighbors of every power of two.
+        for power in (0..23).map(|n| 1 << n).chain((1..255).map(|e| e << 23)) {
+            cases.extend(power - 1..=power + 1);
+        }
+        let mut state = 42u32;
+        for _ in 0..10_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            cases.push(state & 0x7fff_ffff);
+        }
+        for (path, runtime) in [("guest", load(&guest)), ("hosted", load(&hosted))] {
+            for &bits in &cases {
+                let expected = f32::from_bits(bits).sqrt();
+                let result = unsafe { runtime.invoke("main", &[i64::from(bits)]) }.unwrap();
+                if expected.is_nan() {
+                    assert_eq!(result & 0x7fc0_0000, 0x7fc0_0000, "{path}: {bits:#x}");
+                } else {
+                    assert_eq!(result, i64::from(expected.to_bits()), "{path}: {bits:#x}");
+                }
             }
         }
     }

@@ -236,12 +236,34 @@ pub fn host_supports_native_subset() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::TL_NATIVE_MODE;
+    use super::super::{NativeMode, TL_NATIVE_MODE, lower_native_module_for_target};
     use super::*;
 
     #[test]
+    fn android_runtime_refusal_does_not_affect_darwin() {
+        let module = crate::in_lang_parse::parse_in_library_source(
+            r#"fn show() -> void { print("hello"); }"#,
+        )
+        .unwrap();
+        let result = lower_native_module_for_target(
+            &module,
+            "show",
+            NativeLinkage::StaticLib,
+            crate::target::ANDROID_ARM64,
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("AArch64 ELF objects cannot embed the Darwin syscall runtime")
+        );
+        assert_eq!(TL_NATIVE_MODE.get(), NativeMode::Jit);
+        let darwin = lower_native_module(&module, "show", NativeLinkage::StaticLib).unwrap();
+        assert!(darwin.degradations.is_empty());
+        assert_eq!(TL_NATIVE_MODE.get(), NativeMode::Jit);
+    }
+
+    #[test]
     fn failed_artifact_lowering_restores_native_mode() {
-        TL_NATIVE_MODE.with(|mode| *mode.borrow_mut() = false);
+        TL_NATIVE_MODE.set(NativeMode::Jit);
         let mut module = crate::in_lang_parse::parse_in_source("fn main() {}").unwrap();
         module.decls.clear();
         let result = compile_native_artifact_with_report(
@@ -251,9 +273,7 @@ mod tests {
             NativeLinkage::Executable,
             Path::new("unused"),
         );
-        let native_mode = TL_NATIVE_MODE.with(|mode| *mode.borrow());
-        TL_NATIVE_MODE.with(|mode| *mode.borrow_mut() = false);
         assert!(result.is_err());
-        assert!(!native_mode);
+        assert_eq!(TL_NATIVE_MODE.get(), NativeMode::Jit);
     }
 }

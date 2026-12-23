@@ -1,0 +1,15 @@
+[package]
+name = "paintwin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.dev]
+panic = "abort"
+debug = 0
+
+# The build script extracts the pinned tree beside this fixture.
+[dependencies]
+inuit-inaug = { path = "../inuit/crates/inuit-inaug", features = ["rust-way"] }
+inuit-scene = { path = "../inuit/crates/inuit-scene" }
+inuit-soft = { path = "../inuit/crates/inuit-soft" }

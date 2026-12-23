@@ -1470,8 +1470,19 @@ fn c_program_calling(source: &str, program: &str) -> String {
 #[test]
 fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
     let mut module = crate::in_lang_parse::parse_in_library_source(
-        "fn chain(a: f32, b: f32) -> f32 {\n  let sum: f32 = a + b;\n  let delta: f32 = sum - a;\n  return (delta * b) / a;\n}\nfn wide(a: Float, b: Float) -> f32 { return a - b; }",
-    ).unwrap();
+        r#"
+fn chain(a: f32, b: f32) -> f32 {
+  let sum: f32 = a + b;
+  let delta: f32 = sum - a;
+  return (delta * b) / a;
+}
+fn wide(a: Float, b: Float) -> f32 { return a - b; }
+fn root(x: f32) -> f32 { return x.sqrt(); }
+fn bits(x: Int) -> Int { return f32_from_bits(x).sqrt().to_bits(); }
+fn carrier(x: Int) -> Int { let a = f32_from_bits(x); return a.sqrt().to_bits(); }
+"#,
+    )
+    .unwrap();
     let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
     let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
     let lowered = lower_native_module(&module, "chain", NativeLinkage::StaticLib).unwrap();
@@ -1495,6 +1506,75 @@ fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
     );
     // Rounding the result must not round the inputs before subtraction.
     assert!(instructions("wide").contains(&aarch64::fsub_d(0, 0, 1)));
+    assert_eq!(instructions("root"), [0x1E21_C010, aarch64::fmov_s(0, 16)]);
+    assert!(instructions("bits").contains(&aarch64::fsqrt_s(17, 16)));
+    // A local keeps this function out of the single-return bits fast path.
+    assert!(instructions("carrier").contains(&aarch64::fsqrt_s(0, 0)));
+}
+
+const INDEXED_F32: &str = r#"
+fn pick(a: f32, b: f32, words: Int) -> f32 {
+  let index = 2;
+  if a < b {
+    index = 1;
+    if a < 0.0 { index = 0; }
+  }
+  let bits = words[index];
+  return f32_from_bits(bits).min(b).max(a);
+}
+fn pickbits(a: Int, b: Int, words: Int) -> Int {
+  return pick(f32_from_bits(a), f32_from_bits(b), words).to_bits();
+}
+fn guarded(a: f32, b: f32, words: Int) -> f32 {
+  if a <= 0.0 || f32_from_bits(words[0]) <= 0.0 {
+    let bits = b.to_bits();
+    if bits >= 0x20000000 && bits < 0x5f800000 { return b; }
+  }
+  if a > 0.0 && f32_from_bits(words[1]) > 0.0 { return a; }
+  return 0.0;
+}
+"#;
+
+#[test]
+fn native_f32_indexed_words_and_bits_wrapper_stay_single_precision() {
+    let mut module = crate::in_lang_parse::parse_in_library_source(INDEXED_F32).unwrap();
+    let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
+    let lowered = lower_native_module(&module, "pick", NativeLinkage::StaticLib).unwrap();
+    let instructions: Vec<_> = lowered
+        .code
+        .chunks_exact(4)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    assert!(instructions.contains(&aarch64::ldr64_reg_offset(9, 9, 10)));
+    assert!(
+        !instructions
+            .iter()
+            .any(|insn| insn & !1023 == aarch64::fcvt_d_s(0, 0))
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_f32_indexed_words_survive_joins_and_min_max() {
+    let output = c_program_calling(
+        INDEXED_F32,
+        r#"
+#include <stdio.h>
+extern long pickbits(long, long, const long *);
+extern float guarded(float, float, const long *);
+int main(void) {
+    long words[] = {0x1234567880000000, 0x3f800000, 0x40400000};
+    // Short-circuited operands must not read the null pointer.
+    if (guarded(-1, 0x1p-63f, NULL) != 0x1p-63f ||
+        guarded(0, 0x1p-64f, NULL) != 0 || guarded(0, 0x1p64f, NULL) != 0 ||
+        guarded(2, 3, words) != 3 || guarded(2, -1, words) != 2 ||
+        guarded(2, 3, words + 1) != 2) return 1;
+    printf("%lx %lx %lx\n", pickbits(0xbf800000, 0x40000000, words),
+        pickbits(0, 0x40000000, words), pickbits(0x7fc00123, 0x40800000, words));
+}"#,
+    );
+    assert_eq!(output.trim(), "80000000 3f800000 40400000");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1697,7 +1777,7 @@ fn option_map_of_a_function_with_a_float_passes_the_float_in_native_code() {
         rhs: Box::new(right),
     };
     // `Option::map(opt, half)`, with the value of the option a 64-bit float.
-    let module = UnifiedModule::new(vec![
+    let mut module = UnifiedModule::new(vec![
         Decl::Function {
             name: "half".into(),
             params: vec![("value".into(), Typ::Float)],
@@ -1729,6 +1809,8 @@ fn option_map_of_a_function_with_a_float_passes_the_float_in_native_code() {
     // In the JIT the argument and the result pass in integer registers, and
     // in native code in registers of floats. Both must give the same value.
     let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(signatures);
     let native = lower_native_module(&module, "main", NativeLinkage::StaticLib).expect("lower");
     for lowered in [&lowered, &native] {
         assert!(
@@ -1748,6 +1830,74 @@ fn option_map_of_a_function_with_a_float_passes_the_float_in_native_code() {
         let option: [i64; 2] = [1, (7.5_f64).to_bits() as i64];
         let actual = unsafe { rt.invoke("main", &[option.as_ptr() as i64]) };
         assert_eq!(actual, Some(1 + (3.75_f64).to_bits() as i64));
+    }
+}
+
+#[test]
+fn arm64_static_libraries_require_recorded_float_widths() {
+    for source in [
+        "pub fn answer(x: f32) -> i64 { x as i64 }",
+        "pub fn answer() -> f64 { 1.5 }",
+    ] {
+        let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        for target in [
+            "aarch64-linux-android",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+        ] {
+            let error =
+                lower_native_module_for_target(&module, "answer", NativeLinkage::StaticLib, target)
+                    .expect_err(source);
+            assert!(
+                error.contains("missing float signature for `answer`"),
+                "{target}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arm64_static_records_require_known_layouts_and_enough_registers() {
+    for (source, message) in [
+        (
+            "struct P { f32 x; Int y } fn take(p: P) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { Float x; Float y } fn take(p: P) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y; f32 z } fn take(p: P) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y } fn take(p: P) -> P { return p; }",
+            "unsupported record return",
+        ),
+        (
+            "struct P { f32 x; f32 y } struct Pair { P a; P b } fn take(p: Pair) -> Int { return 1; }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y } extern c fn other(p: P) -> Int; fn take(p: P) -> Int { return other(p); }",
+            "unsupported record parameter",
+        ),
+        (
+            "struct P { f32 x; f32 y } fn take(a: P, b: P, c: P, d: P, e: f32) -> Int { return 1; }",
+            "exceed register capacity",
+        ),
+        (
+            "struct P { f32 x; f32 y } fn take(p: P, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int { return 1; }",
+            "exceed register capacity",
+        ),
+    ] {
+        let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
+        let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+        let _guard = crate::core_ir::float32::SignatureGuard::lend(signatures);
+        let error =
+            lower_native_module(&module, "take", NativeLinkage::StaticLib).expect_err(source);
+        assert!(error.contains(message), "{source}: {error}");
     }
 }
 
@@ -2567,6 +2717,28 @@ fn answer_native_artifact_and_const_eval_exit_42() {
     let output = run_native_exe(&path);
     assert_exit_or_disasm(&output, 42, &path, &["mov\tx0, #0x2a"]);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn passing_a_local_record_emits_identical_arm64_code_on_repeated_builds() {
+    let module = crate::in_lang_parse::parse_in_library_source(
+        "struct Box4 { Int x; Int y; Int width; Int height }\n\
+         fn area(b: Box4) -> Int { return b.width * b.height; }\n\
+         fn measure(n: Int) -> Int {\n\
+           let rect = Box4 { x: 1, y: 2, width: n, height: 7 };\n\
+           return area(rect);\n\
+         }",
+    )
+    .unwrap();
+    let emit = || {
+        let lowered = lower_native_module(&module, "measure", NativeLinkage::StaticLib).unwrap();
+        assert!(lowered.degradations.is_empty());
+        lowered.code
+    };
+    let expected = emit();
+    for _ in 0..8 {
+        assert_eq!(emit(), expected);
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -4088,7 +4260,8 @@ fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
         "fn take(words: Int) -> Float {\n  let value: f32 = f32_from_bits(words[2])\n  return value\n}\nfn named(words: Int) -> Float {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value\n}\n",
     )
     .unwrap();
-    crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let _guard = crate::core_ir::float32::SignatureGuard::lend(signatures);
     let lowered = lower_native_module(&module, "take", NativeLinkage::StaticLib)
         .expect("a word read through a pointer has the type of a word");
     assert!(lowered.exports.iter().any(|export| export.name == "take"));
