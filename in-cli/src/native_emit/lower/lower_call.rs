@@ -6,7 +6,7 @@ use super::lower_stmt::lower_struct_expr_into_slots;
 use super::lower_util::pick_scratch;
 use super::{
     FunctionInfo, LocalSlot, LowerCtx, PendingCall, PendingInrtCall, TL_EXTERNAL_REFS,
-    base_struct_name, find_field_offset, is_native_mode, is_native_scalar_type, native_link_name,
+    base_struct_name, find_field_offset, is_native_mode, is_native_scalar_type,
     native_param_abi_slots, native_struct_fields,
 };
 use crate::core_ir::{Expr, Typ};
@@ -292,12 +292,9 @@ pub(crate) fn lower_call(
         }
         ctx.release_call_arg_temps();
         if is_native {
-            // Native mode: emit BL 0 + record external symbol reference
-            // Map Rust function names to C/mangled linker names
-            let link_name = native_link_name(target);
             let call_site = emitter.len() as u32;
             emitter.emit_u32(aarch64::bl(0));
-            TL_EXTERNAL_REFS.with(|refs| refs.borrow_mut().push((call_site, link_name)));
+            TL_EXTERNAL_REFS.with(|refs| refs.borrow_mut().push((call_site, target.clone())));
         } else if let Some(native_ptr) =
             crate::native_emit::native_link::resolve_native_fn(match target.as_str() {
                 "std::process::exit" | "std::process::abort" => "exit",

@@ -34,13 +34,33 @@ fn pair(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, left: In
   return a - b;
 }
 SRC
+env in compile --path "$TMP/android.in" --target native --target-triple x86_64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/x86_64.o" --json > "$TMP/x86_64.json"
+
+# AArch64 ELF must keep distinct C names even when they differ only by '-' and '_'.
+cat >> "$TMP/android.in" <<'SRC'
+extern c fn probe-one(value: Int) -> Int;
+extern c fn probe_one(value: Int) -> Int;
+fn dashed(value: Int) -> Int { return probe-one(value); }
+fn underscored(value: Int) -> Int { return probe_one(value); }
+SRC
 cat > "$TMP/android.c" <<'SRC'
 long _adjust(long n) { return n * 2; }
+#ifdef __aarch64__
+long dash(long) __asm__("probe-one");
+long underscore(long) __asm__("probe_one");
+long dash(long n) { return n + 7; }
+long underscore(long n) { return n - 3; }
+extern long dashed(long), underscored(long);
+#endif
 extern long adjusted(long);
 extern float probe(float), difference(float, float);
 extern float mixed(float, long, float, long, long, long, float);
 extern long pair(long, long, long, long, long, long, long, long, long *, long *);
 int main(void) {
+#ifdef __aarch64__
+    if (dashed(11) != 18 || underscored(11) != 8) return 4;
+#endif
     static long out[] = {71, -101, 73, -203, 75};
     if (pair(1, 3, 5, 7, 9, 11, 13, 17, out + 1, out + 3) != -2 ||
         out[0] != 71 || out[1] != 22 || out[2] != 73 || out[3] != 6 || out[4] != 75) return 2;
@@ -51,14 +71,15 @@ int main(void) {
 __asm__(".global _start\n_start: mov x18,#735\nbl main\ncmp x18,#735\nb.eq 1f\nmov x0,#3\n1: mov x8,#93\nsvc #0");
 #endif
 SRC
-for arch in x86_64 aarch64; do
-  env in compile --path "$TMP/android.in" --target native --target-triple "$arch-linux-android" \
-    --linkage static-lib --profile lean --out "$TMP/$arch.o" --json > "$TMP/$arch.json"
-done
-readelf -Wr "$TMP/aarch64.o" | grep -q 'R_AARCH64_CALL26 .* _adjust + 0'
+env in compile --path "$TMP/android.in" --target native --target-triple aarch64-linux-android \
+  --linkage static-lib --profile lean --out "$TMP/aarch64.o" --json > "$TMP/aarch64.json"
 env in compile --path "$TMP/android.in" --target native --target-triple aarch64-unknown-linux-gnu \
   --linkage static-lib --profile lean --out "$TMP/arm-linux.o" --json > "$TMP/arm-linux.json"
-readelf -Wr "$TMP/arm-linux.o" | grep -q 'R_AARCH64_CALL26 .* _adjust + 0'
+for object in aarch64 arm-linux; do
+  for symbol in _adjust probe-one probe_one; do
+    readelf -Wr "$TMP/$object.o" | grep -q "R_AARCH64_CALL26 .* $symbol + 0"
+  done
+done
 cc -fPIC -shared -Wl,-z,text,-z,defs "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android.so"
 cc "$TMP/android.c" "$TMP/x86_64.o" -o "$TMP/android"
 "$TMP/android"

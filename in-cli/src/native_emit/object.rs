@@ -248,9 +248,8 @@ fn emit_aarch64_elf_object(
     let mut undefs = Vec::new();
     for (site, symbol) in &mut lowered.external_refs {
         *site -= base;
-        // native_link_name adds one Mach-O prefix, even for C names starting with '_'.
-        if symbol.starts_with('_') {
-            symbol.remove(0);
+        if symbol.is_empty() || symbol.contains('\0') {
+            return Err("invalid AArch64 ELF import name".into());
         }
         if !undefs.contains(symbol) {
             undefs.push(symbol.clone());

@@ -699,7 +699,13 @@ pub(crate) fn lower_native_module(
     entry: &str,
     linkage: NativeLinkage,
 ) -> Result<LoweredModule, String> {
-    lower_native_module_for_target(module, entry, linkage, TARGET_TRIPLE)
+    let mut lowered = lower_native_module_for_target(module, entry, linkage, TARGET_TRIPLE)?;
+    // Only Mach-O uses decorated names. ELF imports must match the original
+    // definition byte for byte, including leading underscores and hyphens.
+    for (_, symbol) in &mut lowered.external_refs {
+        *symbol = native_link_name(symbol);
+    }
+    Ok(lowered)
 }
 
 pub(super) fn lower_native_module_for_target(
