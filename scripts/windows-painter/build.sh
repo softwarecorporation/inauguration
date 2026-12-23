@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Run on Linux with clang, lld, llvm-dlltool and rustup target x86_64-pc-windows-msvc.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+target=x86_64-pc-windows-msvc
+rev=3c583ac3bf0c21690bff7abfc59767ceccfa95c0
+export CARGO_TARGET_DIR="$root/in-cli/target"
+cargo build --manifest-path "$root/in-cli/Cargo.toml" --locked --bin in -j 6
+export PATH="$CARGO_TARGET_DIR/debug:$PATH"
+
+# Rebuild Inuit even when only the compiler changed.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+curl -fsSL --retry 3 "https://codeload.github.com/softwarecorporation/inuit/tar.gz/$rev" -o inuit.tar.gz
+echo '387ea3271c25e87e980a6239779a49d767ee967219b50d51dddb7c1d8b6fa04b  inuit.tar.gz' | sha256sum -c -
+mkdir inuit
+tar -xzf inuit.tar.gz --strip-components=1 -C inuit
+cp -r "$root/scripts/windows-painter" painter
+cd painter
+
+# Import the no_std client's runtime symbols without a Windows SDK or CRT startup.
+imports() {
+    local dll=$1
+    shift
+    printf '%s\n' "LIBRARY $dll.dll" EXPORTS "$@" > "$dll.def"
+    llvm-dlltool -m i386:x86-64 -d "$dll.def" -l "$dll.lib"
+}
+imports msvcrt memcpy memset memmove memcmp fmodf
+imports kernel32 ExitProcess
+imports ntdll __chkstk
+imports vcruntime140 __CxxFrameHandler3
+echo 'int _fltused;' | clang --target="$target" -x c -c - -o flt.obj
+export INUIT_INAUGURATION=required CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
+CARGO_TARGET_DIR="$work/target" cargo rustc --locked -j 6 --target "$target" -- \
+    -C link-args='/entry:run /subsystem:console /nodefaultlib flt.obj msvcrt.lib kernel32.lib ntdll.lib vcruntime140.lib'
+cp "$work/target/$target/debug/paintwin.exe" "$CARGO_TARGET_DIR/paintwin.exe"
