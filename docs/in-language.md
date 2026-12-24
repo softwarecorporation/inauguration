@@ -155,6 +155,15 @@ program it compiles, and the program calls a function of a crate through
 Run `in build --path . --out ./demo` in a directory with this `inauguration.package`.
 If the directory also contains `Cargo.toml`, the directory build selects Cargo.
 Pass `--path main.in` to build the `.in` program instead.
+Without Cargo or a foreign stage, a valid package entry takes precedence over
+`src/main.rs`, `src/lib.rs`, `main.rs` and `lib.rs`. If the manifest is malformed
+or its entry is missing, the directory build still checks those Rust files.
+An explicit `.in` file can build on its own under a malformed manifest. The
+compiler warns that package dependencies are unavailable. A valid manifest
+with an invalid Rust dependency still fails the build.
+
+If the manifest changes while the build waits for the package lock or links
+the program, retry the build. A failed link leaves the previous executable intact.
 
 ```yaml
 name: demo

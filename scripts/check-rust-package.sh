@@ -33,6 +33,13 @@ extern c fn fixture_add(a: Int, b: Int) -> Int;
 fn main() -> Int { return fixture_add(19, 23); }
 EOF
 
+mkdir "$tmp/standalone"
+echo 'not a valid manifest' > "$tmp/standalone/inauguration.package"
+echo 'fn main() -> Int { return 42; }' > "$tmp/standalone/main.in"
+"$IN" build --path "$tmp/standalone/main.in" --out "$tmp/standalone/demo" 2> "$tmp/warning"
+grep -q 'without package dependencies' "$tmp/warning" || fail 'missing standalone warning'
+exits "$tmp/standalone/demo" 42
+
 if [[ ${1:-} == --online ]]; then
     online=$tmp/online
     mkdir "$online"
@@ -203,14 +210,17 @@ grep -q 'all 40 digits of a commit' "$tmp/git/refused.log" ||
     fail "a revision that is not a commit was refused without saying why"
 echo "git: a revision that is not a commit is refused"
 
-# A function that no crate exports fails the link.
+# A failed link must leave the last working program intact.
+cp "$tmp/path/.build/rust/app" "$tmp/previous"
 sed -i.bak "s/fixture_add/fixture_subtract/g" "$tmp/path/main.in"
 if "$IN" build --path "$tmp/path" > "$tmp/path/unlinked.log" 2>&1; then
     fail "a function that no crate exports was linked"
 fi
 grep -Eq 'Undefined symbols|undefined reference' "$tmp/path/unlinked.log" ||
     fail "the linker did not name the missing function"
-echo "link: a function that no crate exports fails the link"
+cmp "$tmp/previous" "$tmp/path/.build/rust/app" || fail "link failure replaced the executable"
+exits "$tmp/path/.build/rust/app" 42
+echo "link: a missing export leaves the previous executable intact"
 
 # Both symbols exist, so a linker error cannot stand in for an ABI diagnostic.
 cat >> "$tmp/path-crate/src/lib.rs" <<'EOF'

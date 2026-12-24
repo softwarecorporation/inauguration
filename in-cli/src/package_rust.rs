@@ -8,7 +8,9 @@
 
 use crate::native_emit::NativeLinkage;
 use crate::owned_compile::{OwnedCompileRequest, OwnedEmit};
-use crate::package_manifest::{PackageDependency, discover_package_root, load_package_manifest};
+use crate::package_manifest::{
+    PackageDependency, PackageManifest, discover_package_root, load_package_manifest,
+};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -37,7 +39,7 @@ pub fn depends_on_rust(source: &Path) -> bool {
 /// The Rust dependencies of one package.
 pub struct RustPackage {
     root: PathBuf,
-    name: String,
+    manifest: PackageManifest,
     crates: Vec<Crate>,
 }
 
@@ -150,14 +152,25 @@ impl RustPackage {
     /// The Rust dependencies of the package that holds `source`. The answer is
     /// `None` when `source` is not a file in `.in`, when no package holds it,
     /// or when its package depends on no crate of Rust.
-    pub fn discover(source: &Path) -> Result<Option<Self>, String> {
+    pub fn discover(source: &Path, explicit_file: bool) -> Result<Option<Self>, String> {
         if !source.extension().is_some_and(|ext| ext == "in") {
             return Ok(None);
         }
         let Some(root) = discover_package_root(source) else {
             return Ok(None);
         };
-        let manifest = load_package_manifest(&root.manifest_path)?;
+        let manifest = match load_package_manifest(&root.manifest_path) {
+            Ok(manifest) => manifest,
+            Err(error) if !explicit_file => return Err(error),
+            Err(error) => {
+                eprintln!(
+                    "warning: {}: {error}; building {} without package dependencies",
+                    root.manifest_path.display(),
+                    source.display()
+                );
+                return Ok(None);
+            }
+        };
         let mut crates = Vec::new();
         for (key, dependency) in &manifest.dependencies {
             if dependency.is_rust() {
@@ -166,9 +179,16 @@ impl RustPackage {
         }
         Ok((!crates.is_empty()).then_some(Self {
             root: root.root,
-            name: manifest.name,
+            manifest,
             crates,
         }))
+    }
+
+    fn check_manifest(&self) -> Result<(), String> {
+        if load_package_manifest(&self.root)? != self.manifest {
+            return Err("Rust dependencies changed during compilation; rebuild the package".into());
+        }
+        Ok(())
     }
 
     /// Where the program is written when `in build` names no output.
@@ -260,11 +280,13 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         fs::create_dir_all(&dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
         let lock = File::options()
             .create(true)
+            .read(true)
             .append(true)
             .open(dir.join("build.lock"))
             .map_err(|err| format!("open build lock in {}: {err}", dir.display()))?;
         lock.lock()
             .map_err(|err| format!("lock {}: {err}", dir.display()))?;
+        self.check_manifest()?;
         Ok(lock)
     }
 
@@ -273,16 +295,18 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
     /// not compiled a second time.
     pub fn link(
         &self,
+        lock: &File,
         out: &Path,
         release: bool,
         wide_externs: &[(String, usize)],
     ) -> Result<(), String> {
+        self.check_manifest()?;
         let target = host_target()?;
         let dir = self.root.join(BUILD_DIR);
         let io = |err: std::io::Error| {
             format!(
                 "build the Rust dependencies of `{}` in {}: {err}",
-                self.name,
+                self.manifest.name,
                 dir.display()
             )
         };
@@ -304,6 +328,9 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         let mut print = std::ffi::OsString::from("--print=native-static-libs=");
         print.push(&flags);
         let mut cargo = Command::new("cargo");
+        // Keep the same open file description locked if the CLI dies while
+        // Cargo or cc still uses the shared inputs. Neither reads stdin.
+        cargo.stdin(lock.try_clone().map_err(io)?);
         cargo.current_dir(&dir).args([
             "rustc",
             "--message-format=json-render-diagnostics",
@@ -325,13 +352,13 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         let output = cargo.stderr(Stdio::inherit()).output().map_err(|err| {
             format!(
                 "run Cargo for the Rust dependencies of `{}`: {err}. Cargo must be on the PATH",
-                self.name
+                self.manifest.name
             )
         })?;
         if !output.status.success() {
             return Err(format!(
                 "Cargo did not build the Rust dependencies of `{}`: {}",
-                self.name, output.status
+                self.manifest.name, output.status
             ));
         }
         let libs =
@@ -359,48 +386,43 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         let archive = profile.join("libin_package_deps.a");
         let object = self.object();
         cc.arg(&object).arg(&archive).args(libs.split_whitespace());
+        let check_wide = cfg!(target_os = "linux") && !wide_externs.is_empty();
         if cfg!(target_os = "linux") {
             // The program's object holds absolute addresses.
             cc.arg("-no-pie");
-            if !wide_externs.is_empty() {
-                // Check the actual link before publishing an executable. A
-                // declaration alone proves neither use nor archive ownership.
-                let staged = out.with_file_name(format!(".in-link-{}", std::process::id()));
-                File::create_new(&staged).map_err(io)?;
-                let output = cc
-                    .env("LC_ALL", "C")
-                    .arg("-Wl,--cref")
-                    .arg("-o")
-                    .arg(&staged)
-                    .stderr(Stdio::inherit())
-                    .output();
-                let result = output.map_err(io).and_then(|output| {
-                    if !output.status.success() {
-                        return Err(format!("link package `{}`: {}", self.name, output.status));
-                    }
-                    let table = String::from_utf8_lossy(&output.stdout);
-                    check_providers(&table, &object, &archive, wide_externs)?;
-                    fs::rename(&staged, out).map_err(io)
-                });
-                if result.is_err() {
-                    let _ = fs::remove_file(staged);
-                }
-                return result;
+        }
+        if check_wide {
+            cc.env("LC_ALL", "C").arg("-Wl,--cref");
+        }
+        cc.stdin(lock.try_clone().map_err(io)?)
+            .stderr(Stdio::inherit());
+        // Only the live lock owner can publish. A failed or orphaned linker
+        // never opens the previous executable for writing.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let staged = out.with_file_name(format!(".in-link-{}-{nonce}", std::process::id()));
+        File::create_new(&staged).map_err(io)?;
+        let result = (|| {
+            let output = cc.arg("-o").arg(&staged).output().map_err(io)?;
+            if !output.status.success() {
+                return Err(format!(
+                    "link package `{}`: {}",
+                    self.manifest.name, output.status
+                ));
             }
+            if check_wide {
+                let table = String::from_utf8_lossy(&output.stdout);
+                check_providers(&table, &object, &archive, wide_externs)?;
+            }
+            self.check_manifest()?;
+            fs::rename(&staged, out).map_err(io)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(staged);
         }
-        let status = cc.arg("-o").arg(out).status().map_err(|err| {
-            format!(
-                "run cc to link the Rust dependencies of `{}`: {err}",
-                self.name
-            )
-        })?;
-        if !status.success() {
-            return Err(format!(
-                "the linker did not bind the program of `{}` to its Rust dependencies: {status}",
-                self.name
-            ));
-        }
-        Ok(())
+        result
     }
 }
 
@@ -484,7 +506,7 @@ mod tests {
             "fn main() -> Int { return 42; }\n",
         )
         .unwrap();
-        let found = RustPackage::discover(&folder.0.join("main.in"))
+        let found = RustPackage::discover(&folder.0.join("main.in"), true)
             .and_then(|package| package.ok_or_else(|| "no crate of Rust".to_string()));
         (folder, found)
     }
@@ -599,7 +621,7 @@ mod tests {
             folder.0.join("plain.rs"),
             folder.0.join("nowhere.in"),
         ] {
-            assert!(RustPackage::discover(&source).unwrap().is_none());
+            assert!(RustPackage::discover(&source, true).unwrap().is_none());
         }
     }
 
@@ -613,10 +635,29 @@ mod tests {
             folder.0.join(".build/rust/app")
         );
         assert_eq!(
-            RustPackage::discover(&entry)
+            RustPackage::discover(&entry, true)
                 .unwrap()
                 .map(|package| package.cargo_manifest()),
             Some(from_entry.cargo_manifest())
+        );
+    }
+
+    #[test]
+    fn switching_between_rust_sources_invalidates_the_build() {
+        let (folder, found) = package(ADDER);
+        let package = found.unwrap();
+        package.check_manifest().unwrap();
+        fs::create_dir(folder.0.join("other")).unwrap();
+        fs::write(
+            folder.0.join("inauguration.package"),
+            manifest(&ADDER.replace("./adder", "./other")),
+        )
+        .unwrap();
+        assert!(
+            package
+                .check_manifest()
+                .unwrap_err()
+                .contains("Rust dependencies changed")
         );
     }
 

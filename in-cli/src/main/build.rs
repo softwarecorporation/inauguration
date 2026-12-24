@@ -160,18 +160,39 @@ fn resolve_source_path(path: &Path) -> Result<PathBuf> {
             return resolve_cargo_root(&cargo_toml);
         }
         let manifest = path.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
-        if manifest.is_file()
-            && let Some(entry) = inauguration::package_manifest::load_package_manifest(&manifest)
-                .map_err(InError::Message)?
-                .entry
-        {
-            return Ok(path.join(entry));
-        }
+        let package_error = if manifest.is_file() {
+            match inauguration::package_manifest::load_package_manifest(&manifest) {
+                Ok(package) => {
+                    if let Some(entry) = package.entry {
+                        let entry_path = path.join(entry);
+                        if entry_path.is_file() {
+                            return Ok(entry_path);
+                        }
+                        Some(InError::Message(format!(
+                            "package entry `{}` from `{}` is not a file",
+                            entry_path.display(),
+                            manifest.display()
+                        )))
+                    } else {
+                        None
+                    }
+                }
+                Err(error) => Some(InError::Message(format!(
+                    "failed to load `{}`: {error}",
+                    manifest.display()
+                ))),
+            }
+        } else {
+            None
+        };
         for candidate in &["src/main.rs", "src/lib.rs", "main.rs", "lib.rs"] {
             let candidate_path = path.join(candidate);
             if candidate_path.exists() {
                 return Ok(candidate_path);
             }
+        }
+        if let Some(error) = package_error {
+            return Err(error);
         }
         return Err(InError::Message(format!(
             "no Rust source found in directory `{}`",
@@ -228,7 +249,7 @@ fn run_pipeline_for_path(
 ) -> Result<()> {
     let source_path = resolve_source_path(path)?;
     let is_rust = source_path.extension().is_some_and(|e| e == "rs");
-    let package = RustPackage::discover(&source_path).map_err(InError::Message)?;
+    let package = RustPackage::discover(&source_path, path.is_file()).map_err(InError::Message)?;
     if package.is_some() && result_channel {
         return Err(InError::Message(
             "a program with Rust dependencies does not support --result-channel".into(),
@@ -277,9 +298,8 @@ fn run_pipeline_for_path(
             emit: result_channel.then_some(OwnedEmit::ResultChannel),
             base: None,
         };
-        let _build_lock = package
-            .as_ref()
-            .map(|package| package.prepare(&mut request))
+        let prepared = package
+            .map(|package| package.prepare(&mut request).map(|lock| (package, lock)))
             .transpose()
             .map_err(InError::Message)?;
         let report = compile_owned(&request);
@@ -297,15 +317,15 @@ fn run_pipeline_for_path(
             )));
         }
         if request.linkage == inauguration::native_emit::NativeLinkage::StaticLib
-            && report.rust_crate != package.is_some()
+            && report.rust_crate != prepared.is_some()
         {
             return Err(InError::Message(
                 "Rust dependencies changed during compilation; rebuild the package".into(),
             ));
         }
-        if let Some(package) = &package {
+        if let Some((package, lock)) = prepared {
             package
-                .link(&out_path, release, &report.wide_externs)
+                .link(&lock, &out_path, release, &report.wide_externs)
                 .map_err(InError::Message)?;
         }
         if verbose {
@@ -683,6 +703,67 @@ mod build_source_resolution {
             )
             .unwrap();
             assert_eq!(resolve_source_path(dir).unwrap(), dir.join("src/main.in"));
+        });
+    }
+
+    #[test]
+    fn directory_without_cargo_falls_back_to_standalone_rust_sources() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            let manifest_path = dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
+            for manifest in [
+                None,
+                Some("not a valid manifest\n"),
+                Some("name: mixed\nversion: 0.1.0\nentry:\n"),
+                Some("name: mixed\nversion: 0.1.0\nentry: missing.in\n"),
+                Some("name: mixed\nversion: 0.1.0\nentry: src\n"),
+                Some("name: mixed\nversion: 0.1.0\n"),
+            ] {
+                if let Some(manifest) = manifest {
+                    fs::write(&manifest_path, manifest).unwrap();
+                }
+                let candidates = ["src/main.rs", "src/lib.rs", "main.rs", "lib.rs"];
+                for candidate in candidates {
+                    fs::write(dir.join(candidate), "fn main() {}\n").unwrap();
+                }
+                for candidate in candidates {
+                    assert_eq!(
+                        resolve_source_path(dir).unwrap(),
+                        dir.join(candidate),
+                        "manifest={manifest:?}"
+                    );
+                    fs::remove_file(dir.join(candidate)).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn directory_without_fallback_retains_package_errors() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            fs::remove_file(dir.join("src/main.rs")).unwrap();
+            let manifest_path = dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
+            for (manifest, expected_error) in [
+                ("not a valid manifest\n", "expected `key: value`"),
+                (
+                    "name: mixed\nversion: 0.1.0\nentry:\n",
+                    "field `entry` requires a value",
+                ),
+                (
+                    "name: mixed\nversion: 0.1.0\nentry: missing.in\n",
+                    "missing.in",
+                ),
+                ("name: mixed\nversion: 0.1.0\nentry: src\n", "is not a file"),
+            ] {
+                fs::write(&manifest_path, manifest).unwrap();
+                let error = resolve_source_path(dir).unwrap_err().to_string();
+                assert!(error.contains(expected_error), "{error}");
+                assert!(
+                    error.contains(&manifest_path.display().to_string()),
+                    "{error}"
+                );
+            }
         });
     }
 
