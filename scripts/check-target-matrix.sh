@@ -269,14 +269,17 @@ if apprun.read_bytes()[:4] != b"\x7fELF":
 if report.get("reason_code") != "native-x86_64-linux-appdir-subset":
     raise SystemExit("AppDir report has wrong reason_code")
 PY
-env in compile \
+if env in compile \
   --path "$tmpdir/object.in" \
   --target native \
   --target-triple x86_64-unknown-linux-gnu \
   --linkage executable \
   --entry answer \
   --out "$tmpdir/Answer.AppImage" \
-  --json > "$tmpdir/appimage.json"
+  --json > "$tmpdir/appimage.json"; then
+  echo "unsupported AppImage compile exited successfully" >&2
+  exit 1
+fi
 python3 - "$tmpdir/Answer.AppImage" "$tmpdir/appimage.json" <<'PY'
 from pathlib import Path
 import json

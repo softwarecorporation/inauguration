@@ -221,7 +221,7 @@ pub(crate) fn cmd_compile(
         }
     }
 
-    if !report.success && !json {
+    if !report.success {
         return Err(InError::Message(
             report
                 .reason

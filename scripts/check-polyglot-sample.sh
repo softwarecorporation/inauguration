@@ -31,7 +31,7 @@ PY
 assert_owned_compile_json() {
   local json_path="$1"
   assert_empty_external_invocations "$json_path"
-  python3 - "$json_path" <<'PY'
+  python3 - "$json_path" "$2" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -45,6 +45,7 @@ def require(condition, message):
 require(data.get("owned") is True, "compile report owned was not true")
 
 success = data.get("success")
+require(int(sys.argv[2]) == (0 if success else 1), "compile status disagrees with JSON")
 if success is True:
     require(
         data.get("executable_path") or data.get("artifact_path"),
@@ -63,17 +64,21 @@ PY
 run_compile_owned() {
   local path="$1"
   local out_path="$POLYGLOT_OUT_DIR/$(basename "$path").out"
-  local json_path
+  local json_path status=0
   json_path="$(mktemp "${TMPDIR:-/tmp}/in-polyglot-compile.XXXXXX")"
   "${IN_CMD[@]}" compile \
     --path "$path" \
     --target native \
     --entry answer \
     --out "$out_path" \
-    --json >"$json_path"
-  assert_owned_compile_json "$json_path"
+    --json >"$json_path" || status=$?
+  assert_owned_compile_json "$json_path" "$status"
   rm -f "$json_path"
-  echo "polyglot ok: $path"
+  if (( status == 0 )); then
+    echo "polyglot ok: $path"
+  else
+    echo "polyglot refused: $path"
+  fi
 }
 
 run_swift_subset_ok() {

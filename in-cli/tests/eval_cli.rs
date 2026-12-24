@@ -4,6 +4,106 @@
 ))]
 
 use std::process::Command;
+
+#[test]
+fn indexed_float_bits_emit_linkable_words_and_report_invalid_input() {
+    let root = std::env::temp_dir().join(format!("in-word-bits-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("probe.in"),
+        "fn probe(q: Int) -> f32 { return f32_from_bits(q[0]); }
+         fn second(q: Int) -> f32 { return f32_from_bits(q[1]); }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("invalid.in"),
+        "fn probe(q: Int) -> f32 { return f32_from_bits(q > 0); }",
+    )
+    .unwrap();
+    for (target, artifact, magic) in [
+        ("aarch64-apple-darwin", "probe.a", b"!<arch>\n".as_slice()),
+        ("x86_64-unknown-none", "probe.o", b"\x7fELF".as_slice()),
+    ] {
+        let compile = |source: &str, out: &str| {
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .current_dir(&root)
+                .args([
+                    "compile",
+                    "--path",
+                    source,
+                    "--target",
+                    "native",
+                    "--target-triple",
+                    target,
+                    "--linkage",
+                    "static-lib",
+                    "--profile",
+                    "lean",
+                    "--out",
+                    out,
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["success"], output.status.success(), "{output:?}");
+            report
+        };
+        let report = compile("probe.in", artifact);
+        assert_eq!(report["success"], true, "{report}");
+        assert!(
+            std::fs::read(root.join(artifact))
+                .unwrap()
+                .starts_with(magic)
+        );
+        let refused = compile("invalid.in", "invalid.out");
+        assert_eq!(refused["reason_code"], "verify-type-mismatch", "{refused}");
+        assert_eq!(refused["success"], false);
+        assert!(!root.join("invalid.out").exists());
+    }
+    // The guest returns software doubles in integer registers. Apple uses C floats.
+    std::fs::write(
+        root.join("caller.c"),
+        r#"
+        #ifdef __APPLE__
+        typedef float result;
+        #else
+        typedef unsigned long result;
+        #endif
+        extern result probe(long *), second(long *);
+        int main(void) {
+            long words[] = {0x404000003f800000L, 0x40800000c0200000L};
+            #ifdef __APPLE__
+            return probe(words) != 1.0f || second(words) != -2.5f;
+            #else
+            return probe(words) != 0x3ff0000000000000UL || second(words) != 0xc004000000000000UL;
+            #endif
+        }
+    "#,
+    )
+    .unwrap();
+    let input = if cfg!(target_os = "macos") {
+        "probe.a"
+    } else {
+        "probe.o"
+    };
+    assert!(
+        Command::new("cc")
+            .current_dir(&root)
+            .args(["caller.c", input, "-o", "caller"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(root.join("caller"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn self_host_gate_rejects_ir_only_success() {
     let stamp = std::time::SystemTime::now()
