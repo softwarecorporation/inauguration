@@ -149,7 +149,7 @@ pub(crate) fn cmd_build(
     result
 }
 
-fn resolve_source_path(path: &Path) -> Result<PathBuf> {
+fn resolve_project_path(path: &Path) -> Result<PathBuf> {
     if path.is_dir() {
         let foreign = path.join(inauguration::foreign_stage::FOREIGN_STAGE_FILE);
         if foreign.is_file() {
@@ -159,44 +159,7 @@ fn resolve_source_path(path: &Path) -> Result<PathBuf> {
         if cargo_toml.exists() {
             return resolve_cargo_root(&cargo_toml);
         }
-        let manifest = path.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
-        let package_error = if manifest.is_file() {
-            match inauguration::package_manifest::load_package_manifest(&manifest)
-                .map(|package| package.entry)
-            {
-                Ok(Some(entry)) => {
-                    let entry_path = path.join(entry);
-                    if entry_path.is_file() {
-                        return Ok(entry_path);
-                    }
-                    Some(InError::Message(format!(
-                        "package entry `{}` from `{}` is not a file",
-                        entry_path.display(),
-                        manifest.display()
-                    )))
-                }
-                Ok(None) => None,
-                Err(error) => Some(InError::Message(format!(
-                    "failed to load `{}`: {error}",
-                    manifest.display()
-                ))),
-            }
-        } else {
-            None
-        };
-        for candidate in &["src/main.rs", "src/lib.rs", "main.rs", "lib.rs"] {
-            let candidate_path = path.join(candidate);
-            if candidate_path.exists() {
-                return Ok(candidate_path);
-            }
-        }
-        if let Some(error) = package_error {
-            return Err(error);
-        }
-        return Err(InError::Message(format!(
-            "no Rust source found in directory `{}`",
-            path.display()
-        )));
+        return Ok(path.to_path_buf());
     }
     if path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
         return resolve_cargo_root(path);
@@ -246,10 +209,9 @@ fn run_pipeline_for_path(
     parser: ParserCli,
     result_channel: bool,
 ) -> Result<()> {
-    let directory = path.is_dir().then_some(path);
-    let source_path = resolve_source_path(path)?;
+    let (source_path, package) =
+        RustPackage::resolve(&resolve_project_path(path)?).map_err(InError::Message)?;
     let is_rust = source_path.extension().is_some_and(|e| e == "rs");
-    let package = RustPackage::discover(&source_path, directory).map_err(InError::Message)?;
     if package.is_some() && result_channel {
         return Err(InError::Message(
             "a program with Rust dependencies does not support --result-channel".into(),
@@ -627,6 +589,12 @@ fn staging_emit_note(summary: &StageSummary, swift_products_dir: Option<&Path>) 
 mod build_source_resolution {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn resolve_source_path(path: &Path) -> Result<PathBuf> {
+        RustPackage::resolve(&resolve_project_path(path)?)
+            .map(|(source, _)| source)
+            .map_err(InError::Message)
+    }
 
     fn with_mixed_project(test: impl FnOnce(&Path)) {
         let stamp = SystemTime::now()

@@ -149,52 +149,92 @@ fn host_target() -> Result<&'static str, String> {
 }
 
 impl RustPackage {
-    /// The Rust dependencies of the package that holds `source`. The answer is
-    /// `None` when `source` is not a file in `.in`, when no package holds it,
-    /// or when its package depends on no crate of Rust.
-    pub fn discover(source: &Path, directory: Option<&Path>) -> Result<Option<Self>, String> {
-        if !source.extension().is_some_and(|ext| ext == "in") {
-            return Ok(None);
+    /// Select the source and its Rust dependencies from one manifest snapshot.
+    pub fn resolve(path: &Path) -> Result<(PathBuf, Option<Self>), String> {
+        let directory = path.is_dir();
+        if !directory && !path.extension().is_some_and(|ext| ext == "in") {
+            return Ok((path.to_owned(), None));
         }
-        let Some(root) = discover_package_root(source) else {
-            return if directory.is_some() {
-                Err("package entry changed during discovery; retry the build".into())
+        let Some(root) = discover_package_root(path).filter(|root| !directory || root.root == path)
+        else {
+            return if directory {
+                Self::standalone_rust(
+                    path,
+                    format!("no Rust source found in directory `{}`", path.display()),
+                )
             } else {
-                Ok(None)
+                Ok((path.to_owned(), None))
             };
         };
         let manifest = match load_package_manifest(&root.manifest_path) {
             Ok(manifest) => manifest,
-            Err(error) if directory.is_some() => return Err(error),
+            Err(error) if directory => {
+                return Self::standalone_rust(
+                    path,
+                    format!("failed to load `{}`: {error}", root.manifest_path.display()),
+                );
+            }
             Err(error) => {
                 eprintln!(
                     "warning: {}: {error}; building {} without package dependencies",
                     root.manifest_path.display(),
-                    source.display()
+                    path.display()
                 );
-                return Ok(None);
+                return Ok((path.to_owned(), None));
             }
         };
-        if let Some(dir) = directory
-            && (root.root != dir
-                || !manifest
-                    .entry
-                    .as_ref()
-                    .is_some_and(|entry| dir.join(entry) == source))
-        {
-            return Err("package entry changed during discovery; retry the build".into());
-        }
+        let source = if directory {
+            let Some(entry) = &manifest.entry else {
+                return Self::standalone_rust(
+                    path,
+                    format!("no Rust source found in directory `{}`", path.display()),
+                );
+            };
+            let source = path.join(entry);
+            if !source.is_file() {
+                return Self::standalone_rust(
+                    path,
+                    format!(
+                        "package entry `{}` from `{}` is not a file",
+                        source.display(),
+                        root.manifest_path.display()
+                    ),
+                );
+            }
+            if !source.extension().is_some_and(|ext| ext == "in") {
+                return Ok((source, None));
+            }
+            if discover_package_root(&source).as_ref() != Some(&root) {
+                return Err("package entry belongs to a different package".into());
+            }
+            source
+        } else {
+            path.to_owned()
+        };
         let mut crates = Vec::new();
         for (key, dependency) in &manifest.dependencies {
             if dependency.is_rust() {
                 crates.push(Crate::new(key, dependency, &root.root)?);
             }
         }
-        Ok((!crates.is_empty()).then_some(Self {
-            location: root,
-            manifest,
-            crates,
-        }))
+        Ok((
+            source,
+            (!crates.is_empty()).then_some(Self {
+                location: root,
+                manifest,
+                crates,
+            }),
+        ))
+    }
+
+    fn standalone_rust(dir: &Path, error: String) -> Result<(PathBuf, Option<Self>), String> {
+        for candidate in ["src/main.rs", "src/lib.rs", "main.rs", "lib.rs"] {
+            let path = dir.join(candidate);
+            if path.is_file() {
+                return Ok((path, None));
+            }
+        }
+        Err(error)
     }
 
     fn check_manifest(&self) -> Result<(), String> {
@@ -520,8 +560,8 @@ mod tests {
             "fn main() -> Int { return 42; }\n",
         )
         .unwrap();
-        let found = RustPackage::discover(&folder.0.join("main.in"), None)
-            .and_then(|package| package.ok_or_else(|| "no crate of Rust".to_string()));
+        let found = RustPackage::resolve(&folder.0.join("main.in"))
+            .and_then(|(_, package)| package.ok_or_else(|| "no crate of Rust".to_string()));
         (folder, found)
     }
 
@@ -635,7 +675,7 @@ mod tests {
             folder.0.join("plain.rs"),
             folder.0.join("nowhere.in"),
         ] {
-            assert!(RustPackage::discover(&source, None).unwrap().is_none());
+            assert!(RustPackage::resolve(&source).unwrap().1.is_none());
         }
     }
 
@@ -649,8 +689,9 @@ mod tests {
             folder.0.join(".build/rust/app")
         );
         assert_eq!(
-            RustPackage::discover(&entry, None)
+            RustPackage::resolve(&entry)
                 .unwrap()
+                .1
                 .map(|package| package.cargo_manifest()),
             Some(from_entry.cargo_manifest())
         );
@@ -660,15 +701,18 @@ mod tests {
     fn directory_entry_must_match_the_selected_manifest() {
         let (folder, _) = package(ADDER);
         let source = folder.0.join("main.in");
-        let dir = Some(folder.0.as_path());
-        assert!(RustPackage::discover(&source, dir).unwrap().is_some());
+        let (entry, selected) = RustPackage::resolve(&folder.0).unwrap();
+        assert_eq!(entry, source);
+        let other = folder.0.join("other.in");
+        fs::copy(&source, &other).unwrap();
         fs::write(
             folder.0.join("inauguration.package"),
             manifest(ADDER).replace("main.in", "other.in"),
         )
         .unwrap();
-        assert!(RustPackage::discover(&source, dir).is_err());
-        assert!(RustPackage::discover(&source, None).unwrap().is_some());
+        assert!(selected.unwrap().check_manifest().is_err());
+        assert_eq!(RustPackage::resolve(&folder.0).unwrap().0, other);
+        assert_eq!(RustPackage::resolve(&source).unwrap().0, source);
     }
 
     #[test]
