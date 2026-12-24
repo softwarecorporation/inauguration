@@ -145,6 +145,130 @@ fn main() -> String { return demo_greet("Ada"); }
 
 Which JavaScript this runs is listed in [Language fronts](languages.md#npm-packages).
 
+### Rust crates in native packages
+
+A package in `.in` can depend on a crate of Rust. Cargo fetches the crates and
+compiles them into one static library, `in build` links that library with the
+program it compiles, and the program calls a function of a crate through
+`extern c fn`.
+
+Run `in build --path . --out ./demo` in a directory with this `inauguration.package`.
+If the directory also contains `Cargo.toml`, the directory build selects Cargo.
+Pass `--path main.in` to build the `.in` program instead.
+Selecting a file still honors its nearest valid package manifest. Cargo can
+run dependency build scripts even when that file calls no crate functions.
+To build a self-contained file without those dependencies, copy it outside
+the package tree first.
+Without Cargo or a foreign stage, a valid package entry takes precedence over
+`src/main.rs`, `src/lib.rs`, `main.rs` and `lib.rs`. If the manifest is malformed
+or its entry is missing, the directory build still checks those Rust files.
+An explicit `.in` file can build on its own under a malformed manifest. The
+compiler warns that package dependencies are unavailable. A valid manifest
+with an invalid Rust dependency still fails the build.
+
+If the manifest changes while the build waits for the package lock or links
+the program, retry the build. A failed link leaves the previous executable intact.
+
+```yaml
+name: demo
+version: 0.1.0
+entry: main.in
+dependencies:
+  adder:
+    kind: rust
+    version: =0.1.0
+    source: path:./adder
+```
+
+The key names the crate. `kind` names the language of the dependency, so that
+another language can take the same place later, and `version` is a requirement
+of Cargo. A crate comes from one of three places:
+
+* A local folder containing the crate's `Cargo.toml`: `source: path:<folder>`.
+  Relative paths start beside `inauguration.package`. Absolute paths, `..` and
+  symlinks can point outside the repository. Check that you trust the crate at
+  the resolved path before building.
+* crates.io: neither `source` nor `rev`. `=0.1.0` asks for that version and
+  `0.1.0` for a release that is compatible with it.
+* A repository at one commit: `source` is the URL of the repository and `rev`
+  is the hash of the commit, with all of its 40 digits. Cargo finds the crate in
+  the workspace of the repository.
+
+When a crate hides its C functions behind features, name them under the
+dependency with `build:` and, indented below it, `features:` and the names
+separated by commas. `in install` leaves a Rust dependency alone: nothing of it
+is installed before a build. Build only packages that you trust, because Cargo
+runs the build scripts and the procedural macros of a crate.
+
+A crate must be a library that Cargo can depend on. For one safe Rust function
+with the signature `fn(&[u8]) -> u32`, the build can generate a C wrapper:
+
+```yaml
+dependencies:
+  crc32fast:
+    kind: rust
+    version: =1.5.0
+    build:
+      bytes-u32: hash
+```
+
+Declare `extern c fn in_bytes_crc32fast_hash(word: Int, count: Int) -> Int;`.
+The wrapper passes the first `count` bytes of `word` in little-endian order.
+For example, `in_bytes_crc32fast_hash(16711745, 3)` hashes `[65, 0, 255]` and
+returns `2736509288`. Counts outside 0 through 8 return `-1` without calling
+Rust. Use a single ASCII function name at the crate root. In the wrapper name,
+replace hyphens in the crate name with underscores.
+
+For other functions, the crate must export a C interface: a symbol that keeps its
+name and takes and returns C-compatible values. In `adder/src/lib.rs` (Rust
+2021 edition; use `#[unsafe(no_mangle)]` in the 2024 edition):
+
+```rust
+#[no_mangle]
+pub extern "C" fn adder_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+```
+
+Inauguration reads neither a header nor the Rust source of the crate. Write the
+signature into the program, in `main.in` or in a file that it imports:
+
+```in
+extern c fn adder_add(a: Int, b: Int) -> Int;
+
+fn main() -> Int { return adder_add(19, 23); }
+```
+
+`./demo` exits with 42. Match the order and the width of the arguments to the
+Rust export. On every target a crate function takes at most eight arguments.
+On Linux x86-64, `in build` uses the linker's cross-reference table (`--cref`)
+to enforce this limit on calls resolved from the Cargo archive. Unused
+declarations and calls to separate C libraries do not count. Apple Silicon
+currently limits all external calls to eight arguments.
+Each argument and the result must be an `Int`, which carries an `i64` or an
+address on these 64-bit targets. This package calling convention does not pass
+floats in floating-point registers, so a crate function must neither take nor
+return a float. Keep pointers valid for the duration of the call and prevent
+Rust panics from crossing the C interface. A missing export fails at link time.
+
+The program is compiled to a native object, which `cc` links with the library.
+No JIT runs it and none of the runtime that `in execute` lends a program is
+linked into it, so it can call its own functions and the C functions that it
+declares, such as those of the C library, and nothing else.
+The [package test](../fixtures/rust-package/README.md) uses a field survey
+screen written for the test. `scripts/check-rust-package-inuit.sh` builds the
+program and compares its output with the picture that `inuit render` writes.
+
+`in build` builds these packages on Apple Silicon macOS and on x86-64 Linux, and
+needs Cargo and `cc`. Without `--out` the program is written to `.build/rust/app`.
+Choose a custom output outside `.build/rust`. The rest of that directory is
+reserved for the build lock, compiler output and Cargo files.
+Cargo keeps its lockfile and what it compiled in `.build/rust`, so a second build
+compiles no crate that did not change. `--release` builds the crates in the
+release profile of Cargo. Only `in build` fetches and links the crates: `in
+execute` refuses a program of such a package, and `--result-channel` is not
+supported.
+
 ### Types, constants, variables
 
 ```in

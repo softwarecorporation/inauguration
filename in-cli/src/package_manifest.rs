@@ -247,6 +247,12 @@ pub fn format_package_manifest(manifest: &PackageManifest) -> String {
             if let Some(install_path) = &dependency.install_path {
                 out.push_str(&format!("    install_path: {install_path}\n"));
             }
+            if !dependency.build.is_empty() {
+                out.push_str("    build:\n");
+                for (option, value) in &dependency.build {
+                    out.push_str(&format!("      {option}: {value}\n"));
+                }
+            }
         }
     }
     if !manifest.capabilities.is_empty() {
@@ -270,6 +276,9 @@ pub fn resolve_dependency_install_path(
     dependency: &PackageDependency,
     lock: Option<&crate::package_lock::PackageLock>,
 ) -> Option<PathBuf> {
+    if dependency.is_rust() {
+        return None;
+    }
     let locked = lock.and_then(|lock| lock.dependencies.get(dependency_key));
     locked
         .and_then(|dep| dep.resolved_install_path(package_root))
@@ -360,23 +369,7 @@ fn dependency_search_paths_for_root(
     let mut paths = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (key, dependency) in &manifest.dependencies {
-        let locked = lock.and_then(|lock| lock.dependencies.get(key));
-        let candidate = locked
-            .and_then(|dep| dep.resolved_install_path(package_root))
-            .or_else(|| dependency.resolved_install_path(package_root))
-            .or_else(|| {
-                dependency
-                    .resolved_source_path()
-                    .map(|path| {
-                        if path.is_absolute() {
-                            path
-                        } else {
-                            package_root.join(path)
-                        }
-                    })
-                    .filter(|path| path.is_dir())
-            });
-        if let Some(path) = candidate {
+        if let Some(path) = resolve_dependency_install_path(package_root, key, dependency, lock) {
             let key = path.display().to_string();
             if seen.insert(key) {
                 paths.push(path);
@@ -1648,6 +1641,8 @@ dependencies:
             postgres.build.get("features").map(String::as_str),
             Some("gpu")
         );
+        let rewritten = parse_package_manifest_source(&format_package_manifest(&manifest)).unwrap();
+        assert_eq!(rewritten.dependencies["postgres"].build, postgres.build);
     }
 
     #[test]
@@ -1687,6 +1682,44 @@ dependencies:
         assert_eq!(context.entry.as_deref(), Some("boot"));
         assert_eq!(context.dependency_search_paths.len(), 1);
         assert!(context.dependency_search_paths[0].ends_with("vendor/local"));
+    }
+
+    #[test]
+    fn ignores_stale_rust_dependency_paths_and_retains_non_rust_import_paths() {
+        let temp = TempDirGuard::new();
+        for path in [
+            "vendor/rust",
+            "installed/rust",
+            "locked/rust",
+            "vendor/local",
+        ] {
+            fs::create_dir_all(temp.path.join(path)).expect("create dependency directory");
+        }
+        let manifest = parse_package_manifest_source(
+            r#"name: mixed-dependencies
+version: 0.1.0
+dependencies:
+  adder:
+    version: 0.1.0
+    source: path:vendor/rust
+    kind: rust
+    install_path: installed/rust
+  local:
+    version: path:vendor/local
+"#,
+        )
+        .expect("parse mixed dependency manifest");
+        let mut lock = crate::package_lock::resolve_package_lock(&manifest);
+        let stale = lock.dependencies.get_mut("adder").unwrap();
+        stale.kind = None;
+        stale.install_path = Some("locked/rust".into());
+
+        for lock in [Some(&lock), None] {
+            assert_eq!(
+                dependency_search_paths_for_root(&temp.path, &manifest, lock),
+                vec![temp.path.join("vendor/local")]
+            );
+        }
     }
 
     #[test]

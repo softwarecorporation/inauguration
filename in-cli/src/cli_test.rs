@@ -170,9 +170,10 @@ fn in_compile_jit_command(root: &Path, path: &str) -> TestCommand {
     }
 }
 
-fn toolchain_test_step_names() -> [&'static str; 2] {
+fn toolchain_test_step_names() -> [&'static str; 3] {
     [
         "protocol models (scripts/check-protocol-models.sh)",
+        "rust packages (scripts/check-rust-package.sh)",
         "in-cli (cargo test)",
     ]
 }
@@ -262,6 +263,10 @@ fn toolchain_test_groups(root: &Path) -> Vec<TestGroup> {
         },
         TestGroup {
             name: toolchain_test_step_names()[1],
+            commands: vec![bash_command(root, "scripts/check-rust-package.sh")],
+        },
+        TestGroup {
+            name: toolchain_test_step_names()[2],
             commands: vec![TestCommand {
                 program: "cargo".to_string(),
                 args: vec!["test".to_string()],

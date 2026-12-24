@@ -36,6 +36,8 @@ jobs:
         working-directory: in-cli
       - name: Link and execute native ELF objects
         run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-native-linkable-objects.sh
+      - name: Link a crate of Rust into a native package
+        run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-rust-package.sh --online
       - name: Install boot test tools
         run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86
       - name: Render the Inuit fixture through the hosted JIT
@@ -101,6 +103,13 @@ jobs:
         run: ./scripts/check-icore-sample.sh
       - name: in build (Swift sample)
         run: ./scripts/check-native-subset-sample.sh
+      - name: Link a crate of Rust into a native package
+        run: PATH="$PWD/in-cli/target/release:$PATH" bash scripts/check-rust-package.sh
+      - name: Compare native Inuit output with inuit render
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pixels"
+          "$RUNNER_TEMP/pixels/bin/python" -m pip install Pillow==12.1.1
+          PATH="$RUNNER_TEMP/pixels/bin:$PATH" bash scripts/check-rust-package-inuit.sh
 
   jit-conformance:
     name: JIT conformance

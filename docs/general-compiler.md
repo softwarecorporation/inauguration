@@ -223,6 +223,47 @@ Samples: `apps/icore-sample/`.
 
 GPU, remote workers, and non-owned runtimes stay **status-only** until in-tree runtime + tests exist. See [orchestration-compiler.md](orchestration-compiler.md), [native-backend.md](native-backend.md).
 
+## Dependencies of a package
+
+A package names what it depends on in `inauguration.package`, and the `kind` of
+a dependency decides who compiles it.
+
+- An npm package is lowered by Inauguration's own JavaScript front and compiled
+  into the program ([Language fronts](languages.md#npm-packages)).
+- A crate of Rust, of kind `rust`, is compiled by Cargo and linked to the
+  program. [Rust crates in native packages](in-language.md#rust-crates-in-native-packages)
+  gives the form of such a dependency and what a crate must provide.
+
+`in build` handles a Rust dependency in four steps:
+
+1. **Compile the program.** Inauguration lowers the entry of the package to a
+   native object for the same target: `main.a` on macOS and `main.o` on Linux.
+   The compiler checks calls against each `extern c fn` signature and leaves
+   the symbol for the linker to resolve.
+2. **Build the Rust library.** Cargo resolves the crates together so they share
+   one Rust runtime. It reads local crates or fetches them from crates.io or a
+   pinned Git commit, then builds one static library for the host. Cargo keeps
+   its lockfile and build cache in `.build/rust`.
+3. **Link.** `cc` resolves calls against the Cargo archive and native libraries
+   using the search paths and flags that Cargo and rustc report. A call with
+   no provider fails the link. On Linux, the linker's cross-reference table
+   identifies calls that resolve to the archive for the eight-argument check.
+4. **Run.** The executable needs neither `in` nor a JIT.
+
+The hosted JIT does not take this route: `in execute` refuses a program of a
+package with a Rust dependency, and `in coverage` neither fetches nor builds
+crates.
+
+With this checkout's `in` on `PATH`, `bash scripts/check-rust-package.sh`
+builds a program against one crate found by a folder, by a registry and by a
+repository at a revision, and checks that a second build compiles no Rust. It
+replaces crates.io with a folder and needs no network; add `--online` to fetch a
+crate from crates.io itself. `in test --toolchain` runs it. `bash
+scripts/check-rust-package-inuit.sh` draws a field survey from a
+program in `.in` through the C interface of Inuit and requires every pixel to
+match the picture of `inuit render`. It needs Python with Pillow and builds that
+program from the revision of Inuit that Cargo fetched.
+
 ## Static coverage and degradation codes
 
 The native lowerer never fabricates a value for code it cannot compile. Anything
@@ -238,10 +279,11 @@ artifact and the compile report:
 `in coverage --path <file>` reports what compiled and what blocked the rest,
 grouped by code, with `--json` for the full per-site list. It distinguishes a
 lowerer limitation (`IN3001`) from an unresolved call (`IN3002`), because only the
-former is a real coverage gap — a build that resolves packages or cargo crates can
-satisfy the latter. Counts are withheld when analysis fails, so a rejected file
-never shows a percentage. Granularity is per function, the unit the lowerer
-degrades.
+former is a real coverage gap: a build that resolves packages or cargo crates can
+satisfy the latter, as [a dependency on a crate of Rust](in-language.md#rust-crates-in-native-packages)
+does. `in coverage` does not fetch or build crates. Counts are withheld when
+analysis fails, so a rejected file never shows a percentage. Granularity is per
+function, the unit the lowerer degrades.
 
 Degradations are marked `reachable` when the entry can follow calls out of
 compiled code into the trap. Unreachable traps are dead code; reachable ones

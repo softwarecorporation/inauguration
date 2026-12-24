@@ -1,6 +1,7 @@
 use crate::util::{run_cmd, run_cmd_silent};
 use crate::{InError, Result};
 use inauguration::owned_compile::{CompileTarget, OwnedCompileRequest, OwnedEmit, compile_owned};
+use inauguration::package_rust::RustPackage;
 use inauguration::parser_registry::ParserCli;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -148,7 +149,7 @@ pub(crate) fn cmd_build(
     result
 }
 
-fn resolve_source_path(path: &Path) -> Result<PathBuf> {
+fn resolve_project_path(path: &Path) -> Result<PathBuf> {
     if path.is_dir() {
         let foreign = path.join(inauguration::foreign_stage::FOREIGN_STAGE_FILE);
         if foreign.is_file() {
@@ -158,16 +159,7 @@ fn resolve_source_path(path: &Path) -> Result<PathBuf> {
         if cargo_toml.exists() {
             return resolve_cargo_root(&cargo_toml);
         }
-        for candidate in &["src/main.rs", "src/lib.rs", "main.rs", "lib.rs"] {
-            let candidate_path = path.join(candidate);
-            if candidate_path.exists() {
-                return Ok(candidate_path);
-            }
-        }
-        return Err(InError::Message(format!(
-            "no Rust source found in directory `{}`",
-            path.display()
-        )));
+        return Ok(path.to_path_buf());
     }
     if path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
         return resolve_cargo_root(path);
@@ -210,15 +202,26 @@ fn resolve_cargo_root(cargo_toml: &Path) -> Result<PathBuf> {
 fn run_pipeline_for_path(
     path: &Path,
     out: Option<String>,
-    _release: bool,
+    release: bool,
     profile: inauguration::emit_profile::EmitProfile,
     module_id: &str,
     verbose: bool,
     parser: ParserCli,
     result_channel: bool,
 ) -> Result<()> {
-    let source_path = resolve_source_path(path)?;
+    let (source_path, package) =
+        RustPackage::resolve(&resolve_project_path(path)?).map_err(InError::Message)?;
     let is_rust = source_path.extension().is_some_and(|e| e == "rs");
+    if package.is_some() && result_channel {
+        return Err(InError::Message(
+            "a program with Rust dependencies does not support --result-channel".into(),
+        ));
+    }
+    let out = out.or_else(|| {
+        package
+            .as_ref()
+            .map(|package| package.default_output().display().to_string())
+    });
 
     if let Some(out_path_str) = out {
         let out_path = if Path::new(&out_path_str).is_absolute() {
@@ -242,7 +245,7 @@ fn run_pipeline_for_path(
         }
 
         let start = std::time::Instant::now();
-        let request = OwnedCompileRequest {
+        let mut request = OwnedCompileRequest {
             path: source_path.clone(),
             module_id: module_id.to_string(),
             parser,
@@ -257,8 +260,11 @@ fn run_pipeline_for_path(
             emit: result_channel.then_some(OwnedEmit::ResultChannel),
             base: None,
         };
+        let prepared = package
+            .map(|package| package.prepare(&mut request).map(|lock| (package, lock)))
+            .transpose()
+            .map_err(InError::Message)?;
         let report = compile_owned(&request);
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if !report.success {
             let reason = report.reason_code.as_deref().unwrap_or("unknown");
             // The reason code alone hides the cause; the report carries the
@@ -272,7 +278,20 @@ fn run_pipeline_for_path(
                 "in build: native compilation failed ({reason}): {detail}"
             )));
         }
+        if request.linkage == inauguration::native_emit::NativeLinkage::StaticLib
+            && report.rust_crate != prepared.is_some()
+        {
+            return Err(InError::Message(
+                "Rust dependencies changed during compilation; rebuild the package".into(),
+            ));
+        }
+        if let Some((package, lock)) = prepared {
+            package
+                .link(&lock, &out_path, release, &report.wide_externs)
+                .map_err(InError::Message)?;
+        }
         if verbose {
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             println!("in built {} in {:.1}ms", out_path.display(), elapsed_ms);
             println!("  backend: {}", report.backend_level);
         }
@@ -564,4 +583,172 @@ fn staging_emit_note(summary: &StageSummary, swift_products_dir: Option<&Path>) 
         parts.push(format!(".build/artifacts [{hint}]"));
     }
     format!(" -> {}", parts.join("; "))
+}
+
+#[cfg(test)]
+mod build_source_resolution {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn resolve_source_path(path: &Path) -> Result<PathBuf> {
+        RustPackage::resolve(&resolve_project_path(path)?)
+            .map(|(source, _)| source)
+            .map_err(InError::Message)
+    }
+
+    fn with_mixed_project(test: impl FnOnce(&Path)) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "in-build-source-resolution-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("src/main.in"), "fn main() {}\n").unwrap();
+        test(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_projects_preserve_precedence_and_explicit_paths() {
+        with_mixed_project(|dir| {
+            for manifest in [
+                "name: mixed\nversion: 0.1.0\nentry: src/main.in\n",
+                "not a valid manifest\n",
+                "name: mixed\nversion: 0.1.0\nentry: missing.in\n",
+            ] {
+                fs::write(
+                    dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE),
+                    manifest,
+                )
+                .unwrap();
+                let foreign = dir.join(inauguration::foreign_stage::FOREIGN_STAGE_FILE);
+                for has_foreign in [false, true] {
+                    if has_foreign {
+                        fs::write(&foreign, "[project]\nname = \"mixed\"\nentry = \"main\"\n")
+                            .unwrap();
+                    }
+                    for (input, expected) in [
+                        (
+                            dir.to_path_buf(),
+                            if has_foreign {
+                                foreign.clone()
+                            } else {
+                                dir.join("src/main.rs")
+                            },
+                        ),
+                        (dir.join("Cargo.toml"), dir.join("src/main.rs")),
+                        (dir.join("src/main.in"), dir.join("src/main.in")),
+                    ] {
+                        assert_eq!(
+                            resolve_source_path(&input).unwrap(),
+                            expected,
+                            "input={}, has_foreign={has_foreign}, manifest={manifest:?}",
+                            input.display()
+                        );
+                    }
+                }
+                fs::remove_file(foreign).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn directory_without_cargo_uses_package_entry() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            fs::write(
+                dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE),
+                "name: mixed\nversion: 0.1.0\nentry: src/main.in\n",
+            )
+            .unwrap();
+            assert_eq!(resolve_source_path(dir).unwrap(), dir.join("src/main.in"));
+        });
+    }
+
+    #[test]
+    fn directory_without_cargo_falls_back_to_standalone_rust_sources() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            let manifest_path = dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
+            for manifest in [
+                None,
+                Some("not a valid manifest\n"),
+                Some("name: mixed\nversion: 0.1.0\nentry:\n"),
+                Some("name: mixed\nversion: 0.1.0\nentry: missing.in\n"),
+                Some("name: mixed\nversion: 0.1.0\nentry: src\n"),
+                Some("name: mixed\nversion: 0.1.0\n"),
+            ] {
+                if let Some(manifest) = manifest {
+                    fs::write(&manifest_path, manifest).unwrap();
+                }
+                let candidates = ["src/main.rs", "src/lib.rs", "main.rs", "lib.rs"];
+                for candidate in candidates {
+                    fs::write(dir.join(candidate), "fn main() {}\n").unwrap();
+                }
+                for candidate in candidates {
+                    assert_eq!(
+                        resolve_source_path(dir).unwrap(),
+                        dir.join(candidate),
+                        "manifest={manifest:?}"
+                    );
+                    fs::remove_file(dir.join(candidate)).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn directory_without_fallback_retains_package_errors() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            fs::remove_file(dir.join("src/main.rs")).unwrap();
+            let manifest_path = dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
+            for (manifest, expected_error) in [
+                ("not a valid manifest\n", "expected `key: value`"),
+                (
+                    "name: mixed\nversion: 0.1.0\nentry:\n",
+                    "field `entry` requires a value",
+                ),
+                (
+                    "name: mixed\nversion: 0.1.0\nentry: missing.in\n",
+                    "missing.in",
+                ),
+                ("name: mixed\nversion: 0.1.0\nentry: src\n", "is not a file"),
+            ] {
+                fs::write(&manifest_path, manifest).unwrap();
+                let error = resolve_source_path(dir).unwrap_err().to_string();
+                assert!(error.contains(expected_error), "{error}");
+                assert!(
+                    error.contains(&manifest_path.display().to_string()),
+                    "{error}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn cargo_resolution_error_does_not_fall_back_to_package_entry() {
+        with_mixed_project(|dir| {
+            fs::remove_file(dir.join("src/main.rs")).unwrap();
+            fs::write(
+                dir.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE),
+                "name: mixed\nversion: 0.1.0\nentry: src/main.in\n",
+            )
+            .unwrap();
+            let error = resolve_source_path(dir).unwrap_err().to_string();
+            assert!(
+                error.contains("no src/main.rs or src/lib.rs found"),
+                "{error}"
+            );
+        });
+    }
 }

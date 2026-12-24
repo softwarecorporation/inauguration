@@ -1,0 +1,15 @@
+{
+  "title": "North Inlet",
+  "subtitle": "Tide pool survey, west transect",
+  "linkStatus": "Station 04 connected at 07:15",
+  "itemsTitle": "Collected at low tide",
+  "items": [
+    {"id": 17, "label": "Sea lettuce", "tag": "Upper shelf"},
+    {"id": 23, "label": "Blue mussel", "tag": "Granite ledge"},
+    {"id": 38, "label": "Hermit crab", "tag": "Sand channel"}
+  ],
+  "log": [
+    {"caption": "07:21 / Water temperature", "json": "{\"celsius\": 14.6}"},
+    {"caption": "07:34 / Sample transfer", "json": "{\"batch\": [17, 23, 38]}"}
+  ]
+}
