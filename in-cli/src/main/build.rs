@@ -247,9 +247,10 @@ fn run_pipeline_for_path(
     parser: ParserCli,
     result_channel: bool,
 ) -> Result<()> {
+    let directory = path.is_dir().then_some(path);
     let source_path = resolve_source_path(path)?;
     let is_rust = source_path.extension().is_some_and(|e| e == "rs");
-    let package = RustPackage::discover(&source_path, path.is_file()).map_err(InError::Message)?;
+    let package = RustPackage::discover(&source_path, directory).map_err(InError::Message)?;
     if package.is_some() && result_channel {
         return Err(InError::Message(
             "a program with Rust dependencies does not support --result-channel".into(),

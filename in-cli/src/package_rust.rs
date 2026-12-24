@@ -9,7 +9,7 @@
 use crate::native_emit::NativeLinkage;
 use crate::owned_compile::{OwnedCompileRequest, OwnedEmit};
 use crate::package_manifest::{
-    PackageDependency, PackageManifest, discover_package_root, load_package_manifest,
+    PackageDependency, PackageManifest, PackageRoot, discover_package_root, load_package_manifest,
 };
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -38,7 +38,7 @@ pub fn depends_on_rust(source: &Path) -> bool {
 
 /// The Rust dependencies of one package.
 pub struct RustPackage {
-    root: PathBuf,
+    location: PackageRoot,
     manifest: PackageManifest,
     crates: Vec<Crate>,
 }
@@ -152,16 +152,20 @@ impl RustPackage {
     /// The Rust dependencies of the package that holds `source`. The answer is
     /// `None` when `source` is not a file in `.in`, when no package holds it,
     /// or when its package depends on no crate of Rust.
-    pub fn discover(source: &Path, explicit_file: bool) -> Result<Option<Self>, String> {
+    pub fn discover(source: &Path, directory: Option<&Path>) -> Result<Option<Self>, String> {
         if !source.extension().is_some_and(|ext| ext == "in") {
             return Ok(None);
         }
         let Some(root) = discover_package_root(source) else {
-            return Ok(None);
+            return if directory.is_some() {
+                Err("package entry changed during discovery; retry the build".into())
+            } else {
+                Ok(None)
+            };
         };
         let manifest = match load_package_manifest(&root.manifest_path) {
             Ok(manifest) => manifest,
-            Err(error) if !explicit_file => return Err(error),
+            Err(error) if directory.is_some() => return Err(error),
             Err(error) => {
                 eprintln!(
                     "warning: {}: {error}; building {} without package dependencies",
@@ -171,6 +175,15 @@ impl RustPackage {
                 return Ok(None);
             }
         };
+        if let Some(dir) = directory
+            && (root.root != dir
+                || !manifest
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| dir.join(entry) == source))
+        {
+            return Err("package entry changed during discovery; retry the build".into());
+        }
         let mut crates = Vec::new();
         for (key, dependency) in &manifest.dependencies {
             if dependency.is_rust() {
@@ -178,14 +191,14 @@ impl RustPackage {
             }
         }
         Ok((!crates.is_empty()).then_some(Self {
-            root: root.root,
+            location: root,
             manifest,
             crates,
         }))
     }
 
     fn check_manifest(&self) -> Result<(), String> {
-        if load_package_manifest(&self.root)? != self.manifest {
+        if load_package_manifest(&self.location.manifest_path)? != self.manifest {
             return Err("Rust dependencies changed during compilation; rebuild the package".into());
         }
         Ok(())
@@ -193,7 +206,7 @@ impl RustPackage {
 
     /// Where the program is written when `in build` names no output.
     pub fn default_output(&self) -> PathBuf {
-        self.root.join(BUILD_DIR).join("app")
+        self.location.root.join(BUILD_DIR).join("app")
     }
 
     /// The manifest of the Cargo package that depends on every crate. Cargo
@@ -260,7 +273,8 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
     }
 
     fn object(&self) -> PathBuf {
-        self.root
+        self.location
+            .root
             .join(BUILD_DIR)
             .join(if cfg!(target_os = "macos") {
                 "main.a"
@@ -276,7 +290,7 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         request.linkage = NativeLinkage::StaticLib;
         request.emit = Some(OwnedEmit::PackageProgram);
         request.out = Some(self.object());
-        let dir = self.root.join(BUILD_DIR);
+        let dir = self.location.root.join(BUILD_DIR);
         fs::create_dir_all(&dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
         let lock = File::options()
             .create(true)
@@ -302,7 +316,7 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
     ) -> Result<(), String> {
         self.check_manifest()?;
         let target = host_target()?;
-        let dir = self.root.join(BUILD_DIR);
+        let dir = self.location.root.join(BUILD_DIR);
         let io = |err: std::io::Error| {
             format!(
                 "build the Rust dependencies of `{}` in {}: {err}",
@@ -506,7 +520,7 @@ mod tests {
             "fn main() -> Int { return 42; }\n",
         )
         .unwrap();
-        let found = RustPackage::discover(&folder.0.join("main.in"), true)
+        let found = RustPackage::discover(&folder.0.join("main.in"), None)
             .and_then(|package| package.ok_or_else(|| "no crate of Rust".to_string()));
         (folder, found)
     }
@@ -520,7 +534,7 @@ mod tests {
     fn a_folder_of_the_repository_becomes_a_path_dependency() {
         let (_folder, found) = package(ADDER);
         let package = found.unwrap();
-        let path = package.root.join("adder").canonicalize().unwrap();
+        let path = package.location.root.join("adder").canonicalize().unwrap();
         assert_eq!(
             package.cargo_manifest(),
             format!(
@@ -534,7 +548,7 @@ mod tests {
     fn a_version_alone_names_crates_io_and_a_repository_takes_a_commit() {
         let (_folder, found) = package(&format!("{ZLIB}{INUIT}{ADDER}"));
         let package = found.unwrap();
-        let path = package.root.join("adder").canonicalize().unwrap();
+        let path = package.location.root.join("adder").canonicalize().unwrap();
         // The dependencies are kept in the order of their names.
         assert_eq!(
             package.cargo_manifest(),
@@ -621,7 +635,7 @@ mod tests {
             folder.0.join("plain.rs"),
             folder.0.join("nowhere.in"),
         ] {
-            assert!(RustPackage::discover(&source, true).unwrap().is_none());
+            assert!(RustPackage::discover(&source, None).unwrap().is_none());
         }
     }
 
@@ -635,11 +649,26 @@ mod tests {
             folder.0.join(".build/rust/app")
         );
         assert_eq!(
-            RustPackage::discover(&entry, true)
+            RustPackage::discover(&entry, None)
                 .unwrap()
                 .map(|package| package.cargo_manifest()),
             Some(from_entry.cargo_manifest())
         );
+    }
+
+    #[test]
+    fn directory_entry_must_match_the_selected_manifest() {
+        let (folder, _) = package(ADDER);
+        let source = folder.0.join("main.in");
+        let dir = Some(folder.0.as_path());
+        assert!(RustPackage::discover(&source, dir).unwrap().is_some());
+        fs::write(
+            folder.0.join("inauguration.package"),
+            manifest(ADDER).replace("main.in", "other.in"),
+        )
+        .unwrap();
+        assert!(RustPackage::discover(&source, dir).is_err());
+        assert!(RustPackage::discover(&source, None).unwrap().is_some());
     }
 
     #[test]

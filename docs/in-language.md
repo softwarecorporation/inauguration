@@ -155,6 +155,10 @@ program it compiles, and the program calls a function of a crate through
 Run `in build --path . --out ./demo` in a directory with this `inauguration.package`.
 If the directory also contains `Cargo.toml`, the directory build selects Cargo.
 Pass `--path main.in` to build the `.in` program instead.
+Selecting a file still honors its nearest valid package manifest. Cargo can
+run dependency build scripts even when that file calls no crate functions.
+To build a self-contained file without those dependencies, copy it outside
+the package tree first.
 Without Cargo or a foreign stage, a valid package entry takes precedence over
 `src/main.rs`, `src/lib.rs`, `main.rs` and `lib.rs`. If the manifest is malformed
 or its entry is missing, the directory build still checks those Rust files.
