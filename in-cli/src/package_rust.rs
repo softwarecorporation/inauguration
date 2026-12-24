@@ -204,7 +204,18 @@ impl RustPackage {
             if !source.extension().is_some_and(|ext| ext == "in") {
                 return Ok((source, None));
             }
-            if discover_package_root(&source).as_ref() != Some(&root) {
+            let canonical = source.canonicalize().map_err(|err| err.to_string())?;
+            let owner = discover_package_root(&canonical)
+                .ok_or("package entry belongs to a different package")?;
+            if owner
+                .manifest_path
+                .canonicalize()
+                .map_err(|err| err.to_string())?
+                != root
+                    .manifest_path
+                    .canonicalize()
+                    .map_err(|err| err.to_string())?
+            {
                 return Err("package entry belongs to a different package".into());
             }
             source
@@ -326,12 +337,15 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
     /// Hold the returned lock through linking: builds share the native object
     /// as well as the generated Cargo package.
     pub fn prepare(&self, request: &mut OwnedCompileRequest) -> Result<File, String> {
+        let dir = self.location.root.join(BUILD_DIR);
+        fs::create_dir_all(&dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
+        if let Some(out) = &request.out {
+            self.check_output(out)?;
+        }
         request.target_triple = Some(host_target()?.to_string());
         request.linkage = NativeLinkage::StaticLib;
         request.emit = Some(OwnedEmit::PackageProgram);
         request.out = Some(self.object());
-        let dir = self.location.root.join(BUILD_DIR);
-        fs::create_dir_all(&dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
         let lock = File::options()
             .create(true)
             .read(true)
@@ -342,6 +356,32 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
             .map_err(|err| format!("lock {}: {err}", dir.display()))?;
         self.check_manifest()?;
         Ok(lock)
+    }
+
+    fn check_output(&self, out: &Path) -> Result<(), String> {
+        let io = |err: std::io::Error| format!("check output {}: {err}", out.display());
+        let dir = self
+            .location
+            .root
+            .join(BUILD_DIR)
+            .canonicalize()
+            .map_err(io)?;
+        let name = out.file_name().ok_or("expected an executable file name")?;
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let destination = parent.canonicalize().map_err(io)?.join(name);
+        let reserved = |path: &Path| path.starts_with(&dir) && path != dir.join("app");
+        if reserved(&destination)
+            || (out.is_symlink() && reserved(&out.canonicalize().map_err(io)?))
+        {
+            return Err(format!(
+                "output {} conflicts with Rust package build files",
+                out.display()
+            ));
+        }
+        Ok(())
     }
 
     /// Compiles the crates with Cargo, then links them with the program's
@@ -471,6 +511,7 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
                 check_providers(&table, &object, &archive, wide_externs)?;
             }
             self.check_manifest()?;
+            self.check_output(out)?;
             fs::rename(&staged, out).map_err(io)
         })();
         if result.is_err() {
@@ -713,6 +754,40 @@ mod tests {
         assert!(selected.unwrap().check_manifest().is_err());
         assert_eq!(RustPackage::resolve(&folder.0).unwrap().0, other);
         assert_eq!(RustPackage::resolve(&source).unwrap().0, source);
+    }
+
+    #[test]
+    fn equivalent_entries_share_a_manifest_but_nested_packages_do_not() {
+        let (folder, _) = package(ADDER);
+        let dir = &folder.0;
+        let src = dir.join("src");
+        fs::create_dir(&src).unwrap();
+        for entry in ["main.in", "src/../main.in"] {
+            fs::write(
+                dir.join("inauguration.package"),
+                manifest(ADDER).replace("main.in", entry),
+            )
+            .unwrap();
+            let (source, package) = RustPackage::resolve(dir).unwrap();
+            assert_eq!(
+                source.canonicalize().unwrap(),
+                dir.join("main.in").canonicalize().unwrap()
+            );
+            assert!(package.is_some());
+        }
+        fs::write(src.join("inauguration.package"), manifest(ADDER)).unwrap();
+        fs::copy(dir.join("main.in"), src.join("main.in")).unwrap();
+        fs::write(
+            dir.join("inauguration.package"),
+            manifest(ADDER).replace("main.in", "src/main.in"),
+        )
+        .unwrap();
+        assert!(
+            RustPackage::resolve(dir)
+                .err()
+                .unwrap()
+                .contains("different package")
+        );
     }
 
     #[test]

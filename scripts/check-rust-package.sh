@@ -168,6 +168,19 @@ EOF
     echo "$mode: 42, and a second build compiled no Rust"
 done
 
+# The lock and intermediate files must never become executable destinations.
+work=$tmp/path/.build/rust
+ln -s "$work" "$tmp/work-alias"
+ln -s "$work/build.lock" "$tmp/lock-alias"
+for reserved in "$work/build.lock" "$work/main.o" "$work/main.a" "$work/Cargo.toml" \
+                "$work/target/../build.lock" "$tmp/work-alias/main.o" "$tmp/lock-alias"; do
+    if "$IN" build --path "$tmp/path" --out "$reserved" > "$tmp/reserved.log" 2>&1; then
+        fail "accepted reserved destination $reserved"
+    fi
+    grep -q 'conflicts with Rust package build files' "$tmp/reserved.log" || fail "wrong error for $reserved"
+done
+exits "$work/app" 42
+
 # A crate that changed is compiled again.
 sed -i.bak 's/a + b$/a + b + 1/' "$tmp/path-crate/src/lib.rs"
 "$IN" build --path "$tmp/path"

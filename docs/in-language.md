@@ -261,6 +261,8 @@ program and compares its output with the picture that `inuit render` writes.
 
 `in build` builds these packages on Apple Silicon macOS and on x86-64 Linux, and
 needs Cargo and `cc`. Without `--out` the program is written to `.build/rust/app`.
+Choose a custom output outside `.build/rust`. The rest of that directory is
+reserved for the build lock, compiler output and Cargo files.
 Cargo keeps its lockfile and what it compiled in `.build/rust`, so a second build
 compiles no crate that did not change. `--release` builds the crates in the
 release profile of Cargo. Only `in build` fetches and links the crates: `in
