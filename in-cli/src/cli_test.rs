@@ -256,18 +256,17 @@ fn external_parity_test_groups(root: &Path) -> Vec<TestGroup> {
 }
 
 fn toolchain_test_groups(root: &Path) -> Vec<TestGroup> {
-    let [models, rust_packages, tests] = toolchain_test_step_names();
     vec![
         TestGroup {
-            name: models,
+            name: toolchain_test_step_names()[0],
             commands: vec![bash_command(root, "scripts/check-protocol-models.sh")],
         },
         TestGroup {
-            name: rust_packages,
+            name: toolchain_test_step_names()[1],
             commands: vec![bash_command(root, "scripts/check-rust-package.sh")],
         },
         TestGroup {
-            name: tests,
+            name: toolchain_test_step_names()[2],
             commands: vec![TestCommand {
                 program: "cargo".to_string(),
                 args: vec!["test".to_string()],

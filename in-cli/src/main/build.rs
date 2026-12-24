@@ -161,22 +161,21 @@ fn resolve_source_path(path: &Path) -> Result<PathBuf> {
         }
         let manifest = path.join(inauguration::package_manifest::PACKAGE_MANIFEST_FILE);
         let package_error = if manifest.is_file() {
-            match inauguration::package_manifest::load_package_manifest(&manifest) {
-                Ok(package) => {
-                    if let Some(entry) = package.entry {
-                        let entry_path = path.join(entry);
-                        if entry_path.is_file() {
-                            return Ok(entry_path);
-                        }
-                        Some(InError::Message(format!(
-                            "package entry `{}` from `{}` is not a file",
-                            entry_path.display(),
-                            manifest.display()
-                        )))
-                    } else {
-                        None
+            match inauguration::package_manifest::load_package_manifest(&manifest)
+                .map(|package| package.entry)
+            {
+                Ok(Some(entry)) => {
+                    let entry_path = path.join(entry);
+                    if entry_path.is_file() {
+                        return Ok(entry_path);
                     }
+                    Some(InError::Message(format!(
+                        "package entry `{}` from `{}` is not a file",
+                        entry_path.display(),
+                        manifest.display()
+                    )))
                 }
+                Ok(None) => None,
                 Err(error) => Some(InError::Message(format!(
                     "failed to load `{}`: {error}",
                     manifest.display()
