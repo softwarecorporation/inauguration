@@ -1,8 +1,13 @@
 use super::extract::{
-    collect_kinds, decl_fn, first_named, last_named, named_descendant, node_txt, normalize_entry,
+    collect_kinds, first_named, last_named, named_descendant, node_txt, normalize_entry,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use tree_sitter::Node;
+
+#[cfg(feature = "parse-extended")]
+mod objc;
+#[cfg(feature = "parse-extended")]
+pub(super) use objc::extract_objc;
 
 pub(super) fn extract_c(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = c_globals(src, root)?;
@@ -856,6 +861,8 @@ fn c_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
         "binary_expression" => c_binary_expr(src, expr),
         "unary_expression" => c_unary_expr(src, expr),
         "call_expression" => c_call_expr(src, expr),
+        #[cfg(feature = "parse-extended")]
+        "message_expression" => objc::message(src, expr).ok(),
         _ => None,
     }
 }
@@ -1125,22 +1132,6 @@ fn parse_c_integer_literal(text: &str) -> Option<i64> {
     } else {
         i64::from_str_radix(digits, radix).ok()
     }
-}
-
-#[cfg_attr(not(feature = "parse-extended"), allow(dead_code))]
-pub(super) fn objc_like<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
-    if n.kind() == "function_definition" {
-        return c_like_function_decl(src, n);
-    }
-    if n.kind() == "method_definition" {
-        let sel = named_descendant(n, "selector")?;
-        let name = node_txt(src, sel).trim().replace(':', "_");
-        if name.is_empty() {
-            return None;
-        }
-        return Some(decl_fn(normalize_entry(&name), vec![], Typ::Void));
-    }
-    None
 }
 
 #[cfg(test)]

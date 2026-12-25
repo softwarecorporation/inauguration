@@ -10625,6 +10625,134 @@ fn lua_return_inference_refuses_unowned_operator_semantics_before_execution() {
     fs::remove_file(path).unwrap();
 }
 
+#[cfg(feature = "parse-extended")]
+#[test]
+fn objective_c_class_messages_execute_owned_bodies() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (file, source, expected) in [
+        (
+            "class.m",
+            r#"
+            @interface Scale
+            + (int)scale:(int)n by:(int)k;
+            @end
+            @implementation Offset
+            + (int)value { return 7; }
+            @end
+            @implementation Scale
+            + (int)scale:(int)n by:(int)k {
+                int result = n * k;
+                if (result > 10) return result - [self value];
+                return 0;
+            }
+            + (int)value { return 3; }
+            @end
+            int main(void) { return [Scale scale:[Offset value] by:5]; }
+        "#,
+            32,
+        ),
+        (
+            "mixed.mm",
+            r#"
+            constexpr int adjustment = 5;
+            extern "C" constexpr int twice(int x) { return x * 2; }
+            @implementation Score
+            + (int)adjust:(int)x { return twice(x) + adjustment; }
+            @end
+            int main() { return [Score adjust:19]; }
+        "#,
+            43,
+        ),
+    ] {
+        let path = temp_path(file);
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(
+            report.success && report.execution_started,
+            "{file}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{report:?}"
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn objective_c_rejects_unsupported_dispatch_before_execution() {
+    for file in ["reject.m", "reject.mm"] {
+        let path = temp_path(file);
+        for (source, diagnostic) in [
+            (
+                "int main(){return [receiver performAction];}",
+                "dynamic dispatch",
+            ),
+            (
+                "int main(){@autoreleasepool {return 2;}}",
+                "@autoreleasepool",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} @end int main(){int A=1;return [A value];}",
+                "shadowed",
+            ),
+            (
+                "@interface A + (int)value; @end int main(){return [A value];}",
+                "unresolved",
+            ),
+            (
+                "@interface A + (int)value; @end @implementation A + (double)value{return 2.5;} @end int main(){return 1;}",
+                "conflicting",
+            ),
+            (
+                "@implementation A - (int)value{return 2;} @end int main(){return 0;}",
+                "instance method",
+            ),
+            (
+                "@implementation A + (id)value{return 2;} @end int main(){return 0;}",
+                "method type",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} @end int main(){return [A value:3];}",
+                "objc.A.value:",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} + (int)value{return 3;} @end int main(){return [A value];}",
+                "duplicate",
+            ),
+        ] {
+            fs::write(&path, source).unwrap();
+            let report = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            assert!(
+                !report.success && !report.execution_started && report.eval_result.is_none(),
+                "{report:?}"
+            );
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|s| s.contains(diagnostic)),
+                "{source}: {report:?}"
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn objective_c_free_functions_normalize_numeric_values_without_runtime_support() {
     if !super::jit::host_supports_jit() {
@@ -10657,9 +10785,12 @@ fn objective_c_free_functions_normalize_numeric_values_without_runtime_support()
             );
         }
     }
-    for source in [
-        "int main(){return objc_runtime_missing();}",
-        "int main(){return [receiver performAction];}",
+    for (source, reason) in [
+        ("int main(){return objc_runtime_missing();}", "verify-"),
+        (
+            "int main(){return [receiver performAction];}",
+            "frontend-parse-failed",
+        ),
     ] {
         fs::write(&path, source).unwrap();
         for profile in [
@@ -10678,7 +10809,7 @@ fn objective_c_free_functions_normalize_numeric_values_without_runtime_support()
                 report
                     .reason_code
                     .as_deref()
-                    .is_some_and(|code| code.starts_with("verify-")),
+                    .is_some_and(|code| code.starts_with(reason)),
                 "{report:?}"
             );
         }
