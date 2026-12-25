@@ -15,6 +15,15 @@ case $(uname -s)-$(uname -m) in
         "${compile[@]}" --out "$build/span.o" --json
         undefined=$(nm -u "$build/span.o")
         test -z "$undefined"
+        python3 - "$build/span.abi.json" "$build/span.o" <<'PY'
+import json, subprocess, sys
+with open(sys.argv[1]) as f:
+    symbols = json.load(f)["symbols"]
+exports = subprocess.check_output(["nm", "-g", "--defined-only", sys.argv[2]], text=True)
+assert sorted(s["name"] for s in symbols) == sorted(line.split()[-1] for line in exports.splitlines())
+entry = next(s for s in symbols if s["name"] == "space_span")
+assert entry["calling_convention"] == "c" and entry["signature_hash"]
+PY
         "${compile[@]}" --emit sci --base 0x20000000 --out "$build/span.sci"
         # SCI v2 places the entry immediately after its 64-byte manifest.
         objcopy -O binary -j .text "$build/span.o" "$build/span.text"

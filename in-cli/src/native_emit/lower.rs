@@ -84,7 +84,7 @@ pub use lower_compile::{
     compile_native_executable, compile_native_executable_for_host, host_supports_native_subset,
 };
 
-pub(crate) use lower_boundary::boundary_from_module;
+pub(crate) use lower_boundary::{boundary_from_module, boundary_symbols};
 pub(crate) use lower_collect::{
     collect_functions, collect_strings, collect_structs, entry_return_kind,
 };

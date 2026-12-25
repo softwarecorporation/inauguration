@@ -7,21 +7,39 @@ use crate::native_emit::macho::ExportSymbol;
 use std::collections::HashMap;
 use std::hash::Hasher;
 
-pub(crate) fn boundary_from_module(
+pub(crate) fn boundary_symbols<'a>(
     module: &UnifiedModule,
-    module_id: &str,
-    exports: &[ExportSymbol],
-) -> BoundaryModule {
+    exports: impl IntoIterator<Item = &'a str>,
+) -> Vec<BoundarySymbol> {
     let functions = module
         .decls
         .iter()
         .filter_map(|decl| match decl {
             Decl::Function {
                 name, params, ret, ..
-            } => Some((name.clone(), (params.clone(), ret.clone()))),
+            } => Some((name.as_str(), (params, ret))),
             _ => None,
         })
-        .collect::<HashMap<String, (Vec<(String, Typ)>, Typ)>>();
+        .collect::<HashMap<_, _>>();
+    exports
+        .into_iter()
+        .filter_map(|name| {
+            let (params, ret) = functions.get(name)?;
+            Some(BoundarySymbol {
+                name: name.to_string(),
+                signature_hash: symbol_signature_hash(name, params, ret),
+                ownership: BoundaryOwnership::ReturnsOwnedHandle,
+                calling_convention: "c".to_string(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn boundary_from_module(
+    module: &UnifiedModule,
+    module_id: &str,
+    exports: &[ExportSymbol],
+) -> BoundaryModule {
     let layouts = module
         .decls
         .iter()
@@ -30,18 +48,7 @@ pub(crate) fn boundary_from_module(
             _ => None,
         })
         .collect();
-    let symbols = exports
-        .iter()
-        .filter_map(|export| {
-            let (params, ret) = functions.get(&export.name)?;
-            Some(BoundarySymbol {
-                name: export.name.clone(),
-                signature_hash: symbol_signature_hash(&export.name, params, ret),
-                ownership: BoundaryOwnership::ReturnsOwnedHandle,
-                calling_convention: "c".to_string(),
-            })
-        })
-        .collect();
+    let symbols = boundary_symbols(module, exports.iter().map(|e| e.name.as_str()));
     let effective_module_id = module.effective_module_id(module_id);
     BoundaryModule {
         abi_version: IN_ABI_VERSION,

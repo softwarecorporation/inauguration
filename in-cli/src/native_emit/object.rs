@@ -115,7 +115,7 @@ fn emit_thumbv8m_freestanding_object(
         runtime_level: "freestanding-none",
         reason_code: "native-thumbv8m-main-none-eabi-freestanding",
         reason: "inauguration owns ELF32 Thumb-2 freestanding object emission with real Core IR lowering for the owned scalar subset on thumbv8m.main-none-eabi",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     })
 }
 
@@ -197,7 +197,10 @@ fn emit_x86_64_elf_object(
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration lowers x86_64 ELF objects with writable data, section-relative absolute references and external call relocations",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            exports.iter().map(|(name, _)| name.as_str()),
+        )),
     }))
 }
 
@@ -260,7 +263,7 @@ fn emit_aarch64_elf_object(
             NATIVE_OBJECT_SUBSET
         },
         reason: "inauguration emits ELF64 AArch64 relocatable objects with real Core IR function bodies and every function exported",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     }))
 }
 
@@ -307,7 +310,7 @@ fn emit_arm32_elf_object(request: &NativeObjectRequest<'_>) -> Option<NativeObje
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration owns ELF32 ARM relocatable object emission for const-evaluable scalar entry functions on this target",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     })
 }
 
@@ -361,7 +364,10 @@ fn emit_aarch64_macho_archive(
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration emits Mach-O static archives containing real AArch64 Core IR function bodies and external call relocations",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            image.exports.iter().map(|e| e.name.as_str()),
+        )),
     }))
 }
 
@@ -410,7 +416,10 @@ fn emit_x86_64_freestanding_object(
         } else {
             "inauguration owns ELF64 x86_64 relocatable function bodies, writable data and code/data relocations"
         },
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            result.exports.iter().map(|(name, _)| name.as_str()),
+        )),
     }))
 }
 
@@ -438,7 +447,15 @@ fn emit_wasm32_module(request: &NativeObjectRequest<'_>) -> Option<NativeObjectA
     })
 }
 
-fn object_abi_manifest(request: &NativeObjectRequest<'_>) -> String {
+fn elf_exports(object: &ElfObject) -> impl Iterator<Item = &str> {
+    std::iter::once(object.export_name.as_str())
+        .chain(object.exports.iter().map(|(name, _)| name.as_str()))
+}
+
+fn object_abi_manifest<'a>(
+    request: &NativeObjectRequest<'_>,
+    exports: impl IntoIterator<Item = &'a str>,
+) -> String {
     boundary_emit::emit_abi_manifest_with_package(
         &BoundaryModule {
             abi_version: IN_ABI_VERSION,
@@ -447,7 +464,7 @@ fn object_abi_manifest(request: &NativeObjectRequest<'_>) -> String {
                 .effective_module_id(request.module_id)
                 .to_string(),
             layouts: Vec::new(),
-            symbols: Vec::new(),
+            symbols: crate::native_emit::lower::boundary_symbols(request.module, exports),
             allocators: Vec::new(),
             layout_hash: String::new(),
         }
@@ -571,7 +588,10 @@ mod tests {
 
     #[test]
     fn dispatches_x86_64_staticlib_object() {
-        let module = scalar_answer_module();
+        let module = crate::in_lang_parse::parse_in_source(
+            "fn answer() -> Int { return 42; }\nfn main() -> Int { return answer(); }",
+        )
+        .unwrap();
         let request = NativeObjectRequest {
             target_triple: ELF_LINUX_TRIPLE,
             linkage: NativeLinkage::StaticLib,
@@ -592,7 +612,9 @@ mod tests {
                 .windows(8)
                 .any(|w| w == [0x48, 0xB8, 42, 0, 0, 0, 0, 0])
         );
-        assert!(artifact.abi_manifest.is_some());
+        let abi: BoundaryModule = serde_json::from_str(&artifact.abi_manifest.unwrap()).unwrap();
+        assert_eq!(abi.layout_hash, abi.compute_layout_hash());
+        assert!(matches!(abi.symbols.as_slice(), [symbol] if symbol.name == "answer"));
     }
 
     #[test]
