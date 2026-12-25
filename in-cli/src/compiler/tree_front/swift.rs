@@ -4,6 +4,8 @@ use super::extract::{
 use crate::core_ir::{Decl, Stmt, Typ};
 use tree_sitter::Node;
 
+mod value;
+
 const SWIFT_AST: AstShape = AstShape {
     block_kinds: &["statements"],
     return_kinds: &["control_transfer_statement"],
@@ -53,13 +55,14 @@ const SWIFT_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_swift(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    if let Some(decls) = value::extract(src, root)? {
+        return Ok(decls);
+    }
     extract_fn_nodes(src, root, &["function_declaration"], |src, n| {
         let name_n = n.child_by_field_name("name")?;
         let name = normalize_entry(node_txt(src, name_n).trim());
         let params = swift_params(src, n);
-        let ret = n
-            .child_by_field_name("return_type")
-            .and_then(|t| first_named(t, "type_annotation").or(Some(t)))
+        let ret = first_named(n, "user_type")
             .map(|t| norm_swift_type(node_txt(src, t).trim()))
             .unwrap_or(Typ::Void);
         let body = n
@@ -99,8 +102,9 @@ fn swift_params(src: &[u8], func: Node<'_>) -> Vec<(String, Typ)> {
         if ch.kind() != "parameter" {
             continue;
         }
-        let name = first_named(ch, "simple_identifier")
-            .map(|n| normalize_entry(node_txt(src, n).trim()))
+        let name = ch
+            .child_by_field_name("name")
+            .map(|n| node_txt(src, n).trim().to_string())
             .unwrap_or_else(|| "_".to_string());
         if name == "_" {
             continue;
@@ -117,4 +121,33 @@ fn swift_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     ast_defined_body(src, body, SWIFT_AST)
 }
 
-// ─── Go ───────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swift_value_entry_preserves_abi_and_rejects_unsupported_semantics() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_swift::LANGUAGE.into())
+            .unwrap();
+        let mut parse = |src: &str| {
+            let tree = parser.parse(src, None).unwrap();
+            extract_swift(src.as_bytes(), tree.root_node())
+        };
+        let src = include_str!("../../../../fixtures/swift-interop/Span.swift");
+        let decls = parse(src).unwrap();
+        assert!(decls.iter().any(
+            |d| matches!(d, Decl::Function {name, params, ret: Typ::Int, ..}
+            if name == "space_span" && params.len() == 3)
+        ));
+        for invalid in [
+            src.replace("by: scale", "other: scale"),
+            src.replace("start: lower, end: upper", "end: upper, start: lower"),
+            src.replace("_ scale: Int64", "_ scale: Int32"),
+            src.replace("func length", "init(start: Int64, end: Int64) { self.start = end; self.end = start }\n    func length"),
+        ] {
+            assert!(parse(&invalid).is_err(), "accepted {invalid}");
+        }
+    }
+}
