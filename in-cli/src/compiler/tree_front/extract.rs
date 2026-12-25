@@ -118,6 +118,7 @@ fn try_lang_for(id: ParserId) -> Option<Language> {
         ParserId::Python => tree_sitter_python::LANGUAGE.into(),
         ParserId::Rust => tree_sitter_rust::LANGUAGE.into(),
         ParserId::Zig => tree_sitter_zig::LANGUAGE.into(),
+        ParserId::Blood => fcg_tree_sitter_blood::LANGUAGE.into(),
         ParserId::Go => tree_sitter_go::LANGUAGE.into(),
         ParserId::Swift => tree_sitter_swift::LANGUAGE.into(),
         ParserId::TypeScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
@@ -426,6 +427,16 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
             src,
             extract_rust,
         ),
+        ParserId::Blood => {
+            let mut namespace = None;
+            let mut module = parse_lang(
+                try_lang_for(id).ok_or("Blood grammar unavailable")?,
+                src,
+                |bytes, root| super::blood::extract_blood(bytes, root, &mut namespace),
+            )?;
+            module.identity.module = namespace;
+            Ok(module)
+        }
         ParserId::Zig => parse_lang(
             try_lang_for(ParserId::Zig).ok_or_else(|| {
                 format!(

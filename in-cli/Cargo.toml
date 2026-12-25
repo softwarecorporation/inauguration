@@ -49,6 +49,8 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-swift = "0.7.3"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-zig = "1.1.2"
+# Anomaly's MIT parser and scanner, anomalyco/tree-sitter-blood@53868306130cb4039580b2d12bf9d57684f93ab8.
+fcg-tree-sitter-blood = "=0.1.0"
 # Active parsers (extraction logic wired) — always compiled
 tree-sitter-lua = "0.5.0"
 tree-sitter-perl = "1.1.2"

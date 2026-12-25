@@ -253,6 +253,16 @@ pub const LANGUAGE_SUPPORT: &[LanguageSupport] = &[
         next_step: "Add parameters, bounded bodies, and runtime strategy (tree-sitter grammar mismatch: variable_declaration, bless, ++= need new node types)",
     },
     LanguageSupport {
+        language: "Blood",
+        parser_id: Some("blood"),
+        extensions: &["blood"],
+        capabilities: &["jit", "parse", "lower"],
+        front: "compiler::tree_front",
+        runtime_boundary: "Scalar functions only; no Blood services, ownership checker or runtime",
+        example: "apps/polyglot-sample/sample.blood",
+        next_step: "Check effect clauses before accepting service calls",
+    },
+    LanguageSupport {
         language: "Zig",
         parser_id: Some("zig"),
         extensions: &["zig"],
@@ -495,6 +505,7 @@ mod tests {
             ParserId::V,
             ParserId::Rust,
             ParserId::Zig,
+            ParserId::Blood,
             ParserId::Dart,
             ParserId::Lua,
             ParserId::Groovy,
@@ -607,7 +618,7 @@ mod tests {
     fn test_all_language_support() {
         let all = all_language_support();
         assert!(!all.is_empty());
-        assert_eq!(all.len(), 42);
+        assert_eq!(all.len(), 43);
     }
 
     #[test]

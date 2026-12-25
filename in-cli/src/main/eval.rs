@@ -58,6 +58,7 @@ pub(crate) fn cmd_eval_source_or_path(
                 if ext == "in"
                     || ext == "rs"
                     || ext == "zig"
+                    || ext == "blood"
                     || ext == "go"
                     || ext == "v"
                     || ext == "swift"
@@ -335,6 +336,7 @@ pub(crate) fn split_polyglot_blocks(code: &str) -> Vec<(&str, String)> {
                 "javascript" | "js" => "javascript",
                 "typescript" | "ts" => "typescript",
                 "zig" => "zig",
+                "blood" => "blood",
                 "go" | "golang" => "go",
                 "java" => "java",
                 "kotlin" | "kt" => "kotlin",
@@ -608,7 +610,7 @@ pub(crate) fn eval_return_type(parser_id: parser_registry::ParserId, ret: &str) 
             "String" => "string".to_string(),
             _ => "number".to_string(),
         },
-        parser_registry::ParserId::Rust => match ret {
+        parser_registry::ParserId::Rust | parser_registry::ParserId::Blood => match ret {
             "Bool" => "bool".to_string(),
             "String" => "String".to_string(),
             _ => "i64".to_string(),
@@ -716,7 +718,9 @@ pub(crate) fn wrap_eval_expression(
         parser_registry::ParserId::TypeScript => {
             Some(format!("function main(): {ret} {{ return {code}; }}"))
         }
-        parser_registry::ParserId::Rust => Some(format!("fn main() -> {ret} {{ {code} }}")),
+        parser_registry::ParserId::Rust | parser_registry::ParserId::Blood => {
+            Some(format!("fn main() -> {ret} {{ {code} }}"))
+        }
         parser_registry::ParserId::Python => {
             Some(format!("def main() -> {ret}:\n    return {code}"))
         }
