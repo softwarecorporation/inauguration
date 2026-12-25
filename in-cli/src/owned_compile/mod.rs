@@ -710,9 +710,15 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
     if request.target != CompileTarget::Jit {
+        // A manifest can change the reported package or optimizer root without
+        // changing any of the merged declarations.
         let context = format!(
-            "{frontend_hash}:{:?}:{:?}:{:?}",
-            request.profile, request.emit, request.base
+            "{frontend_hash}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            request.profile,
+            request.emit,
+            request.base,
+            report.package_name,
+            request.entry.as_ref().or(pkg_entry.as_ref())
         );
         frontend_hash = compile_cache::resolved_artifact_hash(&context, &module, &unary_methods);
         report.frontend_hash = Some(frontend_hash.clone());

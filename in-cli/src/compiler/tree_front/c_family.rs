@@ -4,6 +4,175 @@ use super::extract::{
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
+// A header supplies external signatures, never definitions or storage. Structs
+// stay opaque: only their addresses cross the word-based native boundary.
+pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModule, String> {
+    super::extract::parse_lang(tree_sitter_c::LANGUAGE.into(), source, |src, root| {
+        if root.has_error() {
+            return Err("invalid C header syntax".into());
+        }
+        let mut decls = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        let mut cursor = root.walk();
+        for node in root.named_children(&mut cursor) {
+            match node.kind() {
+                "comment" | "struct_specifier" | "preproc_include" => continue,
+                "type_definition" => {
+                    // We do not resolve typedefs. A local alias must not change
+                    // the ABI of a name we otherwise treat as a machine word.
+                    for alias in node.children_by_field_name("declarator", &mut node.walk()) {
+                        if alias.kind() != "type_identifier"
+                            || matches!(node_txt(src, alias), "size_t" | "ssize_t")
+                        {
+                            return Err(format!(
+                                "unsupported C header typedef `{}`",
+                                node_txt(src, alias)
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                "preproc_call" if node_txt(src, node).trim() == "#pragma once" => continue,
+                "declaration" => {}
+                kind => return Err(format!("unsupported C header item: {kind}")),
+            }
+            let mut children = node.walk();
+            let mut declarators = node.children_by_field_name("declarator", &mut children);
+            let Some(declarator) = declarators.next() else {
+                return Err("expected a C function prototype".into());
+            };
+            if declarators.next().is_some()
+                || node
+                    .named_children(&mut node.walk())
+                    .any(|n| n.kind() == "storage_class_specifier" && node_txt(src, n) != "extern")
+            {
+                return Err("expected a single external C prototype".into());
+            }
+            let spine = c_declarator_spine(declarator);
+            let [prefix @ .., function, id] = spine.as_slice() else {
+                return Err("expected a C function prototype".into());
+            };
+            if function.kind() != "function_declarator"
+                || id.kind() != "identifier"
+                || prefix.iter().any(|n| n.kind() != "pointer_declarator")
+            {
+                return Err("expected a C function prototype".into());
+            }
+            let name = node_txt(src, *id);
+            let mut modifiers = Vec::new();
+            collect_kinds(
+                node,
+                &[
+                    "attribute_specifier",
+                    "attribute_declaration",
+                    "ms_call_modifier",
+                    "ms_declspec_modifier",
+                    "ms_based_modifier",
+                    "ms_pointer_modifier",
+                    "gnu_asm_expression",
+                ],
+                &mut modifiers,
+            );
+            if let Some(modifier) = modifiers.first() {
+                return Err(format!(
+                    "unsupported C header modifier `{}` for `{name}`",
+                    node_txt(src, *modifier)
+                ));
+            }
+            if !names.insert(name) {
+                return Err(format!("duplicate C prototype `{name}`"));
+            }
+            let parameters = function
+                .child_by_field_name("parameters")
+                .ok_or_else(|| format!("missing C parameters for `{name}`"))?;
+            let mut parameter_cursor = parameters.walk();
+            let mut arguments = parameters
+                .named_children(&mut parameter_cursor)
+                .filter(|n| n.kind() == "parameter_declaration")
+                .peekable();
+            if arguments.peek().is_none() {
+                return Err(format!(
+                    "use (void) for a zero-argument C prototype `{name}`"
+                ));
+            }
+            validate_c_definition_parameters(src, node)?;
+            // The general C front also approximates narrow scalars as Int.
+            // Do not promise that ABI for calls to separately compiled code.
+            let word = |n: Node<'_>| {
+                n.child_by_field_name("type").is_some_and(|t| {
+                    let text = c_type_specifier_text(src, t);
+                    matches!(
+                        text.split_whitespace().collect::<Vec<_>>().as_slice(),
+                        ["long" | "size_t" | "ssize_t" | "void"] | ["unsigned", "long"]
+                    )
+                })
+            };
+            if (prefix.is_empty() && !word(node))
+                || arguments.any(|arg| {
+                    let Some(decl) = arg.child_by_field_name("declarator") else {
+                        return !word(arg);
+                    };
+                    if decl.kind() == "identifier" {
+                        return !word(arg);
+                    }
+                    c_declarator_spine(decl).iter().any(|part| {
+                        !matches!(
+                            part.kind(),
+                            "pointer_declarator" | "abstract_pointer_declarator" | "identifier"
+                        )
+                    })
+                })
+            {
+                return Err(format!("unsupported C header ABI for `{name}`"));
+            }
+            decls.push(decl_fn(
+                name.into(),
+                c_parameter_list(src, node),
+                c_coarse_return_typ(src, node),
+            ));
+        }
+        Ok(decls)
+    })
+}
+
+#[test]
+fn c_header_rejects_non_prototypes_and_unsupported_abis() {
+    for source in [
+        "long (*handler)(long);",
+        "long draw(long), clear(void);",
+        "static long draw(void);",
+        "long draw();",
+        "long draw(long x, ...);",
+        "long draw(struct Surface surface);",
+        "char draw(long x);",
+        "long draw(double scale);",
+        "__attribute__((ms_abi)) long draw(long x);",
+        "long draw(long x) __attribute__((ms_abi));",
+        "long __stdcall draw(long x);",
+        "long draw(long x) __asm__(\"actual_f\");",
+        "typedef double ssize_t; ssize_t measure(ssize_t x);",
+        "typedef double Other, size_t; size_t measure(void);",
+        "long draw(long (*callback)(long));",
+        "long draw(void *(*callback)(long));",
+        "long draw(void *(*)(long));",
+        "long draw(void); long draw(long x);",
+        "long draw(void); long broken(;",
+    ] {
+        assert!(parse_c_header(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn c_header_accepts_word_spacing_and_plain_pointer_chains() {
+    for source in [
+        "unsigned  long draw(unsigned  long x);",
+        "unsigned /*word*/ long draw(unsigned /*word*/ long);",
+        "long draw(void **data, const struct Surface **);",
+    ] {
+        parse_c_header(source).unwrap_or_else(|err| panic!("{source}: {err}"));
+    }
+}
+
 pub(super) fn extract_c(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = c_globals(src, root)?;
     let mut functions = Vec::new();
@@ -474,7 +643,10 @@ fn c_one_parameter(src: &[u8], pd: Node<'_>, idx: usize) -> Option<(String, Typ)
     } else if spine.iter().any(|node| {
         matches!(
             node.kind(),
-            "pointer_declarator" | "array_declarator" | "function_declarator"
+            "pointer_declarator"
+                | "abstract_pointer_declarator"
+                | "array_declarator"
+                | "function_declarator"
         )
     }) {
         Typ::Int
@@ -897,7 +1069,14 @@ fn c_destination_typ(src: &[u8], specifier: Node<'_>) -> Typ {
     let text = c_type_specifier_text(src, specifier);
     c_fixed_integer_name(&text)
         .map(|name| Typ::Named(format!("#integer-{name}")))
-        .unwrap_or_else(|| c_typ_from_decl_specifier_text(node_txt(src, specifier)))
+        .unwrap_or_else(|| {
+            // Strip comments between numeric keywords without splitting C++ names like Ns::Widget.
+            if specifier.kind() == "sized_type_specifier" {
+                c_typ_from_decl_specifier_text(&text)
+            } else {
+                c_typ_from_decl_specifier_text(node_txt(src, specifier))
+            }
+        })
 }
 
 fn c_cast_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
@@ -1403,6 +1582,34 @@ mod definition_parameter_tests {
             extract_cpp_with_classes(source.as_bytes(), tree.root_node())
         } else {
             extract_c(source.as_bytes(), tree.root_node())
+        }
+    }
+
+    #[test]
+    fn c_header_ignores_void_comments_in_word_returns() {
+        let module = parse_c_header("unsigned /* void */ long measure(void);").unwrap();
+        let Decl::Function { params, ret, .. } = &module.decls[0] else {
+            panic!("measure")
+        };
+        assert!(params.is_empty());
+        assert_eq!(*ret, Typ::Int);
+    }
+
+    #[test]
+    fn word_parameters_ignore_void_comments_in_headers_and_definitions() {
+        let signature = "unsigned /* void */ long measure(unsigned /* void */ long x)";
+        let definition = format!("{signature} {{ return x; }}");
+        for decls in [
+            parse_c_header(&format!("{signature};")).map(|m| m.decls),
+            parse(&definition, false),
+            parse(&definition, true),
+        ] {
+            let decls = decls.unwrap();
+            let Decl::Function { params, ret, .. } = &decls[0] else {
+                panic!("measure")
+            };
+            assert_eq!(params, &[("x".into(), Typ::Int)]);
+            assert_eq!(*ret, Typ::Int);
         }
     }
 

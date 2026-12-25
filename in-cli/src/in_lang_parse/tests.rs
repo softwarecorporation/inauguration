@@ -743,7 +743,7 @@ fn file_import_merges_local_in_declarations() {
 }
 
 #[test]
-fn file_import_reports_missing_local_in_file() {
+fn file_diagnostics_prioritize_surface_then_imports_then_declarations() {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock before UNIX_EPOCH")
@@ -752,14 +752,27 @@ fn file_import_reports_missing_local_in_file() {
         "inauguration-missing-import-{}-{unique}.in",
         std::process::id()
     ));
-    fs::write(
-        &path,
-        "import \"./missing.in\";\nfn main() -> void { return; }\n",
-    )
-    .expect("write main");
+    let source = format!("import \"./missing-{unique}.in\";\nfn main(bad) -> void {{ return; }}\n");
+    fs::write(&path, format!("module a;\nmodule b;\n{source}")).unwrap();
+    assert_eq!(
+        parse_in_file(&path).unwrap_err(),
+        ".in: duplicate module declaration"
+    );
+    fs::write(&path, &source).unwrap();
     let err = parse_in_file(&path).expect_err("missing import");
-    let _ = fs::remove_file(&path);
-    assert!(err.contains("missing.in"), "{err}");
+    assert!(err.contains(&format!("missing-{unique}.in")), "{err}");
+
+    let header = path.with_extension("h");
+    fs::write(&header, "long draw(double scale);").unwrap();
+    let name = header.file_name().unwrap().to_str().unwrap();
+    fs::write(&path, format!("import \"{name}\";\n{source}")).unwrap();
+    let err = parse_in_file(&path).unwrap_err();
+    assert!(
+        err.contains(name) && err.contains("unsupported C header ABI"),
+        "{err}"
+    );
+    fs::remove_file(header).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 #[test]

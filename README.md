@@ -99,6 +99,28 @@ it in a JIT. It targets its own backends for AArch64 and x86_64.
 - **Bytecode VM**: retired. `in eval`, `in execute`, and `in build` use the
   JIT-only path.
 
+## Local C headers
+
+`import "./graphics.h";` in an `.in` file reads external C prototypes relative
+to that file. Link the generated native object with the C implementation.
+For example, this header lets `.in` call `pixel_index(current_surface(), 7, 3)`
+without knowing the layout of `Surface`:
+
+```c
+typedef struct Surface Surface;
+const Surface *current_surface(void);
+long pixel_index(const Surface *, long x, long y);
+```
+
+Use one fixed-arity prototype per declaration, the default C calling convention
+and the actual linker symbol. Use `(void)` for no arguments. On LP64 targets,
+`long`, `unsigned long`, `size_t`, `ssize_t` and opaque data pointers cross as
+integer words. Pointer parameters can be named or unnamed. A function can also
+return `void`. The importer skips `#pragma once` and `#include` without loading
+other headers. It does not expand macros or resolve typedefs. Local definitions
+of `size_t` or `ssize_t`, attributes, assembly labels, variadics, callbacks,
+floating-point scalars and structs passed by value are unsupported.
+
 ## Unified stdlib
 
 One portable systems-level stdlib backs all language fronts. Calls like

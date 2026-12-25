@@ -572,7 +572,7 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
     }
 }
 
-fn parse_lang(
+pub(super) fn parse_lang(
     lang: Language,
     src: &str,
     extract: impl FnOnce(&[u8], Node<'_>) -> Result<Vec<Decl>, String>,
