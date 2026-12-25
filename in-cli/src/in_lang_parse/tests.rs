@@ -7,6 +7,31 @@ use super::{
 };
 
 #[test]
+fn view64_rejects_invalid_layout_bounds_and_uses() {
+    for (fields, binding, body, reason) in [
+        ("Int x;", "Missing, p, 8", "", "unknown view64 struct"),
+        ("Int x; Int x;", "R, p, 16", "", "distinct Int fields"),
+        ("Bool x;", "R, p, 8", "", "distinct Int fields"),
+        ("Int x; Int y;", "R, p, 15", "", "exactly 16 bytes"),
+        ("Int x;", "R, p, 16", "", "exactly 8 bytes"),
+        ("Int x;", "R, p, p", "", "constant-byte-count"),
+        ("Int x;", "R, 0, 8", "", "non-null"),
+        ("Int x;", "R, 3, 8", "", "aligned"),
+        ("Int x; Int y;", "R, -8, 16", "", "wraparound"),
+        ("Int x;", "R, p, 8", "v.y = 1;", "unknown view64 field"),
+        ("Int x;", "R, p, 8", "return v.y;", "unknown view64 field"),
+        ("Int x;", "R, p, 8", "v = 1;", "cannot reassign"),
+        ("Int x;", "R, p, 8", "return v;", "requires a field"),
+    ] {
+        let source = format!(
+            "struct R {{ {fields} }}\nfn main(p: Int) -> Int {{ let v = view64({binding}); {body} return 0; }}"
+        );
+        let error = parse_in_source(&source).unwrap_err();
+        assert!(error.contains(reason), "{source}: {error}");
+    }
+}
+
+#[test]
 fn test_split_top_level_decl_blocks_empty() {
     let src = "";
     let blocks = split_top_level_decl_blocks(src);

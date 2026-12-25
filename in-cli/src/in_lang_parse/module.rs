@@ -404,6 +404,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
     }
     desugar_method_calls(&mut module);
     inline_const_values(&mut module);
+    super::record_view::lower(&mut module)?;
     validate_module(&module, require_main)?;
     Ok(module)
 }
