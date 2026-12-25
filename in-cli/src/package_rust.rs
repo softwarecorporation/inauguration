@@ -16,8 +16,11 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod boot;
+
 /// The folder of a package where Cargo and the linker write.
 const BUILD_DIR: &str = ".build/rust";
+const BOOT_TARGET: &str = "x86_64-unknown-none";
 
 /// True when the package that holds `source` depends on a crate of Rust. The
 /// dependencies are not checked here: a program that depends on one is refused
@@ -222,20 +225,22 @@ impl RustPackage {
         } else {
             path.to_owned()
         };
+        let package = Self::from_manifest(root, manifest)?;
+        Ok((source, (!package.crates.is_empty()).then_some(package)))
+    }
+
+    fn from_manifest(root: PackageRoot, manifest: PackageManifest) -> Result<Self, String> {
         let mut crates = Vec::new();
         for (key, dependency) in &manifest.dependencies {
             if dependency.is_rust() {
                 crates.push(Crate::new(key, dependency, &root.root)?);
             }
         }
-        Ok((
-            source,
-            (!crates.is_empty()).then_some(Self {
-                location: root,
-                manifest,
-                crates,
-            }),
-        ))
+        Ok(Self {
+            location: root,
+            manifest,
+            crates,
+        })
     }
 
     fn standalone_rust(dir: &Path, error: String) -> Result<(PathBuf, Option<Self>), String> {
@@ -346,6 +351,10 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         request.linkage = NativeLinkage::StaticLib;
         request.emit = Some(OwnedEmit::PackageProgram);
         request.out = Some(self.object());
+        self.lock_build(&dir)
+    }
+
+    fn lock_build(&self, dir: &Path) -> Result<File, String> {
         let lock = File::options()
             .create(true)
             .read(true)
@@ -384,19 +393,13 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         Ok(())
     }
 
-    /// Compiles the crates with Cargo, then links them with the program's
-    /// object into the executable `out`. A dependency that was not changed is
-    /// not compiled a second time.
-    pub fn link(
+    fn build_crates(
         &self,
         lock: &File,
-        out: &Path,
+        dir: &Path,
+        target: &str,
         release: bool,
-        wide_externs: &[(String, usize)],
-    ) -> Result<(), String> {
-        self.check_manifest()?;
-        let target = host_target()?;
-        let dir = self.location.root.join(BUILD_DIR);
+    ) -> Result<(PathBuf, Vec<u8>), String> {
         let io = |err: std::io::Error| {
             format!(
                 "build the Rust dependencies of `{}` in {}: {err}",
@@ -404,8 +407,12 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
                 dir.display()
             )
         };
-        let manifest = self.cargo_manifest();
-        let lib = self.lib_source();
+        let mut manifest = self.cargo_manifest();
+        let mut lib = self.lib_source();
+        if target == BOOT_TARGET {
+            manifest.push_str("\n[profile.release]\npanic = \"abort\"\n");
+            lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
+        }
         for (file, text) in [("Cargo.toml", manifest.as_str()), ("lib.rs", lib.as_str())] {
             if fs::read_to_string(dir.join(file)).ok().as_deref() != Some(text) {
                 fs::write(dir.join(file), text).map_err(io)?;
@@ -425,7 +432,7 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         // Keep the same open file description locked if the CLI dies while
         // Cargo or cc still uses the shared inputs. Neither reads stdin.
         cargo.stdin(lock.try_clone().map_err(io)?);
-        cargo.current_dir(&dir).args([
+        cargo.current_dir(dir).args([
             "rustc",
             "--message-format=json-render-diagnostics",
             "--lib",
@@ -437,7 +444,9 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
         if release {
             cargo.arg("--release");
         }
-        cargo.arg("--").arg(print);
+        if target != BOOT_TARGET {
+            cargo.arg("--").arg(print);
+        }
         // A Cargo that runs inside another one must not share its job server,
         // which this process did not pass on.
         for variable in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
@@ -455,12 +464,28 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
                 self.manifest.name, output.status
             ));
         }
+        Ok((profile.join("libin_package_deps.a"), output.stdout))
+    }
+
+    /// Compile the crates with Cargo and link the hosted executable.
+    pub fn link(
+        &self,
+        lock: &File,
+        out: &Path,
+        release: bool,
+        wide_externs: &[(String, usize)],
+    ) -> Result<(), String> {
+        self.check_manifest()?;
+        let dir = self.location.root.join(BUILD_DIR);
+        let (archive, messages) = self.build_crates(lock, &dir, host_target()?, release)?;
+        let io = |err: std::io::Error| format!("link package `{}`: {err}", self.manifest.name);
+        let flags = archive.with_file_name("native-static-libs");
         let libs =
             fs::read_to_string(&flags).map_err(|err| format!("read {}: {err}", flags.display()))?;
         let mut cc = Command::new("cc");
         // Cargo replays build-script messages on cache hits. Keep each path
         // intact, including spaces, and leave Rust-only search paths to rustc.
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for line in String::from_utf8_lossy(&messages).lines() {
             let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -477,7 +502,6 @@ pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
                 }
             }
         }
-        let archive = profile.join("libin_package_deps.a");
         let object = self.object();
         cc.arg(&object).arg(&archive).args(libs.split_whitespace());
         let check_wide = cfg!(target_os = "linux") && !wide_externs.is_empty();

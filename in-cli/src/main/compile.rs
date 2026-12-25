@@ -350,10 +350,6 @@ fn cmd_emit_boot(
         inauguration::target::integer_semantics(target_triple),
     );
 
-    let (_mir, mut code, kernel_exports, mut data) =
-        inauguration::compiler::mir_lower::lower_boot_image(&module, entry_name, target_triple)
-            .map_err(|e| InError::Message(format!("lower: {e}")))?;
-
     let tramp_size = trampoline_bytes.len();
     if tramp_size != 0x1000 {
         return Err(InError::Message(format!(
@@ -411,7 +407,31 @@ fn cmd_emit_boot(
     //   u64 count;
     //   count × { u64 name_off (table-relative), u64 fn_off (code-relative) };
     //   NUL-terminated names.
-    let mut table_bytes = build_boot_export_table(&kernel_exports);
+    let package = if target_triple == Some("x86_64-unknown-none") {
+        inauguration::package_rust::RustPackage::resolve_boot(source_path)
+            .map_err(InError::Message)?
+    } else {
+        None
+    };
+    let (mut code, mut table_bytes, mut data) = if let Some(package) = &package {
+        use inauguration::native_emit::x86_64_lower::{
+            X86StringLayout, lower_module_with_bases_layout,
+        };
+        inauguration::native_emit::x86_64::set_32bit(false);
+        let kernel =
+            lower_module_with_bases_layout(&module, entry_name, 0, 0, X86StringLayout::Cstring)
+                .map_err(InError::Message)?;
+        let table = build_boot_export_table(&kernel.exports);
+        let (code, data) = package
+            .link_boot(&kernel, table.len())
+            .map_err(InError::Message)?;
+        (code, table, data)
+    } else {
+        let (_, code, exports, data) =
+            inauguration::compiler::mir_lower::lower_boot_image(&module, entry_name, target_triple)
+                .map_err(|e| InError::Message(format!("lower: {e}")))?;
+        (code, build_boot_export_table(&exports), data)
+    };
     let mut data_base = DEFAULT_BOOT_DATA_BASE;
     if !data.is_empty() && !target_is_aarch64 {
         for _ in 0..2 {
@@ -425,6 +445,10 @@ fn cmd_emit_boot(
                 break;
             }
             data_base = needed;
+            // The package linker already relocated both sections for this layout.
+            if package.is_some() {
+                break;
+            }
             let (_mir, new_code, new_exports, new_data) =
                 inauguration::compiler::mir_lower::lower_boot_image_with_data_base(
                     &module,

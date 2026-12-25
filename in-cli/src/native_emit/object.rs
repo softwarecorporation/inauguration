@@ -133,7 +133,7 @@ fn emit_x86_64_pe_executable(request: &NativeObjectRequest<'_>) -> NativeObjectA
     }
 }
 
-fn x86_object_bytes(
+pub(crate) fn x86_object_bytes(
     result: &crate::native_emit::x86_64_lower::X86_64CompileResult,
     exports: &[(String, u32)],
     is_64: bool,
