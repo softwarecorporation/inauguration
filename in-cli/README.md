@@ -1,17 +1,24 @@
-# inauguration (`in`)
+# Inauguration
 
-Rust CLI for the [inauguration](https://github.com/softwarecorporation/inauguration) Swift toolchain experiments: embedded hybrid pipeline (AST refresh → frontend → SIL analysis wave), **hotreload daemon** (Unix sockets), SwiftPM staging under `.build/bin` and `.build/artifacts`, plugins, and workspace-only integration commands (`in test`).
+Inauguration is a multi-language compiler. Its `in` command runs programs with a just-in-time compiler (JIT) or builds native executables and libraries.
 
-Install:
+Install with `cargo install inauguration --locked`. You need Rust and a C toolchain. In an empty directory on x86-64 Linux or Apple Silicon macOS, run:
 
-```bash
-cargo install inauguration
+```sh
+cat > hello.in <<'EOF'
+import std.io;
+fn main() -> void { print("Hello, world!"); }
+EOF
+env in execute hello.in
 ```
 
-Include the V frontend and other optional Tree-sitter fronts with:
+The JIT prints `Hello, world!`. Build and run a standalone executable with:
 
-```bash
-cargo install inauguration --features extended
+```sh
+env in build --path hello.in --out ./hello
+./hello
 ```
 
-Full repository layout, benchmarks, Wax/Homebrew installers, and contribution docs live in the GitHub repo.
+Use `env in` because `in` is a shell keyword. Run `env in languages` to see which frontends can run code and which only read declarations. Each frontend supports a subset of its source language. The Rust frontend compiles supported `.rs` files directly. Separately, `in build` can link [Rust crates built by Cargo](https://github.com/softwarecorporation/inauguration/blob/main/docs/in-language.md#rust-crates-in-native-packages) into `.in` packages through C-compatible exports.
+
+See the [language guide](https://github.com/softwarecorporation/inauguration/blob/main/docs/in-language.md), [frontend capabilities](https://github.com/softwarecorporation/inauguration/blob/main/docs/languages.md) and [native targets](https://github.com/softwarecorporation/inauguration/blob/main/docs/native-backend.md).
