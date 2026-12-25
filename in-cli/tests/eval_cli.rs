@@ -105,6 +105,73 @@ fn indexed_float_bits_emit_linkable_words_and_report_invalid_input() {
 }
 
 #[test]
+fn selected_conformance_recovers_from_rejected_edits_without_stale_success() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-recovery-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for dir in ["in-cli", "scripts", "conformance"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("in-cli/Cargo.toml"), "").unwrap();
+    fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/run-conformance.sh"),
+        root.join("scripts/run-conformance.sh"),
+    )
+    .unwrap();
+    let fixture = "conformance/main.in";
+    let source = root.join(fixture);
+    let skipped = root.join("conformance/skipped.txt");
+    let program = root.join("program");
+    let run = |args: &[&str], success: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .env("IN_BIN", env!("CARGO_BIN_EXE_in"))
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    let test = ["test", fixture];
+    let build = ["build", "--path", fixture, "--out", "program"];
+    let check = |value| {
+        fs::write(
+            &source,
+            format!("// @expect result: {value}\nfn main() -> Int {{ return {value}; }}"),
+        )
+        .unwrap();
+        let report = run(&test, true);
+        assert!(
+            report.contains(&format!("PASS result: {value}")),
+            "{report}"
+        );
+        assert!(report.contains("TOTAL: 1"));
+        run(&build, true);
+        assert_eq!(Command::new(&program).status().unwrap().code(), Some(value));
+    };
+    check(37);
+    let accepted = fs::read(&program).unwrap();
+    fs::write(
+        &source,
+        "// @expect result: 37\nfn main() -> Int { return 19; }",
+    )
+    .unwrap();
+    let failure = run(&test, false);
+    assert!(failure.contains("expected 37, got Int(19)"), "{failure}");
+    fs::write(&skipped, fixture).unwrap();
+    let empty = run(&test, false);
+    assert!(empty.contains("TOTAL: 0") && empty.contains("No conformance fixtures selected"));
+    fs::remove_file(skipped).unwrap();
+    fs::write(&source, "fn main() -> Int { return 37;").unwrap();
+    assert!(run(&test, false).contains("FAIL parse"));
+    assert!(run(&build, false).contains("incomplete declaration"));
+    assert_eq!(fs::read(&program).unwrap(), accepted);
+    check(73);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn self_host_gate_rejects_ir_only_success() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -264,6 +264,11 @@ echo "PASS:  $passed"
 echo "FAIL:  $failed"
 echo "TOTAL: $total"
 
+if [[ $total -eq 0 ]]; then
+  echo "No conformance fixtures selected after filtering" >&2
+  exit 2
+fi
+
 if [[ $failed -gt 0 ]]; then
   echo ""
   echo "Failed fixtures:"
