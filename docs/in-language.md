@@ -559,6 +559,38 @@ fn halt_loop() -> void {
 
 `load*` / `store*`, `inb` / `outb`, `hlt`, `sti`, `cli`, and friends target freestanding emit paths; availability depends on target and type support in `native-emit`.
 
+### Named fields over an existing buffer
+
+Use `view64` for a native 64-bit word layout such as this x86_64 syscall frame:
+
+```in
+struct Frame {
+  Int nr; Int a1; Int a2; Int a3; Int a4;
+  Int a5; Int a6; Int userRsp; Int flags;
+}
+
+fn sanitize(frame: Int) -> Int {
+  let saved = view64(Frame, frame, 72);
+  saved.flags = (saved.flags & 0x8d5) | 2;
+  return saved.nr;
+}
+```
+
+The compiler checks that the byte count is an integer literal or an inlined
+literal constant equal to the size of the whole record. Declare one `Int` per
+eight bytes in memory order, with unique names and no implicit padding. Here
+`nr` starts at byte 0 and `flags` at byte 64. Name any reserved words explicitly.
+
+The local evaluates the address once. Reads and assignments (including `|=`)
+use `load64` and `store64` on the original buffer. No record is allocated or
+copied. Use the fields directly; you cannot reassign or pass the view itself.
+Pass the address to another function if it needs its own view.
+
+**The caller guarantees the memory is valid.** Check dynamic lengths before
+binding. The compiler rejects null, misaligned or wrapping literal addresses,
+but does not check a runtime address, actual allocation size or lifetime. Keep
+the entire range eight-byte aligned, live and accessible for every access.
+
 ### Expressions and operators
 
 Integer literals support decimal, hexadecimal (`0x`), octal (`0o`) and binary (`0b`) notation; uppercase prefixes are accepted. The signed 64-bit minimum is accepted with unary minus in every base, including `-0x8000000000000000`. Invalid digits and values outside the signed 64-bit range are refused.
