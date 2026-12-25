@@ -5,7 +5,7 @@ IN=${IN_BIN:-in}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/in-boot-package.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/adder/src"
-truncate -s 4096 "$tmp/trampoline"
+nasm -f bin "$(dirname "$0")/../fixtures/freestanding-object-data/x86_64-startup.asm" -o "$tmp/trampoline"
 cat > "$tmp/inauguration.package" <<'EOF'
 name: kernel
 version: 0.1.0
@@ -38,22 +38,43 @@ build() {
 }
 execute() {
     python3 - "$tmp/kernel.bin" <<'PY'
-import ctypes as c, struct, sys
+import struct, subprocess, sys
 image = open(sys.argv[1], 'rb').read()
 size, table = struct.unpack_from('<QQ', image, 4096 + 32)
 assert table == 0x101100 + size
 assert b'kernel-entry\0' in image[table-0x100000:]
 base, length = struct.unpack_from('<QQ', image, 4096 + 64)
 assert base + length == 0x100000 + len(image)
-libc = c.CDLL(None)
-libc.mmap.restype = c.c_void_p
-# Anonymous private mapping, MAP_FIXED_NOREPLACE. Never overwrite an existing mapping.
-assert libc.mmap(0x100000, len(image), 7, 0x100022, -1, 0) == 0x100000
-c.memmove(0x100000, image, len(image))
-entry = c.CFUNCTYPE(c.c_int64, c.c_int64)(0x101000)
-assert entry(19) == 42 and entry(-9) == 14
+guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1], '-m', '32M',
+    '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
+    '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
+assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
+print('QEMU: kernel-entry(-9) = 14, kernel-entry(19) = 42')
 PY
 }
+build
+execute
+cat >> "$tmp/inauguration.package" <<'EOF'
+  adjust:
+    kind: cpp
+    version: 0.1.0
+    source: path:./adjust.cpp
+EOF
+cat > "$tmp/adjust.cpp" <<'EOF'
+// Force writable data above the usual 2 MiB address and read across sections.
+static const unsigned char offsets[1 << 20] = { 1, 2 };
+static volatile long bias = 7;
+static volatile long scratch;
+extern "C" long adjust(long x) {
+    scratch = x + bias + offsets[x & 0xfffff];
+    return scratch;
+}
+EOF
+cat > "$tmp/kernel.in" <<'EOF'
+extern c fn rust_add(x: Int, y: Int) -> Int;
+extern c fn adjust(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return rust_add(adjust(x), 16); }
+EOF
 build
 execute
 cp "$tmp/kernel.bin" "$tmp/good"
@@ -66,3 +87,18 @@ EOF
 if build > "$tmp/error" 2>&1; then exit 1; fi
 grep missing_runtime "$tmp/error"
 cmp "$tmp/good" "$tmp/kernel.bin"
+
+# An archive alone needs neither Cargo nor the stale Rust build products.
+g++ -ffreestanding -mno-red-zone -c "$tmp/adjust.cpp" -o "$tmp/adjust.o"
+ar rcs "$tmp/adjust.a" "$tmp/adjust.o"
+sed -i '/^  adder:/,/^    source: path:.*adder/d;s/adjust.cpp/adjust.a/' "$tmp/inauguration.package"
+cat > "$tmp/kernel.in" <<'EOF'
+extern c fn adjust(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return adjust(x) + 16; }
+EOF
+build
+execute
+sed -i 's/adjust.a/adjust.cpp/' "$tmp/inauguration.package"
+echo 'extern "C" long adjust(long x) { return reinterpret_cast<long>(new long(x)); }' > "$tmp/adjust.cpp"
+if build > "$tmp/error" 2>&1; then exit 1; fi
+grep 'operator new' "$tmp/error"

@@ -1,11 +1,18 @@
 ; Generic Multiboot entry: loader enters 32-bit protected mode, then identity
 ; maps the first GiB and enters 64-bit mode before calling the linked object.
 BITS 32
+%ifidn __OUTPUT_FORMAT__,bin
+org 0x100000
+header:
+ dd 0x1badb002,0x10000,-(0x1badb002+0x10000)
+ dd header,0x100000,0,0,_start
+%else
 section .multiboot align=4
  dd 0x1badb002,0,-0x1badb002
 section .text.boot
 global _start
 extern main
+%endif
 _start:
  cli
  mov esp,0x90000
@@ -45,7 +52,17 @@ long_mode:
  mov es,ax
  mov ss,ax
  mov rsp,0x90000
+%ifidn __OUTPUT_FORMAT__,bin
+ mov rdi,-9
+ call 0x101000
+ cmp rax,14
+ lea rsi,[rel failed]
+ jne .print
+ mov edi,19
+ call 0x101000
+%else
  call main
+%endif
  cmp eax,42
  lea rsi,[rel failed]
  jne .print
@@ -67,10 +84,15 @@ global external_answer
 external_answer:
  mov eax,42
  ret
+%ifnidn __OUTPUT_FORMAT__,bin
 section .rodata
+%endif
 align 8
 gdt: dq 0,0x00209a0000000000,0x0000920000000000
 gdtr: dw 23
  dd gdt
 passed: db 'PASS object data',10,0
 failed: db 'FAIL object data',10,0
+%ifidn __OUTPUT_FORMAT__,bin
+times 4096-($-$$) db 0
+%endif

@@ -9,7 +9,12 @@ impl RustPackage {
         };
         let manifest = load_package_manifest(&root.manifest_path)?;
         let package = Self::from_manifest(root, manifest)?;
-        Ok((!package.crates.is_empty()).then_some(package))
+        let has_cpp = package
+            .manifest
+            .dependencies
+            .values()
+            .any(|dep| dep.kind.as_deref() == Some("cpp"));
+        Ok((has_cpp || !package.crates.is_empty()).then_some(package))
     }
 
     pub fn link_boot(
@@ -53,8 +58,64 @@ impl RustPackage {
         ])
         .arg(format!("--defsym=table_size={table_size}"))
         .args(["kernel.o", "--start-group"]);
-        let (archive, _) = self.build_crates(&lock, &dir, BOOT_TARGET, true)?;
-        ld.arg(archive);
+        if !self.crates.is_empty() {
+            let (archive, _) = self.build_crates(&lock, &dir, BOOT_TARGET, true)?;
+            ld.arg(archive);
+        }
+        for (index, (name, dep)) in self.manifest.dependencies.iter().enumerate() {
+            if dep.kind.as_deref() != Some("cpp") {
+                continue;
+            }
+            let source = dep
+                .source
+                .as_deref()
+                .and_then(|s| s.strip_prefix("path:"))
+                .ok_or_else(|| format!("C++ dependency `{name}` needs source: path:<file>"))?;
+            if dep.rev.is_some() || !dep.build.is_empty() {
+                return Err(format!(
+                    "C++ dependency `{name}` does not support rev or build options"
+                ));
+            }
+            let path = self
+                .location
+                .root
+                .join(source)
+                .canonicalize()
+                .map_err(|err| format!("C++ dependency `{name}` at {source}: {err}"))?;
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("a") => {
+                    ld.arg(path);
+                }
+                Some("cc" | "cpp" | "cxx") => {
+                    let object = format!("cpp-{index}.o");
+                    run(Command::new("g++")
+                        .args([
+                            "-std=c++17",
+                            "-O2",
+                            "-m64",
+                            "-mno-red-zone",
+                            "-mgeneral-regs-only",
+                            "-ffreestanding",
+                            "-fno-exceptions",
+                            "-fno-rtti",
+                            "-fno-stack-protector",
+                            "-fno-pic",
+                            "-ffunction-sections",
+                            "-fdata-sections",
+                            "-c",
+                            "-o",
+                            &object,
+                        ])
+                        .arg(path))?;
+                    ld.arg(object);
+                }
+                _ => {
+                    return Err(format!(
+                        "C++ dependency `{name}` needs a .cc, .cpp, .cxx or .a file"
+                    ));
+                }
+            }
+        }
         run(ld.arg("--end-group"))?;
         let section = |name: &str| {
             let file = format!("{name}.bin");
