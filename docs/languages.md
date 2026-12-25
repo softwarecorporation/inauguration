@@ -12,8 +12,8 @@ Parser fronts route into one **Core IR → MIR → native_emit/JIT** pipeline. R
 | **V** | `v` | `jit, parse, lower, typecheck, boundary` | `compiler::tree_front` | Core IR and textual SIL |
 | **C** | `c` | `jit, parse, lower, typecheck` | `compiler::tree_front` | Core IR and textual SIL; libc/runtime ABI is not bundled |
 | **C++** | `cpp` | `jit, parse, lower, typecheck` | `compiler::tree_front` | Core IR and textual SIL; standard library/runtime ABI is not bundled |
-| **Objective-C** | `objc` | `parse, lower` | `compiler::tree_front` | Core IR declarations only; Objective-C runtime is not bundled |
-| **Objective-C++** | `objc++` | `jit, parse, lower, typecheck` | `compiler::tree_front` | Core IR and textual SIL; Objective-C++ runtime/ABI is not bundled |
+| **Objective-C** | `objc` | `jit, parse, lower` | `compiler::tree_front` | Scalar class methods and direct class sends; no Objective-C runtime |
+| **Objective-C++** | `objc++` | `jit, parse, lower, typecheck` | `compiler::tree_front` | Scalar class sends and C++ helpers; no Objective-C++ runtime or ABI |
 | **Java** | `java` | `jit, parse, lower, typecheck` | `compiler::tree_front` | Core IR and textual SIL; JVM runtime is not bundled |
 | **Groovy** | `groovy` | `jit, parse, lower, typecheck` | `compiler::tree_front` | Core IR and textual SIL; JVM runtime is not bundled |
 | **JavaScript** | `javascript` | `jit, parse, lower, typecheck, boundary` | `compiler::tree_front` | Core IR, Boundary IR, textual SIL, and in-memory JIT; JS runtime is not bundled |

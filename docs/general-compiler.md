@@ -61,9 +61,24 @@ Bitwise operators and comparisons use the shared Core IR operand rules before
 C projection. Ordering requires numeric operands, and equality preserves type
 identity. C-family numeric conversions run before these checks.
 
-Objective-C free C functions use the existing C-family numeric normalization
-before native verification. This covers integer promotions without adding
-Objective-C message dispatch, a runtime, or full frontend typechecking.
+With the default `parse-extended` feature, Objective-C and Objective-C++ lower
+scalar class methods to Core IR functions. The front resolves each send by
+class and full selector in the same file. For example, this `.m` or `.mm`
+program returns 32:
+
+```objc
+@implementation Scale
++ (int)scale:(int)n by:(int)k { return n * k - 3; }
+@end
+int main(void) { return [Scale scale:7 by:5]; }
+```
+
+Class methods can send messages to `self` and call free functions. Mixed `.mm`
+files also support scalar `constexpr` globals and `extern "C"` function
+definitions. The compiler uses C-family numeric normalization and native
+verification, without full Objective-C typechecking or C++ constant evaluation.
+Instance methods, inheritance, dynamic receivers, and runtime services such as
+`@autoreleasepool` are unsupported.
 
 The component `Compiler` API emits executables through the same owned native
 emitter used by the CLI. It reports parse errors and unsupported artifact kinds
