@@ -265,9 +265,68 @@ Choose a custom output outside `.build/rust`. The rest of that directory is
 reserved for the build lock, compiler output and Cargo files.
 Cargo keeps its lockfile and what it compiled in `.build/rust`, so a second build
 compiles no crate that did not change. `--release` builds the crates in the
-release profile of Cargo. Only `in build` fetches and links the crates: `in
-execute` refuses a program of such a package, and `--result-channel` is not
-supported.
+release profile of Cargo. For hosted programs use `in build`. `in execute`
+refuses a program with Rust dependencies, and `--result-channel` is not supported.
+
+### Freestanding Rust and C++ in x86-64 boot images
+
+`in compile --emit boot` reads the nearest `inauguration.package` above the
+`.in` file when you explicitly select `x86_64-unknown-none`. For example:
+
+```yaml
+name: kernel
+version: 0.1.0
+dependencies:
+  adder:
+    kind: rust
+    version: 0.1.0
+    source: path:./adder
+  adjust:
+    kind: cpp
+    version: 0.1.0
+    source: path:./adjust.cpp
+```
+
+Export unmangled C functions from both libraries. Match each `.in` `Int` to
+Rust `i64` or C++ `int64_t`. The linker checks names, not signatures. Keep
+the interface to scalar integers; C++ classes and Rust types stay inside
+their libraries.
+
+```in
+extern c fn rust_add(x: Int, y: Int) -> Int;
+extern c fn adjust(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return rust_add(adjust(x), 16); }
+```
+
+```sh
+in compile --path kernel.in --entry kernel-entry --emit boot \
+  --trampoline trampoline.bin --target native --target-triple x86_64-unknown-none \
+  --linkage static-lib --out kernel.bin
+```
+
+Use a 4096-byte trampoline that enters long mode and calls the SCI jump at
+0x101000 with a System V stack. Inauguration emits the kernel object. On
+x86-64 Linux, GNU `ld` links it statically and `objcopy` extracts the code
+and writable data. Only `.in` functions appear in the kernel export table.
+Reserve `.build/boot` for intermediate files. Build only trusted packages:
+Cargo build scripts run on the host.
+
+- Rust uses the same dependency sources and features as hosted builds. Install
+  `rustup target add x86_64-unknown-none`. Supply `#![no_std]` library crates
+  with an rlib target and compatible default features. The generated release
+  staticlib supplies one panic handler that spins forever. No unwinding,
+  allocator or hosted native libraries are supplied.
+- Each `kind: cpp` names one local `.cc`, `.cpp`, `.cxx` or `.a` file. `g++`
+  compiles sources as freestanding C++17 without exceptions, RTTI, vector
+  registers or the red zone. Supply archives built for the same ABI. There
+  is no C++ package fetch, startup code, TLS or global constructor support.
+- The link supplies no libc or C++ runtime. Provide any needed memory routines
+  or other symbols explicitly. A missing symbol in live code fails the link
+  before the previous image is replaced. Regular object emission and dynamic
+  SCI emission do not perform this package link.
+
+`scripts/check-boot-package.sh` boots Rust-only, mixed and archive-only
+examples with NASM and QEMU and checks missing runtime diagnostics.
 
 ### Types, constants, variables
 
