@@ -1428,6 +1428,38 @@ fn lower_binary_operands(
     Ok((lhs_reg, rhs_reg))
 }
 
+/// Set flags and return the condition for skipping the body. Only integer
+/// comparisons bypass Bool materialization; strings and floats have special rules.
+pub(super) fn lower_false_condition(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    cond: &Expr,
+    functions: &HashMap<String, FunctionInfo>,
+    pending_calls: &mut Vec<PendingCall>,
+    fn_name: &str,
+) -> Result<u8, String> {
+    if let Expr::Binary { op, lhs, rhs } = cond
+        && matches!(
+            op.trim(),
+            "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">="
+        )
+        && native_expr_type(lhs, ctx, functions) == Some(Typ::Int)
+        && native_expr_type(rhs, ctx, functions) == Some(Typ::Int)
+    {
+        let (left, right) = if matches!(rhs.as_ref(), Expr::IntLit(0)) {
+            lower_expr_into(emitter, ctx, lhs, 0, functions, pending_calls, fn_name)?;
+            (0, aarch64::REG_XZR)
+        } else {
+            lower_binary_operands(emitter, ctx, lhs, rhs, 0, functions, pending_calls, fn_name)?
+        };
+        emitter.emit_u32(aarch64::cmp_reg64(left, right));
+        return Ok(super::lower_util::comparison_cond(op.trim(), false)? ^ 1);
+    }
+    lower_expr_into(emitter, ctx, cond, 0, functions, pending_calls, fn_name)?;
+    emitter.emit_u32(aarch64::cmp_reg64(0, aarch64::REG_XZR));
+    Ok(aarch64::COND_EQ)
+}
+
 pub(crate) fn lower_float_binary(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,

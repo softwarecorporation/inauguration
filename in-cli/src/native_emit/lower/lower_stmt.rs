@@ -2044,9 +2044,9 @@ pub(crate) fn lower_if(
     fn_name: &str,
     ret_typ: &Typ,
 ) -> Result<(), String> {
-    lower_expr::lower_expr_into(emitter, ctx, cond, 0, functions, pending_calls, fn_name)?;
-    emitter.emit_u32(aarch64::cmp_reg64(0, aarch64::REG_XZR));
-    let else_branch = emitter.emit_insn(aarch64::b_cond(0, 0));
+    let skip =
+        lower_expr::lower_false_condition(emitter, ctx, cond, functions, pending_calls, fn_name)?;
+    let else_branch = emitter.emit_insn(aarch64::b_cond(skip, 0));
     for stmt in then_body {
         lower_stmt(
             emitter,
@@ -2058,9 +2058,9 @@ pub(crate) fn lower_if(
             ret_typ,
         )?;
     }
-    let end_branch = emitter.emit_insn(aarch64::b(0));
+    let end_branch = (!else_body.is_empty()).then(|| emitter.emit_insn(aarch64::b(0)));
     let else_offset = emitter.len() as i32 - else_branch as i32;
-    emitter.patch_u32(else_branch, aarch64::b_cond(0, else_offset));
+    emitter.patch_u32(else_branch, aarch64::b_cond(skip, else_offset));
     for stmt in else_body {
         lower_stmt(
             emitter,
@@ -2072,8 +2072,10 @@ pub(crate) fn lower_if(
             ret_typ,
         )?;
     }
-    let end_offset = emitter.len() as i32 - end_branch as i32;
-    emitter.patch_u32(end_branch, aarch64::b(end_offset));
+    if let Some(end_branch) = end_branch {
+        let end_offset = emitter.len() as i32 - end_branch as i32;
+        emitter.patch_u32(end_branch, aarch64::b(end_offset));
+    }
     Ok(())
 }
 
@@ -2089,9 +2091,15 @@ pub(crate) fn lower_loop(
 ) -> Result<(), String> {
     let head = emitter.len();
     let end_branch = if let Some(cond) = cond {
-        lower_expr::lower_expr_into(emitter, ctx, cond, 0, functions, pending_calls, fn_name)?;
-        emitter.emit_u32(aarch64::cmp_reg64(0, aarch64::REG_XZR));
-        Some(emitter.emit_insn(aarch64::b_cond(0, 0)))
+        let skip = lower_expr::lower_false_condition(
+            emitter,
+            ctx,
+            cond,
+            functions,
+            pending_calls,
+            fn_name,
+        )?;
+        Some((emitter.emit_insn(aarch64::b_cond(skip, 0)), skip))
     } else {
         None
     };
@@ -2112,9 +2120,9 @@ pub(crate) fn lower_loop(
     }
     let back_offset = head as i32 - emitter.len() as i32;
     emitter.emit_u32(aarch64::b(back_offset));
-    if let Some(end_branch) = end_branch {
+    if let Some((end_branch, skip)) = end_branch {
         let end_offset = emitter.len() as i32 - end_branch as i32;
-        emitter.patch_u32(end_branch, aarch64::b_cond(0, end_offset));
+        emitter.patch_u32(end_branch, aarch64::b_cond(skip, end_offset));
     }
     patch_loop_branches(emitter, ctx, head)
 }
