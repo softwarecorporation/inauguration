@@ -455,10 +455,15 @@ enum Commands {
         #[command(subcommand)]
         action: PackCommands,
     },
-    #[command(about = "Summarize hotreload metrics")]
+    #[command(about = "Summarize hotreload metrics or compare installed toolchains")]
     Bench {
-        #[arg(long, default_value = DEFAULT_BENCH_METRICS)]
-        metrics: String,
+        #[arg(long)]
+        metrics: Option<String>,
+        #[arg(
+            long,
+            help = "Run the checkout's cross-language benchmarks (requires Python 3)"
+        )]
+        compare: bool,
     },
     #[command(about = "Manage installable optimization plugins")]
     Plugin {
@@ -850,8 +855,21 @@ impl Commands {
             } => cmd_eval_source_or_path(invocation_cwd, source, parser, verbose, debug),
             Commands::Doctor => cmd_doctor(),
             Commands::Pack { action } => cmd_pack(invocation_cwd, action),
-            Commands::Bench { metrics } => {
-                cmd_bench(&workspace_root(invocation_cwd.to_path_buf())?, &metrics)
+            Commands::Bench { metrics, compare } => {
+                if compare && metrics.is_some() {
+                    return Err(InError::Message(
+                        "--compare conflicts with --metrics".into(),
+                    ));
+                }
+                let root = workspace_root(invocation_cwd.to_path_buf())?;
+                if compare {
+                    return crate::util::run_cmd(
+                        std::process::Command::new("python3")
+                            .arg(root.join("scripts/benchmarks/compare.py"))
+                            .arg(std::env::current_exe()?),
+                    );
+                }
+                cmd_bench(&root, metrics.as_deref().unwrap_or(DEFAULT_BENCH_METRICS))
             }
             Commands::Plugin { action } => {
                 cmd_plugin(&workspace_root(invocation_cwd.to_path_buf())?, action)

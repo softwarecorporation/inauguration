@@ -3,6 +3,12 @@
 inlang is a compiler. One command: `in eval`.
 Auto-detects `.in` (compile+execute), `.poly` (polyglot eval), inline code.
 
+## Run the same application in different languages
+
+- [Line calculator](terminal/): import a local library, read expressions from stdin and compare the output with C and V.
+- [Nanokernel](nanokernel/): boot a freestanding i386 image in QEMU and compare task dispatch with C.
+- [Benchmark guide](../docs/benchmarks/README.md): compare build and execution time, memory and artifact size.
+
 ## .in — loops, functions, conditionals
 
 Full language: `let`, `while`, `for`, `if`/`else`, `fn`, recursion.

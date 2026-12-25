@@ -1,0 +1,67 @@
+fn digit(c: Int) -> Bool {
+  return c >= 48 && c <= 57;
+}
+
+fn invalid(c: Int) -> Int {
+  let ch = c;
+  while ch >= 0 && ch != 10 {
+    ch = next_byte();
+  }
+  print("error: expected integer op integer");
+  return putchar(10);
+}
+
+fn decimal(n: Int) -> Int {
+  if n < 0 {
+    putchar(45);
+    return decimal(0 - n);
+  }
+  if n >= 10 { decimal(n / 10); }
+  return putchar(48 + (n % 10));
+}
+
+fn calculate(first: Int) -> Int {
+  let c = first;
+  let left = 0;
+  let op = 0;
+  let value = 0;
+  let part = 0;
+  while part < 2 {
+    let sign = 1;
+    if c == 45 { sign = 0 - 1; }
+    if c == 45 || c == 43 { c = next_byte(); }
+    if digit(c) == false { return invalid(c); }
+    value = 0;
+    while digit(c) {
+      value = value * 10 + c - 48;
+      if value > 999999999 { return invalid(c); }
+      c = next_byte();
+    }
+    value = value * sign;
+    c = skip_space(c);
+    if part == 0 {
+      if c < 0 || c == 10 { return invalid(c); }
+      left = value;
+      op = c;
+      c = skip_space(next_byte());
+    }
+    part = part + 1;
+  }
+  if c >= 0 && c != 10 { return invalid(c); }
+  if op == 43 {
+    decimal(left + value);
+  } else if op == 45 {
+    decimal(left - value);
+  } else if op == 42 {
+    decimal(left * value);
+  } else if op == 47 {
+    if value == 0 {
+      print("error: division by zero");
+      return putchar(10);
+    }
+    decimal(left / value);
+  } else {
+    return invalid(c);
+  }
+  return putchar(10);
+}

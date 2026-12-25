@@ -1,0 +1,33 @@
+import "./calculator.in";
+import std.io;
+
+extern c fn getchar() -> Int;
+extern c fn putchar(c: Int) -> Int;
+extern c fn fflush(stream: Int) -> Int;
+
+// libc returns a C int; EOF can arrive zero-extended in an Int.
+fn next_byte() -> Int {
+  let c = getchar();
+  if c > 255 { return 0 - 1; }
+  return c;
+}
+
+fn skip_space(c: Int) -> Int {
+  let ch = c;
+  while ch == 32 || ch == 9 || ch == 13 {
+    ch = next_byte();
+  }
+  return ch;
+}
+
+fn main() -> Int {
+  let c = skip_space(next_byte());
+  while c >= 0 {
+    if c != 10 {
+      calculate(c);
+      fflush(0);
+    }
+    c = skip_space(next_byte());
+  }
+  return 0;
+}
