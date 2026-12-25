@@ -23,6 +23,32 @@ The [comparison runner](../../scripts/benchmarks/compare.py) reverses order each
 
 Set `BENCH_JSON=measurements.json` to save versions and individual samples, `BENCH_RUNS=7` to change repetitions, or `BENCH_IN_BASELINE=/path/to/previous/in` to compare two compilers in the same run. With at least five samples the runner flags non-overlapping ranges as leads for investigation, not statistical proof.
 
+## Apple M5 Pro, 0.9.323
+
+The prime loop used less CPU time than the previous main build. The mixed workload did not improve. Optimized C, Rust and V used less CPU time than In on both workloads.
+
+These are medians of five trials on macOS 27.0. Build is wall time in milliseconds. CPU is user time in milliseconds on the second launch, including process startup and any JIT work. Other builds and tests were running. Some first launches took over 30 seconds, so **do not use this run to rank build or launch latency**. See [all samples and tool versions](comparison-323.json) for the spread.
+
+| Tool | Primes build | Primes CPU | Mixed build | Mixed CPU |
+| --- | ---: | ---: | ---: | ---: |
+| In 0.9.323 | 324.84 | 34.92 | 219.27 | 17.84 |
+| In 0.9.322 (main at `7c8e9093`) | 265.35 | 40.36 | 282.83 | 17.73 |
+| In JIT | — | 38.02 | — | 23.10 |
+| C | 442.86 | 24.73 | 295.11 | 6.24 |
+| C++ | 389.53 | 24.48 | 254.82 | 6.37 |
+| Rust | 276.99 | 24.66 | 304.00 | 7.06 |
+| Go | 1339.83 | 25.02 | 841.47 | 8.82 |
+| V | 1226.38 | 23.19 | 2319.67 | 8.43 |
+| Swift | 2262.64 | 32.40 | 2557.66 | 13.21 |
+| Zig | 904.10 | 24.65 | 1021.46 | 7.04 |
+| Java | 1064.36 | 59.81 | 1254.78 | 54.50 |
+| JavaScript (Bun) | — | 175.32 | — | 162.98 |
+| Python | — | 1102.27 | — | 252.14 |
+
+ARM64 integer conditions now branch on the comparison flags directly. Previously the compiler made a Boolean and compared it with zero. In five alternating `/usr/bin/time -lp` runs, the median prime process retired 542 million instructions instead of 749 million and used 119 million cycles instead of 138 million. The mixed workload retired fewer instructions too (262 million versus 286 million), but its cycle ranges overlapped. These counters cover the whole executable. The candidate emitted the same assembly as the pre-release build used for the counters.
+
+The terminal calculators produced identical output (234,003 bytes). Median wall times were 38.65 ms for In, 25.00 ms for C and 27.38 ms for V. Both kernels returned `A3B2A2B1A1` and status 33. The In image was 4,992 bytes and the C image was 4,784 bytes. Their QEMU boot ranges overlapped.
+
 ## Other measurements
 
 | Guide | Comparison |
