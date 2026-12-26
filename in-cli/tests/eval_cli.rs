@@ -249,6 +249,46 @@ fn self_host_gate_rejects_ir_only_success() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_in_runs_without_an_external_toolchain() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-standalone-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance");
+    // Both programs must work independently of which operations --emit c supports.
+    for (fixture, expected) in [
+        ("types/float32-arithmetic.in", 7),
+        ("classes/class-array-repeat.in", 42),
+    ] {
+        fs::copy(fixtures.join(fixture), root.join("main.in")).unwrap();
+        let cli = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .current_dir(&root)
+                .env("PATH", &root)
+                .args(args)
+                .args(["--path", "main.in"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{fixture}: {output:?}");
+            output.stdout
+        };
+        let jit = cli(&["compile", "--target", "jit", "--out", "/dev/null", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&jit).unwrap();
+        assert_eq!(report["execution_started"], true, "{fixture}: {report}");
+        assert_eq!(
+            report["eval_result"]["Int"], expected,
+            "{fixture}: {report}"
+        );
+        cli(&["build", "--out", "program"]);
+        let native = root.join("program");
+        let status = Command::new(&native).env("PATH", &root).status().unwrap();
+        assert_eq!(status.code(), Some(expected), "{fixture}");
+        fs::remove_file(native).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn result_channel_captures_void_and_float() {
     let root = std::env::temp_dir().join(format!("in-result-types-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

@@ -4,7 +4,9 @@ Inauguration is a multi-language compiler. Its `in` command runs programs with a
 
 ## Run your first program
 
-Install the published CLI with `cargo install inauguration --locked`. To use this checkout instead, run `cargo install --path in-cli --locked` from the repository root. Both builds need Rust and a C toolchain.
+Install the published CLI with `cargo install inauguration --locked`. To use this checkout instead, run `cargo install --path in-cli --locked` from the repository root.
+
+Cargo builds the CLI with Rust and uses a C compiler for the Tree-sitter parsers. Once installed, `in` compiles standalone `.in` programs to machine code without translating them to C. Use `--emit c` with `in compile` to request C source.
 
 In an empty directory on x86-64 Linux or Apple Silicon macOS, run the following. Use `env in` because `in` is a shell keyword.
 
