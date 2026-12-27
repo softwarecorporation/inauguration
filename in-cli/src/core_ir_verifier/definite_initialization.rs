@@ -216,6 +216,10 @@ fn expression(
     }
     Ok(completion_expr(value, &state.types, context).has(Completion::NORMAL))
 }
+/// The state inside a match arm. A binding of the pattern is initialized by
+/// the match itself. Its type comes from the scrutinee when the engine knows
+/// that type and the pattern fits it. Otherwise the binding has an unknown
+/// type: a type the engine cannot derive is not a fault in the program.
 fn pattern_state(
     pattern: &str,
     scrutinee: &Expr,
@@ -223,21 +227,53 @@ fn pattern_state(
     context: &CompletionContext<'_, '_>,
     owner: &str,
 ) -> Result<State, String> {
-    let typ = expr_type(scrutinee, context.facts, &state.types)
-        .ok_or_else(|| unsupported(owner, "a match with unresolved scrutinee type"))?;
-    let bindings = crate::core_ir::MatchPattern::parse(pattern)
-        .and_then(|pattern| {
-            pattern.typed_bindings(&typ, &|name| context.facts.structs.get(name).copied())
-        })
-        .map_err(|error| {
-            format!("definite-initialization-unsupported: match pattern in `{owner}`: {error}")
-        })?;
+    let pattern = MatchPattern::parse(pattern).map_err(|error| {
+        format!("definite-initialization-unsupported: match pattern in `{owner}`: {error}")
+    })?;
+    let bindings = match expr_type(scrutinee, context.facts, &state.types) {
+        Some(typ) => pattern
+            .typed_bindings(&typ, &|name| context.facts.structs.get(name).copied())
+            .unwrap_or_else(|_| untyped_bindings(&pattern)),
+        None => untyped_bindings(&pattern),
+    };
     let mut result = state.clone();
     for (name, typ) in bindings {
         result.unreadable.remove(&name);
         result.types.insert(name, typ);
     }
     Ok(result)
+}
+
+/// The variables a pattern binds, each with an unknown type.
+fn untyped_bindings(pattern: &MatchPattern) -> Vec<(String, Typ)> {
+    let mut names = Vec::new();
+    bound_names(pattern, &mut names);
+    names
+        .into_iter()
+        .map(|name| (name, Typ::Generic("_".into())))
+        .collect()
+}
+
+/// The variables a pattern binds, by its shape alone.
+fn bound_names(pattern: &MatchPattern, names: &mut Vec<String>) {
+    match pattern {
+        MatchPattern::IdentPat(name) => names.push(name.clone()),
+        MatchPattern::TuplePat(items) | MatchPattern::ArrayPat(items) => {
+            for item in items {
+                bound_names(item, names);
+            }
+        }
+        MatchPattern::StructPat { fields, .. } => {
+            for (_, field) in fields {
+                bound_names(field, names);
+            }
+        }
+        MatchPattern::WildPat
+        | MatchPattern::RestPat
+        | MatchPattern::IntPat(_)
+        | MatchPattern::StringPat(_)
+        | MatchPattern::BoolPat(_) => {}
+    }
 }
 fn statements(
     body: &[Stmt],
@@ -560,21 +596,44 @@ pub(crate) fn initialization_errors_by_global(decls: &[Decl]) -> HashMap<String,
 /// Direct whole-module emission treats all emitted functions/initializers as
 /// roots. Owned executable selection instead uses the function error query.
 pub(crate) fn check_definite_initialization(module: &UnifiedModule) -> Result<(), String> {
+    check_definite_initialization_of(module, &|_| true)
+}
+
+/// `check_definite_initialization` for the functions and globals `live` names.
+/// A declaration the entry cannot reach is not compiled into the executable,
+/// so a read before assignment there cannot run.
+pub(crate) fn check_definite_initialization_of(
+    module: &UnifiedModule,
+    live: &impl Fn(&str) -> bool,
+) -> Result<(), String> {
     let (functions, globals) = errors_in_declarations(&module.decls);
+    let mut beyond = 0;
     let mut errors: Vec<_> = functions
         .into_iter()
-        .map(|(name, error)| (format!("function {name}"), error))
+        .map(|(name, error)| (name, error, "function"))
         .chain(
             globals
                 .into_iter()
-                .map(|(name, error)| (format!("global {name}"), error)),
+                .map(|(name, error)| (name, error, "global")),
         )
+        .filter_map(|(name, error, kind)| {
+            if live(&name) {
+                Some((format!("{kind} {name}"), error))
+            } else {
+                beyond += 1;
+                None
+            }
+        })
         .collect();
     errors.sort_by(|left, right| left.0.cmp(&right.0));
-    if let Some((_, error)) = errors.into_iter().next() {
-        Err(error)
-    } else {
-        Ok(())
+    if beyond > 0 {
+        eprintln!(
+            "in: {beyond} declarations the entry cannot reach read a variable before assignment"
+        );
+    }
+    match errors.into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -796,6 +855,39 @@ mod tests {
             ]),
             result(),
         ]);
+    }
+    #[test]
+    fn a_pattern_binds_by_its_shape_when_its_type_cannot_be_derived() {
+        let arm = |pattern: &str, body: Vec<Stmt>| crate::core_ir::MatchArm {
+            pattern: pattern.into(),
+            guard: None,
+            body,
+        };
+        let matched = |scrutinee: Expr, bound: Vec<Stmt>| Stmt::Match {
+            scrutinee,
+            arms: vec![arm("Row { value: found }", bound), arm("_", vec![assign()])],
+        };
+        let reading_bound = || vec![Stmt::Assign("value".into(), Expr::Ident("found".into()))];
+        let reading_early = || vec![Stmt::Expr(Expr::Ident("value".into())), assign()];
+        // `external` has no signature here, so the scrutinee has no known
+        // type. In the second match the known type does not fit the pattern.
+        let unknown = Expr::Call {
+            callee: Box::new(Expr::Ident("external".into())),
+            args: vec![],
+        };
+        for scrutinee in [unknown, Expr::BoolLit(true)] {
+            check(vec![
+                declare(),
+                matched(scrutinee.clone(), reading_bound()),
+                result(),
+            ])
+            .unwrap();
+            expect_uninitialized(vec![
+                declare(),
+                matched(scrutinee, reading_early()),
+                result(),
+            ]);
+        }
     }
     #[test]
     fn conditional_and_short_circuit_assignments_do_not_initialize_skipped_paths() {

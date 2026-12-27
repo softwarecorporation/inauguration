@@ -59,18 +59,30 @@ pub(crate) struct TraitObligation {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TraitMethod {
     pub name: String,
-    pub signature: super::rust_callables::Signature,
+    /// Lookup must retain methods whose receiver or invocation is not yet owned.
+    pub receiver: Option<Typ>,
+    pub signature: Option<super::rust_callables::Signature>,
     pub targets: Vec<(Typ, String)>,
 }
 impl TraitMethod {
     pub(crate) fn visit_types(&self, visit: &mut impl FnMut(&Typ)) {
-        self.signature.visit_types(visit);
+        if let Some(receiver) = &self.receiver {
+            visit(receiver);
+        }
+        if let Some(signature) = &self.signature {
+            signature.visit_types(visit);
+        }
         for (receiver, _) in &self.targets {
             visit(receiver);
         }
     }
     pub(crate) fn visit_types_mut(&mut self, visit: &mut impl FnMut(&mut Typ)) {
-        self.signature.visit_types_mut(visit);
+        if let Some(receiver) = &mut self.receiver {
+            visit(receiver);
+        }
+        if let Some(signature) = &mut self.signature {
+            signature.visit_types_mut(visit);
+        }
         for (receiver, _) in &mut self.targets {
             visit(receiver);
         }
@@ -106,6 +118,21 @@ pub(crate) fn decode_trait_bounds(op: &str) -> Option<Vec<TraitObligation>> {
 }
 pub(crate) fn is_trait_bounds(op: &str) -> bool {
     op.starts_with(TRAIT_BOUNDS)
+}
+const DEFERRED_BOUNDS: &str = "#rust-generic-deferred-bounds:";
+/// Bounds on traits that the declaring file's catalog cannot see. They are not
+/// proved up front: a specialization proves each one where its body uses it.
+pub(crate) fn deferred_bounds(receivers: &[Typ]) -> String {
+    format!(
+        "{DEFERRED_BOUNDS}{}",
+        serde_json::to_string(receivers).expect("type metadata serializes")
+    )
+}
+pub(crate) fn decode_deferred_bounds(op: &str) -> Option<Vec<Typ>> {
+    serde_json::from_str(op.strip_prefix(DEFERRED_BOUNDS)?).ok()
+}
+pub(crate) fn is_deferred_bounds(op: &str) -> bool {
+    op.starts_with(DEFERRED_BOUNDS)
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

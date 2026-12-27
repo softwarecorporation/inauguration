@@ -79,6 +79,7 @@ pub(super) fn language_level(resolved: ResolvedBuildParser) -> LanguageLevel {
         },
         ResolvedBuildParser::CoreIr(
             ParserId::Rust
+            | ParserId::Blood
             | ParserId::Go
             | ParserId::V
             | ParserId::Java

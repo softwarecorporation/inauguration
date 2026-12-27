@@ -952,6 +952,175 @@ pub unsafe extern "C" fn in_str_to_int(text_ptr: *const u8) -> i64 {
     }
 }
 
+/// The identifier of an argument, or the empty string.
+unsafe fn clap_id(id_ptr: *const u8) -> &'static str {
+    unsafe { instring_to_str(id_ptr).unwrap_or("") }
+}
+
+/// `clap-matches(spec)` -> a handle to the matches, `-1` after help or version
+/// was printed, or `-2` after a usage error was printed.
+///
+/// # Safety
+/// `spec_ptr` must be a valid instring pointer holding the command's JSON.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_matches(spec_ptr: *const u8) -> i64 {
+    unsafe {
+        match instring_to_str(spec_ptr) {
+            Some(spec) => match crate::clap_runtime::process_arguments() {
+                Ok(arguments) => crate::clap_runtime::match_arguments(spec, &arguments),
+                Err(crate::clap_runtime::NotUtf8) => {
+                    eprintln!("{}", crate::clap_runtime::invalid_utf8(spec));
+                    -2
+                }
+            },
+            None => -2,
+        }
+    }
+}
+
+/// `clap-exit(status)` -> ends the process, as clap does after help or a
+/// usage error.
+///
+/// # Safety
+/// Takes an integer only; safe to call from JIT with the standard C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_exit(status: i64) {
+    std::process::exit(i32::try_from(status).unwrap_or(2));
+}
+
+/// `clap-value(matches, id)` -> the first value of the argument or its default.
+///
+/// # Safety
+/// `matches` must be a handle `in_clap_matches` returned, and `id_ptr` a valid
+/// instring pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_value(matches: i64, id_ptr: *const u8) -> *const u8 {
+    unsafe { instring_from_string(crate::clap_runtime::value(matches, clap_id(id_ptr))) }
+}
+
+/// `clap-values-into(record, matches, id)`: push every value of the argument,
+/// in order, into a `Vec` record, the three words data, length and capacity
+/// that the engine's vector literal is built from.
+///
+/// # Safety
+/// `record` must point to three writable words, `matches` a handle
+/// `in_clap_matches` returned, and `id_ptr` a valid instring pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_values_into(record: *mut u64, matches: i64, id_ptr: *const u8) {
+    unsafe {
+        for value in crate::clap_runtime::values(matches, clap_id(id_ptr)) {
+            let pointer = instring_from_bytes(value.as_bytes());
+            in_vec_push(record, pointer as u64);
+        }
+    }
+}
+
+/// `clap-value-at(matches, id, index)` -> one of several values.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_value_at(
+    matches: i64,
+    id_ptr: *const u8,
+    index: i64,
+) -> *const u8 {
+    unsafe {
+        instring_from_string(crate::clap_runtime::value_at(
+            matches,
+            clap_id(id_ptr),
+            usize::try_from(index).unwrap_or(usize::MAX),
+        ))
+    }
+}
+
+/// `clap-present(matches, id)` -> whether the argument was given.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_present(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { i64::from(crate::clap_runtime::present(matches, clap_id(id_ptr))) }
+}
+
+/// `clap-count(matches, id)` -> how many values the argument was given.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_count(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { crate::clap_runtime::count(matches, clap_id(id_ptr)) as i64 }
+}
+
+/// `clap-flag(matches, id)` -> whether the flag was given or is true by default.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_flag(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { i64::from(crate::clap_runtime::flag(matches, clap_id(id_ptr))) }
+}
+
+/// `clap-enum-index(matches, id)` -> which accepted value was given, or `-1`.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_enum_index(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe {
+        crate::clap_runtime::enum_index(matches, clap_id(id_ptr)).map_or(-1, |index| index as i64)
+    }
+}
+
+/// `clap-subcommand(matches)` -> which subcommand was matched, or `-1`.
+///
+/// # Safety
+/// `matches` must be a handle `in_clap_matches` returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_subcommand(matches: i64) -> i64 {
+    crate::clap_runtime::subcommand(matches).map_or(-1, |index| index as i64)
+}
+
+/// `clap-sub-matches(matches)` -> the handle of the matched subcommand's
+/// matches, or `-1`.
+///
+/// # Safety
+/// See [`in_clap_subcommand`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_sub_matches(matches: i64) -> i64 {
+    crate::clap_runtime::sub_matches(matches).unwrap_or(-1)
+}
+
+/// `clap-float-bits(matches, id)` -> the bits of an `f64` equal to the
+/// argument's float value.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_float_bits(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { crate::clap_runtime::float_bits(matches, clap_id(id_ptr)) as i64 }
+}
+
+/// `clap-float32-bits(matches, id)` -> the 32 bits of the argument's `f32`
+/// value.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_float32_bits(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { crate::clap_runtime::float32_bits(matches, clap_id(id_ptr)) as i64 }
+}
+
+/// `clap-int(matches, id)` -> the value of the argument's integer type, as
+/// the 64 bits the engine stores.
+///
+/// # Safety
+/// See [`in_clap_value`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn in_clap_int(matches: i64, id_ptr: *const u8) -> i64 {
+    unsafe { crate::clap_runtime::int(matches, clap_id(id_ptr)) }
+}
+
 /// `text.parse::<i64>().is_ok()` -> `bool`
 ///
 /// # Safety

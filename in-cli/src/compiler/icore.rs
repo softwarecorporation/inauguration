@@ -523,6 +523,7 @@ fn type_known_with_boundary(
     t: &Typ,
 ) -> bool {
     match t {
+        Typ::Named(_) if crate::core_ir::float32::is_f32(t) => true,
         Typ::Named(name) => {
             struct_names.contains(name.as_str()) || boundary_layout_names.contains(name.as_str())
         }
@@ -608,6 +609,21 @@ fn validate_module(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_type_f32_is_a_type_this_front_can_give_a_value() {
+        let source = r#"{"icoreVersion":2,"decls":[{"kind":"function","name":"half_width","params":[{"name":"w","type":"f32"}],"return":"f32","body":[{"kind":"return","value":{"kind":"ident","name":"w"}}]},{"kind":"function","name":"main","params":[],"return":"Void","body":[]}]}"#;
+        let module = super::parse_icore_source(source).unwrap();
+        let crate::core_ir::Decl::Function { params, ret, .. } = &module.decls[0] else {
+            panic!("function");
+        };
+        assert!(
+            params
+                .iter()
+                .all(|(_, typ)| crate::core_ir::float32::is_f32(typ))
+                && crate::core_ir::float32::is_f32(ret)
+        );
+    }
+
     #[test]
     fn explicit_float_literals_preserve_binary64_values_and_signed_zero() {
         for (value, expected) in [
@@ -1084,6 +1100,111 @@ mod tests {
                 .decls
                 .iter()
                 .any(|d| matches!(d, Decl::Function { name, .. } if name == "person_age"))
+        );
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!("{}_{}", prefix, std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDirGuard(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_parse_icore_file() {
+        let guard = TempDirGuard::new("test_icore");
+        let path = guard.path().join("test.icore");
+        let content = r#"{
+            "icoreVersion": 1,
+            "decls": [
+                {
+                    "kind": "function",
+                    "name": "main",
+                    "params": [],
+                    "return": "Void",
+                    "body": []
+                }
+            ]
+        }"#;
+        std::fs::write(&path, content).unwrap();
+        let module = super::parse_icore_file(&path).unwrap();
+        assert_eq!(module.decls.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_icore_file_not_found() {
+        let guard = TempDirGuard::new("test_icore_not_found");
+        let path = guard.path().join("non_existent.icore");
+        let result = super::parse_icore_file(&path);
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err();
+        assert!(
+            err_msg.contains("No such file or directory")
+                || err_msg.contains("The system cannot find the file specified")
+                || err_msg.contains("not found")
+        );
+    }
+
+    #[test]
+    fn test_parse_icore_file_invalid_json() {
+        let guard = TempDirGuard::new("test_icore_invalid");
+        let path = guard.path().join("invalid.icore");
+        std::fs::write(&path, "not json").unwrap();
+        let result = super::parse_icore_file(&path);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("icore JSON:"));
+    }
+
+    #[test]
+    fn parses_icore_file_decodes_the_body() {
+        let guard = TempDirGuard::new("test_icore_body");
+        let path = guard.path().join("test.icore");
+        let source = r#"{
+            "icoreVersion": 2,
+            "decls": [
+                {
+                    "kind": "function",
+                    "name": "main",
+                    "params": [],
+                    "return": "Int",
+                    "body": [
+                        {
+                            "kind": "return",
+                            "expr": { "kind": "int", "value": 7 }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        std::fs::write(&path, source).unwrap();
+        let module = super::parse_icore_file(&path).unwrap();
+        let body = module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                crate::core_ir::Decl::Function { name, body, .. } if name == "main" => Some(body),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            body.as_slice(),
+            &[crate::core_ir::Stmt::Return(Some(
+                crate::core_ir::Expr::IntLit(7)
+            ))]
         );
     }
 }
