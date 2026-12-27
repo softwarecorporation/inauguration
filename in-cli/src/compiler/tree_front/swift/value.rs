@@ -234,6 +234,55 @@ impl Module<'_> {
     }
 
     fn expr(&self, src: &[u8], n: Node<'_>, locals: &HashMap<String, Typ>) -> Option<Expr> {
+        // tree-sitter-swift can parse `a + b.x` as `(a + b).x`. Rebuild the
+        // ungrouped chain only. Argument lists and parentheses stay opaque.
+        fn collect<'a>(node: Node<'a>, parts: &mut Vec<Node<'a>>) {
+            match node.kind() {
+                "additive_expression"
+                | "multiplicative_expression"
+                | "navigation_expression"
+                | "call_expression" => {
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor).filter(|c| !c.is_extra()) {
+                        collect(child, parts);
+                    }
+                }
+                _ => parts.push(node),
+            }
+        }
+        fn binary<'a>(
+            parts: &[Node<'a>],
+            operators: &[&str],
+            lower: impl Fn(&[Node<'a>]) -> Option<Expr>,
+        ) -> Option<Expr> {
+            let is_op = |n: &Node<'_>| operators.contains(&n.kind());
+            let mut terms = parts.split(is_op);
+            let mut lhs = lower(terms.next()?)?;
+            for op in parts.iter().copied().filter(is_op) {
+                lhs = Expr::Binary {
+                    op: op.kind().into(),
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(lower(terms.next()?)?),
+                };
+            }
+            Some(lhs)
+        }
+        let mut parts = Vec::new();
+        collect(n, &mut parts);
+        binary(&parts, &["+", "-"], |term| {
+            binary(term, &["*", "/", "%"], |operand| {
+                self.operand(src, operand, locals)
+            })
+        })
+    }
+
+    fn operand(
+        &self,
+        src: &[u8],
+        parts: &[Node<'_>],
+        locals: &HashMap<String, Typ>,
+    ) -> Option<Expr> {
+        let (&n, suffixes) = parts.split_first()?;
         let lower = |node| self.expr(src, node, locals);
         let owner = |id: &str| match locals.get(id) {
             Some(Typ::Named(ty)) => Some(ty.as_str()),
@@ -249,47 +298,29 @@ impl Module<'_> {
                 })
         };
         let text = node_txt(src, n);
-        match n.kind() {
-            "simple_identifier" | "self_expression" if locals.contains_key(text) => {
+        match (n.kind(), suffixes) {
+            ("simple_identifier" | "self_expression", []) if locals.contains_key(text) => {
                 Some(Expr::Ident(text.into()))
             }
-            "simple_identifier" => member("self", text),
-            "navigation_expression" => member(
-                field(src, n, "target")?,
-                field(src, n.child_by_field_name("suffix")?, "suffix")?,
-            ),
-            "integer_literal" => super::super::extract::ast_expr(src, n, SWIFT_AST),
-            "tuple_expression" if children(n).count() == 1 => lower(n.named_child(0)?),
-            "additive_expression" | "multiplicative_expression" => {
-                let lhs = n.child_by_field_name("lhs")?;
-                let rhs = n.child_by_field_name("rhs")?;
-                let op = std::str::from_utf8(&src[lhs.end_byte()..rhs.start_byte()])
-                    .ok()?
-                    .trim();
-                Some(Expr::Binary {
-                    op: op.into(),
-                    lhs: Box::new(lower(lhs)?),
-                    rhs: Box::new(lower(rhs)?),
-                })
+            ("simple_identifier", []) => member("self", text),
+            (_, [suffix]) if suffix.kind() == "navigation_suffix" => {
+                member(text, field(src, *suffix, "suffix")?)
             }
-            "call_expression" => {
-                let callee = n.named_child(0)?;
+            ("integer_literal", []) => super::super::extract::ast_expr(src, n, SWIFT_AST),
+            ("tuple_expression", []) if children(n).count() == 1 => lower(children(n).next()?),
+            (_, [callee @ .., call]) if call.kind() == "call_suffix" => {
                 let mut labels = vec![];
                 let mut args = vec![];
-                for arg in children(first_named(
-                    first_named(n, "call_suffix")?,
-                    "value_arguments",
-                )?) {
+                for arg in children(first_named(*call, "value_arguments")?) {
                     labels.push(field(src, arg, "name").unwrap_or("_"));
                     args.push(lower(arg.child_by_field_name("value")?)?);
                 }
-                let (receiver, name) = match callee.kind() {
-                    "navigation_expression" => (
-                        Some(field(src, callee, "target")?),
-                        field(src, callee.child_by_field_name("suffix")?, "suffix")?,
-                    ),
-                    "simple_identifier" => {
-                        let name = node_txt(src, callee);
+                let (receiver, name) = match callee {
+                    [suffix] if suffix.kind() == "navigation_suffix" => {
+                        (Some(text), field(src, *suffix, "suffix")?)
+                    }
+                    [] if n.kind() == "simple_identifier" => {
+                        let name = text;
                         if let Some(fields) = self.fields.get(name) {
                             if *fields != labels {
                                 return None;

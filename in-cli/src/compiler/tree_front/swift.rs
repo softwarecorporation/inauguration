@@ -141,6 +141,19 @@ mod tests {
             |d| matches!(d, Decl::Function {name, params, ret: Typ::Int, ..}
             if name == "space_span" && params.len() == 3)
         ));
+        assert_eq!(
+            parse(&src.replace("end - start", "self.end - self.start")).unwrap(),
+            decls
+        );
+        let scaled = |expr| src.replace("self.length() * factor", expr);
+        assert_eq!(
+            parse(&scaled("1 - self.length() * factor")).unwrap(),
+            parse(&scaled("1 - (self.length() * factor)")).unwrap()
+        );
+        assert_ne!(
+            parse(&scaled("1 - self.length() * factor")).unwrap(),
+            parse(&scaled("(1 - self.length()) * factor")).unwrap()
+        );
         for invalid in [
             src.replace("by: scale", "other: scale"),
             src.replace("start: lower, end: upper", "end: upper, start: lower"),
