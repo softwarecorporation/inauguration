@@ -205,7 +205,11 @@ impl Module<'_> {
                 "property_declaration"
                     if children(stmt).filter(|c| c.kind() == "pattern").count() == 1 =>
                 {
-                    let name = field(src, stmt, "name")?;
+                    let pattern = stmt.child_by_field_name("name")?;
+                    if first_named(pattern, "pattern").is_some() {
+                        return None;
+                    }
+                    let name = node_txt(src, pattern);
                     let value = expr(stmt.child_by_field_name("value")?)?;
                     let ty = match &value {
                         Expr::StructInit { name, .. } => Typ::Named(name.clone()),
@@ -309,9 +313,18 @@ impl Module<'_> {
             ("integer_literal", []) => super::super::extract::ast_expr(src, n, SWIFT_AST),
             ("tuple_expression", []) if children(n).count() == 1 => lower(children(n).next()?),
             (_, [callee @ .., call]) if call.kind() == "call_suffix" => {
+                // The grammar also uses call_suffix for subscripts and trailing closures.
+                let mut suffix = children(*call);
+                let arguments = suffix.next()?;
+                if arguments.kind() != "value_arguments"
+                    || arguments.child(0)?.kind() != "("
+                    || suffix.next().is_some()
+                {
+                    return None;
+                }
                 let mut labels = vec![];
                 let mut args = vec![];
-                for arg in children(first_named(*call, "value_arguments")?) {
+                for arg in children(arguments) {
                     labels.push(field(src, arg, "name").unwrap_or("_"));
                     args.push(lower(arg.child_by_field_name("value")?)?);
                 }
@@ -321,6 +334,11 @@ impl Module<'_> {
                     }
                     [] if n.kind() == "simple_identifier" => {
                         let name = text;
+                        // Escaping a local with backticks does not change what it shadows.
+                        let bare = name.trim_matches('`');
+                        if locals.keys().any(|id| id.trim_matches('`') == bare) {
+                            return None;
+                        }
                         if let Some(fields) = self.fields.get(name) {
                             if *fields != labels {
                                 return None;

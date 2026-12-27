@@ -125,16 +125,49 @@ fn swift_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn swift_value_entry_preserves_abi_and_rejects_unsupported_semantics() {
+    fn parse(src: &str) -> Result<Vec<Decl>, String> {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .unwrap();
-        let mut parse = |src: &str| {
-            let tree = parser.parse(src, None).unwrap();
-            extract_swift(src.as_bytes(), tree.root_node())
-        };
+        let tree = parser.parse(src, None).unwrap();
+        extract_swift(src.as_bytes(), tree.root_node())
+    }
+
+    #[test]
+    fn swift_value_calls_reject_other_dispatch_instead_of_calling_a_method() {
+        let src = r#"
+            extension Int { subscript(_ i: Int) -> Int { self + i } }
+            struct Op {
+                let n: Int
+                func n(_ i: Int) -> Int { 40 }
+                func callAsFunction(_ x: Int) -> Int { n * x }
+                func read(_ n: Op) -> Int { 1 + self.n(0) }
+            }
+            extension Op {
+                func n(_ i: Int, _ body: () -> Int) -> Int { body() }
+            }
+        "#;
+        // Swift's Op(n: 3).read(Op(n: 3)) returns 41 for the method, then 4, 7 and 100.
+        parse(src).unwrap();
+        for expr in ["self.n[0]", "n(2)", "self.n(0) { 99 }"] {
+            let other = src.replace("self.n(0)", expr);
+            assert!(parse(&other).is_err(), "lowered {expr} as a method");
+        }
+        let escaped = src.replace("_ n: Op", "_ `n`: Op");
+        parse(&escaped).unwrap();
+        assert!(parse(&escaped.replace("self.n(0)", "n(2)")).is_err());
+        for binding in ["n", "`n`", "(n)"] {
+            let local = src.replace("_ n: Op", "_ arg: Op").replace(
+                "1 + self.n(0)",
+                &format!("let {binding} = arg\nreturn 1 + n(2)"),
+            );
+            assert!(parse(&local).is_err(), "ignored local {binding}");
+        }
+    }
+
+    #[test]
+    fn swift_value_entry_preserves_abi_and_rejects_unsupported_semantics() {
         let src = include_str!("../../../../fixtures/swift-interop/Span.swift");
         let decls = parse(src).unwrap();
         assert!(decls.iter().any(
