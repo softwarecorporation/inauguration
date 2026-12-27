@@ -218,6 +218,81 @@ mod tests {
     }
 
     #[test]
+    fn swift_calls_refuse_unresolved_extension_overloads() {
+        let src = r#"
+            struct Op {
+                let n: Int
+                func use(_ x: Int) -> Int { 1 + pick(x) }
+            }
+            func pick(_ x: Int) -> Int { 30 + x }
+            extension Op { func `pick`(_ x: Int) -> Int { n + x } }
+        "#;
+        // For Op(n: 3).use(2), the extension returns 6, not the global's 33.
+        parse(&src.replace("`pick`", "other")).unwrap();
+        assert!(parse(src).is_err());
+        let overloaded = src.replace("func use", "func pick(_ x: Int64) -> Int { 40 }\nfunc use");
+        assert!(parse(&overloaded).is_err());
+        assert!(parse(&overloaded.replace("1 + pick", "1 + self.pick")).is_err());
+        let disjoint = overloaded
+            .replace("Int64", "Int")
+            .replace("`pick`(_", "`pick`(other");
+        parse(&disjoint).unwrap();
+        for params in ["_ x: Int, y: Int = 2", "_ x: Int..."] {
+            let alt = overloaded.replace(
+                "`pick`(_ x: Int) -> Int { n + x }",
+                &format!("`pick`({params}) -> Int {{ 5 }}"),
+            );
+            assert!(parse(&alt).is_err(), "ignored overload with {params}");
+        }
+    }
+
+    #[test]
+    fn swift_calls_resolve_members_before_globals_and_initializers() {
+        let src = r#"
+            extension Int { func callAsFunction(_ x: Int) -> Int { self * x } }
+            struct Op {
+                let n: Int
+                func use(_ x: Int) -> Int { 1 + n(x) }
+            }
+            func n(_ x: Int) -> Int { 30 + x }
+        "#;
+        assert!(parse(src).is_err());
+        let both = src.replace("func use", "func n(_ x: Int64) -> Int { 40 }\nfunc use");
+        // Int arguments still select the callable field over the Int64 method.
+        assert!(parse(&both).is_err());
+        parse(&both.replace("Int64", "Int")).unwrap();
+        let method = r#"
+            struct A { let n: Int }
+            struct Op {
+                let n: Int
+                func A(n: Int) -> Int { self.n + n }
+                func use(_ x: Int) -> Int { 1 + A(n: x) }
+            }
+        "#;
+        let explicit = method.replace("1 + A", "1 + self.A");
+        assert_eq!(parse(method).unwrap(), parse(&explicit).unwrap());
+    }
+
+    #[test]
+    fn swift_memberwise_init_requires_unambiguous_labels() {
+        let src = r#"
+            struct A { let n: Int }
+            extension A { init(n: Int64) { self.init(n: Int(n) + 7) } }
+            struct Op {
+                func read(_ x: Int64) -> Int {
+                    let a = A(n: x)
+                    return 1 + a.n
+                }
+            }
+        "#;
+        assert!(parse(src).is_err());
+        let disjoint = src
+            .replace("init(n: Int64)", "init(other n: Int64)")
+            .replace("_ x: Int64", "_ x: Int");
+        parse(&disjoint).unwrap();
+    }
+
+    #[test]
     fn swift_value_entry_preserves_abi_and_rejects_unsupported_semantics() {
         let src = include_str!("../../../../fixtures/swift-interop/Span.swift");
         let decls = parse(src).unwrap();

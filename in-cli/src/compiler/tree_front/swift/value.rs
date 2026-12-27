@@ -19,6 +19,32 @@ fn identifier(text: &str) -> &str {
     text.trim_matches('`')
 }
 
+fn parameters(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    children(n).filter(|c| c.kind() == "parameter")
+}
+
+fn parameter_labels<'a>(src: &'a [u8], n: Node<'a>) -> impl Iterator<Item = &'a str> {
+    parameters(n).map(move |p| {
+        identifier(
+            field(src, p, "external_name")
+                .or_else(|| field(src, p, "name"))
+                .unwrap_or("_"),
+        )
+    })
+}
+
+// Int and Int64 both become Typ::Int. Keep the Swift distinction until dispatch is settled.
+fn word_signature<'a>(src: &'a [u8], n: Node<'a>) -> Option<Vec<&'a str>> {
+    parameters(n)
+        .chain([n])
+        .map(|item| {
+            let ty = node_txt(src, first_named(item, "user_type")?);
+            (matches!(ty, "Int" | "Int64") && first_named(item, "parameter_modifiers").is_none())
+                .then_some(ty)
+        })
+        .collect()
+}
+
 fn export(src: &[u8], n: Node<'_>) -> Result<Option<String>, String> {
     let mut symbol = None;
     for attr in first_named(n, "modifiers")
@@ -62,12 +88,20 @@ impl Function<'_> {
         let name = identifier(text);
         (self.owner.is_none() || name != "self").then_some(name)
     }
+
+    fn call(&self, labels: &[&str], args: Vec<Expr>) -> Option<Expr> {
+        (self.labels == labels).then(|| Expr::Call {
+            callee: Box::new(Expr::Ident(self.symbol.clone())),
+            args,
+        })
+    }
 }
 
 #[derive(Default)]
 struct Module<'a> {
-    fields: HashMap<&'a str, Vec<&'a str>>,
+    fields: HashMap<&'a str, Vec<(&'a str, &'a str)>>,
     functions: HashMap<(Option<&'a str>, &'a str), Function<'a>>,
+    extensions: HashMap<&'a str, Vec<(&'a str, Node<'a>)>>,
 }
 
 pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, String> {
@@ -81,8 +115,22 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             let alias = export(src, n)?;
             active |= alias.is_some();
             functions.push((None, n, alias));
+        } else if field(src, n, "declaration_kind") == Some("extension") {
+            // Even an extension we cannot lower participates in Swift name lookup.
+            let Some(owner) = field(src, n, "name").map(identifier) else {
+                continue;
+            };
+            for member in n.child_by_field_name("body").into_iter().flat_map(children) {
+                if let Some(name) = field(src, member, "name") {
+                    module
+                        .extensions
+                        .entry(identifier(name))
+                        .or_default()
+                        .push((owner, member));
+                }
+            }
         } else if field(src, n, "declaration_kind") == Some("struct") {
-            let Some(name) = field(src, n, "name") else {
+            let Some(name) = field(src, n, "name").map(identifier) else {
                 continue;
             };
             let mut fields = vec![];
@@ -104,12 +152,12 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
                         }) && children(member).filter(|c| c.kind() == "pattern").count()
                             == 1 =>
                     {
-                        if let (Some(key), Some("Int" | "Int64")) = (
+                        if let (Some(key), Some(ty @ ("Int" | "Int64"))) = (
                             field(src, member, "name"),
                             first_named(member, "type_annotation")
                                 .and_then(|t| field(src, t, "name")),
                         ) {
-                            fields.push(key);
+                            fields.push((identifier(key), ty));
                         } else {
                             unsupported_member = Some(name);
                         }
@@ -119,7 +167,10 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             }
             decls.push(Decl::Struct {
                 name: name.into(),
-                fields: fields.iter().map(|k| (k.to_string(), Typ::Int)).collect(),
+                fields: fields
+                    .iter()
+                    .map(|(k, _)| (k.to_string(), Typ::Int))
+                    .collect(),
                 type_params: vec![],
             });
             if module.fields.insert(name, fields).is_some() {
@@ -143,15 +194,7 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
     for (owner, node, alias) in functions {
         let name = field(src, node, "name").ok_or("missing Swift function name")?;
         // The generic front erases narrow integers. Never claim that ABI for a C entry.
-        let word = |n| {
-            first_named(n, "user_type").is_some_and(|t| matches!(node_txt(src, t), "Int" | "Int64"))
-        };
-        if alias.is_some()
-            && (!word(node)
-                || children(node)
-                    .filter(|c| c.kind() == "parameter")
-                    .any(|p| !word(p) || first_named(p, "parameter_modifiers").is_some()))
-        {
+        if alias.is_some() && word_signature(src, node).is_none() {
             return Err(format!(
                 "Swift @_cdecl {name} requires Int or Int64 parameters and result"
             ));
@@ -160,14 +203,7 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             Some(ty) => format!("{ty}__{name}"),
             None => name.to_string(),
         });
-        let labels = children(node)
-            .filter(|c| c.kind() == "parameter")
-            .map(|p| {
-                field(src, p, "external_name")
-                    .or_else(|| field(src, p, "name"))
-                    .unwrap_or("_")
-            })
-            .collect();
+        let labels = parameter_labels(src, node).collect();
         let key = (owner, identifier(name));
         if !symbols.insert(symbol.clone()) || module.functions.contains_key(&key) {
             return Err(format!(
@@ -197,6 +233,25 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
 }
 
 impl Module<'_> {
+    fn field_type(&self, owner: &str, name: &str) -> Option<&str> {
+        self.fields
+            .get(owner)?
+            .iter()
+            .find_map(|&(key, ty)| (key == name).then_some(ty))
+    }
+
+    fn extension_members(&self, owner: &str, name: &str) -> impl Iterator<Item = Node<'_>> {
+        self.extensions
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(ty, member)| {
+                // Unknown extension targets may be aliases or protocols of this receiver.
+                let distinct = self.fields.contains_key(ty) || matches!(ty, "Int" | "Int64");
+                (ty == owner || !distinct).then_some(member)
+            })
+    }
+
     fn lower(&self, src: &[u8], f: &Function<'_>) -> Option<Decl> {
         let mut params = swift_params(src, f.node);
         if params.len() != f.labels.len() {
@@ -326,23 +381,20 @@ impl Module<'_> {
             _ => None,
         };
         let member = |base: &str, name: &str| {
-            self.fields
-                .get(owner(base)?)?
-                .contains(&name)
-                .then(|| Expr::Field {
-                    base: Box::new(Expr::Ident(base.into())),
-                    name: name.into(),
-                })
+            self.field_type(owner(base)?, name)?;
+            Some(Expr::Field {
+                base: Box::new(Expr::Ident(base.into())),
+                name: name.into(),
+            })
         };
-        let text = node_txt(src, n);
-        let id = identifier(text);
+        let id = identifier(node_txt(src, n));
         match (n.kind(), suffixes) {
             ("simple_identifier" | "self_expression", []) if locals.contains_key(id) => {
                 Some(Expr::Ident(id.into()))
             }
-            ("simple_identifier", []) if method_owner.is_some() => member("self", text),
+            ("simple_identifier", []) if method_owner.is_some() => member("self", id),
             (_, [suffix]) if suffix.kind() == "navigation_suffix" => {
-                member(id, field(src, *suffix, "suffix")?)
+                member(id, identifier(field(src, *suffix, "suffix")?))
             }
             ("integer_literal", []) => super::super::extract::ast_expr(src, n, SWIFT_AST),
             ("tuple_expression", []) if children(n).count() == 1 => lower(children(n).next()?),
@@ -359,49 +411,66 @@ impl Module<'_> {
                 let mut labels = vec![];
                 let mut args = vec![];
                 for arg in children(arguments) {
-                    labels.push(field(src, arg, "name").unwrap_or("_"));
+                    labels.push(identifier(field(src, arg, "name").unwrap_or("_")));
                     args.push(lower(arg.child_by_field_name("value")?)?);
                 }
                 let (receiver, name) = match callee {
-                    [suffix] if suffix.kind() == "navigation_suffix" => {
-                        (Some(id), identifier(field(src, *suffix, "suffix")?))
-                    }
-                    [] if n.kind() == "simple_identifier" => {
-                        if locals.contains_key(id) {
-                            return None;
-                        }
-                        if let Some(fields) = self.fields.get(text) {
-                            if *fields != labels {
-                                return None;
-                            }
-                            return Some(Expr::StructInit {
-                                name: text.into(),
-                                fields: labels.into_iter().map(String::from).zip(args).collect(),
-                            });
-                        }
-                        (
-                            method_owner
-                                .filter(|ty| self.functions.contains_key(&(Some(*ty), id)))
-                                .map(|_| "self"),
-                            id,
-                        )
+                    [suffix] if suffix.kind() == "navigation_suffix" => (
+                        Some((id, owner(id)?)),
+                        identifier(field(src, *suffix, "suffix")?),
+                    ),
+                    [] if n.kind() == "simple_identifier" && !locals.contains_key(id) => {
+                        (method_owner.map(|ty| ("self", ty)), id)
                     }
                     _ => return None,
                 };
-                let ty = if let Some(id) = receiver {
-                    args.insert(0, Expr::Ident(id.into()));
-                    Some(owner(id)?)
-                } else {
-                    None
+                let overlaps = |decl: Node<'_>| {
+                    !matches!(decl.kind(), "function_declaration" | "init_declaration")
+                        || decl.child_by_field_name("default_value").is_some()
+                        || parameters(decl).any(|p| node_txt(src, p).ends_with("..."))
+                        || parameter_labels(src, decl).eq(labels.iter().copied())
                 };
-                let f = self.functions.get(&(ty, name))?;
-                if f.labels != labels {
-                    return None;
+                if let Some((base, ty)) = receiver {
+                    let field = self.field_type(ty, name);
+                    let mut extensions = self.extension_members(ty, name);
+                    if let Some(method) = self.functions.get(&(Some(ty), name)) {
+                        if extensions.any(overlaps) {
+                            return None;
+                        }
+                        if let Some(field_ty) = field {
+                            // A method wins a tie, but a callable field can win on argument or result type.
+                            for other in self.extension_members(field_ty, "callAsFunction") {
+                                if overlaps(other)
+                                    && word_signature(src, other)?
+                                        != word_signature(src, method.node)?
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                        args.insert(0, Expr::Ident(base.into()));
+                        return method.call(&labels, args);
+                    }
+                    // Only an unqualified name absent from the receiver can fall back to file scope.
+                    if !callee.is_empty() || field.is_some() || extensions.next().is_some() {
+                        return None;
+                    }
                 }
-                Some(Expr::Call {
-                    callee: Box::new(Expr::Ident(f.symbol.clone())),
-                    args,
-                })
+                if let Some(fields) = self.fields.get(name) {
+                    if fields
+                        .iter()
+                        .map(|(key, _)| *key)
+                        .ne(labels.iter().copied())
+                        || self.extension_members(name, "init").any(overlaps)
+                    {
+                        return None;
+                    }
+                    return Some(Expr::StructInit {
+                        name: name.into(),
+                        fields: labels.into_iter().map(String::from).zip(args).collect(),
+                    });
+                }
+                self.functions.get(&(None, name))?.call(&labels, args)
             }
             _ => None,
         }
