@@ -128,6 +128,7 @@ struct Module<'a> {
     fields: HashMap<&'a str, Vec<(&'a str, &'a str)>>,
     functions: HashMap<(Option<&'a str>, &'a str), Function<'a>>,
     extensions: HashMap<&'a str, Vec<(&'a str, Node<'a>)>>,
+    file_bindings: HashSet<&'a str>,
 }
 
 pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, String> {
@@ -141,6 +142,19 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             let alias = export(src, n)?;
             active |= alias.is_some();
             functions.push((None, n, alias));
+        } else if n.kind() == "property_declaration" {
+            // Only leaf patterns bind names. Tuple labels and initializers do not.
+            let mut patterns = vec![];
+            for name in n.children_by_field_name("name", &mut n.walk()) {
+                super::super::extract::collect_kinds(name, &["pattern"], &mut patterns);
+            }
+            module.file_bindings.extend(
+                patterns
+                    .into_iter()
+                    .filter(|p| first_named(*p, "pattern").is_none())
+                    .filter_map(|p| first_named(p, "simple_identifier"))
+                    .map(|id| identifier(node_txt(src, id))),
+            );
         } else if field(src, n, "declaration_kind") == Some("extension") {
             // Even an extension we cannot lower participates in Swift name lookup.
             let Some(owner) = field(src, n, "name").map(identifier) else {
@@ -480,6 +494,10 @@ impl Module<'_> {
                     if !callee.is_empty() || field.is_some() || extensions.next().is_some() {
                         return None;
                     }
+                }
+                // A file-scope value can win overload resolution through callAsFunction.
+                if self.file_bindings.contains(name) {
+                    return None;
                 }
                 if let Some(fields) = self.fields.get(name) {
                     if fields

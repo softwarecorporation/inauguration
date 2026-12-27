@@ -218,6 +218,37 @@ mod tests {
     }
 
     #[test]
+    fn swift_file_bindings_can_compete_with_free_functions() {
+        let src = r#"
+            struct Op {
+                let n: Int
+                func use(_ x: Int) -> Int { 1 + pick(x) }
+                func callAsFunction(_ x: Int) -> Int { n * x }
+            }
+            let pick = Op(n: 3)
+            func pick(_ x: Int64) -> Int { 40 }
+        "#;
+        // Swift calls the value for an Int argument: use(2) returns 7, not 41.
+        let global = "let pick = Op(n: 3)";
+        for binding in [
+            global,
+            "let `pick` = Op(n: 3)",
+            "let other = 0, pick = Op(n: 3)",
+            "let (_, (pick, _)) = (1, (Op(n: 3), 0))",
+        ] {
+            let case = src.replace(global, binding);
+            assert!(parse(&case).is_err(), "ignored {binding}");
+        }
+        let unrelated = src
+            .replace(global, "let (pick: other, y: z) = (pick: Op(n: 3), y: 2)")
+            .replace("Int64", "Int");
+        parse(&unrelated).unwrap();
+        let method = src.replace("func use", "func pick(_ x: Int) -> Int { x + n }\nfunc use");
+        let explicit = method.replace("1 + pick", "1 + self.pick");
+        assert_eq!(parse(&method).unwrap(), parse(&explicit).unwrap());
+    }
+
+    #[test]
     fn swift_calls_refuse_unresolved_extension_overloads() {
         let src = r#"
             struct Op {
