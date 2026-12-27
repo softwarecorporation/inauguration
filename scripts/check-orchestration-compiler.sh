@@ -496,8 +496,23 @@ def require(condition, message):
 require("hono:flask:crepuscularity:fiber" in log, "ecosystem jit did not invoke all four real package exports")
 PY
 else
-  echo "WARNING: ecosystem JIT execution failed; package execution was NOT verified:" >&2
+  echo "error: installed ecosystem packages failed JIT execution:" >&2
   cat "$ecosystem_jit_log" >&2
+  exit 1
+fi
+
+cat > "$ecosystem_root/collision.in" <<'EOF'
+package ecosystem-demo;
+module ecosystem-demo.collision;
+use npm:hono;
+fn hono-greet() -> String { return "local"; }
+fn main() -> String { return hono-greet() + ":" + hono_greet(); }
+EOF
+if ! "${in_cmd[@]}" execute --verbose "$ecosystem_root/collision.in" > "$ecosystem_jit_log" 2>&1 ||
+   ! grep -Fxq '[jit] Execution completed with result: String("local:hono")' "$ecosystem_jit_log"; then
+  echo "error: local hono-greet and imported hono_greet must remain distinct" >&2
+  cat "$ecosystem_jit_log" >&2
+  exit 1
 fi
 
 agent_ecosystem_json="$tmp_dir/package-ecosystem-agent.json"
