@@ -187,7 +187,15 @@ mod tests {
             parse(&scaled("1 - self.length() * factor")).unwrap(),
             parse(&scaled("(1 - self.length()) * factor")).unwrap()
         );
+        assert_eq!(
+            parse(&scaled("1-self.length()*factor")).unwrap(),
+            parse(&scaled("1 - /* gap */ self.length() * factor")).unwrap()
+        );
         for invalid in [
+            scaled("1- self.length() * factor"),
+            scaled("1 -self.length() * factor"),
+            scaled("1 - self.length() *factor"),
+            scaled("1 - self.length()* factor"),
             src.replace("by: scale", "other: scale"),
             src.replace("start: lower, end: upper", "end: upper, start: lower"),
             src.replace("_ scale: Int64", "_ scale: Int32"),

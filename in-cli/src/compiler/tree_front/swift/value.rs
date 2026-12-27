@@ -261,12 +261,20 @@ impl Module<'_> {
         ) -> Option<Expr> {
             let is_op = |n: &Node<'_>| operators.contains(&n.kind());
             let mut terms = parts.split(is_op);
-            let mut lhs = lower(terms.next()?)?;
+            let mut term = terms.next()?;
+            let mut lhs = lower(term)?;
             for op in parts.iter().copied().filter(is_op) {
+                // Swift infix operators have whitespace (including comments) on both sides or neither.
+                let gap_before = term.last()?.end_byte() < op.start_byte();
+                term = terms.next()?;
+                let gap_after = op.end_byte() < term.first()?.start_byte();
+                if gap_before != gap_after {
+                    return None;
+                }
                 lhs = Expr::Binary {
                     op: op.kind().into(),
                     lhs: Box::new(lhs),
-                    rhs: Box::new(lower(terms.next()?)?),
+                    rhs: Box::new(lower(term)?),
                 };
             }
             Some(lhs)
