@@ -15,6 +15,10 @@ fn field<'a>(src: &'a [u8], n: Node<'a>, key: &str) -> Option<&'a str> {
     Some(node_txt(src, n.child_by_field_name(key)?))
 }
 
+fn identifier(text: &str) -> &str {
+    text.trim_matches('`')
+}
+
 fn export(src: &[u8], n: Node<'_>) -> Result<Option<String>, String> {
     let mut symbol = None;
     for attr in first_named(n, "modifiers")
@@ -55,7 +59,7 @@ struct Function<'a> {
 impl Function<'_> {
     fn binding<'a>(&self, text: &'a str) -> Option<&'a str> {
         // Only methods reserve `self` for the implicit receiver.
-        let name = text.trim_matches('`');
+        let name = identifier(text);
         (self.owner.is_none() || name != "self").then_some(name)
     }
 }
@@ -164,7 +168,7 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
                     .unwrap_or("_")
             })
             .collect();
-        let key = (owner, name);
+        let key = (owner, identifier(name));
         if !symbols.insert(symbol.clone()) || module.functions.contains_key(&key) {
             return Err(format!(
                 "duplicate Swift symbol or unsupported overload: {name}"
@@ -214,7 +218,7 @@ impl Module<'_> {
         let mut body = vec![];
         let block = first_named(f.node.child_by_field_name("body")?, "statements")?;
         for stmt in children(block) {
-            let expr = |node| self.expr(src, node, &locals);
+            let expr = |node| self.expr(src, node, &locals, f.owner);
             body.push(match stmt.kind() {
                 "property_declaration"
                     if children(stmt).filter(|c| c.kind() == "pattern").count() == 1 =>
@@ -251,7 +255,13 @@ impl Module<'_> {
         })
     }
 
-    fn expr(&self, src: &[u8], n: Node<'_>, locals: &HashMap<String, Typ>) -> Option<Expr> {
+    fn expr(
+        &self,
+        src: &[u8],
+        n: Node<'_>,
+        locals: &HashMap<String, Typ>,
+        method_owner: Option<&str>,
+    ) -> Option<Expr> {
         // tree-sitter-swift can parse `a + b.x` as `(a + b).x`. Rebuild the
         // ungrouped chain only. Argument lists and parentheses stay opaque.
         fn collect<'a>(node: Node<'a>, parts: &mut Vec<Node<'a>>) {
@@ -297,7 +307,7 @@ impl Module<'_> {
         collect(n, &mut parts);
         binary(&parts, &["+", "-"], |term| {
             binary(term, &["*", "/", "%"], |operand| {
-                self.operand(src, operand, locals)
+                self.operand(src, operand, locals, method_owner)
             })
         })
     }
@@ -307,9 +317,10 @@ impl Module<'_> {
         src: &[u8],
         parts: &[Node<'_>],
         locals: &HashMap<String, Typ>,
+        method_owner: Option<&str>,
     ) -> Option<Expr> {
         let (&n, suffixes) = parts.split_first()?;
-        let lower = |node| self.expr(src, node, locals);
+        let lower = |node| self.expr(src, node, locals, method_owner);
         let owner = |id: &str| match locals.get(id) {
             Some(Typ::Named(ty)) => Some(ty.as_str()),
             _ => None,
@@ -324,12 +335,12 @@ impl Module<'_> {
                 })
         };
         let text = node_txt(src, n);
-        let id = text.trim_matches('`');
+        let id = identifier(text);
         match (n.kind(), suffixes) {
             ("simple_identifier" | "self_expression", []) if locals.contains_key(id) => {
                 Some(Expr::Ident(id.into()))
             }
-            ("simple_identifier", []) => member("self", text),
+            ("simple_identifier", []) if method_owner.is_some() => member("self", text),
             (_, [suffix]) if suffix.kind() == "navigation_suffix" => {
                 member(id, field(src, *suffix, "suffix")?)
             }
@@ -353,27 +364,26 @@ impl Module<'_> {
                 }
                 let (receiver, name) = match callee {
                     [suffix] if suffix.kind() == "navigation_suffix" => {
-                        (Some(id), field(src, *suffix, "suffix")?)
+                        (Some(id), identifier(field(src, *suffix, "suffix")?))
                     }
                     [] if n.kind() == "simple_identifier" => {
-                        let name = text;
                         if locals.contains_key(id) {
                             return None;
                         }
-                        if let Some(fields) = self.fields.get(name) {
+                        if let Some(fields) = self.fields.get(text) {
                             if *fields != labels {
                                 return None;
                             }
                             return Some(Expr::StructInit {
-                                name: name.into(),
+                                name: text.into(),
                                 fields: labels.into_iter().map(String::from).zip(args).collect(),
                             });
                         }
                         (
-                            owner("self")
-                                .filter(|ty| self.functions.contains_key(&(Some(*ty), name)))
+                            method_owner
+                                .filter(|ty| self.functions.contains_key(&(Some(*ty), id)))
                                 .map(|_| "self"),
-                            name,
+                            id,
                         )
                     }
                     _ => return None,

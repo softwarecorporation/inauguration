@@ -183,6 +183,41 @@ mod tests {
     }
 
     #[test]
+    fn swift_free_parameter_named_self_does_not_imply_a_receiver() {
+        let src = r#"
+            struct Op {
+                let n: Int
+                func pick(_ x: Int) -> Int { n + x }
+            }
+            func pick(_ x: Int) -> Int { 30 + x }
+            func free(_ self: Op) -> Int { 1 + pick(2) }
+        "#;
+        // For Op(n: 3), Swift returns 33 for the free call and 6 for the method.
+        let bare = parse(src).unwrap();
+        let method = parse(&src.replace("1 + pick", "1 + self.pick")).unwrap();
+        assert_ne!(bare, method);
+        assert_eq!(bare, parse(&src.replace("_ self:", "_ `self`:")).unwrap());
+        assert!(parse(&src.replace("1 + pick(2)", "1 + n")).is_err());
+        parse(&src.replace("1 + pick(2)", "1 + self.n")).unwrap();
+    }
+
+    #[test]
+    fn swift_escaped_method_names_still_shadow_free_functions() {
+        for (method, global) in [("`pick`", "pick"), ("pick", "`pick`")] {
+            let src = format!(
+                "struct Op {{
+                    let n: Int
+                    func {method}(_ x: Int) -> Int {{ n + x }}
+                    func use(_ x: Int) -> Int {{ 1 + {global}(x) }}
+                }}
+                func {global}(_ x: Int) -> Int {{ 30 + x }}"
+            );
+            let explicit = src.replace(&format!("1 + {global}"), &format!("1 + self.{method}"));
+            assert_eq!(parse(&src).unwrap(), parse(&explicit).unwrap());
+        }
+    }
+
+    #[test]
     fn swift_value_entry_preserves_abi_and_rejects_unsupported_semantics() {
         let src = include_str!("../../../../fixtures/swift-interop/Span.swift");
         let decls = parse(src).unwrap();
