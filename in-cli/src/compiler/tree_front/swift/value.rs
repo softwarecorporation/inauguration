@@ -39,10 +39,36 @@ fn word_signature<'a>(src: &'a [u8], n: Node<'a>) -> Option<Vec<&'a str>> {
         .chain([n])
         .map(|item| {
             let ty = node_txt(src, first_named(item, "user_type")?);
-            (matches!(ty, "Int" | "Int64") && first_named(item, "parameter_modifiers").is_none())
-                .then_some(ty)
+            let modified = item
+                .children(&mut item.walk())
+                .any(|c| matches!(c.kind(), "parameter_modifiers" | "!" | "..."));
+            (matches!(ty, "Int" | "Int64") && !modified).then_some(ty)
         })
         .collect()
+}
+
+// A method beats a callable field only in a true tie. Modifiers, effects and
+// generic constraints can change which candidate Swift selects.
+fn plain_method_signature<'a>(src: &'a [u8], n: Node<'a>) -> Option<Vec<&'a str>> {
+    let plain = n.children(&mut n.walk()).all(|c| {
+        c.is_extra()
+            || matches!(
+                c.kind(),
+                "func"
+                    | "simple_identifier"
+                    | "("
+                    | "parameter"
+                    | ","
+                    | ")"
+                    | "->"
+                    | "user_type"
+                    | "function_body"
+            )
+    });
+    if !plain {
+        return None;
+    }
+    word_signature(src, n)
 }
 
 fn export(src: &[u8], n: Node<'_>) -> Result<Option<String>, String> {
@@ -437,15 +463,14 @@ impl Module<'_> {
                         if extensions.any(overlaps) {
                             return None;
                         }
-                        if let Some(field_ty) = field {
-                            // A method wins a tie, but a callable field can win on argument or result type.
-                            for other in self.extension_members(field_ty, "callAsFunction") {
-                                if overlaps(other)
-                                    && word_signature(src, other)?
-                                        != word_signature(src, method.node)?
-                                {
-                                    return None;
-                                }
+                        let candidates = field
+                            .into_iter()
+                            .flat_map(|ty| self.extension_members(ty, "callAsFunction"));
+                        for other in candidates.filter(|&decl| overlaps(decl)) {
+                            if plain_method_signature(src, other)?
+                                != plain_method_signature(src, method.node)?
+                            {
+                                return None;
                             }
                         }
                         args.insert(0, Expr::Ident(base.into()));

@@ -257,10 +257,29 @@ mod tests {
             func n(_ x: Int) -> Int { 30 + x }
         "#;
         assert!(parse(src).is_err());
-        let both = src.replace("func use", "func n(_ x: Int64) -> Int { 40 }\nfunc use");
-        // Int arguments still select the callable field over the Int64 method.
-        assert!(parse(&both).is_err());
-        parse(&both.replace("Int64", "Int")).unwrap();
+        // Swift returns 41 for the plain method, but 7 if the field is the better candidate.
+        for call in ["n(x)", "self.n(x)"] {
+            let source = src.replace("1 + n(x)", &format!("1 + {call}"));
+            let with_method = |signature: &str| {
+                source.replace("func use", &format!("{signature} {{ 40 }}\nfunc use"))
+            };
+            parse(&with_method("func n(_ x: Int) -> Int")).unwrap();
+            for signature in [
+                "func n(_ x: Int64) -> Int",
+                "func n(_ x: Int!) -> Int",
+                "func n(_ x: Int) -> Int!",
+                "static func n(_ x: Int) -> Int",
+                "mutating func n(_ x: Int) -> Int",
+                "func n(_ x: Int) async -> Int",
+                "@available(*, unavailable) func n(_ x: Int) -> Int",
+                "@_disfavoredOverload func n(_ x: Int) -> Int",
+            ] {
+                assert!(
+                    parse(&with_method(signature)).is_err(),
+                    "selected {signature} for {call}"
+                );
+            }
+        }
         let method = r#"
             struct A { let n: Int }
             struct Op {
