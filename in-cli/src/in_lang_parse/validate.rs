@@ -33,8 +33,32 @@ pub(crate) fn duplicate_top_level_names(module: &UnifiedModule) -> Vec<String> {
     dups
 }
 
+fn f32(typ: &Typ) -> bool {
+    crate::core_ir::float32::is_f32(typ)
+}
+
+/// A float literal in an expression has no width of its own, and neither has
+/// a choice between literals.
+fn float_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::FloatLit(_) => true,
+        Expr::Unary { op, expr } if op == "-" => float_literal(expr),
+        Expr::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => float_literal(then_expr) && float_literal(else_expr),
+        Expr::Block {
+            body,
+            result: Some(result),
+        } if body.is_empty() => float_literal(result),
+        _ => false,
+    }
+}
+
 pub(crate) fn type_known(structs: &HashSet<&str>, t: &Typ) -> bool {
     match t {
+        Typ::Named(_) if crate::core_ir::float32::is_f32(t) => true,
         Typ::Named(n) => structs.contains(n.as_str()),
         Typ::Array(item) => type_known(structs, item),
         Typ::Vector(item) => type_known(structs, item),
@@ -541,6 +565,53 @@ pub(crate) fn desugar_method_calls_in_expr(
             for arg in args.iter_mut() {
                 desugar_method_calls_in_expr(arg, env, structs, fn_rets);
             }
+            // A method of `f32` is a call to one of the operations of the type,
+            // which stays a call until the shared lowering writes it in basic
+            // Core IR. Until then every stage knows the type the call gives.
+            if let Expr::Ident(name) = callee.as_ref()
+                && let Some(method) = name.strip_prefix("__method__")
+                && let Some(base_typ) = args
+                    .first()
+                    .and_then(|base| infer_in_expr_type(base, env, structs, fn_rets))
+                && f32(&base_typ)
+                && let Some(operation) =
+                    crate::core_ir::float32::operation(method, args.len().saturating_sub(1))
+            {
+                **callee = Expr::Ident(operation.to_string());
+                return;
+            }
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == "f32_from_bits"
+                && !fn_rets.contains_key(name)
+                && args.len() == 1
+            {
+                **callee = Expr::Ident("#float32-from-bits".to_string());
+                return;
+            }
+            // The bits of a 64-bit float are the value itself in Core IR, and
+            // each of these is one operation the backends already have.
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == "__method__to_bits"
+                && args.len() == 1
+                && infer_in_expr_type(&args[0], env, structs, fn_rets) == Some(Typ::Float)
+            {
+                *expr = Expr::Unary {
+                    op: "float-to-bits-f64".into(),
+                    expr: Box::new(args[0].clone()),
+                };
+                return;
+            }
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == "f64_from_bits"
+                && !fn_rets.contains_key(name)
+                && args.len() == 1
+            {
+                *expr = Expr::Unary {
+                    op: "bits-to-float-f64".into(),
+                    expr: Box::new(args[0].clone()),
+                };
+                return;
+            }
             if let Expr::Ident(name) = callee.as_ref()
                 && let Some(method) = name.strip_prefix("__method__")
                 && let Some(base) = args.first()
@@ -604,12 +675,22 @@ fn infer_in_expr_type_scoped(
             else_expr,
         } => {
             infer_in_expr_type_scoped(cond, env, structs, fn_rets, shadowed)?;
-            crate::core_ir::conditional_type(
-                then_expr,
-                infer_in_expr_type_scoped(then_expr, env, structs, fn_rets, shadowed),
-                else_expr,
-                infer_in_expr_type_scoped(else_expr, env, structs, fn_rets, shadowed),
-            )
+            let then_type = infer_in_expr_type_scoped(then_expr, env, structs, fn_rets, shadowed);
+            let else_type = infer_in_expr_type_scoped(else_expr, env, structs, fn_rets, shadowed);
+            match (then_type, else_type) {
+                // The shared rule would widen the type to its storage.
+                (Some(left), Some(right)) if f32(&left) && f32(&right) => Some(left),
+                // A literal branch takes the width of the other branch.
+                (Some(left), Some(Typ::Float)) if f32(&left) && float_literal(else_expr) => {
+                    Some(left)
+                }
+                (Some(Typ::Float), Some(right)) if float_literal(then_expr) && f32(&right) => {
+                    Some(right)
+                }
+                (then_type, else_type) => {
+                    crate::core_ir::conditional_type(then_expr, then_type, else_expr, else_type)
+                }
+            }
         }
         Expr::Block { body, result } => {
             let mut inner = env.clone();
@@ -672,6 +753,15 @@ fn infer_in_expr_type_scoped(
                 None
             }
         }
+        // A literal that keeps its digits is a float of either width.
+        Expr::Unary { op, .. } if op == crate::core_ir::float32::LITERAL => Some(Typ::Float),
+        // The bits of a float and the float with given bits.
+        Expr::Unary { op, .. } if crate::core_ir::bits_to_float_width(op).is_some() => {
+            Some(Typ::Float)
+        }
+        Expr::Unary { op, .. } if crate::core_ir::float_to_bits_width(op).is_some() => {
+            Some(Typ::Int)
+        }
         Expr::Unary { op, expr, .. } => match op.as_str() {
             "-" => {
                 let typ = infer_in_expr_type_scoped(expr, env, structs, fn_rets, shadowed)?;
@@ -696,6 +786,19 @@ fn infer_in_expr_type_scoped(
                 match (left, right) {
                     (Some(Typ::String), Some(Typ::String)) if op == "+" => Some(Typ::String),
                     (Some(Typ::Int), Some(Typ::Int)) => Some(Typ::Int),
+                    (Some(left), Some(right))
+                        if matches!(op.as_str(), "+" | "-" | "*" | "/")
+                            && (f32(&left) || f32(&right))
+                            && [(lhs.as_ref(), &left), (rhs.as_ref(), &right)].iter().all(
+                                |(expr, typ)| {
+                                    f32(typ)
+                                        || **typ == Typ::Int
+                                        || (**typ == Typ::Float && float_literal(expr))
+                                },
+                            ) =>
+                    {
+                        Some(crate::core_ir::float32::typ())
+                    }
                     (Some(Typ::Float), Some(Typ::Int | Typ::Float))
                     | (Some(Typ::Int), Some(Typ::Float))
                         if matches!(op.as_str(), "+" | "-" | "*" | "/") =>

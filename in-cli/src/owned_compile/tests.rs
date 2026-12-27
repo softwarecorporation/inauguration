@@ -165,12 +165,655 @@ fn rust_source_trait_bounds_require_exact_owned_implementations() {
 }
 
 #[test]
+fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("deferred-trait-bounds.rs");
+    // `Read` is imported from another crate, so no catalog of this source lists
+    // the trait or its implementations. Each bound is proved where it is used.
+    let implementation = "struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}";
+    // Like the compiler's own nested impls, this makes the file catalog incomplete.
+    let nested = "fn unrelated(){struct Local;impl Local{fn helper(){}}}";
+    for source in [
+        format!("{nested}use other::Read;fn show(row:&impl Read)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
+        format!("use other::Read;fn show(row:&impl Read)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
+        format!("use other::Read;fn show<T:Read>(row:&T)->i64{{row.read()}}{implementation}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
+        // A bound that the body never uses is accepted without a check.
+        "use other::Read;fn show<T:Read>(row:&T)->i64{42}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // A bound on a trait of the standard library is proved the same way.
+        "struct Row{value:i64}fn show<T:std::fmt::Debug>(row:&T)->i64{42}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // A method call on a concrete receiver resolves through the same index,
+        // here to an implementation in the same file.
+        "trait Read{fn read(&self)->i64;}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}fn main()->i64{let row=Row{value:42};row.read()}".to_string(),
+    ] {
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    for source in [
+        // No implementation provides the method for the concrete type.
+        format!("{nested}use other::Read;fn show(row:&impl Read)->i64{{row.read()}}struct Row{{value:i64}}fn main()->i64{{let row=Row{{value:42}};show(&row)}}"),
+        "use other::Read;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // Two traits provide the method for the concrete type. Neither is picked.
+        "use other::Read;use other::Peek;fn show(row:&impl Read)->i64{row.read()}struct Row{value:i64}impl Read for Row{fn read(&self)->i64{self.value}}impl Peek for Row{fn read(&self)->i64{7}}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+        // A trait that no import and no catalog names stays refused.
+        "fn show(row:&impl MissingTrait)->i64{row.read()}struct Row{value:i64}fn main()->i64{let row=Row{value:42};show(&row)}".to_string(),
+    ] {
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(!report.success, "{source}: {report:?}");
+        let reason = report.error.unwrap_or_default();
+        if !source.contains("MissingTrait") {
+            assert!(
+                reason.contains("`read`") && reason.contains("Row"),
+                "{source}: {reason}"
+            );
+        }
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn clap_derives_parse_arguments_like_clap() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("clap-derives.rs");
+    let definitions = r#"use clap::{Parser, Subcommand, ValueEnum};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long,short,default_value = ".")]path:String,#[arg(long)]verbose:bool,#[arg(long)]out:Option<String>,#[arg(long,default_value_t = false)]json:bool,#[arg(long,default_value_t = Mode::Fast)]mode:Mode,#[arg(long,default_value_t = 390.0)]width:f32,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{#[cfg(any())]Hidden,Run,List}#[derive(ValueEnum)]enum Mode{Fast,Slow}"#;
+    let check = r#"fn main()->i64{let cli=Cli::parse();let mut score=0;if cli.path=="a.in"{score+=1;}if cli.verbose{score+=2;}if cli.json{score+=4;}match cli.out{Some(out)=>if out=="b.out"{score+=8;},None=>{}}match cli.mode{Mode::Fast=>{},Mode::Slow=>score+=64}if cli.width==100.5f32{score+=128;}match cli.action{Action::Run=>score+=16,Action::List=>score+=32}score}"#;
+    let compile = |source: &str, arguments: &[&str]| {
+        fs::write(&path, source).unwrap();
+        let mut argv = vec!["sample".to_string()];
+        argv.extend(arguments.iter().map(|argument| argument.to_string()));
+        crate::clap_runtime::set_process_arguments(Some(argv));
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        crate::clap_runtime::set_process_arguments(None);
+        report
+    };
+    let source = format!("{definitions}{check}");
+    for (arguments, expected) in [
+        (
+            &["--path", "a.in", "--verbose", "--out", "b.out", "run"][..],
+            27,
+        ),
+        (&["--path=a.in", "--out=b.out", "list"][..], 41),
+        (&["-pa.in", "run"][..], 17),
+        (&["run"][..], 16),
+        (&["--path", "a.in", "--mode=slow", "run"][..], 81),
+        (&["--path", "a.in", "--width=100.5", "run"][..], 145),
+    ] {
+        let report = compile(&source, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
+    // An integer option is read as its type, with its default when it was
+    // not given.
+    let integers = r#"use clap::{Parser, Subcommand};#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
+    for (arguments, expected) in [(&["run"][..], 3), (&["--count=7", "run"][..], 256)] {
+        let report = compile(integers, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{arguments:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{arguments:?}"
+        );
+    }
+    // `--` ends the options: what follows is positional, flags included. The
+    // `Vec<String>` positional needs the AArch64 backend's vector runtime.
+    if cfg!(target_arch = "aarch64") {
+        let tail = r#"use clap::{Parser};#[derive(Parser)]#[command(name = "sample")]struct Cli{#[arg(long)]verbose:bool,rest:Vec<String>}fn main()->i64{let cli=Cli::parse();if cli.rest.len()==2&&!cli.verbose{42}else{7}}"#;
+        let report = compile(tail, &["--", "--verbose", "-p"]);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    }
+    // Ending the process can only be observed from outside it, so a child
+    // process of this test runs the programs that stop. As in clap, a usage
+    // error goes to the error output and help to the standard output.
+    if std::env::var_os("IN_CLAP_DERIVE_CHILD").is_none() {
+        // Each case: its name, its exit code, the text it prints and whether
+        // that text goes to the standard output.
+        let cases = [
+            ("usage", 2, "Usage: sample", false),
+            (
+                "value",
+                2,
+                "error: invalid value 'bogus' for '--mode <MODE>'",
+                false,
+            ),
+            (
+                "float",
+                2,
+                "error: invalid value 'abc' for '--width <WIDTH>': invalid float literal",
+                false,
+            ),
+            ("help", 0, "Usage: sample", true),
+            ("subcommand-help", 0, "Usage: list", true),
+            (
+                "repeat",
+                2,
+                "error: the argument '--path <PATH>' cannot be used multiple times",
+                false,
+            ),
+            (
+                "integer",
+                2,
+                "error: invalid value 'abc' for '--count <COUNT>': invalid digit found in string",
+                false,
+            ),
+            (
+                "missing",
+                2,
+                "a value is required for '--out <OUT>' but none was supplied",
+                false,
+            ),
+        ];
+        for (case, expected, text, on_stdout) in cases {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "owned_compile::tests::clap_derives_parse_arguments_like_clap",
+                    "--nocapture",
+                ])
+                .env("IN_CLAP_DERIVE_CHILD", case)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{case}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                (stdout.contains(text), stderr.contains(text)),
+                (on_stdout, !on_stdout),
+                "{case}: {stdout}{stderr}"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+        return;
+    }
+    let case = std::env::var("IN_CLAP_DERIVE_CHILD").unwrap();
+    let report = match case.as_str() {
+        // A usage error, a value outside an enumerated option, text that is
+        // not a float or an integer, a repeated option and an option without
+        // its value stop the program with exit code 2, as they do in clap.
+        // Help asked for in a subcommand prints that subcommand's help.
+        "usage" => compile(&source, &["--other", "x"]),
+        "value" => compile(&source, &["--mode=bogus", "run"]),
+        "float" => compile(&source, &["--width=abc", "run"]),
+        "help" => compile(&source, &["--help"]),
+        "subcommand-help" => compile(&source, &["list", "--help"]),
+        "repeat" => compile(&source, &["--path", "a.in", "--path", "b.in", "run"]),
+        "integer" => compile(integers, &["--count=abc", "run"]),
+        "missing" => compile(&source, &["--path", "a.in", "--out"]),
+        _ => unreachable!(),
+    };
+    panic!("the program did not stop: {report:?}");
+}
+
+#[test]
+fn standard_library_functions_with_a_wrapper_use_it_instead_of_source() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("stdlib-wrappers.rs");
+    let source =
+        r#"fn main()->i64{let directory=std::env::temp_dir();if directory.len()>0{42}else{7}}"#;
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // A call to the library's function by its full path keeps the surface
+    // name of its wrapper instead of being lowered from the library's source.
+    let parsed = crate::compiler::rust_front::parse_rust_source(
+        r#"fn main()->i64{let path=std::env::current_dir().unwrap();path.len() as i64}"#,
+    )
+    .unwrap();
+    assert!(
+        format!("{:?}", parsed.decls).contains("env-current-dir"),
+        "{:?}",
+        parsed.decls
+    );
+    // The wrapper is used only for the library's function. A program's own
+    // function of that name, bare or under a path of its own, is called.
+    for source in [
+        r#"fn current_dir()->i64{42}fn main()->i64{current_dir()}"#,
+        r#"mod util{pub fn current_dir()->i64{42}}fn main()->i64{util::current_dir()}"#,
+        r#"mod std{pub mod env{pub fn current_dir()->i64{42}}}fn main()->i64{std::env::current_dir()}"#,
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_path_as_a_result_payload_needs_no_library_source() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("path-payload.rs");
+    // The library's own definitions of the path types depend on the target
+    // and are not read. A `Result` that carries a path, written out in full
+    // or named by an alias, is resolved from the path's type alone.
+    for source in [
+        r#"mod m{use std::path::PathBuf;pub fn echo(text:&str)->std::result::Result<PathBuf,u64>{Ok(text)}}fn main()->i64{let c=m::echo("x");42}"#,
+        r#"mod m{use crate::R;use std::path::PathBuf;pub fn echo(text:&str)->R<PathBuf>{Ok(text)}}type R<T>=std::result::Result<T,u64>;fn main()->i64{let c=m::echo("x");42}"#,
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn javascript_assignments_store_what_the_source_stores() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("counter.js");
+    // A method stores into a field of its object, and a compound assignment
+    // keeps its operator. Neither statement is dropped.
+    let source = r#"class Counter {
+  constructor(start) {
+    this.value = start;
+  }
+  inc() {
+    this.value = this.value + 1;
+    return this.value;
+  }
+}
+function main() {
+  const c = new Counter(41);
+  const first = c.inc();
+  c.inc();
+  let n = 5;
+  n += 2;
+  const a = [1, 2];
+  a[0] = 9;
+  return c.value * 10000 + first * 1000 + n * 10 + a[0];
+}
+"#;
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.eval_result,
+        Some(EvalValue::Int(43 * 10000 + 42 * 1000 + 7 * 10 + 9))
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn javascript_a_statement_the_front_cannot_lower_stops_the_program() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("unlowered.js");
+    // `return value` used to become `return`, and the program exited 0 where
+    // Node returns 5.
+    fs::write(
+        &path,
+        "function main() {\n  return /ab/.test(\"ab\") ? 5 : 6;\n}\n",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(!report.success, "{report:?}");
+    assert!(
+        format!("{report:?}").contains("return_statement"),
+        "{report:?}"
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn direct_match_binders_preserve_the_scrutinees_string_receiver() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("parse-match-binding.rs");
+    for binder in ["value", "text"] {
+        let source = format!(
+            r#"
+            fn read(value: &str) -> Result<u64, i64> {{
+                match value {{ {binder} => {binder}.parse::<u64>().map_err(|_| 91i64) }}
+            }}
+            fn main() -> Result<i64, i64> {{ Ok(read("42")? as i64) }}
+        "#
+        );
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn while_let_loops_while_the_value_matches() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("while-let.rs");
+    // Every turn tests the value again and stops when it no longer matches.
+    // The binding is a variable of the body, even where a function of the
+    // same name exists, and `continue` tests the value once more.
+    for (source, expected) in [
+        (
+            "fn next(count:i64)->Option<i64>{if count<3{Some((count+1)*10)}else{None}}fn sum()->i64{let mut count=0;let mut sum=0;while let Some(value)=next(count){sum+=value;count+=1;}sum}fn main()->i64{sum()}",
+            60,
+        ),
+        (
+            "fn value()->i64{5}fn next(count:i64)->Option<i64>{if count<2{Some(count+1)}else{None}}fn last()->i64{let mut count=0;let mut found=0;while let Some(value)=next(count){if value==2{found=value;}count+=1;}found}fn main()->i64{value()+last()}",
+            7,
+        ),
+        (
+            "fn next(count:i64)->Option<i64>{if count<5{Some(count)}else{None}}fn kept()->i64{let mut count=0;let mut sum=0;while let Some(n)=next(count){count+=1;if n==1||n==3{continue;}sum+=n;}sum}fn main()->i64{kept()}",
+            6,
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{source}"
+        );
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_loop_in_the_position_of_a_value_runs_its_body() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("loop-values.rs");
+    for (statement, expected) in [
+        ("let _ = while n < 3 { n += 1; };", 3),
+        ("let _ = for index in 0..3 { n += 1; };", 3),
+        ("let _ = loop { n += 1; if n >= 3 { break; } };", 3),
+    ] {
+        // A loop has no value. Used as one, it still runs for its effect.
+        fs::write(
+            &path,
+            format!("fn main() -> i64 {{ let mut n = 0; {statement} n }}"),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{statement}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{statement}"
+        );
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_labelled_jump_is_refused_instead_of_leaving_the_innermost_loop() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("labelled-jump.rs");
+    // A loop carries no label in the intermediate code, so the jump is
+    // refused where the entry reaches it.
+    fs::write(
+        &path,
+        "fn main() -> i64 { 'outer: loop { loop { break 'outer; } } 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    let error = format!("{:?}", report.reason);
+    assert!(!report.success, "{report:?}");
+    assert!(
+        error.contains("labelled `break` is not supported"),
+        "{error}"
+    );
+    // Where the entry cannot reach it, the jump is information only.
+    fs::write(
+        &path,
+        "fn dead() -> i64 { 'outer: loop { loop { continue 'outer; } } 42 } fn main() -> i64 { 42 }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_call_through_a_function_value_is_refused_not_declared_invalid() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("function-value.rs");
+    let definitions = "struct Row{value:i64}fn apply(shape:fn(Box<Row>)->Row)->Row{shape(Box::new(Row{value:1}))}";
+    // A call through a function value is owned only with a signature of
+    // plain integers. Elsewhere it is an unresolved contract, so a program
+    // whose entry does not reach it compiles.
+    fs::write(
+        &path,
+        format!("{definitions}fn unused()->i64{{apply(|inner|*inner).value}}fn main()->i64{{42}}"),
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(
+        report.success && report.degradations.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // When the entry reaches the call, the program is refused for what it is:
+    // a call the engine does not lower, and not a fault in the program.
+    fs::write(
+        &path,
+        format!("{definitions}fn main()->i64{{apply(|inner|*inner).value}}"),
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    let error = format!("{:?}", report.reason);
+    assert!(!report.success, "{report:?}");
+    assert!(
+        error.contains("unresolved contract in `main`: callable value source type is unresolved"),
+        "{error}"
+    );
+    assert!(!error.contains("invalid Rust associated type"), "{error}");
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_match_on_a_value_of_unknown_type_does_not_fail_the_compile() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("match-unknown-scrutinee.rs");
+    // A function that is used as a value has its body checked for
+    // initialization. There the engine does not know the type of the value a
+    // match inspects, and that is not a fault in the program.
+    fs::write(
+        &path,
+        "enum InError{Message(String)}type Result<T>=std::result::Result<T,InError>;\
+         fn parse_base(value:&str)->Result<u64>{if let Some(stripped)=value.strip_prefix(\"0x\"){\
+         u64::from_str_radix(stripped,16).map_err(|_|InError::Message(String::new()))}else{Ok(0)}}\
+         fn run(base:Option<&str>)->Result<()>{let parsed_base=base.map(parse_base).transpose()?;Ok(())}\
+         fn main()->i64{42}",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    // The function the entry cannot reach is still reported as not lowered.
+    let [degradation] = report.degradations.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(degradation.function, "parse_base");
+    assert_eq!(degradation.code, "IN3001");
+    assert!(!degradation.reachable);
+    assert!(
+        degradation.reason.contains("unsupported match pattern"),
+        "{degradation:?}"
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_uninitialized_read_the_entry_cannot_reach_does_not_fail_the_compile() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("unreached-uninitialized-read.rs");
+    // The entry cannot reach `dead`, so its read cannot run and is reported
+    // as information only.
+    fs::write(
+        &path,
+        "fn dead()->i64{let value:i64;value}fn main()->i64{42}",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    assert!(
+        !report
+            .degradations
+            .iter()
+            .any(|degradation| { degradation.reason.contains("definite-initialization") }),
+        "{report:?}"
+    );
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn rust_source_trait_bounds_cannot_erase_unproved_contracts() {
     if !super::jit::host_supports_jit() {
         return;
     }
     let path = temp_path("source-trait-bounds-refusal.rs");
     for source in [
+        "fn unrelated(){struct Local;impl Local{}}#[cfg(feature=\"maybe\")]trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
+        "fn unrelated(){struct Local;impl Local{}}use other::Read;trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Read+Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose<T:Mark>(row:T)->T{row}fn main()->i64{choose(Row{value:42}).value}",
         "trait Mark{}struct Row{value:i64}fn choose(row:&impl Mark)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
         "trait Mark{}struct Row{value:i64}impl Mark for Row{}fn choose<T:Mark>(row:T)->i64{42}fn main()->i64{let row=Row{value:7};choose(&row)}",
@@ -522,8 +1165,24 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
         "fn read()->Option<u32>{None}fn main()->i64{let Some(value)=read()else{return 42;};value as i64}",
         "fn read()->Option<u32>{Some(0)}fn main()->i64{match read(){None=>9,Some(value)=>value as i64+42,_=>0}}",
+        "fn read()->Option<i64>{Some(0)}fn main()->i64{let x=read();if x.is_some(){if x.is_none(){9}else{42}}else{0}}",
+        "fn check(x:&Option<i64>)->i64{if x.is_none(){4}else{2}}fn main()->i64{let a:Option<i64>=None;let b:Option<i64>=Some(0);check(&a)*10+check(&b)}",
+        "static mut CALLS:i64=0;fn read()->Option<i64>{unsafe{CALLS+=1;}None}fn main()->i64{if read().is_none(){41+unsafe{CALLS}}else{9}}",
+        "struct Row{error:Option<i64>}fn check(row:&Row)->i64{if row.error.is_some(){2}else{4}}fn main()->i64{check(&Row{error:None})*10+check(&Row{error:Some(0)})}",
+        "struct Part{value:i64}fn read()->Option<Part>{Some(Part{value:42})}fn main()->i64{let x=read();if x.is_none(){return 9;}let Some(part)=x else{return 3;};part.value}",
+        "struct Row{tag:bool}impl Row{fn is_some(&self)->bool{!self.tag}}fn main()->i64{let x=Row{tag:false};if x.is_some(){42}else{9}}",
         "use core::option::Option::{Some as Present,None as Empty};type Maybe=Option<u32>;fn read()->Maybe{Present(42)}fn main()->i64{match read(){Empty=>9,Present(value)=>value as i64,_=>0}}",
         "fn read()->Option<Option<u32>>{Some(Some(42))}fn main()->i64{match read(){Some(Some(value))=>value as i64,_=>9}}",
+        "fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((None,x))=&v{f(x)}else{42}}",
+        "fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((None,true));if let Some((None,x))=&v{f(x)}else{7}}",
+        "const flag:bool=false;fn main()->i64{let v:Option<bool>=Some(true);if let Some(FLAG)=&v{if *FLAG && !flag{42}else{9}}else{0}}",
+        "mod hidden{const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{if *flag{42}else{9}}else{0}}",
+        "mod hidden{#[cfg(custom)]const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{if *flag{42}else{9}}else{0}}",
+        "struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:FLAG}=>if FLAG{42}else{9},_=>7}}",
+        "const S:bool=false;struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:x}=>if x{42}else{7},_=>7}}",
+        "struct Wrapper{inner:Option<Option<i64>>}fn main()->i64{let v=Wrapper{inner:Some(Some(1))};match v{Wrapper{inner:Some(Some(1))}=>42,_=>7}}",
+        "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(Some(1),true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{42}}",
+        "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(None,true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{7}}",
         "fn id<T>(value:Option<T>)->Option<T>{value}fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=id(read())else{return 9;};value as i64}",
         "fn read(value:Option<u32>)->i64{match value{Some(value)=>value as i64,_=>9}}fn main()->i64{read(Some(42))}",
         "use core::option::Option::*;fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
@@ -564,10 +1223,16 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
     }
     for source in [
         "fn main()->i64{let (0,value)=(1,9)else{(0,42)};value}",
+        "const FLAG:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((Some(x),FLAG))=&v{f(x)}else{42}}",
+        "const flag:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),false));if let Some((Some(x),flag))=&v{f(x)}else{42}}",
+        "mod hidden{pub const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{7}else{0}}",
+        "mod hidden{#[cfg(custom)]pub const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{7}else{0}}",
+        "const FLAG:bool=false;struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:FLAG}=>7,_=>42}}",
         "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{match First::Tag{Tag=>9,_=>42}}",
         "enum First{Tag}enum Second{Tag}use First::*;use Second::*;fn main()->i64{if false{match First::Tag{Tag=>9,_=>42};}42}",
         "fn read()->Option<u32>{Some(42u64)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
         "fn main()->i64{match (true,42u32){Some(value)=>value as i64,_=>9}}",
+        "fn main()->i64{let x:Option<i64>=None;if x.is_some(1){42}else{9}}",
         "fn read()->Option<&'missing str>{Some(\"x\")}fn main()->i64{let Some(value)=read()else{return 9;};value.len()as i64}",
         "struct Pair{x:i64,y:i64}struct Other{x:i64,y:i64}fn read()->Option<Pair>{Some(Other{x:19,y:23})}fn main()->i64{let Some(value)=read()else{return 9;};value.x+value.y}",
         "struct Row{left:i64,right:i64}struct Other{left:i64,right:i64}fn read<'a>(row:&'a Other)->Option<&'a Row>{Some(row)}fn main()->i64{let row=Other{left:19,right:23};let Some(value)=read(&row)else{return 9;};value.left+value.right}",
@@ -916,6 +1581,237 @@ fn linux_native_executables_execute_bodies_and_error_paths() {
                     Some(status),
                     "{source} {profile:?} {target_triple:?}"
                 );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+/// Programs a Linux native build refused before String results reached the
+/// result channel and the string and print routines were embedded.
+const LINUX_REFUSED_FIXTURES: [&str; 15] = [
+    "classes/class-basic.in",
+    "classes/class-extends.in",
+    "classes/class-interface-dispatch.in",
+    "classes/class-method-override.in",
+    "classes/interface-basic.in",
+    "control-flow/match-string.in",
+    "errors/throw-caught.in",
+    "errors/throw-from-function.in",
+    "errors/throw.in",
+    "errors/try-catch.in",
+    "functions/string-return.in",
+    "runtime/print.in",
+    "runtime/string-ops.in",
+    "types/string-aliases.in",
+    "types/string-concat.in",
+];
+
+fn linux_fixture(fixture: &str) -> OwnedCompileRequest {
+    // The cross-target route emits the same executable on every host.
+    let out = temp_path("linux-refused-fixture");
+    let mut request = default_request(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../conformance")
+            .join(fixture),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out),
+    );
+    request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+    request
+}
+
+#[test]
+fn linux_executables_build_the_previously_refused_fixtures() {
+    for fixture in LINUX_REFUSED_FIXTURES {
+        let request = linux_fixture(fixture);
+        let report = compile_owned(&request);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{fixture}: {report:?}"
+        );
+        let out = request.out.unwrap();
+        assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF", "{fixture}");
+        fs::remove_file(out).unwrap();
+
+        // The result channel takes the entry's String result as well.
+        let source = fs::read_to_string(&request.path).unwrap();
+        let module = in_lang_parse::parse_in_source(&source).unwrap();
+        let module = super::native::native_entry_module(&module, "main");
+        let executable =
+            crate::native_emit::elf::lower_x86_executable_with_result_channel(&module, "main");
+        let executable = executable.expect("{fixture}: result channel executable");
+        assert_eq!(&executable[..4], b"\x7fELF", "{fixture}");
+    }
+}
+
+#[test]
+fn linux_runtime_routines_serve_only_what_the_jit_serves() {
+    let out = temp_path("linux-runtime-selection");
+    for (source, error) in [
+        // A wrapper with no embedded routine is refused by name.
+        (
+            "fn main()->Int{let text=read-file(\"x\");return str-len(text);}",
+            "native ELF unresolved runtime import `read-file`",
+        ),
+        // The runtime's own names are not wrapper calls. The JIT refuses them
+        // as imports, so an executable does too.
+        (
+            "fn main()->Int{__inrt_print(\"x\");return 0;}",
+            "unresolved runtime import `__inrt_print`",
+        ),
+        (
+            "fn main()->Int{__inrt_print_int(1);return 0;}",
+            "unresolved runtime import `__inrt_print_int`",
+        ),
+        (
+            "fn main()->Int{if __inrt_str_eq(\"a\",\"a\"){return 0;}return 1;}",
+            "unresolved runtime import `__inrt_str_eq`",
+        ),
+        (
+            "fn main()->Int{if __inrt_str_contains(\"ab\",\"a\"){return 0;}return 1;}",
+            "unresolved runtime import `__inrt_str_contains`",
+        ),
+        // A call with another contract never reaches a routine.
+        (
+            "fn main()->Int{print(42);return 0;}",
+            "expected String, got Int",
+        ),
+        (
+            "fn main()->Int{print-int(\"42\");return 0;}",
+            "expected Int, got String",
+        ),
+        ("fn main()->Int{print();return 0;}", "expects 1 args, got 0"),
+        (
+            "fn main()->Int{if str_eq(\"a\"){return 0;}return 1;}",
+            "expects 2 args, got 1",
+        ),
+        (
+            "fn print(value:Int)->Void;\nfn main()->Int{print(42);return 0;}",
+            "incompatible native runtime declaration `print`",
+        ),
+        (
+            "fn print(value:String)->Int;\nfn main()->Int{return print(\"x\");}",
+            "incompatible native runtime declaration `print`",
+        ),
+        (
+            "fn str_eq(left:Int,right:Int)->Bool;\nfn main()->Int{if str_eq(1,1){return 0;}return 1;}",
+            "incompatible string equality declaration",
+        ),
+    ] {
+        let path = temp_path("linux-runtime-refusal.in");
+        fs::write(&path, source).unwrap();
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let report = compile_owned(&request);
+        assert!(!report.success, "{source}: {report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains(error)),
+            "{source}: expected {error:?}, got {report:?}"
+        );
+        assert!(!out.exists(), "{source} wrote an artifact");
+    }
+    // A body of the program's own keeps its meaning, as it does in the JIT.
+    for (source, status) in [
+        (
+            "fn print(value:Int)->Int{return value+1;}\nfn main()->Int{return print(20);}",
+            21,
+        ),
+        (
+            "fn print(value:String)->Void{__inrt_print_int(str-len(value));}\nfn main()->Int{print(\"abc\");return 0;}",
+            -1,
+        ),
+    ] {
+        let path = temp_path("linux-runtime-body.in");
+        fs::write(&path, source).unwrap();
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let report = compile_owned(&request);
+        if status < 0 {
+            // The body itself calls a name the runtime does not serve.
+            assert!(!report.success, "{source}: {report:?}");
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("__inrt_print_int")),
+                "{source}: {report:?}"
+            );
+            continue;
+        }
+        assert!(report.success, "{source}: {report:?}");
+        assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF", "{source}");
+        fs::remove_file(&out).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_native_executables_print_and_concat_like_the_jit() {
+    for (source, stdout, status) in [
+        (
+            include_str!("../../../conformance/runtime/print.in"),
+            "value:42-70-9223372036854775808",
+            0,
+        ),
+        (
+            "fn main()->Int{print(\"Lλ\");print(\"\");print(\"雪\0tail\");print_int(0);print(\"|\");print-int(-1234567890);print(\"|\");print_int(9223372036854775807);print(\"R🦀\");return 37;}",
+            "Lλ雪\0tail0|-1234567890|9223372036854775807R🦀",
+            37,
+        ),
+        (
+            "fn main()->Int{print-int(-9223372036854775807-1);return 0;}",
+            "-9223372036854775808",
+            0,
+        ),
+        (
+            "fn greet(name:String,depth:Int)->String{if depth>0{return greet(name, depth - 1);}return \"hello \"+name;}\nfn main()->Int{let r=greet(\"world\",1);print(r);if r==\"hello world\"{return 0;}return 1;}",
+            "hello world",
+            0,
+        ),
+        (
+            "fn main()->Int{print(str-concat(\"a\",\"λ\"));print(str_concat(\"b\",\"\"));return 0;}",
+            "aλb",
+            0,
+        ),
+    ] {
+        let path = temp_path("linux-native-print.in");
+        fs::write(&path, source).unwrap();
+        for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
+            for target_triple in [None, Some("x86_64-unknown-linux-gnu")] {
+                let out = temp_path("linux-native-print");
+                let mut request = default_request(
+                    path.clone(),
+                    CompileTarget::Native,
+                    Some("main"),
+                    Some(out.clone()),
+                );
+                request.profile = profile;
+                request.target_triple = target_triple.map(str::to_owned);
+                let report = compile_owned(&request);
+                assert!(
+                    report.success && report.degradations.is_empty(),
+                    "{source} {profile:?} {target_triple:?}: {report:?}"
+                );
+                let output = std::process::Command::new(&out).output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "{profile:?}: {output:?}"
+                );
+                assert_eq!(
+                    output.stdout,
+                    stdout.as_bytes(),
+                    "{profile:?} {target_triple:?}"
+                );
+                assert!(output.stderr.is_empty(), "{output:?}");
                 fs::remove_file(out).unwrap();
             }
         }
@@ -2553,6 +3449,79 @@ fn native_staticlib_emits_aarch64_macho_archive() {
     let _ = fs::remove_file(out_path.with_extension("abi.json"));
 }
 
+/// The names that an ELF object defines as global symbols. A static library
+/// for a target of ELF with x86_64 is one such object.
+fn elf_global_symbols(object: &[u8]) -> Vec<String> {
+    fn read(bytes: &[u8], at: usize, width: usize) -> usize {
+        bytes[at..at + width]
+            .iter()
+            .rev()
+            .fold(0, |value, byte| (value << 8) | usize::from(*byte))
+    }
+    assert!(object.starts_with(b"\x7fELF"), "not an ELF object");
+    let mut names = Vec::new();
+    let sections = read(object, 0x28, 8);
+    let count = read(object, 0x3c, 2);
+    let width = read(object, 0x3a, 2);
+    for index in 0..count {
+        let section = sections + index * width;
+        // A table of symbols.
+        if read(object, section + 4, 4) != 2 {
+            continue;
+        }
+        let symbols = read(object, section + 24, 8);
+        let length = read(object, section + 32, 8);
+        let strings = read(
+            object,
+            sections + read(object, section + 40, 4) * width + 24,
+            8,
+        );
+        for symbol in (symbols..symbols + length).step_by(24) {
+            // Global or weak, and defined in this object.
+            if matches!(object[symbol + 4] >> 4, 1 | 2) && read(object, symbol + 6, 2) != 0 {
+                let start = strings + read(object, symbol, 4);
+                let end = start + object[start..].iter().position(|&byte| byte == 0).unwrap();
+                names.push(String::from_utf8_lossy(&object[start..end]).into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+#[test]
+fn x86_64_linux_static_library_exports_every_function() {
+    let source_path = temp_path("x86-exports.in");
+    let out_path = temp_path("x86-exports.a");
+    fs::write(
+        &source_path,
+        "fn helper(a: Int) -> Int { return a + 1; }\nfn answer() -> Int { return helper(41); }\nfn main() -> void { return; }\n",
+    )
+    .unwrap();
+    let mut request = default_request(
+        source_path.clone(),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out_path.clone()),
+    );
+    request.linkage = NativeLinkage::StaticLib;
+    request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+
+    let report = compile_owned(&request);
+
+    assert!(report.success, "{:?}", report);
+    // A program links a library by the names of its functions. It brings a
+    // `main` of its own, so the linker refuses a second one from the library.
+    assert_eq!(
+        elf_global_symbols(&fs::read(&out_path).unwrap()),
+        ["answer", "helper"]
+    );
+
+    fs::remove_file(source_path).unwrap();
+    fs::remove_file(&out_path).unwrap();
+    let _ = fs::remove_file(out_path.with_extension("abi.json"));
+}
+
 #[test]
 fn native_executable_emits_x86_64_linux_elf_file() {
     let source_path = temp_path("x86-executable.in");
@@ -3356,7 +4325,6 @@ fn cross_target_exit_stubs_reject_observable_entry_bodies() {
     )
     .unwrap();
     for target in [
-        "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "armv7-unknown-linux-gnueabihf",
         "x86_64-pc-windows-msvc",
@@ -3370,19 +4338,26 @@ fn cross_target_exit_stubs_reject_observable_entry_bodies() {
         );
         request.target_triple = Some(target.into());
         let result = super::native::compile_native(&module, "App", &request);
-        let expected = if target == "x86_64-unknown-linux-gnu" {
-            // This backend lowers bodies now, but cannot link JIT-only print wrappers.
-            "native ELF unresolved runtime import `print`"
-        } else {
-            "pure scalar exit entry"
-        };
         assert!(
-            matches!(result, Err(ref error) if error.contains(expected)),
+            matches!(result, Err(ref error) if error.contains("pure scalar exit entry")),
             "{target}: {:?}",
             result.err()
         );
         assert!(!out.exists(), "{target} wrote an incomplete artifact");
     }
+    // The Linux x86-64 backend lowers the body and embeds the print routine.
+    let out = temp_path("side-effect-native");
+    let mut request = default_request(
+        PathBuf::from("effects.in"),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    );
+    request.target_triple = Some("x86_64-unknown-linux-gnu".into());
+    let result = super::native::compile_native(&module, "App", &request);
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(&fs::read(&out).unwrap()[..4], b"\x7fELF");
+    fs::remove_file(out).unwrap();
 }
 
 #[test]
@@ -8663,7 +9638,8 @@ interface Reader {
 interface Writer {
  fn write(value:Int)->void
 }
-fn main()->Int{return 42;}
+var counter:Int=40;
+fn main()->Int{counter+=1;return counter;}
 "#;
     let canonical = crate::in_canonical::canonicalize_in_source(original).unwrap();
     let plain = "fn main()->Int{return 42;}";
@@ -8704,8 +9680,39 @@ fn main()->Int{return 42;}
                 } else {
                     assert_eq!(&bytes[..4], b"\x7fELF");
                 }
-                let value: serde_json::Value =
+                let mut value: serde_json::Value =
                     serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+                if sci {
+                    let layout: crate::boundary_ir::SciLayout =
+                        serde_json::from_value(value["sci_layout"].clone()).unwrap();
+                    use sha2::Digest;
+                    assert_eq!(
+                        layout.artifact_sha256,
+                        sha2::Sha256::digest(&bytes)
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    );
+                    assert_eq!(layout.image_size, bytes.len() as u64);
+                    assert_eq!(layout.load_base, 0x100000);
+                    assert_eq!(
+                        value["code_sections"],
+                        serde_json::json!([
+                            {"name":".text","offset":layout.text_offset,"size":layout.text_size,"flags":"rx"}
+                        ])
+                    );
+                    assert_eq!(
+                        value["data_sections"],
+                        serde_json::json!([
+                            {"name":".data","offset":layout.data_offset,"size":layout.data_size,"flags":"rw"}
+                        ])
+                    );
+                    assert_eq!(layout.data_size, 8);
+                    assert_eq!((layout.load_base + layout.data_offset) % 4096, 0);
+                    assert_eq!(value["memory"]["static_data"], 8);
+                } else {
+                    assert!(value.get("sci_layout").is_none());
+                }
                 assert_eq!(value["target"], "x86_64-unknown-none");
                 assert_eq!(value["entry"], "main");
                 assert_eq!(
@@ -8723,6 +9730,11 @@ fn main()->Int{return 42;}
                         {"name":"memory","capability_type":"PhysicalMemory","args":["discover","map","protect"]}
                     ])
                 );
+                // Only the declaration metadata is shared between object and
+                // raw SCI artifacts; their lowered byte layouts differ.
+                for field in ["code_sections", "data_sections", "sci_layout", "memory"] {
+                    value.as_object_mut().unwrap().remove(field);
+                }
                 if let Some(expected) = &baseline {
                     assert_eq!(&value, expected);
                 } else {
@@ -9650,6 +10662,134 @@ fn lua_return_inference_refuses_unowned_operator_semantics_before_execution() {
     fs::remove_file(path).unwrap();
 }
 
+#[cfg(feature = "parse-extended")]
+#[test]
+fn objective_c_class_messages_execute_owned_bodies() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (file, source, expected) in [
+        (
+            "class.m",
+            r#"
+            @interface Scale
+            + (int)scale:(int)n by:(int)k;
+            @end
+            @implementation Offset
+            + (int)value { return 7; }
+            @end
+            @implementation Scale
+            + (int)scale:(int)n by:(int)k {
+                int result = n * k;
+                if (result > 10) return result - [self value];
+                return 0;
+            }
+            + (int)value { return 3; }
+            @end
+            int main(void) { return [Scale scale:[Offset value] by:5]; }
+        "#,
+            32,
+        ),
+        (
+            "mixed.mm",
+            r#"
+            constexpr int adjustment = 5;
+            extern "C" constexpr int twice(int x) { return x * 2; }
+            @implementation Score
+            + (int)adjust:(int)x { return twice(x) + adjustment; }
+            @end
+            int main() { return [Score adjust:19]; }
+        "#,
+            43,
+        ),
+    ] {
+        let path = temp_path(file);
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(
+            report.success && report.execution_started,
+            "{file}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{report:?}"
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn objective_c_rejects_unsupported_dispatch_before_execution() {
+    for file in ["reject.m", "reject.mm"] {
+        let path = temp_path(file);
+        for (source, diagnostic) in [
+            (
+                "int main(){return [receiver performAction];}",
+                "dynamic dispatch",
+            ),
+            (
+                "int main(){@autoreleasepool {return 2;}}",
+                "@autoreleasepool",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} @end int main(){int A=1;return [A value];}",
+                "shadowed",
+            ),
+            (
+                "@interface A + (int)value; @end int main(){return [A value];}",
+                "unresolved",
+            ),
+            (
+                "@interface A + (int)value; @end @implementation A + (double)value{return 2.5;} @end int main(){return 1;}",
+                "conflicting",
+            ),
+            (
+                "@implementation A - (int)value{return 2;} @end int main(){return 0;}",
+                "instance method",
+            ),
+            (
+                "@implementation A + (id)value{return 2;} @end int main(){return 0;}",
+                "method type",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} @end int main(){return [A value:3];}",
+                "objc.A.value:",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} + (int)value{return 3;} @end int main(){return [A value];}",
+                "duplicate",
+            ),
+        ] {
+            fs::write(&path, source).unwrap();
+            let report = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            assert!(
+                !report.success && !report.execution_started && report.eval_result.is_none(),
+                "{report:?}"
+            );
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|s| s.contains(diagnostic)),
+                "{source}: {report:?}"
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn objective_c_free_functions_normalize_numeric_values_without_runtime_support() {
     if !super::jit::host_supports_jit() {
@@ -9682,9 +10822,12 @@ fn objective_c_free_functions_normalize_numeric_values_without_runtime_support()
             );
         }
     }
-    for source in [
-        "int main(){return objc_runtime_missing();}",
-        "int main(){return [receiver performAction];}",
+    for (source, reason) in [
+        ("int main(){return objc_runtime_missing();}", "verify-"),
+        (
+            "int main(){return [receiver performAction];}",
+            "frontend-parse-failed",
+        ),
     ] {
         fs::write(&path, source).unwrap();
         for profile in [
@@ -9703,7 +10846,7 @@ fn objective_c_free_functions_normalize_numeric_values_without_runtime_support()
                 report
                     .reason_code
                     .as_deref()
-                    .is_some_and(|code| code.starts_with("verify-")),
+                    .is_some_and(|code| code.starts_with(reason)),
                 "{report:?}"
             );
         }
@@ -12846,52 +13989,407 @@ fn test_finalize_report() {
     );
 }
 
+/// A project with one local npm package and no adapter, laid out as
+/// `in add npm:demo` with a `path:` version leaves it.
+fn npm_project(entry: &str) -> (PathBuf, PathBuf) {
+    let root = temp_path("npm-project");
+    let package = root.join("vendor/demo");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        root.join("inauguration.package"),
+        "name: npm-project\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"1.0.0\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
+    fs::write(package.join("index.js"), entry).unwrap();
+    let source = root.join("main.in");
+    (root, source)
+}
+
+fn write_npm_project_main(source: &std::path::Path, body: &str) {
+    fs::write(
+        source,
+        format!("package npm-project;\nmodule npm-project.main;\nuse npm:demo;\n{body}"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn npm_function_runs_in_the_jit_with_the_program_that_calls_it() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project("exports.greet = name => `hello ${name}`;\n");
+    for name in ["Ada", "Lin"] {
+        write_npm_project_main(
+            &source,
+            &format!("fn main() -> String {{ return demo_greet(\"{name}\"); }}\n"),
+        );
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(report.success, "{name}: {report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Str(format!("hello {name}")))
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_call_to_an_npm_function_that_cannot_be_compiled_stops_before_execution() {
+    let (root, source) =
+        npm_project("exports.greet = name => `hello ${name}`;\nexports.id = n => n;\n");
+    write_npm_project_main(&source, "fn main() -> Int { return demo_id(1); }\n");
+
+    // The same check guards `in execute` and `in build`: a native build fails
+    // before it writes an artifact, whether it builds a program or a library.
+    let mut library = default_request(
+        source.clone(),
+        CompileTarget::Native,
+        None,
+        Some(temp_path("npm-project-library")),
+    );
+    library.linkage = NativeLinkage::StaticLib;
+    let mut requests = vec![library];
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        requests.push(default_request(
+            source.clone(),
+            target,
+            Some("main"),
+            Some(temp_path("npm-project-program")),
+        ));
+    }
+    let reports = requests.iter().map(compile_owned).collect::<Vec<_>>();
+    fs::remove_dir_all(&root).unwrap();
+    for (request, report) in requests.iter().zip(&reports) {
+        let label = format!("{:?} {:?}", request.target, request.linkage);
+        assert!(
+            !report.success && !report.execution_started,
+            "{label}: {report:?}"
+        );
+        assert_eq!(report.artifact_path, None, "{label}: {report:?}");
+        assert!(
+            !request.out.as_ref().expect("an output path").exists(),
+            "{label}: {report:?}"
+        );
+        assert!(
+            report.error.as_deref().is_some_and(|error| {
+                error.contains("`main` calls `demo_id`")
+                    && error.contains("the type of parameter `n` cannot be inferred")
+            }),
+            "{label}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn a_package_imported_by_two_files_is_compiled_once() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project("exports.greet = name => `hello ${name}`;\n");
+    fs::write(
+            root.join("helper.in"),
+            "package npm-project;\nmodule npm-project.helper;\nuse npm:demo;\n\nfn helper() -> String { return demo_greet(\"Lin\"); }\n",
+        )
+        .unwrap();
+    fs::write(
+            &source,
+            "package npm-project;\nmodule npm-project.main;\nimport \"./helper.in\";\nuse npm:demo;\n\nfn main() -> String { return helper() + demo_greet(\"Ada\"); }\n",
+        )
+        .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_dir_all(&root).unwrap();
+    assert!(report.success, "{report:?}");
+    assert_eq!(
+        report.eval_result,
+        Some(EvalValue::Str("hello Linhello Ada".to_string()))
+    );
+}
+
+#[test]
+fn npm_numbers_are_javascript_numbers() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let (root, source) = npm_project(
+        "exports.half = () => 1 / 2;\nexports.big = () => 4611686018427387904 + 4611686018427387904;\nexports.local = b => { let y = 0; if (b) { let x = 1; y = x; } return y; }\n",
+    );
+    // Integer division would give 0, a 64-bit sum would wrap, and the branch
+    // declares a local of its own.
+    for (body, expected) in [
+        ("fn main() -> Float { return demo_half(); }", 0.5),
+        (
+            "fn main() -> Float { return demo_big(); }",
+            9223372036854775808.0,
+        ),
+        ("fn main() -> Float { return demo_local(true); }", 1.0),
+        ("fn main() -> Float { return demo_local(false); }", 0.0),
+    ] {
+        write_npm_project_main(&source, &format!("{body}\n"));
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(report.success, "{body}: {report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Float(expected)),
+            "{body}"
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn two_packages_may_not_offer_the_same_name() {
+    // The same import name means two different packages here: each file
+    // resolves `npm:demo` against the manifest nearest to it.
+    let (root, source) = npm_project("exports.f = () => 1;\n");
+    let sub = root.join("sub");
+    let other = sub.join("vendor/demo");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        sub.join("inauguration.package"),
+        "name: sub-project\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        other.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"1.0.0\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
+    fs::write(other.join("index.js"), "exports.f = () => 2;\n").unwrap();
+    fs::write(
+        sub.join("helper.in"),
+        "package npm-project;\nmodule npm-project.helper;\nuse npm:demo;\n\nfn helper() -> Float { return demo_f(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        &source,
+        "package npm-project;\nmodule npm-project.main;\nimport \"./sub/helper.in\";\nuse npm:demo;\n\nfn main() -> Float { return helper() + demo_f(); }\n",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_dir_all(&root).unwrap();
+    assert!(!report.success && !report.execution_started, "{report:?}");
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("`demo_f` is offered by two packages")),
+        "{report:?}"
+    );
+}
+/// A manifest that makes a package depend on a crate of Rust.
+const RUST_PACKAGE_MANIFEST: &str = "name: sample\nversion: 0.1.0\ndependencies:\n  inuit-abi:\n    kind: rust\n    version: 0.1.0\n";
+
+#[test]
+fn nine_argument_c_externs_work_with_and_without_a_rust_dependency() {
+    let folder = temp_path("rust-package-interface");
+    fs::create_dir_all(&folder).unwrap();
+    for (rust, manifest) in [
+        (false, "name: sample\nversion: 0.1.0\n"),
+        (true, RUST_PACKAGE_MANIFEST),
+    ] {
+        fs::write(folder.join("inauguration.package"), manifest).unwrap();
+        for (result, expected) in [
+            ("42", 42),
+            ("ninth(1, 2, 3, 4, 5, 6, 7, 8, 123456789)", 123456789),
+        ] {
+            let source = folder.join(format!("probe-{rust}.in"));
+            fs::write(&source, format!(
+                "extern c fn ninth(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int\n\
+                 fn probe() -> Int {{ return {result}; }}\n"
+            )).unwrap();
+            let out = folder.join("probe.o");
+            let mut request = default_request(
+                source,
+                CompileTarget::Native,
+                Some("probe"),
+                Some(out.clone()),
+            );
+            request.linkage = NativeLinkage::StaticLib;
+            request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+            let report = compile_owned(&request);
+            assert!(
+                report.success && report.rust_crate == rust,
+                "expected {expected}: {report:?}"
+            );
+            assert_eq!(report.wide_externs, [("ninth".to_string(), 9)]);
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            {
+                let harness = folder.join("check.c");
+                let program = folder.join("check");
+                fs::write(
+                    &harness,
+                    r#"
+extern long probe(void);
+long ninth(long a, long b, long c, long d, long e, long f, long g, long h, long i) { return i; }
+int main(void) { return probe() != EXPECTED; }
+"#,
+                )
+                .unwrap();
+                assert!(
+                    std::process::Command::new("cc")
+                        .arg(format!("-DEXPECTED={expected}L"))
+                        .arg(harness)
+                        .arg(&out)
+                        .arg("-o")
+                        .arg(&program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert!(
+                    std::process::Command::new(program)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
+    const PLAIN: &str = "name: sample\nversion: 0.1.0\n";
+    let workspace = temp_path("rust-package-project");
+    let folder = workspace.join("sample");
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("call.in");
+    let manifest = folder.join("inauguration.package");
+    let out = workspace.join("sample.o");
+    let request = |path: PathBuf| {
+        let mut request =
+            default_request(path, CompileTarget::Native, Some("main"), Some(out.clone()));
+        request.linkage = NativeLinkage::StaticLib;
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        request
+    };
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+    fs::write(&source, "fn main( -> Int { return 1; }").unwrap();
+    for path in [&source, &folder] {
+        let failed = compile_owned(&request(path.clone()));
+        assert_eq!(failed.reason_code.as_deref(), Some("frontend-parse-failed"));
+        assert!(!failed.success && failed.rust_crate, "{failed:?}");
+    }
+
+    fs::write(&source, r#"
+extern c fn eight(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int
+extern c fn ten(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int
+fn local(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int { return i; }
+fn main() -> Int { return 1; }
+"#).unwrap();
+    for contents in [
+        "name: sample\nversion: 0.1.0\ndependencies:\n  serde:\n    kind: cargo\n    version: 1.0\n",
+        PLAIN,
+        "this is not a manifest",
+    ] {
+        fs::write(&manifest, contents).unwrap();
+        let report = compile_owned(&request(source.clone()));
+        assert!(report.success, "{contents}: {:?}", report.reason);
+        assert!(!report.rust_crate);
+    }
+    fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+    let mut missing_out = request(source.clone());
+    missing_out.out = None;
+    let rejected = compile_owned(&missing_out);
+    assert!(!rejected.success && rejected.rust_crate);
+    fs::write(&manifest, PLAIN).unwrap();
+    let plain = compile_owned(&missing_out);
+    assert!(!plain.cache_hit && !plain.rust_crate);
+    assert_eq!(
+        plain.reason.as_deref(),
+        Some("native compile requires --out executable path")
+    );
+
+    // Successful builds can reuse the artifact as the manifest changes.
+    for path in [source, folder] {
+        let request = request(path);
+        let plain = compile_owned(&request);
+        assert!(plain.success && !plain.rust_crate, "{plain:?}");
+        fs::write(&manifest, RUST_PACKAGE_MANIFEST).unwrap();
+        let linked = compile_owned(&request);
+        assert!(
+            linked.success && linked.cache_hit && linked.rust_crate,
+            "{linked:?}"
+        );
+        assert_eq!(linked.wide_externs, [("ten".to_string(), 10)]);
+        let json = serde_json::to_value(&linked).unwrap();
+        assert!(json.get("rust_crate").is_none());
+        assert!(json.get("wide_externs").is_none());
+        fs::write(&manifest, PLAIN).unwrap();
+        let plain = compile_owned(&request);
+        assert!(
+            plain.success && plain.cache_hit && !plain.rust_crate,
+            "{plain:?}"
+        );
+        assert_eq!(plain.wide_externs, linked.wide_externs);
+    }
+    fs::remove_dir_all(workspace).unwrap();
+}
+
 #[test]
 #[cfg(unix)]
 fn installed_string_adapters_execute_through_jit_with_arguments_and_errors() {
-    for (program, arguments, expected) in [
+    for (arity, program, arguments, expected) in [
         (
+            1,
             "exports.greet = name => { throw new Error('adapter failure'); };",
             vec!["Ada"],
             Err("adapter failure"),
         ),
         (
+            1,
             "exports.greet = name => `hello ${name}`;",
             vec!["Ada"],
             Ok("hello Ada"),
         ),
         (
+            1,
             "exports.greet = name => `hello ${name}`;",
             vec!["Lin"],
             Ok("hello Lin"),
         ),
         (
+            1,
             "exports.greet = name => `hello ${name}`;",
             vec!["雪\n\"');process.exit(93);//\\"],
             Ok("hello 雪\n\"');process.exit(93);//\\"),
         ),
         (
+            2,
             "exports.greet = (first, last) => `${last}|${first}`;",
             vec!["left", "right"],
             Ok("right|left"),
         ),
+        (0, "exports.greet = () => 'zero';", vec![], Ok("zero")),
         (
-            "module . exports . greet = function(first, /* label */ last) { return `${last}|${first}`; };",
-            vec!["left", "right"],
-            Ok("right|left"),
-        ),
-        ("exports.greet = () => 'zero';", vec![], Ok("zero")),
-        (
-            "exports.greet = (name = 'world') => 'hello ' + name;",
-            vec![],
-            Ok("hello world"),
-        ),
-        (
-            "function greet() { return 'hello world'; } exports.greet = greet;",
-            vec![],
-            Ok("hello world"),
-        ),
-        (
+            1,
             "exports.greet = name => `hello ${name}`;",
             vec![],
             Err("expects 1 args"),
@@ -12910,6 +14408,18 @@ fn installed_string_adapters_execute_through_jit_with_arguments_and_errors() {
         )
         .unwrap();
         fs::write(vendor.join("index.js"), program).unwrap();
+        let params = vec!["string"; arity];
+        let adapter = serde_json::json!({"exports": [{
+            "symbol": "demo_greet", "params": params, "returns": "string",
+            "invoke": {"program": "node", "args": ["-e",
+                "process.stdout.write(require('./index.js').greet(...JSON.parse(process.argv[1] ?? '[]')))"
+            ]}
+        }]});
+        fs::write(
+            vendor.join("inauguration.adapter.json"),
+            adapter.to_string(),
+        )
+        .unwrap();
         crate::package_install::install_dependencies(
             &root,
             crate::package_install::InstallOptions { offline: true },

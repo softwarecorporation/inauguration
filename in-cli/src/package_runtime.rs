@@ -78,13 +78,17 @@ pub fn collect_package_exports_for_manifest(
             continue;
         };
         for binding in metadata.bindings {
+            // A binding without `invoke` is compiled from the package source.
+            let Some(invoke) = binding.invoke else {
+                continue;
+            };
             exports.insert(
                 binding.symbol.clone(),
                 PackageExportRuntime {
                     install_path: install_path.display().to_string(),
                     params: binding.params,
                     returns: binding.returns,
-                    invoke: binding.invoke,
+                    invoke,
                 },
             );
         }
@@ -284,10 +288,10 @@ mod tests {
                 symbol: "test_sym".to_string(),
                 params: Vec::new(),
                 returns: input.to_string(),
-                invoke: PackageInvokeSpec {
+                invoke: Some(PackageInvokeSpec {
                     program: "test".to_string(),
                     args: vec![],
-                },
+                }),
             };
             assert_eq!(
                 binding_return_type(&binding),
@@ -341,10 +345,10 @@ mod tests {
                 symbol: "test".to_string(),
                 params: Vec::new(),
                 returns: return_str.to_string(),
-                invoke: PackageInvokeSpec {
+                invoke: Some(PackageInvokeSpec {
                     program: "true".to_string(),
                     args: vec![],
-                },
+                }),
             };
             assert_eq!(binding_return_type(&binding), expected);
         }

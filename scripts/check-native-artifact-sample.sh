@@ -20,7 +20,10 @@ env in compile --path "$SRC" --target native --target-triple aarch64-unknown-lin
 env in compile --path "$SRC" --target native --target-triple armv7-unknown-linux-gnueabihf --linkage static-lib --entry answer --out "$OUT/answer-armv7.o" --json > "$OUT/armv7-object.json"
 env in compile --path "$SRC" --target native --target-triple aarch64-apple-darwin --linkage static-lib --entry answer --out "$OUT/libanswer.a" --json > "$OUT/macho-staticlib.json"
 env in compile --path "$SRC" --target native --target-triple wasm32-unknown-unknown --linkage static-lib --entry answer --out "$OUT/answer.wasm" --json > "$OUT/wasm.json"
-env in compile --path "$SRC" --target native --target-triple x86_64-unknown-linux-gnu --linkage executable --entry answer --out "$OUT/Answer.AppImage" --json > "$OUT/appimage.json"
+if env in compile --path "$SRC" --target native --target-triple x86_64-unknown-linux-gnu --linkage executable --entry answer --out "$OUT/Answer.AppImage" --json > "$OUT/appimage.json"; then
+  echo "unsupported AppImage compile exited successfully" >&2
+  exit 1
+fi
 
 python3 - "$OUT" <<'PY'
 from pathlib import Path

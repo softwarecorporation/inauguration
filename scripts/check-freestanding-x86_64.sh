@@ -99,6 +99,39 @@ if meta.get("code_size", 0) <= 0:
 PY
 check "component metadata sidecar has boot keys" "true"
 
+echo "Checking a borrowed nine-word frame..."
+cat > "$BUILD_DIR/frame.in" <<'EOF'
+struct Frame {
+  Int nr; Int a1; Int a2; Int a3; Int a4;
+  Int a5; Int a6; Int userRsp; Int flags;
+}
+fn update(frame: Int) -> Int {
+  let saved = view64(Frame, frame, 72);
+  let old = saved.flags;
+  store64(frame + 64, saved.a2);
+  saved.flags |= 0x200;
+  saved.nr = load64(frame + 64);
+  return old;
+}
+EOF
+"$IN" compile --path "$BUILD_DIR/frame.in" --entry update --target native \
+    --target-triple x86_64-unknown-none --linkage static-lib --out "$BUILD_DIR/frame.o"
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+    cat > "$BUILD_DIR/check.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+extern uint64_t update(uint64_t *);
+int main(void) {
+    uint64_t words[] = {11, 12, 13, 7, 15, 16, 17, 18, 19, 0x123456789abcdef0, 21};
+    uint64_t expected[] = {11, 519, 13, 7, 15, 16, 17, 18, 19, 519, 21};
+    return update(words + 1) != 0x123456789abcdef0 || memcmp(words, expected, sizeof words);
+}
+EOF
+    cc -no-pie "$BUILD_DIR/check.c" "$BUILD_DIR/frame.o" -o "$BUILD_DIR/check"
+    "$BUILD_DIR/check"
+    check "view64 aliases the original frame and preserves its neighbors" true
+fi
+
 if command -v objdump &>/dev/null; then
     objdump -D -b binary -m i386 -M x86-64,intel "$BUILD_DIR/test.bin" 2>/dev/null | sed -n '1,20p' || true
 fi

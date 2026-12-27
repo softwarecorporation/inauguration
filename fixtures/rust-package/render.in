@@ -1,0 +1,64 @@
+extern c fn inuit_render(request: Int, report: Int) -> Int;
+extern c fn calloc(count: Int, size: Int) -> Int;
+extern c fn read(fd: Int, data: Int, size: Int) -> Int;
+extern c fn write(fd: Int, data: Int, size: Int) -> Int;
+extern c fn memset(data: Int, value: Int, size: Int) -> Int;
+
+// Writes the low byte of value at address.
+fn put8(address: Int, value: Int) -> Int {
+  return memset(address, value, 1);
+}
+
+fn put32(address: Int, value: Int) -> Int {
+  put8(address, value);
+  put8(address + 1, value >> 8);
+  put8(address + 2, value >> 16);
+  return put8(address + 3, value >> 24);
+}
+
+fn put64(address: Int, value: Int) -> Int {
+  put32(address, value);
+  return put32(address + 4, value >> 32);
+}
+
+// Draws the survey log, 390 by 844 points at scale 2. The View IR
+// of the screen arrives on descriptor 3, the context on 4 and the font on 5.
+// The picture leaves as BGRX bytes on standard output.
+fn main() -> Int {
+  let view = calloc(1, 1048576);
+  let context = calloc(1, 1048576);
+  let font = calloc(1, 4194304);
+  let view_len = read(3, view, 1048576);
+  let context_len = read(4, context, 1048576);
+  let font_len = read(5, font, 4194304);
+  if view_len < 1 { return 10; }
+  if context_len < 1 { return 11; }
+  if font_len < 1 { return 12; }
+
+  let scratch = calloc(1, 4194304);
+  let pixels = calloc(1688, 3120);
+  let request = calloc(1, 88);
+  let report = calloc(1, 20);
+  if request == 0 { return 13; }
+
+  // RenderRequest: two documents, three floats, a font, scratch and pixels.
+  put64(request, view);
+  put32(request + 8, view_len);
+  put64(request + 16, context);
+  put32(request + 24, context_len);
+  put32(request + 28, 0x43c30000);
+  put32(request + 32, 0x44530000);
+  put32(request + 36, 0x40000000);
+  put64(request + 40, font);
+  put32(request + 48, font_len);
+  put64(request + 56, scratch);
+  put32(request + 64, 4194304);
+  put64(request + 72, pixels);
+  put32(request + 80, 3120);
+
+  let code = inuit_render(request, report);
+  if code != 0 { return code; }
+  let written = write(1, pixels, 5266560);
+  if written != 5266560 { return 14; }
+  return 0;
+}

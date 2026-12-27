@@ -148,7 +148,8 @@ pub fn compile_native(
             module_id,
             base: request.base,
         };
-        let artifact = native_emit::try_emit_native_object(&object_request).map_err(|error| {
+        let package_program = matches!(request.emit, Some(super::OwnedEmit::PackageProgram));
+        let artifact = native_emit::try_emit_native_object(&object_request, package_program).map_err(|error| {
             format!(
                 "native-target-not-implemented: target `{target_triple}` with linkage `{}` could not be emitted by the owned backend; backend: {error}",
                 super::util::linkage_label(request.linkage)

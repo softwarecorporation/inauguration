@@ -1,0 +1,34 @@
+// @expect parse: ok
+// @expect bytecode: executes
+// @expect result: Int(767)
+
+// Rounding to a whole number, the smaller and the larger of two floats and
+// the sign of a zero, each as Rust's `f32` gives it. The weights are powers
+// of two and the total fits in two bytes.
+fn main() -> Int {
+    let score: Int = 0;
+    let negative_zero: f32 = -0.0;
+    let below: f32 = -0.3;
+    let not_a_number: f32 = 0.0 / 0.0;
+    // The floor of a negative zero keeps its sign, and the ceiling of a number
+    // below zero that is not whole is a negative zero.
+    if negative_zero.floor().to_bits() == 2147483648 { score = score + 1; }
+    if below.ceil().to_bits() == 2147483648 { score = score + 2; }
+    // Halfway goes away from zero, and a number below a halfway point stays.
+    let two_and_a_half: f32 = 2.5;
+    let minus_two_and_a_half: f32 = -2.5;
+    let just_below_half: f32 = 0.49999997;
+    if two_and_a_half.round() == 3.0 { score = score + 4; }
+    if minus_two_and_a_half.round() == -3.0 { score = score + 8; }
+    if just_below_half.round() == 0.0 { score = score + 16; }
+    // Of two zeros the smaller is negative and the larger is positive.
+    let zero: f32 = 0.0;
+    if zero.min(negative_zero).to_bits() == 2147483648 { score = score + 32; }
+    if negative_zero.max(zero).to_bits() == 0 { score = score + 64; }
+    if below.abs() == 0.3 { score = score + 128; }
+    // Truncation goes toward zero, and a float that is not a number stays one.
+    let minus_three_point_two: f32 = -3.2;
+    if minus_three_point_two.trunc() == -3.0 { score = score + 256; }
+    if not_a_number.floor() != not_a_number.floor() { score = score + 256; }
+    return score;
+}

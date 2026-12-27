@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core_ir::{Decl, Typ};
 use crate::package_install::{InstalledPackageMetadata, PackageExportBinding, PackageInvokeSpec};
 use crate::package_ref::PackageRef;
 
@@ -41,7 +42,7 @@ pub fn discover_installed_package(
                 symbol: export.symbol,
                 params: export.params,
                 returns: export.returns,
-                invoke: export.invoke,
+                invoke: Some(export.invoke),
             })
             .collect()
     } else {
@@ -79,100 +80,46 @@ fn discover_npm_package(
     install_path: &Path,
     package_ref: &PackageRef,
 ) -> Result<Vec<PackageExportBinding>, String> {
-    let package_json = install_path.join("package.json");
-    if !package_json.is_file() {
+    if !install_path.join("package.json").is_file() && !install_path.join("index.js").is_file() {
         return Ok(vec![fallback_binding(package_ref)]);
     }
-    let symbol = format!("{}_greet", sanitize_symbol_component(&package_ref.name));
-    let arity = npm_greeting_arity(&install_path.join("index.js"))?;
-    Ok(vec![PackageExportBinding {
-        symbol,
-        params: vec!["string".into(); arity],
-        returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
-            program: "node".to_string(),
-            args: vec![
-                "-e".to_string(),
-                if arity == 0 {
-                    "const m=require('./index.js'); process.stdout.write(m.greet());".into()
-                } else {
-                    "const m=require('./index.js'); process.stdout.write(m.greet(...JSON.parse(process.argv[1])));".into()
-                },
-            ],
-        },
-    }])
+    // Inauguration lowers the entry file itself, so no program is invoked.
+    // A package whose entry cannot be read offers nothing, and the install says so.
+    let functions =
+        match crate::package_js::npm_package_functions(install_path, &package_ref.name, &[]) {
+            Ok(functions) => functions,
+            Err(error) => {
+                eprintln!(
+                    "in: warning: npm package `{}` offers no function: {error}",
+                    package_ref.name
+                );
+                Vec::new()
+            }
+        };
+    Ok(functions
+        .iter()
+        .filter_map(|decl| {
+            let Decl::Function { name, ret, .. } = decl else {
+                return None;
+            };
+            Some(PackageExportBinding {
+                symbol: name.clone(),
+                params: Vec::new(),
+                returns: return_label(ret).to_string(),
+                invoke: None,
+            })
+        })
+        .collect())
 }
 
-// The existing greeting adapter exposes strings. Discover its required arity
-// without executing package code during installation; richer exports use an adapter file.
-fn npm_greeting_arity(path: &Path) -> Result<usize, String> {
-    let Ok(source) = fs::read_to_string(path) else {
-        return Ok(0);
-    };
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_javascript::LANGUAGE.into())
-        .map_err(|err| format!("initialize npm adapter parser: {err}"))?;
-    let tree = parser
-        .parse(&source, None)
-        .ok_or_else(|| "parse npm adapter source".to_string())?;
-    if tree.root_node().has_error() {
-        return Err(format!(
-            "invalid JavaScript adapter source {}",
-            path.display()
-        ));
+fn return_label(ret: &Typ) -> &'static str {
+    match ret {
+        Typ::Int => "int",
+        Typ::Float => "float",
+        Typ::Bool => "bool",
+        Typ::String => "string",
+        _ => "void",
     }
-    let mut arity = None;
-    let mut cursor = tree.root_node().walk();
-    for statement in tree.root_node().named_children(&mut cursor) {
-        let Some(assignment) = statement.named_child(0) else {
-            continue;
-        };
-        if assignment.kind() != "assignment_expression" {
-            continue;
-        }
-        let Some(left) = assignment.child_by_field_name("left") else {
-            continue;
-        };
-        let export = left
-            .utf8_text(source.as_bytes())
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<String>();
-        if !matches!(export.as_str(), "exports.greet" | "module.exports.greet") {
-            continue;
-        }
-        let function = assignment
-            .child_by_field_name("right")
-            .ok_or_else(|| "npm greeting export has no function".to_string())?;
-        if !matches!(function.kind(), "arrow_function" | "function_expression") || arity.is_some() {
-            return Ok(0);
-        }
-        if function.child_by_field_name("parameter").is_some() {
-            arity = Some(1);
-        } else if let Some(parameters) = function.child_by_field_name("parameters") {
-            let mut cursor = parameters.walk();
-            let parameters: Vec<_> = parameters
-                .named_children(&mut cursor)
-                .filter(|parameter| parameter.kind() != "comment")
-                .collect();
-            arity = Some(
-                if parameters
-                    .iter()
-                    .any(|parameter| parameter.kind() != "identifier")
-                {
-                    // Preserve the legacy zero-argument adapter when richer
-                    // parameter contracts cannot be inferred without execution.
-                    0
-                } else {
-                    parameters.len()
-                },
-            );
-        } else {
-            return Ok(0);
-        }
-    }
-    Ok(arity.unwrap_or(0))
 }
 
 fn discover_pypi_package(
@@ -188,13 +135,13 @@ fn discover_pypi_package(
         symbol,
         params: Vec::new(),
         returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "python3".to_string(),
             args: vec![
                 "-c".to_string(),
                 "from greet import greet; import sys; sys.stdout.write(greet())".to_string(),
             ],
-        },
+        }),
     }])
 }
 
@@ -211,7 +158,7 @@ fn discover_cargo_package(
         symbol,
         params: Vec::new(),
         returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "cargo".to_string(),
             args: vec![
                 "run".to_string(),
@@ -219,7 +166,7 @@ fn discover_cargo_package(
                 "--manifest-path".to_string(),
                 manifest.display().to_string(),
             ],
-        },
+        }),
     }])
 }
 
@@ -236,10 +183,10 @@ fn discover_go_package(
         symbol,
         params: Vec::new(),
         returns: "string".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "go".to_string(),
             args: vec!["run".to_string(), ".".to_string()],
-        },
+        }),
     }])
 }
 
@@ -248,14 +195,14 @@ fn fallback_binding(package_ref: &PackageRef) -> PackageExportBinding {
         symbol: crate::package_install::export_symbol_for(package_ref),
         params: Vec::new(),
         returns: "void".to_string(),
-        invoke: PackageInvokeSpec {
+        invoke: Some(PackageInvokeSpec {
             program: "true".to_string(),
             args: Vec::new(),
-        },
+        }),
     }
 }
 
-fn sanitize_symbol_component(name: &str) -> String {
+pub(crate) fn sanitize_symbol_component(name: &str) -> String {
     name.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -416,6 +363,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovers_the_functions_of_an_npm_package_it_compiles_itself() {
+        let temp = std::env::temp_dir().join(format!(
+            "package-discover-npm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).expect("temp");
+        fs::write(
+            temp.join("package.json"),
+            r#"{"name":"demo","main":"index.js"}"#,
+        )
+        .expect("package.json");
+        fs::write(
+            temp.join("index.js"),
+            "exports.greet = name => `hello ${name}`;\nexports.spin = n => { for (;;) {} }\n",
+        )
+        .expect("entry");
+        let package_ref = PackageRef {
+            ecosystem: "npm".to_string(),
+            name: "demo".to_string(),
+        };
+        let metadata =
+            discover_installed_package(&temp, &package_ref, "1.0.0", "path").expect("discover");
+        assert_eq!(metadata.exports, vec!["demo_greet".to_string()]);
+        assert_eq!(metadata.bindings[0].returns, "string");
+        assert!(metadata.bindings[0].invoke.is_none());
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
     fn discovers_adapter_exports() {
         let temp = std::env::temp_dir().join(format!(
             "package-discover-{}-{}",
@@ -438,7 +418,14 @@ mod tests {
         let metadata =
             discover_installed_package(&temp, &package_ref, "1.0.0", "path").expect("discover");
         assert_eq!(metadata.exports, vec!["demo_greet"]);
-        assert_eq!(metadata.bindings[0].invoke.program, "echo");
+        assert_eq!(
+            metadata.bindings[0]
+                .invoke
+                .as_ref()
+                .expect("adapter invoke")
+                .program,
+            "echo"
+        );
         let _ = fs::remove_dir_all(temp);
     }
 }

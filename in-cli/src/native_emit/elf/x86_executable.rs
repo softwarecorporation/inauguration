@@ -31,14 +31,17 @@ fn lower_executable(
                 Typ::Bool => Some(2u8),
                 Typ::Void => Some(if result_channel { 3u8 } else { 0u8 }),
                 Typ::Float if result_channel => Some(4u8),
+                // A String is not a process status. Without the channel its
+                // entry exits 0, as the JIT does for a string result.
+                Typ::String => Some(if result_channel { 5u8 } else { 0u8 }),
                 _ => None,
             },
             _ => None,
         })
         .ok_or(if result_channel {
-            "native ELF result channel requires a no-argument Int, Bool, Void or Float entry"
+            "native ELF result channel requires a no-argument Int, Bool, Void, Float or String entry"
         } else {
-            "native ELF requires a no-argument Int, Bool or Void entry"
+            "native ELF requires a no-argument Int, Bool, Void or String entry"
         })?;
     let returns_status = matches!(result_tag, 1 | 2);
     struct WidthGuard(bool);
@@ -57,7 +60,10 @@ fn lower_executable(
     for symbol in &lowered.externs {
         let code = match symbol.as_str() {
             "malloc" => linux_malloc(),
-            crate::inrt::INRT_STR_CONCAT => linux_str_concat(),
+            crate::inrt::INRT_STR_CONCAT | "@rt_in_str_concat" => linux_str_concat(),
+            "@rt_in_str_contains" => linux_str_contains(),
+            "@rt_in_print" => linux_print(),
+            "@rt_in_print_int" => linux_print_int(),
             // SysV memcpy returns its original destination and clears DF.
             "memcpy" => vec![0x48, 0x89, 0xf8, 0x48, 0x89, 0xd1, 0xfc, 0xf3, 0xa4, 0xc3],
             "abort" => vec![
@@ -103,6 +109,13 @@ fn lower_executable(
             .extend_from_slice(&[0x49, 0x83, 0x3f, 0, 0x0f, 0x85]);
         let error_jump = lowered.code.len();
         lowered.code.extend_from_slice(&0i32.to_le_bytes());
+        // A String result writes its own frame and skips the word-sized one.
+        let string_frame_jump = (result_tag == 5).then(|| {
+            lowered.code.extend_from_slice(&linux_string_result_frame());
+            let jump = lowered.code.len();
+            lowered.code.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+            jump
+        });
         if result_tag == 3 {
             lowered.code.extend_from_slice(&[0x31, 0xc0]); // xor eax,eax
         }
@@ -124,6 +137,11 @@ fn lower_executable(
             0x48, 0x8b, 0x44, 0x24, 16, // restore result
             0x48, 0x83, 0xc4, 24, // add rsp,24
         ]);
+        if let Some(jump) = string_frame_jump {
+            let displacement = i32::try_from(lowered.code.len() - jump - 5)
+                .map_err(|_| "native ELF string result branch exceeds rel32")?;
+            lowered.code[jump + 1..jump + 5].copy_from_slice(&displacement.to_le_bytes());
+        }
         let displacement = i32::try_from(lowered.code.len() - error_jump - 4)
             .map_err(|_| "native ELF result error branch exceeds rel32")?;
         lowered.code[error_jump..error_jump + 4].copy_from_slice(&displacement.to_le_bytes());
@@ -223,11 +241,35 @@ fn linux_malloc() -> Vec<u8> {
 fn linux_str_concat() -> Vec<u8> {
     use crate::native_emit::x86_64::{self as x, CodeEmitter};
     let mut e = CodeEmitter::new();
+    // As the JIT wrapper does: a null left operand gives an empty string, and a
+    // null right operand leaves the left one unchanged.
+    e.emit_insns(&x::test_rr(x::RDI, x::RDI));
+    let left_present = e.len();
+    e.emit_insns(&x::jcc_near(5, 0));
+    e.emit_insns(&x::load_i64(x::RDI, 8));
+    e.emit_insns(&x::sub_rsp_i8(8));
+    let empty = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::add_rmi8(x::RSP, 8));
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    let empty_failed = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&[0x48, 0xc7, 0x00, 0, 0, 0, 0]); // mov qword [rax],0
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(left_present + 2, e.len() - left_present - 6);
     // Preserve the inputs and their byte lengths across mmap's syscall ABI.
     e.emit_insns(&x::push_r(7)); // left
     e.emit_insns(&x::push_r(6)); // right
     e.emit_insns(&x::mov_r_m(8, 7, 0));
+    e.emit_insns(&x::test_rr(6, 6));
+    let null = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
     e.emit_insns(&x::mov_r_m(9, 6, 0));
+    let present = e.len();
+    e.emit_insns(&x::jmp_rel32(0));
+    e.patch_u32(null + 2, e.len() - null - 6);
+    e.emit_insns(&x::zero_reg(9));
+    e.patch_u32(present + 1, e.len() - present - 5);
     e.emit_insns(&x::push_r(8));
     e.emit_insns(&x::push_r(9));
     e.emit_insns(&x::mov_rr(6, 8));
@@ -262,14 +304,695 @@ fn linux_str_concat() -> Vec<u8> {
     e.emit_insns(&[0xf3, 0xa4]);
     e.emit_insns(&x::add_rmi8(x::RSP, 32));
     e.emit_insns(&[0xc3]);
-    for branch in [sum_overflow, header_overflow, allocation_failed] {
+    for branch in [
+        sum_overflow,
+        header_overflow,
+        allocation_failed,
+        empty_failed,
+    ] {
         e.patch_u32(branch + 2, e.len() - branch - 6);
     }
     // Allocation failure must not return an invalid String to generated code.
     e.emit_insns(&x::load_i64(7, i64::from(crate::inrt::INRT_TRAP_EXIT_CODE)));
     e.emit_insns(&x::load_i64(0, 231)); // exit_group
     e.emit_insns(&[0x0f, 0x05, 0x0f, 0x0b]);
-    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    for call in [allocate, empty] {
+        e.patch_u32(call + 1, e.len() - call - 5);
+    }
     e.emit_insns(&linux_malloc());
     e.bytes
+}
+
+/// Largest payload the JIT's instring wrappers accept.
+const INSTRING_MAX_BYTES: i32 = 64 * 1024 * 1024;
+
+/// JIT stdlib wrappers a static Linux executable can serve itself, each mapped
+/// to the call target of the routine the executable embeds for it. The targets
+/// start with `@rt_`, which no source program can spell: a call reaches a
+/// routine only through the selection the JIT makes from its wrapper table. A
+/// wrapper missing here stays an unresolved import and is refused by name.
+pub(crate) fn linux_runtime_builtin(wrapper: &str) -> Option<&'static str> {
+    match wrapper {
+        "in_str_concat" => Some("@rt_in_str_concat"),
+        "in_str_contains" => Some("@rt_in_str_contains"),
+        "in_print" => Some("@rt_in_print"),
+        "in_print_int" => Some("@rt_in_print_int"),
+        _ => None,
+    }
+}
+
+/// Write a String entry result to descriptor 3, then continue with status 0.
+/// RAX holds the entry's instring pointer, or null for an empty string. The
+/// record is the ordinary 13-byte header with the byte length as its payload,
+/// followed by the bytes themselves.
+fn linux_string_result_frame() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    let mut incomplete = Vec::new();
+    e.emit_insns(&x::sub_rsp_i8(24));
+    e.emit_insns(&x::mov_m_r(x::RSP, 16, x::RAX)); // keep the pointer for the payload
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    let empty = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_r_m(x::RAX, x::RAX, 0)); // the length precedes the payload
+    e.patch_u32(empty + 2, e.len() - empty - 6);
+    e.emit_insns(&[0xc7, 0x04, 0x24, b'I', b'N', b'R', b'1']);
+    e.emit_insns(&[0xc6, 0x44, 0x24, 4, 5]);
+    e.emit_insns(&[0x48, 0x89, 0x44, 0x24, 5]);
+    e.emit_insns(&x::load_i64(x::RAX, 1)); // write
+    e.emit_insns(&x::load_i64(x::RDI, 3));
+    e.emit_insns(&x::mov_rr(x::RSI, x::RSP));
+    e.emit_insns(&x::load_i64(x::RDX, 13));
+    e.emit_insns(&[0x0f, 0x05]);
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 13));
+    incomplete.push(e.len());
+    e.emit_insns(&x::jcc_near(5, 0));
+    e.emit_insns(&x::mov_r_m(x::RDX, x::RSP, 5));
+    e.emit_insns(&x::test_rr(x::RDX, x::RDX));
+    let written = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    // A nonzero length comes with a nonzero pointer.
+    e.emit_insns(&x::mov_r_m(x::RSI, x::RSP, 16));
+    e.emit_insns(&x::add_rmi8(x::RSI, 8));
+    e.emit_insns(&x::load_i64(x::RDI, 3));
+    e.emit_insns(&linux_write_all());
+    e.emit_insns(&x::test_rr(x::RDX, x::RDX));
+    incomplete.push(e.len());
+    e.emit_insns(&x::jcc_near(5, 0)); // bytes remain unwritten
+    e.patch_u32(written + 2, e.len() - written - 6);
+    e.emit_insns(&x::zero_reg(x::RAX)); // a string is not a process status
+    e.emit_insns(&x::add_rmi8(x::RSP, 24));
+    let complete = e.len();
+    e.emit_insns(&x::jmp_rel32(0));
+    // An incomplete or failed write is never a result.
+    for site in &incomplete {
+        e.patch_u32(*site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::load_i64(x::RDI, 125));
+    e.emit_insns(&x::load_i64(x::RAX, 60)); // exit
+    e.emit_insns(&[0x0f, 0x05]);
+    e.patch_u32(complete + 1, e.len() - complete - 5);
+    e.bytes
+}
+
+/// Write all of RSI..RSI+RDX to the descriptor in EDI, retrying interrupted
+/// and partial writes. A failed or stalled write leaves the unwritten count
+/// in RDX and continues with what follows.
+fn linux_write_all() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    let write = e.len();
+    e.emit_insns(&x::load_i64(x::RAX, 1)); // write
+    e.emit_insns(&[0x0f, 0x05]);
+    e.emit_insns(&x::cmp_rmi32(x::RAX, -libc::EINTR));
+    e.emit_insns(&x::jcc_near(4, write as i32 - e.len() as i32 - 6));
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    let failed = e.len();
+    e.emit_insns(&x::jcc_near(14, 0));
+    e.emit_insns(&x::add_rr(x::RSI, x::RAX));
+    e.emit_insns(&x::sub_rr(x::RDX, x::RAX));
+    e.emit_insns(&x::jcc_near(5, write as i32 - e.len() as i32 - 6));
+    e.patch_u32(failed + 2, e.len() - failed - 6);
+    e.bytes
+}
+
+/// Decode the instring in `pointer` as the JIT wrappers do: RDX takes its
+/// byte length and `pointer` its payload. A null or misaligned pointer, or a
+/// payload over 64 MiB, reaches the returned jump sites instead.
+fn emit_instring(e: &mut crate::native_emit::x86_64::CodeEmitter, pointer: u8) -> Vec<u32> {
+    use crate::native_emit::x86_64 as x;
+    let mut absent = Vec::new();
+    e.emit_insns(&x::test_rr(pointer, pointer));
+    absent.push(e.len());
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_rr(x::RAX, pointer));
+    e.emit_insns(&x::load_i64(x::RCX, 7));
+    e.emit_insns(&x::and_rr(x::RAX, x::RCX));
+    absent.push(e.len());
+    e.emit_insns(&x::jcc_near(5, 0)); // misaligned
+    e.emit_insns(&x::mov_r_m(x::RDX, pointer, 0));
+    e.emit_insns(&x::cmp_rmi32(x::RDX, INSTRING_MAX_BYTES));
+    absent.push(e.len());
+    e.emit_insns(&x::jcc_near(7, 0)); // over the wrapper's limit
+    e.emit_insns(&x::add_rmi8(pointer, 8));
+    absent
+}
+
+/// Emit a strict UTF-8 check of the bytes from RSI up to R8 (exclusive), the
+/// test `std::str::from_utf8` applies. RSI and R8 keep their values. Control
+/// falls through when every byte is valid; the returned position holds a plain
+/// jump that the caller patches to its own exit for invalid input.
+fn emit_utf8_check(e: &mut crate::native_emit::x86_64::CodeEmitter) -> u32 {
+    use crate::native_emit::x86_64 as x;
+    let back =
+        |e: &crate::native_emit::x86_64::CodeEmitter, label: u32| label as i32 - e.len() as i32 - 6;
+    let mut invalid = Vec::new();
+    let mut first = Vec::new();
+    e.emit_insns(&x::mov_rr(9, x::RSI)); // cursor
+    let next = e.len();
+    e.emit_insns(&x::cmp_rr(9, 8));
+    let last = e.len();
+    e.emit_insns(&x::jcc_near(3, 0)); // the cursor reached the end
+    e.emit_insns(&x::movzx_m8(x::RAX, 9));
+    e.emit_insns(&x::add_rmi8(9, 1));
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 0x80));
+    e.emit_insns(&x::jcc_near(2, back(e, next))); // ASCII
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 0xc2));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(2, 0)); // stray continuation byte or overlong lead
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 0xe0));
+    let two = e.len();
+    e.emit_insns(&x::jcc_near(2, 0));
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 0xf0));
+    let three = e.len();
+    e.emit_insns(&x::jcc_near(2, 0));
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 0xf4));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(7, 0)); // above U+10FFFF
+    // Four-byte leads: F0 and F4 narrow the range of the byte that follows.
+    e.emit_insns(&x::load_i64(10, 3));
+    e.emit_insns(&x::load_i64(11, 0xbf));
+    e.emit_insns(&x::load_i64(x::RCX, 0x80));
+    for (lead, low, high) in [(0xf0, 0x90, 0xbf), (0xf4, 0x80, 0x8f)] {
+        e.emit_insns(&x::cmp_rmi32(x::RAX, lead));
+        let other = e.len();
+        e.emit_insns(&x::jcc_near(5, 0));
+        e.emit_insns(&x::load_i64(x::RCX, low));
+        e.emit_insns(&x::load_i64(11, high));
+        e.patch_u32(other + 2, e.len() - other - 6);
+    }
+    first.push(e.len());
+    e.emit_insns(&x::jmp_rel32(0));
+    // Three-byte leads: E0 and ED narrow the range of the byte that follows.
+    e.patch_u32(three + 2, e.len() - three - 6);
+    e.emit_insns(&x::load_i64(10, 2));
+    e.emit_insns(&x::load_i64(11, 0xbf));
+    e.emit_insns(&x::load_i64(x::RCX, 0x80));
+    for (lead, low, high) in [(0xe0, 0xa0, 0xbf), (0xed, 0x80, 0x9f)] {
+        e.emit_insns(&x::cmp_rmi32(x::RAX, lead));
+        let other = e.len();
+        e.emit_insns(&x::jcc_near(5, 0));
+        e.emit_insns(&x::load_i64(x::RCX, low));
+        e.emit_insns(&x::load_i64(11, high));
+        e.patch_u32(other + 2, e.len() - other - 6);
+    }
+    first.push(e.len());
+    e.emit_insns(&x::jmp_rel32(0));
+    // Two-byte leads.
+    e.patch_u32(two + 2, e.len() - two - 6);
+    e.emit_insns(&x::load_i64(10, 1));
+    e.emit_insns(&x::load_i64(11, 0xbf));
+    e.emit_insns(&x::load_i64(x::RCX, 0x80));
+    let continuation = e.len();
+    for site in &first {
+        e.patch_u32(site + 1, continuation - site - 5);
+    }
+    // The byte after a lead, which may have a narrower range than the rest.
+    e.emit_insns(&x::cmp_rr(9, 8));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(3, 0)); // the sequence runs past the end
+    e.emit_insns(&x::movzx_m8(x::RAX, 9));
+    e.emit_insns(&x::add_rmi8(9, 1));
+    e.emit_insns(&x::cmp_rr(x::RAX, x::RCX));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(2, 0));
+    e.emit_insns(&x::cmp_rr(x::RAX, 11));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(7, 0));
+    e.emit_insns(&x::sub_rmi8(10, 1));
+    e.emit_insns(&x::jcc_near(4, back(e, next)));
+    // Any further bytes of the sequence.
+    let rest = e.len();
+    e.emit_insns(&x::cmp_rr(9, 8));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(3, 0));
+    e.emit_insns(&x::movzx_m8(x::RAX, 9));
+    e.emit_insns(&x::add_rmi8(9, 1));
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 0x80));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(2, 0));
+    e.emit_insns(&x::cmp_rmi32(x::RAX, 0xbf));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(7, 0));
+    e.emit_insns(&x::sub_rmi8(10, 1));
+    e.emit_insns(&x::jcc_near(5, rest as i32 - e.len() as i32 - 6));
+    e.emit_insns(&x::jmp_rel32(back(e, next) + 1)); // a five-byte jump
+    let valid = e.len();
+    e.emit_insns(&x::jmp_rel32(0));
+    let exit = e.len();
+    for site in invalid {
+        e.patch_u32(site + 2, exit - site - 6);
+    }
+    e.emit_insns(&x::jmp_rel32(0));
+    e.patch_u32(last + 2, valid - last - 6);
+    e.patch_u32(valid + 1, e.len() - valid - 5);
+    exit
+}
+
+/// `print` takes the instring in RDI, as the JIT's `in_print` wrapper does: an
+/// absent argument, a payload over 64 MiB or invalid UTF-8 prints nothing.
+fn linux_print() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    let (silent, invalid) = emit_print_payload(&mut e);
+    e.emit_insns(&x::load_i64(x::RDI, 1)); // stdout
+    e.emit_insns(&linux_write_all());
+    e.patch_u32(invalid + 1, e.len() - invalid - 5);
+    for site in &silent {
+        e.patch_u32(site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::zero_reg(x::RAX));
+    e.emit_insns(&[0xc3]);
+    e.bytes
+}
+
+/// Select what `print` writes from the instring in RDI: RSI and RDX then hold
+/// the payload and its length, or control reaches the returned sites when
+/// nothing is written. The sites hold conditional jumps and the returned
+/// position a plain jump.
+fn emit_print_payload(e: &mut crate::native_emit::x86_64::CodeEmitter) -> (Vec<u32>, u32) {
+    use crate::native_emit::x86_64 as x;
+    let mut silent = emit_instring(e, x::RDI);
+    e.emit_insns(&x::mov_rr(x::RSI, x::RDI));
+    e.emit_insns(&x::test_rr(x::RDX, x::RDX));
+    silent.push(e.len());
+    e.emit_insns(&x::jcc_near(4, 0)); // empty
+    e.emit_insns(&x::mov_rr(8, x::RSI));
+    e.emit_insns(&x::add_rr(8, x::RDX));
+    (silent, emit_utf8_check(e))
+}
+
+/// `print-int` takes the signed integer in RDI and writes its decimal form to
+/// stdout, as the JIT's `in_print_int` wrapper does. The magnitude is divided
+/// as an unsigned value, which also gets `i64::MIN` right.
+fn linux_print_int() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    e.emit_insns(&x::sub_rsp_i8(32));
+    e.emit_insns(&x::lea_rsp_disp(x::RSI, 32)); // one past the last digit
+    e.emit_insns(&x::mov_rr(8, x::RDI)); // keep the sign
+    e.emit_insns(&x::mov_rr(x::RAX, x::RDI));
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    let negative = e.len();
+    e.emit_insns(&x::jcc_near(13, 0));
+    e.emit_insns(&x::neg_reg(x::RAX));
+    e.patch_u32(negative + 2, e.len() - negative - 6);
+    e.emit_insns(&x::load_i64(x::RCX, 10));
+    let digit = e.len();
+    e.emit_insns(&x::zero_reg(x::RDX));
+    e.emit_insns(&x::div_reg(x::RCX));
+    e.emit_insns(&x::add_rmi8(x::RDX, b'0'));
+    e.emit_insns(&x::sub_rmi8(x::RSI, 1));
+    e.emit_insns(&[0x88, 0x16]); // mov [rsi],dl
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    e.emit_insns(&x::jcc_near(5, digit as i32 - e.len() as i32 - 6));
+    e.emit_insns(&x::test_rr(8, 8));
+    let positive = e.len();
+    e.emit_insns(&x::jcc_near(13, 0));
+    e.emit_insns(&x::sub_rmi8(x::RSI, 1));
+    e.emit_insns(&[0xc6, 0x06, b'-']); // mov byte [rsi],'-'
+    e.patch_u32(positive + 2, e.len() - positive - 6);
+    e.emit_insns(&x::lea_rsp_disp(x::RDX, 32));
+    e.emit_insns(&x::sub_rr(x::RDX, x::RSI));
+    e.emit_insns(&x::load_i64(x::RDI, 1)); // stdout
+    e.emit_insns(&linux_write_all());
+    e.emit_insns(&x::add_rmi8(x::RSP, 32));
+    e.emit_insns(&x::zero_reg(x::RAX));
+    e.emit_insns(&[0xc3]);
+    e.bytes
+}
+
+/// `str-contains(haystack, needle)` keeps the contract of the JIT's
+/// `in_str_contains`: an absent argument, or invalid UTF-8 in either string,
+/// is never a match. The search compares bytes, which for valid UTF-8 is the
+/// same as comparing characters.
+fn linux_str_contains() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    let mut absent = Vec::new();
+    let mut found = Vec::new();
+    // [rsp] needle payload, [rsp+8] needle length, [rsp+16] haystack length,
+    // [rsp+24] haystack payload.
+    e.emit_insns(&x::sub_rsp_i8(32));
+    absent.extend(emit_instring(&mut e, x::RDI));
+    e.emit_insns(&x::mov_m_r(x::RSP, 24, x::RDI));
+    e.emit_insns(&x::mov_m_r(x::RSP, 16, x::RDX));
+    absent.extend(emit_instring(&mut e, x::RSI));
+    e.emit_insns(&x::mov_m_r(x::RSP, 0, x::RSI));
+    e.emit_insns(&x::mov_m_r(x::RSP, 8, x::RDX));
+    e.emit_insns(&x::mov_r_m(x::RSI, x::RSP, 24));
+    e.emit_insns(&x::mov_r_m(x::RDX, x::RSP, 16));
+    e.emit_insns(&x::mov_rr(8, x::RSI));
+    e.emit_insns(&x::add_rr(8, x::RDX));
+    let invalid_haystack = emit_utf8_check(&mut e);
+    e.emit_insns(&x::mov_r_m(x::RDX, x::RSP, 8));
+    e.emit_insns(&x::test_rr(x::RDX, x::RDX));
+    found.push(e.len());
+    e.emit_insns(&x::jcc_near(4, 0)); // an empty needle is always contained
+    e.emit_insns(&x::mov_r_m(x::RSI, x::RSP, 0));
+    e.emit_insns(&x::mov_rr(8, x::RSI));
+    e.emit_insns(&x::add_rr(8, x::RDX));
+    let invalid_needle = emit_utf8_check(&mut e);
+    e.emit_insns(&x::mov_r_m(x::RAX, x::RSP, 16));
+    e.emit_insns(&x::cmp_rr(x::RAX, x::RDX));
+    absent.push(e.len());
+    e.emit_insns(&x::jcc_near(2, 0)); // the needle is longer than the haystack
+    // R8 is the start of the window, R9 the start of the last one that fits,
+    // RCX the start of the needle and R11 its end.
+    e.emit_insns(&x::mov_r_m(8, x::RSP, 24));
+    e.emit_insns(&x::mov_rr(9, 8));
+    e.emit_insns(&x::add_rr(9, x::RAX));
+    e.emit_insns(&x::sub_rr(9, x::RDX));
+    e.emit_insns(&x::mov_rr(x::RCX, x::RSI));
+    e.emit_insns(&x::mov_rr(11, x::RSI));
+    e.emit_insns(&x::add_rr(11, x::RDX));
+    let outer = e.len();
+    e.emit_insns(&x::mov_rr(x::RSI, 8));
+    e.emit_insns(&x::mov_rr(x::RDI, x::RCX));
+    let inner = e.len();
+    e.emit_insns(&x::cmp_rr(x::RDI, 11));
+    found.push(e.len());
+    e.emit_insns(&x::jcc_near(3, 0)); // every byte of the needle matched
+    e.emit_insns(&x::movzx_m8(x::RAX, x::RSI));
+    e.emit_insns(&x::movzx_m8(x::RDX, x::RDI));
+    e.emit_insns(&x::cmp_rr(x::RAX, x::RDX));
+    let differs = e.len();
+    e.emit_insns(&x::jcc_near(5, 0));
+    e.emit_insns(&x::add_rmi8(x::RSI, 1));
+    e.emit_insns(&x::add_rmi8(x::RDI, 1));
+    e.emit_insns(&x::jmp_rel32(inner as i32 - e.len() as i32 - 5));
+    e.patch_u32(differs + 2, e.len() - differs - 6);
+    e.emit_insns(&x::cmp_rr(8, 9));
+    absent.push(e.len());
+    e.emit_insns(&x::jcc_near(3, 0)); // no window is left
+    e.emit_insns(&x::add_rmi8(8, 1));
+    e.emit_insns(&x::jmp_rel32(outer as i32 - e.len() as i32 - 5));
+    let present = e.len();
+    e.emit_insns(&x::load_i64(x::RAX, 1));
+    let done = e.len();
+    e.emit_insns(&x::jmp_rel32(0));
+    let missing = e.len();
+    e.emit_insns(&x::zero_reg(x::RAX));
+    e.patch_u32(done + 1, e.len() - done - 5);
+    for site in found {
+        e.patch_u32(site + 2, present - site - 6);
+    }
+    for site in absent {
+        e.patch_u32(site + 2, missing - site - 6);
+    }
+    for site in [invalid_haystack, invalid_needle] {
+        e.patch_u32(site + 1, missing - site - 5);
+    }
+    e.emit_insns(&x::add_rmi8(x::RSP, 32));
+    e.emit_insns(&[0xc3]);
+    e.bytes
+}
+
+#[cfg(all(test, target_arch = "x86_64", unix))]
+mod tests {
+    use super::*;
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+
+    /// Make emitted routine bytes callable, as an executable maps them.
+    unsafe fn routine(bytes: &[u8]) -> usize {
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        page as usize
+    }
+
+    /// An instring exactly as generated code holds one: its byte length, then
+    /// its bytes, eight-byte aligned. The words keep it alive; the address is
+    /// the pointer generated code would hold.
+    fn instring(text: &[u8]) -> (Vec<u64>, usize) {
+        let mut words = vec![0u64; 1 + text.len().div_ceil(8)];
+        words[0] = text.len() as u64;
+        unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().add(1) as *mut u8, text.len())
+                .copy_from_slice(text);
+        }
+        let address = words.as_ptr() as usize;
+        (words, address)
+    }
+
+    /// The UTF-8 check alone, as a predicate over the bytes at RSI..RSI+RDX.
+    fn utf8_valid() -> usize {
+        let mut e = CodeEmitter::new();
+        // The arguments arrive in RDI and RSI; the check reads RSI..RSI+RDX.
+        e.emit_insns(&x::mov_rr(x::RDX, x::RSI));
+        e.emit_insns(&x::mov_rr(x::RSI, x::RDI));
+        e.emit_insns(&x::mov_rr(8, x::RSI));
+        e.emit_insns(&x::add_rr(8, x::RDX));
+        let invalid = emit_utf8_check(&mut e);
+        e.emit_insns(&x::load_i64(x::RAX, 1));
+        e.emit_insns(&[0xc3]);
+        e.patch_u32(invalid + 1, e.len() - invalid - 5);
+        e.emit_insns(&x::zero_reg(x::RAX));
+        e.emit_insns(&[0xc3]);
+        unsafe { routine(&e.bytes) }
+    }
+
+    /// What `print` decides to write: the byte length in RDX, or the length
+    /// of nothing at all.
+    fn print_selection() -> usize {
+        let mut e = CodeEmitter::new();
+        let (silent, invalid) = emit_print_payload(&mut e);
+        e.emit_insns(&x::mov_rr(x::RAX, x::RDX));
+        e.emit_insns(&[0xc3]);
+        e.patch_u32(invalid + 1, e.len() - invalid - 5);
+        for site in &silent {
+            e.patch_u32(site + 2, e.len() - site - 6);
+        }
+        e.emit_insns(&x::load_i64(x::RAX, -1));
+        e.emit_insns(&[0xc3]);
+        unsafe { routine(&e.bytes) }
+    }
+
+    #[test]
+    fn utf8_check_agrees_with_rust() {
+        let valid = utf8_valid();
+        let check = |bytes: &[u8]| {
+            let (_words, address) = instring(bytes);
+            let actual = unsafe {
+                let check: unsafe extern "C" fn(usize, usize) -> u8 = std::mem::transmute(valid);
+                check(address + 8, bytes.len())
+            };
+            assert_eq!(
+                actual != 0,
+                std::str::from_utf8(bytes).is_ok(),
+                "{bytes:02x?}"
+            );
+        };
+        for first in 0..=255u8 {
+            check(&[]);
+            check(&[first]);
+            for second in 0..=255u8 {
+                check(&[first, second]);
+            }
+        }
+        // Three- and four-byte sequences: every lead class against each byte
+        // position, with the other bytes on the range boundaries.
+        for lead in [
+            0x80u8, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xED, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5,
+        ] {
+            for second in 0..=255u8 {
+                for third in [0x7Fu8, 0x80, 0x9F, 0xA0, 0xBF, 0xC0] {
+                    check(&[lead, second, third]);
+                }
+            }
+            for second in [0x7Fu8, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0] {
+                for third in 0..=255u8 {
+                    check(&[lead, second, third]);
+                }
+                for (third, fourth) in [(0x7Fu8, 0x80u8), (0x80, 0x80), (0xBF, 0xBF), (0x80, 0xC0)]
+                {
+                    check(&[lead, second, third, fourth]);
+                }
+            }
+            for fourth in 0..=255u8 {
+                for (second, third) in [(0x80u8, 0x7Fu8), (0x8F, 0x80), (0x90, 0xBF), (0x80, 0xBF)]
+                {
+                    check(&[lead, second, third, fourth]);
+                }
+            }
+        }
+        for text in ["", "ascii", "λ雪", "a\0b", "😀", "\u{10FFFF}", "é\u{7FF}"] {
+            check(text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn print_selects_valid_utf8_and_nothing_else() {
+        let select = print_selection();
+        let selected = |address: usize| -> Option<usize> {
+            let length = unsafe {
+                let select: unsafe extern "C" fn(usize) -> usize = std::mem::transmute(select);
+                select(address)
+            };
+            (length != usize::MAX).then_some(length)
+        };
+        for (text, length) in [
+            // An empty string is one of the cases where nothing is written.
+            (&b""[..], None),
+            (b"x", Some(1)),
+            (b"L\xCE\xBB", Some(3)),
+            (b"a\0b", Some(3)),
+            // Invalid UTF-8 is not printed, as the JIT wrapper does not print it.
+            (b"\xFF", None),
+            (b"\xC3", None),
+            (b"\xED\xA0\x80", None),
+            (b"C3\xA9", None),
+            (b"ok\xF4\x90\x80\x80", None),
+        ] {
+            let (_words, address) = instring(text);
+            assert_eq!(selected(address), length, "{text:02x?}");
+        }
+        let (_words, address) = instring(b"");
+        assert_eq!(selected(0), None, "a null pointer");
+        assert_eq!(selected(address + 1), None, "a misaligned pointer");
+        let mut oversized = [0u64; 2];
+        oversized[0] = INSTRING_MAX_BYTES as u64 + 1;
+        assert_eq!(
+            selected(oversized.as_ptr() as usize),
+            None,
+            "over the limit"
+        );
+    }
+
+    #[test]
+    fn str_contains_agrees_with_the_jit_wrapper() {
+        let native = unsafe { routine(&linux_str_contains()) };
+        for (haystack, needle) in [
+            (Some(&b"hello world"[..]), Some(&b"world"[..])),
+            (Some(&b"hello world"[..]), Some(&b""[..])),
+            (Some(&b""[..]), Some(&b""[..])),
+            (Some(&b"abc"[..]), Some(&b"abcd"[..])),
+            (Some(&b"abcabc"[..]), Some(&b"abc"[..])),
+            (Some(&b"abcabc"[..]), Some(&b"cabc"[..])),
+            (Some("λ雪花".as_bytes()), Some("雪".as_bytes())),
+            (Some(&b"a\0b"[..]), Some(&b"\0"[..])),
+            (Some(&b"\xFFab"[..]), Some(&b"ab"[..])),
+            (Some(&b"ab"[..]), Some(&b"a\xFF"[..])),
+            (Some(&b""[..]), None),
+            (None, Some(&b""[..])),
+            (None, None),
+        ] {
+            let (haystack_words, haystack) = haystack.map(instring).unzip();
+            let (needle_words, needle) = needle.map(instring).unzip();
+            let (haystack, needle) = (haystack.unwrap_or(0), needle.unwrap_or(0));
+            let actual = unsafe {
+                let contains: unsafe extern "C" fn(usize, usize) -> u8 =
+                    std::mem::transmute(native);
+                contains(haystack, needle)
+            };
+            let expected = unsafe {
+                crate::native_stdlib::in_str_contains(haystack as *const u8, needle as *const u8)
+            };
+            assert_eq!(
+                i64::from(actual),
+                expected,
+                "{haystack:02x?} in {needle:02x?}"
+            );
+            drop((haystack_words, needle_words));
+        }
+    }
+
+    #[test]
+    fn str_concat_agrees_with_the_jit_wrapper() {
+        let native = unsafe { routine(&linux_str_concat()) };
+        let bytes = |pointer: *const u8| -> Vec<u8> {
+            if pointer.is_null() {
+                return Vec::new();
+            }
+            unsafe {
+                std::slice::from_raw_parts(pointer.add(8), *(pointer as *const u64) as usize)
+                    .to_vec()
+            }
+        };
+        for (left, right) in [
+            (Some(&b"\xCE\xBB"[..]), Some("雪".as_bytes())),
+            (Some(&b""[..]), Some(&b""[..])),
+            (None, Some(&b"x"[..])),
+            (Some(&b"x"[..]), None),
+            (None, None),
+            (Some(&b"a\0"[..]), Some(&b"\0b"[..])),
+            (Some(&b"hello "[..]), Some(&b"world"[..])),
+        ] {
+            let (left_words, left) = left.map(instring).unzip();
+            let (right_words, right) = right.map(instring).unzip();
+            let (left, right) = (left.unwrap_or(0), right.unwrap_or(0));
+            let actual = unsafe {
+                let concat: unsafe extern "C" fn(usize, usize) -> usize =
+                    std::mem::transmute(native);
+                concat(left, right)
+            };
+            let expected = unsafe {
+                crate::native_stdlib::in_str_concat(left as *const u8, right as *const u8)
+            };
+            assert_eq!(
+                bytes(actual as *const u8),
+                bytes(expected),
+                "{left:02x?} + {right:02x?}"
+            );
+            drop((left_words, right_words));
+        }
+    }
+
+    #[test]
+    fn write_all_retries_until_every_byte_is_written() {
+        // The routine returns through the code after it, here a return of the
+        // count that is still unwritten.
+        let mut all = linux_write_all();
+        all.extend_from_slice(&x::mov_rr(x::RAX, x::RDX));
+        all.push(0xc3);
+        let write = unsafe { routine(&all) };
+        let text: Vec<u8> = (0..70_000).map(|index| (index % 251) as u8).collect();
+        let mut pipes = [0; 2];
+        unsafe {
+            assert_eq!(libc::pipe(pipes.as_mut_ptr()), 0);
+        }
+        // More than a pipe holds, so the first write is a partial one.
+        let reader = std::thread::spawn(move || {
+            let mut written = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let count =
+                    unsafe { libc::read(pipes[0], buffer.as_mut_ptr().cast(), buffer.len()) };
+                if count <= 0 {
+                    break;
+                }
+                written.extend_from_slice(&buffer[..count as usize]);
+            }
+            written
+        });
+        let remaining = unsafe {
+            let write: unsafe extern "C" fn(u64, u64, u64) -> u64 = std::mem::transmute(write);
+            write(pipes[1] as u64, text.as_ptr() as u64, text.len() as u64)
+        };
+        unsafe {
+            libc::close(pipes[1]);
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(reader.join().unwrap(), text);
+        unsafe {
+            libc::close(pipes[0]);
+        }
+        // A failed write leaves the unwritten count in RDX.
+        let remaining = unsafe {
+            let write: unsafe extern "C" fn(u64, u64, u64) -> u64 = std::mem::transmute(write);
+            write(pipes[1] as u64, text.as_ptr() as u64, text.len() as u64)
+        };
+        assert_eq!(remaining, text.len() as u64);
+    }
 }

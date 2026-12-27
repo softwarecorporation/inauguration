@@ -90,9 +90,17 @@ def read_frame(path, backend):
     data = pathlib.Path(path).read_bytes()
     if not data:
         return None, backend + '-frame-missing'
-    if (len(data) != 13 or data[:4] != b'INR1' or data[4] not in (1, 2, 3, 4)
-            or (data[4] == 2 and int.from_bytes(data[5:], 'little', signed=True) not in (0, 1))
-            or (data[4] == 3 and data[5:] != bytes(8))):
+    if len(data) < 13 or data[:4] != b'INR1' or data[4] not in (1, 2, 3, 4, 5):
+        return None, backend + '-frame-malformed'
+    value = int.from_bytes(data[5:13], 'little', signed=True)
+    if data[4] == 5:
+        # A String record states its byte length in the payload and carries
+        # exactly that many bytes after the header.
+        if value < 0 or len(data) != 13 + value:
+            return None, backend + '-frame-malformed'
+    elif (len(data) != 13
+          or (data[4] == 2 and value not in (0, 1))
+          or (data[4] == 3 and data[5:] != bytes(8))):
         return None, backend + '-frame-malformed'
     return data, None
 

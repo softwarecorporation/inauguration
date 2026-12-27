@@ -28,6 +28,10 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
     match source {
         Typ::Named(name) if name.starts_with("#rust-source-signature:") => match name.as_str() {
             "#rust-source-signature:std:string:String" => Some(Typ::String),
+            // A path is stored as its text.
+            "#rust-source-signature:std:path:PathBuf" | "#rust-source-signature:std:path:Path" => {
+                Some(Typ::String)
+            }
             _ => crate::core_ir::source_types::nominal_identity(name)
                 .map(|identity| Typ::Named(identity.into())),
         },

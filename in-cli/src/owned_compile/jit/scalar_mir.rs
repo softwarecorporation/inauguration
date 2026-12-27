@@ -64,6 +64,7 @@ pub(super) fn try_lower(
         code,
         entry_offset: Some(entry_offset),
         exports: Vec::new(),
+        internal_refs: Vec::new(),
         function_offsets: exports
             .into_iter()
             .map(|(name, offset, _)| (name, offset))

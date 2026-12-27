@@ -17,6 +17,7 @@ use syn::parse::Parser;
 
 mod callable_bounds;
 mod collections;
+mod derive_macros;
 mod enums;
 mod function_access;
 mod imports;
@@ -210,6 +211,32 @@ fn lower_file_items_at(
         access,
     } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0)?;
     let module = &mut artifact.semantic;
+    // A standard library function the engine owns is called through its
+    // wrapper, never lowered from the library's source, when a call names it
+    // by its full path and the program declares no function of that path. A
+    // program's own function of that name is called.
+    let declared: HashSet<String> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Function { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        let Expr::Call { callee, .. } = expr else {
+            return;
+        };
+        let Expr::Ident(name) = callee.as_mut() else {
+            return;
+        };
+        if declared.contains(name.as_str()) {
+            return;
+        }
+        if let Some(public) = crate::native_emit::stdlib_wrappers::canonical_surface(name) {
+            *name = public.into();
+        }
+    });
     let references = module
         .decls
         .iter()
@@ -941,6 +968,7 @@ fn lower_file_items_at_visited(
                 };
                 retain_generic_scope(&mut declaration, declared_type_parameters(&s.generics));
                 decls.push(declaration);
+                derive_macros::expand_struct(s, &file.items, base_dir, &mut decls);
             }
             syn::Item::Fn(f) => {
                 let mut function = f.clone();
@@ -952,9 +980,7 @@ fn lower_file_items_at_visited(
                 let callables = callable_bounds::obligations(file, &function).map(|values| {
                     values.map(|values| crate::core_ir::rust_generics::callable_bounds(&values))
                 });
-                let traits = type_aliases::generic_trait_bounds(&function).map(|values| {
-                    values.map(|values| crate::core_ir::rust_generics::trait_bounds(&values))
-                });
+                let traits = type_aliases::generic_trait_bounds(&function);
                 let mut declaration = lower_fn(function);
                 if let (Some(arity), Decl::Function { body, .. }) =
                     (explicit_arity, &mut declaration)
@@ -967,7 +993,7 @@ fn lower_file_items_at_visited(
                         }),
                     );
                 }
-                for obligations in [obligations, callables, traits] {
+                for obligations in [obligations, callables] {
                     match obligations {
                         Ok(Some(obligations)) => {
                             if let Decl::Function { body, .. } = &mut declaration {
@@ -988,6 +1014,66 @@ fn lower_file_items_at_visited(
                         }
                         Ok(None) => {}
                     }
+                }
+                // Proved bounds replace the catch-all marker as before. Bounds on
+                // traits outside this file's catalog defer to their uses instead
+                // of refusing the function, and travel as a second marker when
+                // both kinds are present.
+                match traits {
+                    Ok(Some(bounds)) => {
+                        if let Decl::Function { body, .. } = &mut declaration
+                            && body.iter().any(|statement| {
+                                matches!(
+                                    statement,
+                                    Stmt::Expr(Expr::Unary { op, expr })
+                                        if *op == crate::core_ir::rust_generics::CONSTRAINTS
+                                            && matches!(expr.as_ref(), Expr::UnitLit)
+                                )
+                            })
+                        {
+                            if !bounds.proved.is_empty() {
+                                let op =
+                                    crate::core_ir::rust_generics::trait_bounds(&bounds.proved);
+                                for statement in body.iter_mut() {
+                                    if let Stmt::Expr(Expr::Unary { op: existing, .. }) = statement
+                                        && *existing == crate::core_ir::rust_generics::CONSTRAINTS
+                                    {
+                                        *existing = op.clone();
+                                    }
+                                }
+                            }
+                            if !bounds.deferred.is_empty() {
+                                let deferred = crate::core_ir::rust_generics::deferred_bounds(
+                                    &bounds.deferred,
+                                );
+                                if bounds.proved.is_empty() {
+                                    for statement in body.iter_mut() {
+                                        if let Stmt::Expr(Expr::Unary { op: existing, .. }) =
+                                            statement
+                                            && *existing
+                                                == crate::core_ir::rust_generics::CONSTRAINTS
+                                        {
+                                            *existing = deferred.clone();
+                                        }
+                                    }
+                                } else {
+                                    body.insert(
+                                        0,
+                                        Stmt::Expr(Expr::Unary {
+                                            op: deferred,
+                                            expr: Box::new(Expr::UnitLit),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(proof) => {
+                        if let Decl::Function { body, .. } = &mut declaration {
+                            body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
+                        }
+                    }
+                    Ok(None) => {}
                 }
                 decls.push(declaration);
             }
@@ -1015,6 +1101,7 @@ fn lower_file_items_at_visited(
                 } else if let Some(decl) = lower_enum(e) {
                     decls.push(decl);
                 }
+                derive_macros::expand_enum(e, &file.items, base_dir, &mut decls);
             }
             syn::Item::Use(u) => uses.push(u.clone()),
             syn::Item::Const(c) => {
@@ -1445,6 +1532,25 @@ fn rewrite_global_references(
     }
 }
 
+/// A loop in the position of a value runs for its effect where it stands and
+/// has no value. A block keeps it in place: a closure there would have to
+/// capture what the loop assigns.
+fn void_loop_expression(body: Vec<Stmt>) -> Expr {
+    Expr::Block { body, result: None }
+}
+
+/// A `break` or `continue` with a label names an outer loop. A loop carries no
+/// label in the intermediate code, so such a jump is refused: without its
+/// label it would leave the innermost loop.
+fn labelled_jump(kind: &str) -> Expr {
+    Expr::Ident(
+        crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+            "labelled `{kind}` is not supported"
+        ))
+        .symbol(),
+    )
+}
+
 fn lower_initializer(expr: &syn::Expr, typ: &Typ, locals: &mut HashMap<String, String>) -> Expr {
     if let syn::Expr::Block(block) = expr {
         return Expr::Call {
@@ -1598,6 +1704,7 @@ fn alias_fn(decls: &mut Vec<Decl>, full: &str, short: &str, file: &syn::File, ro
                         || crate::core_ir::rust_generics::is_neg_bounds(op)
                         || crate::core_ir::rust_generics::is_callable_bounds(op)
                         || crate::core_ir::rust_generics::is_trait_bounds(op)
+                        || crate::core_ir::rust_generics::is_deferred_bounds(op)
                         || crate::core_ir::rust_generics::decode_explicit_arity(op).is_some()
                         || crate::core_ir::rust_callables::is_declaration(op))
                         && matches!(expr.as_ref(), Expr::UnitLit)
@@ -2279,7 +2386,10 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 .collect();
             let ret = match &f.sig.output {
                 syn::ReturnType::Default => Typ::Void,
-                syn::ReturnType::Type(_, ty) => map_type(ty),
+                syn::ReturnType::Type(_, ty) => {
+                    let _inputs = type_aliases::return_inputs(&f.sig, &params);
+                    map_type(ty)
+                }
             };
             let mut local_types = HashMap::new();
             // Add self type to local types for method dispatch
@@ -2493,7 +2603,7 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
     let name = f.sig.ident.to_string();
     let signature_locals = signature_length_locals(&f.sig);
     let _length_shadows = LengthShadowScope::new(&signature_locals);
-    let params = f
+    let params: Vec<_> = f
         .sig
         .inputs
         .iter()
@@ -2512,7 +2622,10 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
         .collect();
     let ret = match &f.sig.output {
         syn::ReturnType::Default => Typ::Void,
-        syn::ReturnType::Type(_, ty) => map_type(ty),
+        syn::ReturnType::Type(_, ty) => {
+            let _inputs = type_aliases::return_inputs(&f.sig, &params);
+            map_type(ty)
+        }
     };
     let mut body = lower_block_with_types(&f.block, local_types);
     match type_aliases::source_callable_signature(&f.sig) {
@@ -3189,7 +3302,9 @@ fn length_pattern_locals(
     fn add(pattern: &syn::Pat, locals: &mut HashMap<String, String>) {
         match pattern {
             syn::Pat::Ident(value) => {
-                locals.insert(format!("{LENGTH_LOCAL}{}", value.ident), String::new());
+                let name = value.ident.to_string();
+                locals.remove(&name);
+                locals.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
                 if let Some((_, pattern)) = &value.subpat {
                     add(pattern, locals);
                 }
@@ -3336,14 +3451,116 @@ fn opaque_macro_dependencies(mac: &syn::Macro, local_types: &HashMap<String, Str
         });
     }
     crate::core_bindings::normalize_function(&mut [], &mut temporary, &locals);
-    let dependencies = crate::lower_core::collect_free_vars(&temporary, &[])
+    let dependencies: Vec<Expr> = crate::lower_core::collect_free_vars(&temporary, &[])
         .into_iter()
         .filter(|name| locals.contains(name))
         .map(Expr::Ident)
         .collect();
-    Expr::Call {
+    let unsupported = || Expr::Call {
         callee: Box::new(Expr::Ident(crate::core_ir::UNSUPPORTED_DEFINED_BODY.into())),
-        args: dependencies,
+        args: dependencies.clone(),
+    };
+    let operands = assembly_operands(mac);
+    if operands.reads.is_empty() && operands.writes.is_empty() {
+        return unsupported();
+    }
+    // The inputs of the assembly are read where it stands, and each output
+    // variable is assigned after it.
+    let mut body: Vec<Stmt> = operands
+        .reads
+        .iter()
+        .map(|name| Stmt::Expr(Expr::Ident(name.clone())))
+        .collect();
+    body.push(Stmt::Expr(unsupported()));
+    body.extend(
+        operands
+            .writes
+            .iter()
+            .map(|name| Stmt::Assign(name.clone(), unsupported())),
+    );
+    Expr::Block { body, result: None }
+}
+
+/// What the inputs and outputs of the standard `asm!` macro name: the
+/// variables its inputs read before the assembly runs, and the variables its
+/// outputs assign after it. Only `core::arch::asm!` and `std::arch::asm!`
+/// count. A macro of the program that is named `asm` is not the assembly of
+/// the standard library and names nothing.
+#[derive(Default)]
+struct AssemblyOperands {
+    reads: Vec<String>,
+    writes: Vec<String>,
+}
+
+fn assembly_operands(mac: &syn::Macro) -> AssemblyOperands {
+    let segments: Vec<_> = mac.path.segments.iter().collect();
+    let standard = segments.len() == 3
+        && matches!(segments[0].ident.to_string().as_str(), "core" | "std")
+        && segments[1].ident == "arch"
+        && segments[2].ident == "asm"
+        && segments.iter().all(|segment| segment.arguments.is_none())
+        && !ambiguous_primitive_root(&mac.path);
+    let mut operands = AssemblyOperands::default();
+    if !standard {
+        return operands;
+    }
+    let tokens: Vec<proc_macro2::TokenTree> = mac.tokens.clone().into_iter().collect();
+    for operand in tokens.split(
+        |token| matches!(token, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ','),
+    ) {
+        // `in("x0") value`, `out("x1") place` or `inout("x2") value => place`
+        let [
+            proc_macro2::TokenTree::Ident(kind),
+            proc_macro2::TokenTree::Group(register),
+            place @ ..,
+        ] = operand
+        else {
+            continue;
+        };
+        if register.delimiter() != proc_macro2::Delimiter::Parenthesis {
+            continue;
+        }
+        let (read, write) = match kind.to_string().as_str() {
+            "in" => (Some(place), None),
+            "out" | "lateout" => (None, Some(place)),
+            // An operand that is both read and written, or read from one
+            // place and written to another: `inout("x") from => to`.
+            "inout" | "inlateout" => match split_place(place) {
+                Some((from, to)) => (Some(from), Some(to)),
+                None => (Some(place), Some(place)),
+            },
+            _ => continue,
+        };
+        operands.reads.extend(read.and_then(bare_place));
+        operands.writes.extend(write.and_then(bare_place));
+    }
+    operands
+}
+
+/// The two places of `value => place`, in an operand that is both read and
+/// written.
+fn split_place(
+    place: &[proc_macro2::TokenTree],
+) -> Option<(&[proc_macro2::TokenTree], &[proc_macro2::TokenTree])> {
+    place
+        .windows(2)
+        .position(|tokens| {
+            matches!(
+                tokens,
+                [proc_macro2::TokenTree::Punct(first), proc_macro2::TokenTree::Punct(second)]
+                    if first.as_char() == '=' && second.as_char() == '>'
+            )
+        })
+        .map(|at| (&place[..at], &place[at + 2..]))
+}
+
+/// The variable a place names, when the place is that variable alone. A
+/// field or an element of a variable is not the variable, and `_` is no
+/// variable.
+fn bare_place(place: &[proc_macro2::TokenTree]) -> Option<String> {
+    match place {
+        [proc_macro2::TokenTree::Ident(name)] if *name != "_" => Some(name.to_string()),
+        _ => None,
     }
 }
 
@@ -4070,6 +4287,25 @@ fn lower_tail_expr_with_types(
     }
 }
 
+fn match_locals(
+    pattern: &syn::Pat,
+    scrutinee: &syn::Expr,
+    locals: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut inner = length_pattern_locals(pattern, locals);
+    // A direct binder receives the whole scrutinee. A nested binder receives
+    // only a component, whose type cannot be inferred from the outer name.
+    if let syn::Pat::Ident(binding) = pattern
+        && binding.by_ref.is_none()
+        && let syn::Expr::Path(source) = scrutinee
+        && let Some(name) = source.path.get_ident()
+        && let Some(hint) = locals.get(&name.to_string())
+    {
+        inner.insert(binding.ident.to_string(), hint.clone());
+    }
+    inner
+}
+
 fn lower_match_with_types(
     value: &syn::ExprMatch,
     tail: bool,
@@ -4082,7 +4318,7 @@ fn lower_match_with_types(
         .iter()
         .map(|arm| {
             let mut body = Vec::new();
-            let mut inner = length_pattern_locals(&arm.pat, local_types);
+            let mut inner = match_locals(&arm.pat, &value.expr, local_types);
             let guard = arm
                 .guard
                 .as_ref()
@@ -4100,6 +4336,43 @@ fn lower_match_with_types(
         })
         .collect();
     out.push(Stmt::Match { scrutinee, arms });
+}
+
+/// The loop statement of a `while`. `while let Pat = Expr { ... }` loops
+/// while the value matches: every turn matches the value again and breaks
+/// when it does not, so a `continue` tests the value once more.
+fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, String>) -> Stmt {
+    if let syn::Expr::Let(expr_let) = &*w.cond {
+        let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
+        let body = lower_block_no_implicit_return_with_types(
+            &w.body,
+            &mut match_locals(&expr_let.pat, &expr_let.expr, local_types),
+        );
+        return Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: vec![Stmt::Match {
+                scrutinee,
+                arms: vec![
+                    MatchArm {
+                        guard: None,
+                        pattern: enums::pattern(&expr_let.pat),
+                        body,
+                    },
+                    MatchArm {
+                        guard: None,
+                        pattern: "_".to_string(),
+                        body: vec![Stmt::Break],
+                    },
+                ],
+            }],
+        };
+    }
+    Stmt::Loop {
+        kind: LoopKind::While,
+        cond: Some(lower_expr_with_types(&w.cond, local_types)),
+        body: lower_block_no_implicit_return_with_types(&w.body, local_types),
+    }
 }
 
 fn lower_if_with_types(
@@ -4128,7 +4401,7 @@ fn lower_if_with_types(
         let then_body = lower_block_inner_with_types(
             &eif.then_branch,
             tail,
-            &mut length_pattern_locals(&expr_let.pat, local_types),
+            &mut match_locals(&expr_let.pat, &expr_let.expr, local_types),
         );
         let else_body = eif
             .else_branch
@@ -4174,6 +4447,12 @@ fn lower_expr_stmt(
         syn::Expr::Paren(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Group(value) => lower_expr_stmt(&value.expr, out, local_types),
         syn::Expr::Return(ret) => lower_return_expr(ret.expr.as_deref(), out, local_types),
+        syn::Expr::Break(value) if value.label.is_some() => {
+            out.push(Stmt::Expr(labelled_jump("break")))
+        }
+        syn::Expr::Continue(value) if value.label.is_some() => {
+            out.push(Stmt::Expr(labelled_jump("continue")))
+        }
         syn::Expr::Break(_) => out.push(Stmt::Break),
         syn::Expr::Continue(_) => out.push(Stmt::Continue),
         syn::Expr::Try(try_expr) => {
@@ -4210,13 +4489,7 @@ fn lower_expr_stmt(
                 body: prefix,
             });
         }
-        syn::Expr::While(w) => {
-            out.push(Stmt::Loop {
-                kind: LoopKind::While,
-                cond: Some(lower_expr_with_types(&w.cond, local_types)),
-                body: lower_block_no_implicit_return_with_types(&w.body, local_types),
-            });
-        }
+        syn::Expr::While(w) => out.push(lower_while_with_types(w, local_types)),
         syn::Expr::Loop(l) => {
             out.push(Stmt::Loop {
                 kind: LoopKind::Infinite,
@@ -4231,6 +4504,11 @@ fn lower_expr_stmt(
         syn::Expr::Binary(assign) if assign_op_from_binop(&assign.op).is_some() => {
             assignment::lower_compound(assign, out, local_types)
         }
+        // The inputs of `asm!` are read and its outputs assigned where it stands.
+        syn::Expr::Macro(_) => match lower_expr_with_types(expr, local_types) {
+            Expr::Block { body, result: None } => out.extend(body),
+            expr => out.push(Stmt::Expr(expr)),
+        },
         _ => out.push(Stmt::Expr(lower_expr_with_types(expr, local_types))),
     }
 }
@@ -5089,7 +5367,7 @@ fn lower_expr_with_types_inner(
                 .arms
                 .iter()
                 .map(|arm| {
-                    let mut inner = length_pattern_locals(&arm.pat, local_types);
+                    let mut inner = match_locals(&arm.pat, &value.expr, local_types);
                     MatchValueArm {
                         pattern: enums::pattern(&arm.pat),
                         guard: arm
@@ -5112,48 +5390,31 @@ fn lower_expr_with_types_inner(
             .map(|inner| lower_expr_with_types(inner, local_types))
             .unwrap_or(Expr::IntLit(0)),
         syn::Expr::Assign(_) => assignment::expression(expr, local_types),
-        syn::Expr::Break(b) => b
+        syn::Expr::Break(value) if value.label.is_some() => labelled_jump("break"),
+        syn::Expr::Continue(value) if value.label.is_some() => labelled_jump("continue"),
+        syn::Expr::Break(value) => value
             .expr
             .as_ref()
             .map(|inner| lower_expr_with_types(inner, local_types))
             .unwrap_or(Expr::IntLit(0)),
         syn::Expr::Continue(_) | syn::Expr::Infer(_) | syn::Expr::Yield(_) => Expr::IntLit(0),
-        syn::Expr::ForLoop(f) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::For {
-                    binding: match f.pat.as_ref() {
-                        syn::Pat::Ident(pattern) => pattern.ident.to_string(),
-                        pattern => pattern.to_token_stream().to_string(),
-                    },
+        syn::Expr::ForLoop(f) => void_loop_expression(vec![Stmt::Loop {
+            kind: LoopKind::For {
+                binding: match f.pat.as_ref() {
+                    syn::Pat::Ident(pattern) => pattern.ident.to_string(),
+                    pattern => pattern.to_token_stream().to_string(),
                 },
-                cond: Some(lower_expr_with_types(&f.expr, local_types)),
-                body: lower_block_no_implicit_return_with_types(&f.body, local_types),
-            }],
-            captures: vec![],
-        },
-        syn::Expr::Loop(l) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::Infinite,
-                cond: None,
-                body: lower_block_no_implicit_return_with_types(&l.body, local_types),
-            }],
-            captures: vec![],
-        },
+            },
+            cond: Some(lower_expr_with_types(&f.expr, local_types)),
+            body: lower_block_no_implicit_return_with_types(&f.body, local_types),
+        }]),
+        syn::Expr::Loop(l) => void_loop_expression(vec![Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: lower_block_no_implicit_return_with_types(&l.body, local_types),
+        }]),
         syn::Expr::Let(l) => lower_expr_with_types(&l.expr, local_types),
-        syn::Expr::While(w) => Expr::Closure {
-            params: vec![],
-            ret: Typ::Void,
-            body: vec![Stmt::Loop {
-                kind: LoopKind::While,
-                cond: Some(lower_expr_with_types(&w.cond, local_types)),
-                body: lower_block_no_implicit_return_with_types(&w.body, local_types),
-            }],
-            captures: vec![],
-        },
+        syn::Expr::While(w) => void_loop_expression(vec![lower_while_with_types(w, local_types)]),
         syn::Expr::Struct(s) => {
             enums::record_value(s, local_types).unwrap_or_else(|| Expr::StructInit {
                 name: match map_type(&syn::Type::Path(syn::TypePath {
@@ -6115,6 +6376,66 @@ fn main() {
             .expect("main");
         let src = format!("{body:?}");
         assert!(src.contains("Break"), "expected Stmt::Break: {src}");
+    }
+
+    #[test]
+    fn while_let_binding_shadows_receiver_hint_but_preserves_length_marker_and_outer_scope() {
+        let file = syn::parse_file("").unwrap();
+        let _aliases = type_aliases::Frame::root(type_aliases::Catalog::new(&file)).enter();
+        let mut locals = HashMap::from([("value".into(), "String".into())]);
+        let outer = locals.clone();
+        let parse: syn::Expr = syn::parse_str("value.parse::<u64>()").unwrap();
+        let owned_parse = Expr::Call {
+            callee: Box::new(Expr::Ident(integer_parse::U64_PARSE.into())),
+            args: vec![Expr::Ident("value".into()), rust_integer_literal(10, "u32")],
+        };
+        assert_eq!(lower_fallible_expr(&parse, &mut locals), owned_parse);
+
+        let loop_expr: syn::ExprWhile = syn::parse_str(
+            "while let Some(value) = next(value) { opaque!(value); value.parse::<u64>(); }",
+        )
+        .unwrap();
+        let lowered = lower_while_with_types(&loop_expr, &mut locals);
+        assert_eq!(locals, outer, "the pattern must not change the outer scope");
+        assert_eq!(lower_fallible_expr(&parse, &mut locals), owned_parse);
+
+        let Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body,
+        } = lowered
+        else {
+            panic!("expected a while-let loop");
+        };
+        let [Stmt::Match { scrutinee, arms }] = body.as_slice() else {
+            panic!("expected the loop's pattern match: {body:?}");
+        };
+        assert_eq!(
+            scrutinee,
+            &Expr::Call {
+                callee: Box::new(Expr::Ident("next".into())),
+                args: vec![Expr::Ident("value".into())],
+            }
+        );
+        assert_eq!(
+            arms[0].body[0],
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(crate::core_ir::UNSUPPORTED_DEFINED_BODY.into())),
+                args: vec![Expr::Ident("value".into())],
+            }),
+            "the length-local marker must retain the pattern binder as a macro dependency"
+        );
+        assert_eq!(
+            arms[0].body[1],
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(format!(
+                    "{}parse",
+                    crate::core_ir::METHOD_PREFIX
+                ))),
+                args: vec![Expr::Ident("value".into())],
+            }),
+            "the pattern binder must not inherit the outer String receiver hint"
+        );
     }
 
     #[test]
@@ -8202,6 +8523,146 @@ mod opaque_macro_dependency_tests {
     }
 }
 
+#[test]
+fn the_assembly_of_the_standard_library_names_its_inputs_and_outputs() {
+    let is_unsupported = |callee: &Expr| {
+        matches!(
+            callee,
+            Expr::Ident(name) if name == crate::core_ir::UNSUPPORTED_DEFINED_BODY
+        )
+    };
+    for (source, reads, writes) in [
+        (
+            "std::arch::asm!(\"mov x0, #1\", in(\"x1\") given, lateout(\"x0\") result)",
+            vec!["given"],
+            vec!["result"],
+        ),
+        (
+            "core::arch::asm!(\"\", out(\"x1\") first, in(\"x0\") value, out(\"x27\") _, clobber_abi(\"C\"))",
+            vec!["value"],
+            vec!["first"],
+        ),
+        (
+            "::core::arch::asm!(\"\", inlateout(\"x\") from => to)",
+            vec!["from"],
+            vec!["to"],
+        ),
+        (
+            "std::arch::asm!(\"\", inout(\"x\") both)",
+            vec!["both"],
+            vec!["both"],
+        ),
+        (
+            "std::arch::asm!(\"\", in(\"x0\") value)",
+            vec!["value"],
+            vec![],
+        ),
+        (
+            "std::arch::asm!(\"\", out(\"x1\") row.value)",
+            vec![],
+            vec![],
+        ),
+        (
+            "std::arch::asm!(\"\", out(\"x1\") values[0])",
+            vec![],
+            vec![],
+        ),
+    ] {
+        let syn::Expr::Macro(mac) = syn::parse_str(source).unwrap() else {
+            panic!()
+        };
+        let lowered = opaque_macro_dependencies(&mac.mac, &HashMap::new());
+        if reads.is_empty() && writes.is_empty() {
+            assert!(
+                matches!(&lowered, Expr::Call { callee, .. } if is_unsupported(callee)),
+                "{source}: {lowered:?}"
+            );
+            continue;
+        }
+        let Expr::Block { body, result: None } = &lowered else {
+            panic!("{source}: {lowered:?}")
+        };
+        let mut statements = body.iter();
+        for name in &reads {
+            assert!(
+                matches!(statements.next(), Some(Stmt::Expr(Expr::Ident(read))) if read == name),
+                "{source}: {lowered:?}"
+            );
+        }
+        assert!(
+            matches!(statements.next(), Some(Stmt::Expr(Expr::Call { callee, .. })) if is_unsupported(callee)),
+            "{source}: {lowered:?}"
+        );
+        for name in &writes {
+            assert!(
+                matches!(statements.next(), Some(Stmt::Assign(written, Expr::Call { callee, .. })) if written == name && is_unsupported(callee)),
+                "{source}: {lowered:?}"
+            );
+        }
+        assert!(statements.next().is_none(), "{source}: {lowered:?}");
+    }
+    // A macro that is not the assembly of the standard library names nothing.
+    for source in [
+        "asm!(\"\", out(\"x1\") first)",
+        "arch::asm!(\"\", out(\"x1\") first)",
+        "foo::asm!(\"\", out(\"x1\") first)",
+        "opaque!(\"\", out(\"x1\") first)",
+    ] {
+        let syn::Expr::Macro(mac) = syn::parse_str(source).unwrap() else {
+            panic!()
+        };
+        let lowered = opaque_macro_dependencies(&mac.mac, &HashMap::new());
+        assert!(
+            matches!(&lowered, Expr::Call { callee, .. } if is_unsupported(callee)),
+            "{source}: {lowered:?}"
+        );
+    }
+}
+
+#[test]
+fn the_initialization_proof_sees_the_inputs_and_the_outputs_of_the_assembly() {
+    let refused = |source: &str| {
+        let module = parse_rust_source(source).unwrap();
+        let errors = crate::core_ir_verifier::initialization_errors_by_function(&module.decls);
+        assert!(
+            errors.contains_key("step"),
+            "{source} was accepted: {errors:?}"
+        );
+    };
+    let accepted = |source: &str| {
+        let module = parse_rust_source(source).unwrap();
+        let errors = crate::core_ir_verifier::initialization_errors_by_function(&module.decls);
+        assert!(!errors.contains_key("step"), "{source}: {errors:?}");
+    };
+    // An input is read before any output is assigned.
+    for body in [
+        "in(\"rax\") value",
+        "inout(\"rax\") value",
+        "inlateout(\"rax\") value => other",
+    ] {
+        refused(&format!(
+            "fn step(){{let mut value:i64;let other:i64=1;unsafe{{std::arch::asm!(\"\",{body});}}}}"
+        ));
+    }
+    // A macro that is not the assembly of the standard library assigns nothing.
+    for mac in ["asm", "arch::asm", "other::asm"] {
+        refused(&format!(
+            "fn step(){{let mut value:i64;{mac}!(\"\",out(\"x0\") value);value}}"
+        ));
+    }
+    // An element of a variable is not the variable.
+    refused(
+        "fn step(){let mut values:[i64;2];unsafe{std::arch::asm!(\"\",out(\"rax\") values[0]);}values[1]}",
+    );
+    // Each output is assigned once the inputs are read.
+    accepted(
+        "fn step(){let mut value:i64=1;unsafe{std::arch::asm!(\"\",inout(\"rax\") value);}value}",
+    );
+    accepted(
+        "fn step(){let from:i64=1;let to:i64;unsafe{std::arch::asm!(\"\",inout(\"rax\") from => to);}to}",
+    );
+}
+
 #[cfg(test)]
 mod direct_integer_cast_source_tests {
     use super::*;
@@ -8347,7 +8808,7 @@ mod forwarding_generic_contract_tests {
         let Decl::Function { body, .. } = declaration else {
             panic!("function")
         };
-        body.iter().filter(|stmt|matches!(stmt,Stmt::Expr(Expr::Unary{op,expr})if (op==crate::core_ir::rust_generics::CONSTRAINTS || crate::core_ir::rust_generics::is_neg_bounds(op)) && matches!(expr.as_ref(),Expr::UnitLit))).cloned().collect()
+        body.iter().filter(|stmt|matches!(stmt,Stmt::Expr(Expr::Unary{op,expr})if (op==crate::core_ir::rust_generics::CONSTRAINTS || crate::core_ir::rust_generics::is_neg_bounds(op) || crate::core_ir::rust_generics::is_deferred_bounds(op)) && matches!(expr.as_ref(),Expr::UnitLit))).cloned().collect()
     }
     #[test]
     fn chained_forwarders_preserve_typed_neg_contract_and_source_namespaces() {

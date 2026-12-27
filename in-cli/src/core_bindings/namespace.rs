@@ -465,6 +465,12 @@ fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) 
                 }
                 *op = crate::core_ir::rust_generics::trait_bounds(&obligations);
             }
+            if let Some(mut receivers) = crate::core_ir::rust_generics::decode_deferred_bounds(op) {
+                for receiver in &mut receivers {
+                    typ(receiver, names, generics);
+                }
+                *op = crate::core_ir::rust_generics::deferred_bounds(&receivers);
+            }
             if let Some(mut call) = crate::core_ir::rust_generics::decode_bound_method(op) {
                 typ(&mut call.receiver, names, generics);
                 trait_method(&mut call.method, names, generics);

@@ -2,7 +2,7 @@ use super::decl::{
     has_empty_braces, parse_class_block, parse_component_block, parse_extern_fn_block,
     parse_fn_block, parse_interface_block, parse_struct_block,
 };
-use super::expr::parse_expr;
+use super::expr::parse_module_expr;
 use super::lexer::{is_core_decl_item, normalize_human_in_source, split_top_level_items};
 use super::surface::{
     binding_decl, in_standard_import_bindings, normalize_import_path, parse_in_surface_info,
@@ -21,10 +21,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 struct ParsedInModule {
+    string_adapter: bool,
     module: UnifiedModule,
     pending_globals: HashSet<String>,
     empty_brace_fns: HashSet<String>,
-    string_adapter: bool,
+    /// Each name this file received from a package its `use` lines import,
+    /// with the import that provided it.
+    package_decls: HashMap<String, String>,
+}
+
+fn declaration_name(decl: &Decl) -> Option<&str> {
+    match decl {
+        Decl::Function { name, .. }
+        | Decl::Struct { name, .. }
+        | Decl::Class { name, .. }
+        | Decl::Global { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 fn parse_module_from_blocks<'a>(
@@ -132,7 +145,7 @@ fn parse_module_from_blocks<'a>(
                 } else {
                     (lhs.to_string(), None)
                 };
-                let init = parse_expr(rhs.trim_end_matches(';').trim());
+                let init = parse_module_expr(rhs.trim_end_matches(';').trim());
                 if typ.is_none() {
                     pending_globals.insert(name.clone());
                 }
@@ -161,7 +174,7 @@ fn parse_module_from_blocks<'a>(
                 } else {
                     (lhs.to_string(), None)
                 };
-                let init = parse_expr(rhs.trim_end_matches(';').trim());
+                let init = parse_module_expr(rhs.trim_end_matches(';').trim());
                 if typ.is_none() {
                     pending_globals.insert(name.clone());
                 }
@@ -188,6 +201,7 @@ fn parse_module_from_blocks<'a>(
         module: UnifiedModule::new(decls),
         pending_globals,
         empty_brace_fns,
+        package_decls: HashMap::new(),
         string_adapter: false,
     })
 }
@@ -226,12 +240,14 @@ fn parse_in_module_from_items(
         pending_globals,
         empty_brace_fns,
         mut string_adapter,
+        ..
     } = parse_module_from_blocks(
         items.iter().filter(|(_, text)| is_core_decl_item(text)),
         counts,
     )?;
     module.identity = identity;
     let mut std_decls = Vec::new();
+    let mut package_decls: HashMap<String, String> = HashMap::new();
     for import in surface.imports {
         std_decls.extend(
             in_standard_import_bindings(&import)
@@ -247,34 +263,41 @@ fn parse_in_module_from_items(
             crate::package_lock::load_package_lock(&lock_root.lock_path).ok()
         });
         for import in &surface.semantic_imports {
-            let resolved = crate::package_manifest::resolve_semantic_imports(
-                std::slice::from_ref(import),
-                Some(&manifest),
-            );
-            let mut imported_manifest = manifest.clone();
-            imported_manifest.dependencies.retain(|key, _| {
-                resolved
-                    .iter()
-                    .any(|item| item.dependency.as_ref() == Some(key))
-            });
-            let runtimes = crate::package_runtime::collect_package_exports_for_manifest(
-                &root.root,
-                &imported_manifest,
-                lock.as_ref(),
-            );
-            for binding in crate::package_extern::package_import_bindings_for_semantic_import(
+            let decls = crate::package_extern::import_decls(
                 import,
                 &root.root,
                 &manifest,
                 lock.as_ref(),
-            ) {
-                let mut declaration = binding_decl(&binding);
-                if let Some(runtime) = runtimes.get(&binding.name) {
-                    string_adapter |=
-                        crate::package_runtime::lower_string_adapter(&mut declaration, runtime)?;
-                }
-                std_decls.push(declaration);
+                &module.decls,
+                &mut string_adapter,
+            )
+            .map_err(|error| format!(".in: use {import}: {error}"))?;
+            // Merging files keeps one declaration per package name, so a
+            // declaration of this file must not share that name.
+            if let Some(name) = decls.iter().filter_map(declaration_name).find(|name| {
+                module
+                    .decls
+                    .iter()
+                    .any(|decl| declaration_name(decl) == Some(name))
+            }) {
+                return Err(format!(
+                    ".in: use {import}: duplicate top-level name: `{name}` is a package function and is declared here too"
+                ));
             }
+            let identity = crate::package_extern::package_identity(
+                import,
+                &root.root,
+                &manifest,
+                lock.as_ref(),
+            )
+            .unwrap_or_else(|| import.to_string());
+            package_decls.extend(
+                decls
+                    .iter()
+                    .filter_map(declaration_name)
+                    .map(|name| (name.to_string(), identity.clone())),
+            );
+            std_decls.extend(decls);
         }
     }
     for binding in &surface.semantic_bindings {
@@ -291,6 +314,7 @@ fn parse_in_module_from_items(
     Ok(ParsedInModule {
         module,
         pending_globals,
+        package_decls,
         empty_brace_fns,
         string_adapter,
     })
@@ -303,6 +327,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
         mut pending_globals,
         empty_brace_fns,
         string_adapter,
+        ..
     } = parsed;
     if string_adapter {
         module
@@ -323,6 +348,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
             }
         }
     }
+    crate::core_ir::float32::materialize_unused_literals(&mut module);
     if let Some(duplicate) = duplicate_top_level_names(&module).first() {
         return Err(format!(".in: duplicate top-level name: {duplicate}"));
     }
@@ -389,6 +415,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
     }
     desugar_method_calls(&mut module);
     inline_const_values(&mut module);
+    super::record_view::lower(&mut module)?;
     validate_module(&module, require_main)?;
     Ok(module)
 }
@@ -601,25 +628,44 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
         .pop()
         .ok_or_else(|| format!("{}: missing root module", path.display()))?;
     let identity = root.module.identity.clone();
+    // A name that more than one file imports from one package is listed once,
+    // with the package it comes from. Two packages that offer the same name
+    // would replace each other silently.
+    let mut package_decls = root.package_decls.clone();
+    let mut string_adapter = root.string_adapter;
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
-    let mut string_adapter = false;
-    for parsed in files
-        .into_iter()
-        .map(|(_, parsed)| parsed)
-        .chain(std::iter::once(root))
-    {
-        decls.extend(parsed.module.decls);
+    for parsed in files.into_iter().map(|(_, parsed)| parsed) {
+        string_adapter |= parsed.string_adapter;
+        for decl in parsed.module.decls {
+            let name = declaration_name(&decl).unwrap_or("").to_string();
+            if let Some(import) = parsed.package_decls.get(&name) {
+                if let Some(previous) = package_decls.get(&name) {
+                    if previous == import {
+                        continue;
+                    }
+                    return Err(format!(
+                        "{}: `{name}` is offered by two packages, `{previous}` and `{import}`",
+                        path.display()
+                    ));
+                }
+                package_decls.insert(name.clone(), import.clone());
+            }
+            decls.push(decl);
+        }
         pending_globals.extend(parsed.pending_globals);
         empty_brace_fns.extend(parsed.empty_brace_fns);
-        string_adapter |= parsed.string_adapter;
     }
+    decls.extend(root.module.decls);
+    pending_globals.extend(root.pending_globals);
+    empty_brace_fns.extend(root.empty_brace_fns);
     Ok(ParsedInModule {
         module: UnifiedModule::with_identity(decls, identity),
+        string_adapter,
         pending_globals,
         empty_brace_fns,
-        string_adapter,
+        package_decls,
     })
 }
 

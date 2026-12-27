@@ -1,0 +1,5 @@
+import "../../../../shared/inuit/inuit.in"
+
+fn main(request: Int, report: Int) -> Int {
+    return inuit-render(request, report);
+}
