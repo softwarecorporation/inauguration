@@ -167,6 +167,22 @@ mod tests {
     }
 
     #[test]
+    fn swift_escaped_bindings_still_shadow_fields() {
+        let src = "struct Op { let n: Int; func read(_ `n`: Int) -> Int { n + self.n } }";
+        let local = src
+            .replace("_ `n`:", "_ arg:")
+            .replace("n +", "let `n` = arg\nreturn n +");
+        for source in [src, &local] {
+            let sum = parse(source).unwrap();
+            assert_ne!(sum, parse(&source.replace("n +", "self.n +")).unwrap());
+            assert_eq!(sum, parse(&source.replace("n +", "`n` +")).unwrap());
+        }
+        let f = "func f(_ self: Int) -> Int { self + 1 }";
+        parse(&format!("{src}\n{f}")).unwrap();
+        assert!(parse(&format!("struct Op {{ {f} }}")).is_err());
+    }
+
+    #[test]
     fn swift_value_entry_preserves_abi_and_rejects_unsupported_semantics() {
         let src = include_str!("../../../../fixtures/swift-interop/Span.swift");
         let decls = parse(src).unwrap();

@@ -52,6 +52,14 @@ struct Function<'a> {
     labels: Vec<&'a str>,
 }
 
+impl Function<'_> {
+    fn binding<'a>(&self, text: &'a str) -> Option<&'a str> {
+        // Only methods reserve `self` for the implicit receiver.
+        let name = text.trim_matches('`');
+        (self.owner.is_none() || name != "self").then_some(name)
+    }
+}
+
 #[derive(Default)]
 struct Module<'a> {
     fields: HashMap<&'a str, Vec<&'a str>>,
@@ -190,6 +198,12 @@ impl Module<'_> {
         if params.len() != f.labels.len() {
             return None;
         }
+        for (name, _) in &mut params {
+            let id = f.binding(name)?;
+            if id != name.as_str() {
+                *name = id.into();
+            }
+        }
         if let Some(owner) = f.owner {
             params.insert(0, ("self".into(), Typ::Named(owner.into())));
         }
@@ -209,7 +223,7 @@ impl Module<'_> {
                     if first_named(pattern, "pattern").is_some() {
                         return None;
                     }
-                    let name = node_txt(src, pattern);
+                    let name = f.binding(node_txt(src, pattern))?;
                     let value = expr(stmt.child_by_field_name("value")?)?;
                     let ty = match &value {
                         Expr::StructInit { name, .. } => Typ::Named(name.clone()),
@@ -310,13 +324,14 @@ impl Module<'_> {
                 })
         };
         let text = node_txt(src, n);
+        let id = text.trim_matches('`');
         match (n.kind(), suffixes) {
-            ("simple_identifier" | "self_expression", []) if locals.contains_key(text) => {
-                Some(Expr::Ident(text.into()))
+            ("simple_identifier" | "self_expression", []) if locals.contains_key(id) => {
+                Some(Expr::Ident(id.into()))
             }
             ("simple_identifier", []) => member("self", text),
             (_, [suffix]) if suffix.kind() == "navigation_suffix" => {
-                member(text, field(src, *suffix, "suffix")?)
+                member(id, field(src, *suffix, "suffix")?)
             }
             ("integer_literal", []) => super::super::extract::ast_expr(src, n, SWIFT_AST),
             ("tuple_expression", []) if children(n).count() == 1 => lower(children(n).next()?),
@@ -338,13 +353,11 @@ impl Module<'_> {
                 }
                 let (receiver, name) = match callee {
                     [suffix] if suffix.kind() == "navigation_suffix" => {
-                        (Some(text), field(src, *suffix, "suffix")?)
+                        (Some(id), field(src, *suffix, "suffix")?)
                     }
                     [] if n.kind() == "simple_identifier" => {
                         let name = text;
-                        // Escaping a local with backticks does not change what it shadows.
-                        let bare = name.trim_matches('`');
-                        if locals.keys().any(|id| id.trim_matches('`') == bare) {
+                        if locals.contains_key(id) {
                             return None;
                         }
                         if let Some(fields) = self.fields.get(name) {
