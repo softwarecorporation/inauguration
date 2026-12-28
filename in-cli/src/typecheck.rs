@@ -2110,10 +2110,18 @@ impl TypeChecker {
                     if dest == src {
                         return None;
                     }
-                    rust_options::vector_payload_failure(
-                        &rust_options::payload(dest)?,
-                        &rust_options::payload(src)?,
-                    )
+                    let expected = rust_options::payload(dest)?;
+                    let actual = rust_options::payload(src)?;
+                    if let (Typ::Named(left), Typ::Named(right)) = (&expected, &actual)
+                        && let Some(expected) = crate::core_ir::rust_integer_type_name(left)
+                        && let Some(actual) = crate::core_ir::rust_integer_type_name(right)
+                        && expected != actual
+                    {
+                        return Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            format!("Option payload: expected {expected}, found {actual}"),
+                        ));
+                    }
+                    rust_options::vector_payload_failure(&expected, &actual)
                 })
             {
                 *expr = Expr::Ident(failure.symbol());

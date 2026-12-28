@@ -1246,6 +1246,7 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(Some(1),true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{42}}",
         "struct Wrapper{inner:(Option<i64>,bool)}fn f<T>(_:&T)->i64{42}fn main()->i64{let v:Option<Wrapper>=Some(Wrapper{inner:(None,true)});if let Some(Wrapper{inner:(None,x)})=&v{f(x)}else{7}}",
         "fn id<T>(value:Option<T>)->Option<T>{value}fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=id(read())else{return 9;};value as i64}",
+        "fn relay(v:Option<u16>)->Option<u16>{v}fn main()->i64{let Some(n)=relay(Some(300u16))else{return 9;};if n==300u16{42}else{7}}",
         "fn read(value:Option<u32>)->i64{match value{Some(value)=>value as i64,_=>9}}fn main()->i64{read(Some(42))}",
         "use core::option::Option::*;fn read()->Option<u32>{Some(42)}fn main()->i64{let Some(value)=read()else{return 9;};value as i64}",
         "mod mir{pub type VReg=u32;}use mir::*;fn read()->Result<Option<VReg>,String>{Ok(Some(42))}fn main()->Result<i64,String>{let Some(value)=read()?else{return Ok(9);};Ok(value as i64)}",
@@ -12302,6 +12303,8 @@ fn rust_integer_source_errors_refuse_all_profiles_without_artifacts() {
         "fn main()->i64{let value=u64::MAX;if false{value();}42}",
         "fn main()->i64{if false{({u64::MAX})();}42}",
         "fn choose<T>(a:T,b:T)->T{a}fn main()->i64{let value=42u64;let result=choose(*&value,7i64);42}",
+        "fn relay(v:Option<u16>)->Option<u8>{v}fn main()->i64{match relay(Some(300u16)){Some(n)=>n as i64,None=>7}}",
+        "type Word=Option<u16>;fn take(v:Option<i16>)->i64{42}fn relay(v:Word)->i64{take(v)}fn main()->i64{relay(None)}",
     ] {
         let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
         assert!(
