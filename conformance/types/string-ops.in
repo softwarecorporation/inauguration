@@ -3,7 +3,14 @@
 // @expect bytecode: executes
 // @expect result: 5
 
+fn check-edges(text: String, first: String, last: String) -> Bool {
+    return str-starts-with(text, first) && str-ends-with(text, last) && !str-ends-with(text, first) && !str-starts-with(text, last);
+}
+
 fn main() -> Int {
-    let s = "hello";
-    return str-len(s);
+    let s = "π\nxy";
+    if check-edges(s, "π\n", "\nxy") {
+        return str-len(s);
+    }
+    return 0;
 }
