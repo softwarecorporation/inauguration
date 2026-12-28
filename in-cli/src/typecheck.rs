@@ -195,6 +195,28 @@ impl Facts {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Project a single Box only for an unambiguous inherent `fn method(&self, ...)`.
+    fn boxed_shared_method(&self, owner: &str, method: &str, arity: usize) -> Option<&str> {
+        let Typ::Named(payload) = crate::core_ir::rust_boxes::payload(owner)? else {
+            return None;
+        };
+        let [target] = self.implementations_of(&payload, method) else {
+            return None;
+        };
+        let (params, _) = self.function_signature(target)?;
+        let (name, Typ::Named(receiver)) = params.first()? else {
+            return None;
+        };
+        let reference = crate::core_ir::rust_references::decode(receiver)?;
+        (self.structs.contains_key(&payload)
+            && target.rsplit_once("::") == Some((payload.as_str(), method))
+            && params.len() == arity
+            && name == "self"
+            && !reference.mutable
+            && reference.referent == Typ::Named(payload))
+        .then_some(target)
+    }
+
     pub(crate) fn value_receiver_index(&self, function: &str) -> Option<usize> {
         self.functions
             .get(function)?
@@ -2449,6 +2471,17 @@ impl TypeChecker {
         {
             let providers = facts.implementations_of(owner, method);
             let failure = match providers {
+                [] if let Some(target) = facts.boxed_shared_method(owner, method, args.len()) => {
+                    // Keep the dereference visible so place lowering stages a
+                    // temporary Box once, before reading its allocation address.
+                    let receiver = std::mem::replace(&mut args[0], Expr::UnitLit);
+                    args[0] = Expr::Unary {
+                        op: crate::core_ir::rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(crate::core_ir::rust_boxes::dereference(receiver)),
+                    };
+                    **callee = Expr::Ident(target.into());
+                    None
+                }
                 [] => Some(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                     format!(
                         "no implementation in this module provides method `{method}` for type `{owner}`"
