@@ -2250,7 +2250,22 @@ impl TypeChecker {
                 None
             };
             let receiver = receiver.canonical();
-            if let Some(target) = target {
+            if method == "to_string"
+                && let [Expr::Call { callee: slice, .. }] = args.as_slice()
+                && matches!(slice.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some())
+            {
+                // Both backends already copy a checked substring into fresh String storage.
+                if receiver == Typ::String {
+                    *expr = args.remove(0);
+                } else {
+                    **callee = Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                            "Rust range to_string requires a string receiver".into(),
+                        )
+                        .symbol(),
+                    );
+                }
+            } else if let Some(target) = target {
                 **callee = Expr::Ident(target);
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
                 && facts.functions.get(method).is_some_and(|(params, _)| {

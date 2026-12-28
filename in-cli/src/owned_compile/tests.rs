@@ -1429,6 +1429,10 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
             "fn main()->i64{let a=[8,20,22,5];let mut n=0usize;let b=&a[{n+=1;n}..{n+=2;n}];if n==3{b[0]+b[1]}else{0}}",
             "fn main()->i64{let a:[i64;0]=[];let b=[9,42];if a[..].is_empty() && b[2..].is_empty() && b[..1].len()==1{b[1..][0]}else{0}}",
             "fn main()->i64{let text=\"aπb\";let part=&text[1..=2];if part==\"π\" && text[4..].is_empty(){42}else{1}}",
+            r#"fn suffix(target: &str) -> String { target[5..].to_string() }
+               fn main() -> i64 {
+                   if suffix("@str_πabc") == "πabc" && suffix("@str_").is_empty() { 42 } else { 7 }
+               }"#,
         ]);
     }
     for source in sources {
@@ -1509,6 +1513,8 @@ fn rust_slice_unsupported_sources_do_not_execute() {
     }
     for source in [
         "fn main()->i64{let a=[1,2];a[1u32..].len() as i64}",
+        "fn main()->i64{let a=[1,2];let b=a[1..].to_string();42}",
+        "fn main()->i64{let b=\"abc\"[1..].to_string(7);42}",
         "fn main()->i64{let a=[1,2];let b=a[1..];42}",
         "fn main()->i64{let mut a=[1,2];let b=&mut a[1..];b[0]=42;a[1]}",
         "fn main()->i64{let mut a=[1,2];let b=&a[1..];b[0]=42;a[1]}",

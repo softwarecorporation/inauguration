@@ -5140,7 +5140,10 @@ fn lower_expr_with_types_inner(
                 };
             }
             let mut args = Vec::with_capacity(m.args.len() + 1);
-            args.push(if m.method == "len" || m.method == "is_empty" {
+            let shared = m.method == "len"
+                || m.method == "is_empty"
+                || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
+            args.push(if shared {
                 lower_expr_in_position(&m.receiver, local_types, ExprPosition::SharedPlace)
             } else {
                 lower_expr_with_types(&m.receiver, local_types)
