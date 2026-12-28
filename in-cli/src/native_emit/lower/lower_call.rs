@@ -29,6 +29,146 @@ pub(crate) fn lower_call(
             "native-lower: dynamic call target unsupported in `{fn_name}`"
         ));
     };
+    if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(target) {
+        use aarch64::{REG_SP, REG_XZR};
+        if args.len() != arity
+            || functions.contains_key(target)
+            || args[1..].iter().any(|bound| {
+                native_expr_type(bound, ctx, functions).map(|t| t.canonical()) != Some(Typ::Int)
+            })
+        {
+            return Err("native-lower: invalid Rust slice operation".into());
+        }
+        let base = native_expr_type(&args[0], ctx, functions)
+            .map(|t| t.canonical())
+            .ok_or("native-lower: unknown slice receiver")?;
+        let view = crate::core_ir::rust_arrays::slice_type(base.clone())
+            .ok_or("native-lower: unsupported slice receiver")?;
+        let slots = ctx.acquire_call_arg_slots(fn_name, 3)?;
+        let ptr = ctx.call_arg_temps[slots];
+        let len = ctx.call_arg_temps[slots + 1];
+        let start = ctx.call_arg_temps[slots + 2];
+        // Preserve the receiver and each bound across subsequent calls.
+        match base {
+            Typ::String => {
+                lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
+                emitter.emit_u32(aarch64::ldr64(1, 0, 0));
+                emitter.emit_u32(aarch64::add_imm64(0, 0, 8));
+            }
+            Typ::Array(_) if matches!(&args[0], Expr::Ident(name) if matches!(ctx.locals.get(name), Some(LocalSlot::Array { offsets, .. }) if offsets.is_empty())) =>
+            {
+                emitter.emit_u32(aarch64::mov_zero64(0));
+                emitter.emit_u32(aarch64::mov_zero64(1));
+            }
+            Typ::Array(elem) => {
+                lower_array_call_arg(
+                    emitter,
+                    ctx,
+                    &args[0],
+                    &elem,
+                    0,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+            }
+            Typ::Vector(elem) => {
+                lower_vector_call_arg(
+                    emitter,
+                    ctx,
+                    &args[0],
+                    &elem,
+                    0,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+            }
+            _ => unreachable!(),
+        }
+        emitter.emit_u32(aarch64::str64(0, REG_SP, ptr));
+        emitter.emit_u32(aarch64::str64(1, REG_SP, len));
+        lower_expr_into(emitter, ctx, &args[1], 0, functions, pending_calls, fn_name)?;
+        emitter.emit_u32(aarch64::str64(0, REG_SP, start));
+        if let Some(end) = args.get(2) {
+            lower_expr_into(emitter, ctx, end, 3, functions, pending_calls, fn_name)?;
+        } else {
+            emitter.emit_u32(aarch64::ldr64(3, REG_SP, len));
+        }
+        emitter.emit_u32(aarch64::ldr64(0, REG_SP, ptr));
+        emitter.emit_u32(aarch64::ldr64(1, REG_SP, len));
+        emitter.emit_u32(aarch64::ldr64(2, REG_SP, start));
+        // Unsigned comparisons catch negative bit patterns too. Check an
+        // inclusive end before adding one so usize::MAX cannot wrap to zero.
+        let inclusive = target == crate::core_ir::rust_arrays::SLICE_INCLUSIVE;
+        emitter.emit_u32(aarch64::cmp_reg64(3, 1));
+        emitter.emit_u32(aarch64::b_cond(if inclusive { 3 } else { 9 }, 8)); // LO / LS
+        emitter.emit_u32(aarch64::brk(0));
+        if inclusive {
+            emitter.emit_u32(aarch64::add_imm64(3, 3, 1));
+        }
+        emitter.emit_u32(aarch64::cmp_reg64(2, 3));
+        emitter.emit_u32(aarch64::b_cond(9, 8));
+        emitter.emit_u32(aarch64::brk(0));
+        if view == Typ::String {
+            // Both byte offsets must be at the end or outside a UTF-8 continuation byte.
+            emitter.emit_u32(aarch64::movz64(5, 0xc0, 0));
+            emitter.emit_u32(aarch64::movz64(6, 0x80, 0));
+            for bound in [2, 3] {
+                emitter.emit_u32(aarch64::cmp_reg64(bound, 1));
+                let at_end = emitter.emit_insn(aarch64::b_cond(0, 0));
+                emitter.emit_u32(aarch64::add_reg64(4, 0, bound));
+                emitter.emit_u32(aarch64::ldrb(4, 4, 0));
+                emitter.emit_u32(aarch64::and_reg64(4, 4, 5));
+                emitter.emit_u32(aarch64::cmp_reg64(4, 6));
+                emitter.emit_u32(aarch64::b_cond(1, 8));
+                emitter.emit_u32(aarch64::brk(0));
+                emitter.patch_u32(
+                    at_end,
+                    aarch64::b_cond(0, emitter.len() as i32 - at_end as i32),
+                );
+            }
+            // Strings have an inline length prefix, so a substring needs a
+            // fresh header and payload, unlike a two-register sequence view.
+            emitter.emit_u32(aarch64::add_reg64(0, 0, 2));
+            emitter.emit_u32(aarch64::sub_reg64(1, 3, 2));
+            emitter.emit_u32(aarch64::str64(0, REG_SP, ptr));
+            emitter.emit_u32(aarch64::str64(1, REG_SP, len));
+            emitter.emit_u32(aarch64::add_imm64(0, 1, 15));
+            emitter.emit_u32(aarch64::movz64(2, 3, 0));
+            emitter.emit_u32(aarch64::lsr_reg64(0, 0, 2));
+            lower_stdlib::emit_stdlib_wrapper_register_call(emitter, ctx, "in_vec_alloc", 0)?;
+            emitter.emit_u32(aarch64::cmp_reg64(0, REG_XZR));
+            emitter.emit_u32(aarch64::b_cond(1, 8));
+            emitter.emit_u32(aarch64::brk(0));
+            emitter.emit_u32(aarch64::ldr64(1, REG_SP, len));
+            emitter.emit_u32(aarch64::ldr64(2, REG_SP, ptr));
+            emitter.emit_u32(aarch64::str64(1, 0, 0));
+            let head = emitter.len();
+            emitter.emit_u32(aarch64::cmp_reg64(1, REG_XZR));
+            let done = emitter.emit_insn(aarch64::b_cond(0, 0));
+            emitter.emit_u32(aarch64::sub_imm64(1, 1, 1));
+            emitter.emit_u32(aarch64::add_reg64(3, 2, 1));
+            emitter.emit_u32(aarch64::ldrb(4, 3, 0));
+            emitter.emit_u32(aarch64::add_reg64(3, 0, 1));
+            emitter.emit_u32(aarch64::strb(4, 3, 8));
+            emitter.emit_u32(aarch64::b(head as i32 - emitter.len() as i32));
+            emitter.patch_u32(done, aarch64::b_cond(0, emitter.len() as i32 - done as i32));
+        } else {
+            emitter.emit_u32(aarch64::sub_reg64(1, 3, 2));
+            emitter.emit_u32(aarch64::movz64(4, 8, 0));
+            emitter.emit_u32(aarch64::mul64(2, 2, 4));
+            emitter.emit_u32(aarch64::add_reg64(0, 0, 2));
+            if rd != 0 {
+                emitter.emit_u32(aarch64::mov_reg64(rd + 1, 1));
+            }
+        }
+        if rd != 0 {
+            emitter.emit_u32(aarch64::mov_reg64(rd, 0));
+        }
+        ctx.release_call_arg_temps();
+        return Ok(());
+    }
     if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(target) {
         let [value] = args else {
             return Err("native-lower: Box allocation requires one value".into());

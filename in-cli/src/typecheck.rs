@@ -1671,7 +1671,10 @@ impl TypeChecker {
                         }
                     })
                     .or(destination);
-                let context = if borrow {
+                let context = if borrow
+                    || (index == 0
+                        && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some()))
+                {
                     ValueContext::Place
                 } else if inline_const {
                     // Compile-time payloads are not runtime transfer edges.
@@ -1817,6 +1820,46 @@ impl TypeChecker {
             crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
                 self.resolve_typed_expr(child, facts, env, policy, return_type);
             });
+        }
+        // A vec! binding can still be Vec<_> until ordinary vector inference.
+        if policy == ResolvePolicy::Ordinary
+            && facts.unary_methods.is_none()
+            && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && crate::core_ir::rust_arrays::slice_arity(name).is_some()
+            && args
+                .first()
+                .and_then(|base| self.expr_type(base, facts, env))
+                .and_then(crate::core_ir::rust_arrays::slice_type)
+                .is_none()
+        {
+            *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "Rust range indexing requires source-owned slice views".into(),
+            )
+            .symbol();
+        }
+        // Index stores still retain the source receiver before place spills.
+        if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+            && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+        {
+            use crate::core_ir::{self, rust_references, type_proofs::ResolutionFailure};
+            if matches!(
+                name.as_str(),
+                core_ir::INDEX_ASSIGN_VALUE_FIRST
+                    | core_ir::INDEX_MODIFY_VALUE_FIRST
+                    | core_ir::INDEX_MODIFY_PLACE_FIRST
+            ) && let Some(Typ::Named(base)) = args
+                .first()
+                .and_then(|base| self.expr_type(base, facts, env))
+                && let Some(reference) = rust_references::decode(&base)
+                && !reference.mutable
+                && matches!(reference.referent, Typ::Array(_))
+            {
+                *name =
+                    ResolutionFailure::Invalid("cannot write through a shared Rust slice".into())
+                        .symbol();
+            }
         }
         if policy == ResolvePolicy::RustTraitMethods
             && let Some(typ) = rust_trait_methods::bind_call(
@@ -4783,6 +4826,13 @@ impl TypeChecker {
                     return Some(typ);
                 }
                 if let Expr::Ident(name) = callee.as_ref() {
+                    if crate::core_ir::rust_arrays::slice_arity(name).is_some() {
+                        return crate::core_ir::rust_arrays::slice_type(self.expr_type(
+                            args.first()?,
+                            facts,
+                            env,
+                        )?);
+                    }
                     if name == "c-numeric-cast"
                         && !facts.functions.contains_key(name)
                         && let [_, Expr::StringLit(target)] = args.as_slice()

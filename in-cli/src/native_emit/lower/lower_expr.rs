@@ -1917,7 +1917,15 @@ fn native_expr_type_with_bindings(
             }
             Some(typ)
         }
-        Expr::Call { callee, .. } => match callee.as_ref() {
+        Expr::Call { callee, args } => match callee.as_ref() {
+            Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some() => {
+                crate::core_ir::rust_arrays::slice_type(native_expr_type_with_bindings(
+                    args.first()?,
+                    ctx,
+                    functions,
+                    bindings,
+                )?)
+            }
             Expr::Ident(name) => functions
                 .get(name)
                 .or_else(|| {

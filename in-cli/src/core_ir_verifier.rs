@@ -2455,6 +2455,34 @@ fn check_expr_with_array_borrow(
         }
         Expr::Call { callee, args, .. } => {
             if let Expr::Ident(name) = callee.as_ref() {
+                if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(name) {
+                    if facts.declared_functions.contains(name.as_str())
+                        || env.contains_key(name)
+                        || args.len() != arity
+                    {
+                        return Err((
+                            "invalid-slice".into(),
+                            "invalid private Rust slice operation".into(),
+                        ));
+                    }
+                    check_expr_with_array_borrow(
+                        fn_name, &args[0], facts, env, call_edges, true, loop_depth,
+                    )?;
+                    if expr_type(&args[0], facts, env)
+                        .and_then(crate::core_ir::rust_arrays::slice_type)
+                        .is_none()
+                    {
+                        return Err((
+                            "type-mismatch".into(),
+                            format!("unsupported Rust slice receiver in `{fn_name}`"),
+                        ));
+                    }
+                    for bound in &args[1..] {
+                        check_expr_in_loop(fn_name, bound, facts, env, call_edges, loop_depth)?;
+                        require_type(fn_name, "slice bound", &Typ::Int, bound, facts, env)?;
+                    }
+                    return Ok(());
+                }
                 if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name) {
                     if facts.declared_functions.contains(name.as_str())
                         || env.contains_key(name)
@@ -2890,6 +2918,15 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             }
         }
         Expr::Call { callee, args } => {
+            if let Expr::Ident(name) = callee.as_ref()
+                && crate::core_ir::rust_arrays::slice_arity(name).is_some()
+            {
+                return crate::core_ir::rust_arrays::slice_type(expr_type(
+                    args.first()?,
+                    facts,
+                    env,
+                )?);
+            }
             if let Expr::Ident(name) = callee.as_ref()
                 && let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name)
                 && args.len() == 1

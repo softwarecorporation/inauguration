@@ -5,6 +5,42 @@ const TYPE_PREFIX: &str = "#rust-fixed-array:";
 const VALUE_PREFIX: &str = "#rust-fixed-array-value:";
 pub(crate) const PENDING_REPEAT: &str = "#rust-pending-array-repeat";
 
+pub(crate) const SLICE: &str = "#rust-slice";
+pub(crate) const SLICE_INCLUSIVE: &str = "#rust-slice-inclusive";
+pub(crate) const SLICE_FROM: &str = "#rust-slice-from";
+
+pub(crate) fn slice_arity(name: &str) -> Option<usize> {
+    match name {
+        SLICE | SLICE_INCLUSIVE => Some(3),
+        SLICE_FROM => Some(2),
+        _ => None,
+    }
+}
+
+/// The owned sequence ABI addresses scalar elements in word slots. Keep
+/// their source identities until reference and integer proofs have run.
+pub(crate) fn slice_type(mut base: Typ) -> Option<Typ> {
+    while let Typ::Named(name) = &base {
+        if let Some(reference) = super::rust_references::decode(name) {
+            base = reference.referent;
+        } else {
+            base = Typ::Array(Box::new(decode(name)?.element));
+        }
+    }
+    match base {
+        Typ::String => Some(Typ::String),
+        Typ::Array(elem) | Typ::Vector(elem)
+            if matches!(
+                elem.canonical(),
+                Typ::Int | Typ::Float | Typ::Bool | Typ::String
+            ) =>
+        {
+            Some(Typ::Array(elem))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FixedArray {
     pub element: Typ,

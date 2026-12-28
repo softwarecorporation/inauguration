@@ -1754,6 +1754,17 @@ impl Pass<'_> {
                 let tuple_projection = matches!(callee.as_ref(),Expr::Ident(name) if matches!(name.as_str(),core_ir::tuples::LET_FIELD|core_ir::tuples::LET_CHECK));
                 let argument_count = args.len();
                 for (index, arg) in args.iter_mut().enumerate() {
+                    if index > 0
+                        && matches!(callee.as_ref(), Expr::Ident(name) if core_ir::rust_arrays::slice_arity(name).is_some())
+                    {
+                        self.value(
+                            arg,
+                            Some(&Typ::Named("#rust-integer-usize".into())),
+                            env,
+                            ret,
+                        );
+                        continue;
+                    }
                     let projected = tuple_value.then(|| {
                         self.enter_projection(
                             Projection::Field(format!("_{index}")),

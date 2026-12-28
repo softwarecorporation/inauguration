@@ -4632,19 +4632,25 @@ thread_local! {
     static EXPR_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+enum ExprPosition {
+    Value,
+    Callee,
+    Fallible,
+    SharedPlace,
+}
+
 fn lower_expr_with_types(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
-    lower_expr_in_position(expr, local_types, false, false)
+    lower_expr_in_position(expr, local_types, ExprPosition::Value)
 }
 
 fn lower_fallible_expr(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
-    lower_expr_in_position(expr, local_types, false, true)
+    lower_expr_in_position(expr, local_types, ExprPosition::Fallible)
 }
 
 fn lower_expr_in_position(
     expr: &syn::Expr,
     local_types: &mut HashMap<String, String>,
-    call_target: bool,
-    fallible_result: bool,
+    position: ExprPosition,
 ) -> Expr {
     let _length_shadows = LengthShadowScope::new(local_types);
     // Transparent syntax wrappers do not consume structural recursion budget.
@@ -4668,7 +4674,7 @@ fn lower_expr_in_position(
             args: Vec::new(),
         };
     }
-    let out = lower_expr_with_types_inner(expr, local_types, call_target, fallible_result);
+    let out = lower_expr_with_types_inner(expr, local_types, position);
     EXPR_DEPTH.with(|d| d.set(depth));
     out
 }
@@ -4720,9 +4726,10 @@ fn direct_float_literal_cast(
 fn lower_expr_with_types_inner(
     expr: &syn::Expr,
     local_types: &mut HashMap<String, String>,
-    call_target: bool,
-    fallible_result: bool,
+    position: ExprPosition,
 ) -> Expr {
+    let call_target = matches!(position, ExprPosition::Callee);
+    let fallible_result = matches!(position, ExprPosition::Fallible);
     match expr {
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) if matches!(i.suffix(), "f32" | "f64") => {
@@ -4884,7 +4891,11 @@ fn lower_expr_with_types_inner(
             // the source proof which must survive argument substitution.
             expr: Box::new(Expr::Call {
                 callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
-                args: vec![lower_expr_with_types(&r.expr, local_types)],
+                args: vec![if r.mutability.is_none() {
+                    lower_expr_in_position(&r.expr, local_types, ExprPosition::SharedPlace)
+                } else {
+                    lower_expr_with_types(&r.expr, local_types)
+                }],
             }),
         },
         syn::Expr::Paren(p) => lower_expr_with_types(&p.expr, local_types),
@@ -5054,7 +5065,7 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
-            let callee = lower_expr_in_position(&c.func, local_types, true, false);
+            let callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
             if !fallible_result
                 && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
             {
@@ -5099,7 +5110,11 @@ fn lower_expr_with_types_inner(
                 };
             }
             let mut args = Vec::with_capacity(m.args.len() + 1);
-            args.push(lower_expr_with_types(&m.receiver, local_types));
+            args.push(if m.method == "len" || m.method == "is_empty" {
+                lower_expr_in_position(&m.receiver, local_types, ExprPosition::SharedPlace)
+            } else {
+                lower_expr_with_types(&m.receiver, local_types)
+            });
             args.extend(m.args.iter().map(|a| lower_expr_with_types(a, local_types)));
             let method_name = format!("{}{}", crate::core_ir::METHOD_PREFIX, m.method);
             Expr::Call {
@@ -5166,15 +5181,41 @@ fn lower_expr_with_types_inner(
             },
         },
         syn::Expr::Index(index) => {
-            let base = lower_expr_with_types(&index.expr, local_types);
+            let base = lower_expr_in_position(&index.expr, local_types, ExprPosition::SharedPlace);
             let index_value = lower_expr_with_types(&index.index, local_types);
-            if matches!(&index_value, Expr::Call { callee, .. }
-                if matches!(callee.as_ref(), Expr::Ident(name)
-                    if matches!(name.as_str(), "range-exclusive" | "range-inclusive" | "range-from" | "range-to" | "range-to-inclusive" | "range-full")))
+            if let Expr::Call { callee, args } = &index_value
+                && let Expr::Ident(name) = callee.as_ref()
+                && matches!(
+                    name.as_str(),
+                    "range-exclusive"
+                        | "range-inclusive"
+                        | "range-from"
+                        | "range-to"
+                        | "range-to-inclusive"
+                        | "range-full"
+                )
             {
-                // Range indexing produces a borrowed view, not one element.
-                // Its offset/length and aliasing need an owned slice ABI before
-                // either type inference or native scalar indexing can use it.
+                if matches!(position, ExprPosition::SharedPlace) {
+                    use crate::core_ir::rust_arrays::{SLICE, SLICE_FROM, SLICE_INCLUSIVE};
+                    let target = match name.as_str() {
+                        "range-inclusive" | "range-to-inclusive" => SLICE_INCLUSIVE,
+                        "range-from" | "range-full" => SLICE_FROM,
+                        _ => SLICE,
+                    };
+                    let mut operands = vec![base];
+                    if matches!(
+                        name.as_str(),
+                        "range-to" | "range-to-inclusive" | "range-full"
+                    ) {
+                        operands.push(Expr::IntLit(0));
+                    }
+                    operands.extend_from_slice(args);
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(target.into())),
+                        args: operands,
+                    };
+                }
+                // Mutable borrows and unsized value transfers are not shared views.
                 Expr::Block {
                     // Retain source obligations in both operands even though
                     // the view itself cannot yet be executed.
