@@ -320,9 +320,14 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         let target = (request.target == CompileTarget::Native)
             .then_some(request.target_triple.as_deref())
             .flatten();
-        crate::cargo_linker::parse_crate_root_artifact(primary_path, &project, target)
-            .map(Some)
-            .map_err(parser_registry::ParserRegistryError::Msg)
+        crate::cargo_linker::parse_crate_root_artifact(
+            primary_path,
+            &project,
+            target,
+            crate::cargo_linker::CrateRoot::Primary,
+        )
+        .map(Some)
+        .map_err(parser_registry::ParserRegistryError::Msg)
     } else {
         parser_registry::parse_artifact_with_resolved(resolved, primary_path)
     };
@@ -460,10 +465,11 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 return finalize_report(report, started, &cwd, &frontend_hash);
             }
         }
-        // Also compile the crate's library root (lib.rs) to make crate-local
-        // functions available (e.g. inauguration::agent_mode::analyze_path)
-        let crate_root = crate::cargo_linker::find_crate_root(&project_dir);
-        if let Ok(ref root) = crate_root {
+        // Source lookup and linking must agree on the library target, even
+        // when its Cargo name and path differ from the package defaults.
+        if let Some((crate_name, ref root)) =
+            crate::cargo_linker::crate_library_target(&project_dir)
+        {
             // Directory inputs already schedule each listed source for its normal
             // parse stage. Do not reload the exact same crate root as a dependency.
             let canonical_root = root.canonicalize().ok();
@@ -492,20 +498,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                             &root_path,
                             &root_project,
                             target.as_deref(),
+                            crate::cargo_linker::CrateRoot::Linked,
                         )
                     })
                     .and_then(|h| h.join().map_err(|_| std::io::Error::other("join")))
                     .ok();
                 match parsed {
                     Some(Ok(mut crate_module)) => {
-                        let crate_name = crate::cargo_linker::crate_package_name(&project_dir)
-                            .or_else(|| {
-                                project_dir
-                                    .file_stem()
-                                    .map(|s| s.to_string_lossy().into_owned())
-                            })
-                            .unwrap_or_default()
-                            .replace('-', "_");
                         if let Err(error) = crate::core_bindings::qualify_module_artifact(
                             &mut crate_module,
                             &crate_name,

@@ -33,34 +33,43 @@ pub fn parse_rust_file(path: &Path) -> Result<UnifiedModule, String> {
 }
 
 pub fn parse_rust_artifact(path: &Path) -> Result<CompileArtifact, String> {
-    parse_rust_path_artifact(path, true)
+    parse_rust_path_artifact(path, true, None)
 }
 
 pub(crate) fn parse_rust_artifact_with_cargo_cfg(
     path: &Path,
     features: &[String],
     target_cfg: Option<&[String]>,
+    role: crate::cargo_linker::CrateRoot,
+    library: Option<(&str, &Path)>,
 ) -> Result<CompileArtifact, String> {
-    type_aliases::with_cargo_cfg(features, target_cfg, || parse_rust_artifact(path))
+    type_aliases::with_cargo_cfg(features, target_cfg, role, || {
+        parse_rust_path_artifact(path, true, library)
+    })
 }
 
 /// Parse a lazily discovered module without claiming that its source file owns `crate::`.
 pub(crate) fn parse_rust_module_artifact(path: &Path) -> Result<CompileArtifact, String> {
-    parse_rust_path_artifact(path, false)
+    parse_rust_path_artifact(path, false, None)
 }
 
-fn parse_rust_path_artifact(path: &Path, owns_crate_root: bool) -> Result<CompileArtifact, String> {
+fn read_rust_file(path: &Path) -> Result<syn::File, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let module_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("rust")
-        .to_string();
-    parse_rust_source_unit(
-        &src,
-        &module_id,
+    syn::parse_file(&src).map_err(|e| format!("rust parse failed in {}: {e}", path.display()))
+}
+
+fn parse_rust_path_artifact(
+    path: &Path,
+    owns_crate_root: bool,
+    library: Option<(&str, &Path)>,
+) -> Result<CompileArtifact, String> {
+    let module_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rust");
+    lower_source_unit(
+        read_rust_file(path)?,
+        module_id,
         path.parent().unwrap_or(Path::new(".")),
         owns_crate_root,
+        library,
     )
 }
 
@@ -77,30 +86,38 @@ pub fn parse_rust_artifact_source_with_dir(
     module_id: &str,
     base_dir: &Path,
 ) -> Result<CompileArtifact, String> {
-    parse_rust_source_unit(src, module_id, base_dir, true)
+    let file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
+    lower_rust_file(file, module_id, base_dir, true)
 }
 
-fn parse_rust_source_unit(
-    src: &str,
+pub(super) fn lower_rust_file(
+    file: syn::File,
     module_id: &str,
     base_dir: &Path,
     owns_crate_root: bool,
 ) -> Result<CompileArtifact, String> {
-    let file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
-    lower_rust_file(file, module_id, base_dir, owns_crate_root)
+    lower_source_unit(file, module_id, base_dir, owns_crate_root, None)
 }
 
-pub(super) fn lower_rust_file(
+fn lower_source_unit(
     mut file: syn::File,
     module_id: &str,
     base_dir: &Path,
     owns_crate_root: bool,
+    library: Option<(&str, &Path)>,
 ) -> Result<CompileArtifact, String> {
     // Build one source catalog before lowering any module. Parsing external files
     // as independent roots loses crate/super imports, visibility and alias proofs.
-    load_source_modules(&mut file.items, base_dir, base_dir, &mut HashSet::new(), 0)?;
-    item_macros::expand(&mut file)?;
-    let catalog = if owns_crate_root {
+    let prepare = |file: &mut syn::File, dir: &Path| {
+        load_source_modules(&mut file.items, dir, dir, &mut HashSet::new(), 0)?;
+        item_macros::expand(file)
+    };
+    prepare(&mut file, base_dir)?;
+    let catalog = if let Some((name, path)) = library {
+        let mut sibling = read_rust_file(path)?;
+        prepare(&mut sibling, path.parent().unwrap_or(Path::new(".")))?;
+        type_aliases::Catalog::binary(&file, name, &sibling)
+    } else if owns_crate_root {
         type_aliases::Catalog::new(&file)
     } else {
         type_aliases::Catalog::module_source(&file)
@@ -5833,7 +5850,13 @@ mod tests {
             }
         });
         assert_eq!(calls, ["shared::helper"]);
-        let isolated = parse_rust_source_unit(source, "module", Path::new("."), false).unwrap();
+        let isolated = lower_rust_file(
+            syn::parse_file(source).unwrap(),
+            "module",
+            Path::new("."),
+            false,
+        )
+        .unwrap();
         assert!(format!("{:?}", isolated.semantic).contains("crate::shared::helper"));
     }
 

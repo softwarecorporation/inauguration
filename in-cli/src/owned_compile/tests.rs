@@ -229,6 +229,124 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
 }
 
 #[test]
+fn cargo_binary_uses_its_library_enum_in_signatures_patterns_and_clap() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("cargo-enum");
+    let src = root.join("src");
+    let api = root.join("api");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&api).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "command-app"
+version = "0.1.0"
+edition = "2021"
+[lib]
+name = "choices"
+path = "api/root.rs"
+[features]
+default = ["enabled"]
+enabled = []
+"#,
+    )
+    .unwrap();
+    fs::write(
+        api.join("root.rs"),
+        r#"#[cfg(feature = "enabled")] pub mod registry;
+           #[cfg(not(feature = "enabled"))] pub mod registry { pub enum Mode { Wrong } }
+           pub enum Id { A, B }
+           pub mod other { pub enum Mode { Wrong } }"#,
+    )
+    .unwrap();
+    let registry = api.join("registry.rs");
+    let entry = src.join("main.rs");
+    fs::write(
+        src.join("tools.rs"),
+        r#"use choices::registry::Mode;
+           pub fn score(mode: Mode) -> i64 {
+               match mode { Mode::Auto => 19, Mode::Manual => 42, _ => 5 }
+           }"#,
+    )
+    .unwrap();
+    fs::write(
+        &registry,
+        "pub enum Mode { Auto, Force(crate::Id), Manual }",
+    )
+    .unwrap();
+    fs::write(
+        &entry,
+        r#"mod tools;
+           pub enum Id { Wrong }
+           use choices::registry::Mode;
+           fn answer() -> i64 { tools::score(Mode::Manual) }
+           fn main() { let _ = answer(); }"#,
+    )
+    .unwrap();
+    let request = default_request(entry.clone(), CompileTarget::Jit, Some("answer"), None);
+    let run = |args: &[&str], expected| {
+        crate::clap_runtime::set_process_arguments(Some(
+            args.iter().map(|s| s.to_string()).collect(),
+        ));
+        let report = compile_owned(&request);
+        crate::clap_runtime::set_process_arguments(None);
+        assert!(
+            report.success && report.execution_started && report.degradations.is_empty(),
+            "{args:?}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{args:?}"
+        );
+    };
+    run(&["sample"], 42);
+    for invalid in [
+        "pub enum Other { Auto, Manual }",
+        "pub(crate) enum Mode { Auto, Manual }",
+        // No import of `crate::Id`: the binary's matching layout is not a substitute.
+        "pub enum Mode { Auto, Force(Id), Manual }",
+    ] {
+        fs::write(&registry, invalid).unwrap();
+        let report = compile_owned(&request);
+        assert!(
+            !report.success && !report.execution_started,
+            "{invalid}: {report:?}"
+        );
+    }
+
+    fs::write(
+        &registry,
+        r#"use clap::ValueEnum;
+           #[derive(ValueEnum)] pub enum Mode { Auto, #[value(skip)] Force(crate::Id), Manual }"#,
+    )
+    .unwrap();
+    fs::write(
+        &entry,
+        r#"mod tools;
+           pub enum Id { Wrong(i64) }
+           use choices::registry::Mode as Selection;
+           use clap::{Parser, Subcommand};
+           #[derive(Parser)] struct Cli { #[command(subcommand)] action: Action }
+           #[derive(Subcommand)] enum Action {
+               List, Run { #[arg(long, value_enum, default_value_t = Selection::Auto)] mode: Selection }
+           }
+           fn answer() -> i64 {
+               let cli = Cli::parse();
+               match cli.action { Action::Run { mode } => tools::score(mode), _ => 7 }
+           }
+           fn main() { let _ = answer(); }"#,
+    )
+    .unwrap();
+    run(&["sample", "list"], 7);
+    run(&["sample", "run"], 19);
+    run(&["sample", "run", "--mode=manual"], 42);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn clap_derives_parse_arguments_like_clap() {
     if !super::jit::host_supports_jit() {
         return;

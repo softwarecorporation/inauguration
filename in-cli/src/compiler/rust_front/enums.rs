@@ -17,8 +17,57 @@ fn zero(typ: &Typ) -> Option<Expr> {
         Typ::Float => Some(Expr::FloatLit(crate::core_ir::FloatVal(0.0))),
         Typ::String => Some(Expr::StringLit(String::new())),
         Typ::Void => Some(Expr::UnitLit),
+        Typ::Named(name) => {
+            // A fieldless source enum can pad an inactive tuple slot without
+            // inventing a layout or recursing into an opaque payload.
+            let (_, declared) = type_aliases::enum_declaration(name)?;
+            let mut active = false;
+            for variant in &declared.item.variants {
+                match type_aliases::attrs_presence(&variant.attrs) {
+                    type_aliases::Presence::Inactive => continue,
+                    type_aliases::Presence::Conditional => return None,
+                    type_aliases::Presence::Active => active = true,
+                }
+                if !matches!(variant.fields, syn::Fields::Unit) || variant.discriminant.is_some() {
+                    return None;
+                }
+            }
+            active.then(|| Expr::StructInit {
+                name: name.clone(),
+                fields: vec![("__discriminant".into(), Expr::IntLit(0))],
+            })
+        }
         _ => None,
     }
+}
+
+pub(super) fn variant_fields(variant: &syn::Variant) -> impl Iterator<Item = (String, Typ)> {
+    variant.fields.iter().enumerate().map(|(index, field)| {
+        let name = field
+            .ident
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| index.to_string());
+        let mut typ = map_type(&field.ty);
+        // map_type also retains unknown spellings. Never use one as proof
+        // that a nested module imported a same-named root enum.
+        if let Typ::Named(identity) = &typ
+            && !identity.contains("::")
+            && let syn::Type::Path(path) = &field.ty
+            && type_aliases::enum_declaration(identity).is_some()
+        {
+            if !matches!(type_aliases::resolve(&path.path), Ok(Some(ref owned)) if owned == &typ) {
+                typ = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                    "unresolved enum payload `{identity}`"
+                ))
+                .typ();
+            } else if type_aliases::nested_in_linked_crate() {
+                // Keep the root explicit until the linker assigns its namespace.
+                typ = Typ::Named(format!("crate::{identity}"));
+            }
+        }
+        (name, typ)
+    })
 }
 
 pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
@@ -35,18 +84,8 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
         let member = &variant.ident;
         let path = syn::parse_quote!(#enum_name::#member);
         let (_, _, tag) = type_aliases::enum_variant(&path)?;
-        let payload = variant
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let field_name = field
-                    .ident
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| index.to_string());
-                (format!("{member}_{field_name}"), map_type(&field.ty))
-            })
+        let payload = variant_fields(variant)
+            .map(|(field, typ)| (format!("{member}_{field}"), typ))
             .collect::<Vec<_>>();
         fields.extend(payload.clone());
         variants.push((variant.ident.to_string(), tag, payload));

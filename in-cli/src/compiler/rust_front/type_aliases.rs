@@ -1,5 +1,5 @@
 //! Source-owned primitive alias proofs. Nominal layout/alias lowering stays with the frontend.
-use super::{imports, rust_integer_path};
+use super::{derive_macros, imports, rust_integer_path};
 use crate::core_ir::{Typ, type_proofs::ResolutionFailure};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +20,7 @@ pub(super) fn validate_declarations(
 struct SourceCfg {
     features: HashSet<String>,
     target: Option<HashSet<String>>,
+    role: crate::cargo_linker::CrateRoot,
 }
 thread_local! {
     static SOURCE_CFG: RefCell<Option<SourceCfg>> = const { RefCell::new(None) };
@@ -28,6 +29,7 @@ thread_local! {
 pub(super) fn with_cargo_cfg<R>(
     features: &[String],
     target: Option<&[String]>,
+    role: crate::cargo_linker::CrateRoot,
     parse: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Option<SourceCfg>);
@@ -40,6 +42,7 @@ pub(super) fn with_cargo_cfg<R>(
         current.replace(Some(SourceCfg {
             features: features.iter().cloned().collect(),
             target: target.map(|cfg| cfg.iter().cloned().collect()),
+            role,
         }))
     }));
     parse()
@@ -263,7 +266,7 @@ struct Scope {
     bindings: HashMap<String, Binding>,
     imports: HashMap<String, Vec<Binding>>,
     values: HashMap<String, Binding>,
-    enums: HashMap<String, Rc<syn::ItemEnum>>,
+    enums: HashMap<String, Rc<derive_macros::DeclaredEnum>>,
     active_types: HashSet<String>,
     active_values: HashSet<String>,
     glob: bool,
@@ -318,13 +321,6 @@ impl Scope {
                 && let syn::Item::Type(alias) = item
             {
                 scope.aliases.push(alias.ident.clone());
-            }
-            if presence == Presence::Active
-                && let syn::Item::Enum(item) = item
-            {
-                scope
-                    .enums
-                    .insert(item.ident.to_string(), Rc::new(item.clone()));
             }
             let named = match item {
                 syn::Item::Type(item) => Some((
@@ -466,30 +462,51 @@ impl Scope {
 #[derive(Clone)]
 pub(super) struct Catalog {
     owns_crate_root: bool,
+    library: Option<String>,
     modules: HashMap<Vec<String>, Rc<Scope>>,
     trait_statics: trait_statics::Index,
 }
 impl Catalog {
     pub(super) fn new(file: &syn::File) -> Rc<Self> {
-        Self::with_crate_root(file, true, Presence::Active)
+        Self::with_crate_root(file, true, Presence::Active, None)
+    }
+    pub(super) fn binary(file: &syn::File, name: &str, library: &syn::File) -> Rc<Self> {
+        Self::with_crate_root(file, true, Presence::Active, Some((name, library)))
     }
     pub(super) fn module_source(file: &syn::File) -> Rc<Self> {
         Self::module_source_with_presence(file, Presence::Active)
     }
     pub(super) fn module_source_with_presence(file: &syn::File, presence: Presence) -> Rc<Self> {
-        Self::with_crate_root(file, false, presence)
+        Self::with_crate_root(file, false, presence, None)
     }
-    fn with_crate_root(file: &syn::File, owns_crate_root: bool, presence: Presence) -> Rc<Self> {
+    fn with_crate_root(
+        file: &syn::File,
+        owns_crate_root: bool,
+        presence: Presence,
+        library: Option<(&str, &syn::File)>,
+    ) -> Rc<Self> {
         fn collect(
             items: &[syn::Item],
             module: Vec<String>,
             modules: &mut HashMap<Vec<String>, Rc<Scope>>,
             conditional: bool,
             no_implicit_prelude: bool,
-            trait_statics: &mut trait_statics::Index,
+            mut trait_statics: Option<&mut trait_statics::Index>,
         ) {
-            trait_statics.collect(items, &module, conditional);
-            let mut scope = Scope::items(items.iter(), Some(&module));
+            let mut scope = if let Some(index) = trait_statics.as_deref_mut() {
+                index.collect(items, &module, conditional);
+                Scope::items(items.iter(), Some(&module))
+            } else {
+                // Only the sibling's module and enum declarations are indexed.
+                // Its implementations and values belong to the separately linked crate.
+                Scope::items(
+                    items
+                        .iter()
+                        .filter(|item| matches!(item, syn::Item::Mod(_) | syn::Item::Enum(_))),
+                    Some(&module),
+                )
+            };
+            scope.enums = derive_macros::enum_items(items);
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
             modules.insert(module.clone(), Rc::new(scope));
@@ -511,7 +528,7 @@ impl Catalog {
                                 .attrs
                                 .iter()
                                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
-                        trait_statics,
+                        trait_statics.as_deref_mut(),
                     );
                 }
             }
@@ -526,10 +543,27 @@ impl Catalog {
             file.attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
-            &mut trait_statics,
+            Some(&mut trait_statics),
         );
+        let library = library.and_then(|(name, source)| {
+            let root = vec![name.to_string()];
+            // Never overwrite a binary module with a same-spelled external crate.
+            if modules.contains_key(&root) {
+                return None;
+            }
+            collect(
+                &source.items,
+                root,
+                &mut modules,
+                attrs_presence(&source.attrs) != Presence::Active,
+                false,
+                None,
+            );
+            Some(name.to_string())
+        });
         Rc::new(Self {
             modules,
+            library,
             owns_crate_root,
             trait_statics,
         })
@@ -617,8 +651,18 @@ impl Frame {
     pub(super) fn enter(&self) -> Guard {
         Guard(CURRENT.with(|value| value.replace(Some(self.clone()))))
     }
+    fn in_library(&self) -> bool {
+        self.module
+            .first()
+            .is_some_and(|name| Some(name) == self.catalog.library.as_ref())
+    }
     fn root_frame(&self) -> Self {
-        Self::root(self.catalog.clone())
+        let root = Self::root(self.catalog.clone());
+        if self.in_library() {
+            root.module(&self.module[0])
+        } else {
+            root
+        }
     }
 }
 thread_local! { static CURRENT: RefCell<Option<Frame>> = const { RefCell::new(None) }; }
@@ -632,6 +676,36 @@ impl Drop for Guard {
 }
 pub(super) fn current() -> Option<Frame> {
     CURRENT.with(|value| value.borrow().clone())
+}
+
+pub(super) fn nested_in_linked_crate() -> bool {
+    SOURCE_CFG.with(|cfg| {
+        cfg.borrow()
+            .as_ref()
+            .is_some_and(|cfg| cfg.role == crate::cargo_linker::CrateRoot::Linked)
+    }) && current().is_some_and(|frame| !frame.module.is_empty())
+}
+
+/// Look up a resolved identity, keeping the declaration scope for its field types.
+pub(super) fn enum_declaration(identity: &str) -> Option<(Frame, Rc<derive_macros::DeclaredEnum>)> {
+    let mut frame = current()?;
+    let from_library = frame.in_library();
+    let identity = identity.strip_prefix("crate::").unwrap_or(identity);
+    frame.module = identity.split("::").map(str::to_owned).collect();
+    let name = frame.module.pop()?;
+    // A library payload cannot refer back to an identically named binary type.
+    if from_library && !frame.in_library() {
+        return None;
+    }
+    frame.locals.clear();
+    let item = frame
+        .catalog
+        .modules
+        .get(&frame.module)?
+        .enums
+        .get(&name)?
+        .clone();
+    Some((frame, item))
 }
 
 #[derive(Clone, Copy)]
@@ -668,15 +742,10 @@ fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64
     let Typ::Named(identity) = source_signature_type(&typ).ok()? else {
         return None;
     };
-    let mut identity = crate::core_ir::source_types::nominal_identity(&identity)?
-        .split("::")
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let name = identity.pop()?;
-    let frame = current()?;
-    let item = frame.catalog.modules.get(&identity)?.enums.get(&name)?;
+    let identity = crate::core_ir::source_types::nominal_identity(&identity)?;
+    let (_, declared) = enum_declaration(identity)?;
     let mut tag = 0i64;
-    for variant in &item.variants {
+    for variant in &declared.item.variants {
         match attrs_presence(&variant.attrs) {
             Presence::Inactive => continue,
             Presence::Conditional => return None,
@@ -686,8 +755,7 @@ fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64
             tag = crate::core_ir::parse_int_literal(&super::compact_rust_tokens(value))?;
         }
         if variant.ident == member.ident {
-            identity.push(name);
-            return Some((identity.join("::"), variant.clone(), tag));
+            return Some((identity.to_string(), variant.clone(), tag));
         }
         tag = tag.checked_add(1)?;
     }
@@ -1390,7 +1458,7 @@ fn resolve_parts(
     if first == "super" {
         let mut parent = frame.clone();
         parent.locals.clear();
-        if parent.module.pop().is_none() {
+        if parent.module.pop().is_none() || (parent.module.is_empty() && frame.in_library()) {
             return Err(unsupported("super alias path escapes the source module"));
         }
         return resolve_parts(
@@ -1403,7 +1471,24 @@ fn resolve_parts(
             context.qualified(),
         );
     }
+    // A Cargo library is in the extern prelude, not a child of `crate`.
+    // Absolute paths select it directly; relative paths check lexical bindings first.
+    let sibling = frame.catalog.library.as_ref() == Some(first) && !frame.in_library();
+    let library_path = |active: &mut HashSet<Key>| {
+        resolve_parts(
+            &parts[1..],
+            false,
+            generic,
+            &frame.root_frame().module(first),
+            access,
+            active,
+            context.qualified(),
+        )
+    };
     if absolute {
+        if sibling {
+            return library_path(active);
+        }
         if !matches!(first.as_str(), "std" | "core" | "alloc") {
             if context.ordinary_value_owner || context.constant_value {
                 return Ok(Resolved::Missing);
@@ -1504,7 +1589,11 @@ fn resolve_parts(
         let (binding, extent) = match binding {
             Binding::Visible(binding, visibility) => {
                 let extent = visibility_extent(&visibility, &frame.module)?;
-                if !extent.permits(access) {
+                if !extent.permits(access)
+                    || (frame.in_library()
+                        && access.first() != frame.module.first()
+                        && !matches!(visibility, syn::Visibility::Public(_)))
+                {
                     return Err(Failure::Invalid(format!(
                         "private source type binding `{first}`"
                     )));
@@ -1724,6 +1813,9 @@ fn resolve_parts(
             && !frame.implicit_prelude())
     {
         return Ok(Resolved::Missing);
+    }
+    if sibling && frame.implicit_prelude() {
+        return library_path(active);
     }
     let result = if source_signatures::active() {
         match source_signatures::builtin(parts, context, active)? {
