@@ -237,14 +237,24 @@ pub fn compile_native(
         out_path,
     )?;
     set_native_artifact_permissions(out_path, request.linkage)?;
-    let status = native_backend::native_backend_status();
+    let status = if request.linkage.host_uses_x86_64_elf() {
+        native_emit::object::X86_64_LINUX_EXECUTABLE
+    } else {
+        let host = native_backend::native_backend_status();
+        native_emit::object::NativeArtifactStatus {
+            backend_level: "owned-native-subset",
+            runtime_level: "inrt-native",
+            reason_code: host.reason_code,
+            reason: host.reason,
+        }
+    };
     Ok(NativeCompileResult {
         artifact_path: out_path.display().to_string(),
         eval_exit_code: eval_exit,
         eval_result: None,
         abi_path: outcome.abi_path.map(|path| path.display().to_string()),
-        backend_level: "owned-native-subset".to_string(),
-        runtime_level: "inrt-native".to_string(),
+        backend_level: status.backend_level.to_string(),
+        runtime_level: status.runtime_level.to_string(),
         reason_code: status.reason_code.to_string(),
         reason: status.reason.to_string(),
         degradations: outcome.degradations,

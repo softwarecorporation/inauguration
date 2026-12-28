@@ -85,6 +85,12 @@ pub fn compile_native_artifact_with_report(
     compile_native_artifact_with_options(module, module_id, entry, linkage, out_path, false)
 }
 
+impl NativeLinkage {
+    pub(crate) fn host_uses_x86_64_elf(self) -> bool {
+        cfg!(all(target_os = "linux", target_arch = "x86_64")) && self == Self::Executable
+    }
+}
+
 pub(crate) fn compile_native_artifact_with_options(
     module: &UnifiedModule,
     module_id: &str,
@@ -93,9 +99,7 @@ pub(crate) fn compile_native_artifact_with_options(
     out_path: &Path,
     result_channel: bool,
 ) -> Result<NativeArtifactOutcome, String> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && linkage == NativeLinkage::Executable
-    {
+    if linkage.host_uses_x86_64_elf() {
         let bytes = crate::native_emit::elf::lower_x86_executable(module, entry)?;
         crate::native_emit::write_executable_file(out_path, &bytes)
             .map_err(|error| format!("write native ELF `{}`: {error}", out_path.display()))?;

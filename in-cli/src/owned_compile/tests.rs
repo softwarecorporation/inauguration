@@ -3845,6 +3845,19 @@ fn native_executable_emits_x86_64_linux_elf_file() {
         );
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        fs::remove_file(&out_path).unwrap();
+        request.target_triple = None;
+        let host = compile_owned(&request);
+        assert!(host.success, "{host:?}");
+        assert_eq!(host.reason_code, report.reason_code);
+        assert_eq!(host.reason, report.reason);
+        assert_eq!(host.backend_level, report.backend_level);
+        assert_eq!(host.runtime_level, report.runtime_level);
+        assert_eq!(fs::read(&out_path).unwrap(), bytes);
+    }
+
     fs::remove_file(source_path).unwrap();
     fs::remove_file(&out_path).unwrap();
 }
