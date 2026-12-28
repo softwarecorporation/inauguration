@@ -4723,14 +4723,7 @@ fn lower_expr_in_position(
 ) -> Expr {
     let _length_shadows = LengthShadowScope::new(local_types);
     // Transparent syntax wrappers do not consume structural recursion budget.
-    let mut expr = expr;
-    loop {
-        expr = match expr {
-            syn::Expr::Paren(value) => &value.expr,
-            syn::Expr::Group(value) => &value.expr,
-            _ => break,
-        };
-    }
+    let expr = unparenthesized(expr);
     let depth = EXPR_DEPTH.with(|d| {
         let n = d.get();
         d.set(n.saturating_add(1));
@@ -4748,6 +4741,16 @@ fn lower_expr_in_position(
     out
 }
 
+fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
+    loop {
+        source = match source {
+            syn::Expr::Paren(value) => &value.expr,
+            syn::Expr::Group(value) => &value.expr,
+            _ => return source,
+        };
+    }
+}
+
 /// Rust directly cast decimal literals retain target precision, including
 /// parentheses and unary negation. An intervening binding or arithmetic
 /// expression instead has its independently inferred source width.
@@ -4755,15 +4758,6 @@ fn direct_float_literal_cast(
     source: &syn::Expr,
     target: crate::core_ir::rust_floats::Kind,
 ) -> Option<Expr> {
-    fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
-        loop {
-            source = match source {
-                syn::Expr::Paren(value) => &value.expr,
-                syn::Expr::Group(value) => &value.expr,
-                _ => return source,
-            };
-        }
-    }
     let source = unparenthesized(source);
     let (source, negative) = match source {
         syn::Expr::Unary(value) if matches!(value.op, syn::UnOp::Neg(_)) => {
@@ -5189,6 +5183,32 @@ fn lower_expr_with_types_inner(
                 } else {
                     integer_parse::unmaterialized_result()
                 };
+            }
+            if m.method == "iter" {
+                let receiver = match unparenthesized(&m.receiver) {
+                    syn::Expr::Reference(r) if r.mutability.is_none() => unparenthesized(&r.expr),
+                    other => other,
+                };
+                if let syn::Expr::Index(index) = receiver
+                    && matches!(unparenthesized(&index.index), syn::Expr::Range(_))
+                {
+                    if !m.args.is_empty() || m.turbofish.is_some() {
+                        return Expr::Ident(
+                            crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                "slice iter takes no arguments or type arguments".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
+                    return Expr::Unary {
+                        op: crate::core_ir::rust_references::ITER_SHARED.into(),
+                        expr: Box::new(lower_expr_in_position(
+                            receiver,
+                            local_types,
+                            ExprPosition::SharedPlace,
+                        )),
+                    };
+                }
             }
             let mut args = Vec::with_capacity(m.args.len() + 1);
             let pattern =

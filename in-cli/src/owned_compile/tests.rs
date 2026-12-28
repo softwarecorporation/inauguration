@@ -1469,6 +1469,18 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
         sources.extend([
             "fn sum(a:&[i64])->i64{a[0]+a[1]}fn main()->i64{let a=[9,20,22,4];sum(&a[1..3])}",
             "fn main()->i64{let a=vec![9,20,22,4];let b=&a[1..];let c=&b[..=1];c[0]+c[1]}",
+            "fn sum(s:&[i64])->i64{let mut n=0;for x in s[1..].iter(){n+=*x;}n}fn main()->i64{sum(&[9,17,25])}",
+            "fn sum(s:&[i64])->i64{let mut n=0;for x in (&s[1..]).iter(){n+=*x;}n}fn main()->i64{sum(&[9,17,25])}",
+            r#"fn iter(s:&[i64])->i64{s[0]}
+               struct Score { value:i64 }
+               impl Score { fn iter(&self)->i64 { self.value } }
+               fn main()->i64 {
+                   let a=[3,11,21,99]; let score=Score{value:7};
+                   let mut n=iter(&a)+score.iter();
+                   for x in a[1..=1].iter(){n+=*x;}
+                   for x in (&a[2..3]).iter(){n+=*x;}
+                   n
+               }"#,
             "fn main()->i64{let a=[8,20,22,5];let mut n=0usize;let b=&a[{n+=1;n}..{n+=2;n}];if n==3{b[0]+b[1]}else{0}}",
             "fn main()->i64{let a:[i64;0]=[];let b=[9,42];if a[..].is_empty() && b[2..].is_empty() && b[..1].len()==1{b[1..][0]}else{0}}",
             "fn main()->i64{let text=\"aπb\";let part=&text[1..=2];if part==\"π\" && text[4..].is_empty(){42}else{1}}",
@@ -1525,19 +1537,16 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
 fn rust_slice_bounds_trap_before_access() {
     use std::os::unix::process::ExitStatusExt;
     for expression in [
-        "a[2..1]",
-        "a[..=2]",
-        "a[..=usize::MAX]",
-        "\"π\"[1..]",
-        "\"π\"[..1]",
+        "a[2..1].len() as i64",
+        "a[..=2].len() as i64",
+        "a[..=usize::MAX].len() as i64",
+        "\"π\"[1..].len() as i64",
+        "\"π\"[..1].len() as i64",
+        "let mut n=0;for x in a[3..].iter(){n+=*x;}n",
     ] {
         let path = temp_path("slice-bound.rs");
         let out = temp_path("slice-bound-native");
-        fs::write(
-            &path,
-            format!("fn main()->i64{{let a=[1,2];{expression}.len() as i64}}"),
-        )
-        .unwrap();
+        fs::write(&path, format!("fn main()->i64{{let a=[1,2];{expression}}}")).unwrap();
         let report = compile_owned(&default_request(
             path.clone(),
             CompileTarget::Native,
@@ -1627,6 +1636,11 @@ fn rust_slice_unsupported_sources_do_not_execute() {
         r#"use std::path::PathBuf as P;
            fn check(p: P) -> bool { p.ends_with("c") }
            fn main()->i64{if check("abc"[..].to_string()){42}else{7}}"#,
+        "fn main()->i64{let a=[1,2];let b=a[1..].iter(7);42}",
+        "fn main()->i64{let a=[1,2];let b=a[1..].iter::<i64>();42}",
+        "fn main()->i64{let a=[1,2];let b=(&a[1..]).iter::<i64>();42}",
+        "fn main()->i64{let mut a=[1,2];let b=a[1..].iter_mut();42}",
+        "fn main()->i64{let b=\"abc\"[1..].iter();42}",
         "fn main()->i64{let a=[1,2];let b=a[1..];42}",
         "fn main()->i64{let mut a=[1,2];let b=&mut a[1..];b[0]=42;a[1]}",
         "fn main()->i64{let mut a=[1,2];let b=&a[1..];b[0]=42;a[1]}",
@@ -1634,16 +1648,19 @@ fn rust_slice_unsupported_sources_do_not_execute() {
     ] {
         let path = temp_path("unsupported-slice.rs");
         fs::write(&path, source).unwrap();
-        let report = compile_owned(&default_request(
-            path.clone(),
-            CompileTarget::Jit,
-            Some("main"),
-            None,
-        ));
-        assert!(
-            !report.success && !report.execution_started,
-            "{source}: {report:?}"
-        );
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("unsupported-slice-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                (target == CompileTarget::Native).then(|| out.clone()),
+            ));
+            assert!(
+                !report.success && !report.execution_started && !out.exists(),
+                "{source}: {report:?}"
+            );
+        }
         fs::remove_file(path).unwrap();
     }
 }
