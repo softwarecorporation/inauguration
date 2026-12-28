@@ -2930,6 +2930,9 @@ fn scalar_expr_type_with_bindings(
             Some(typ)
         }
         Expr::Call { callee, args } => match callee.as_ref() {
+            Expr::Ident(name) if name == crate::core_ir::rust_arrays::JOIN_STRINGS => {
+                Some(Typ::String)
+            }
             Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some() => {
                 crate::core_ir::rust_arrays::slice_type(scalar_expr_type_with_bindings(
                     args.first()?,
@@ -4555,6 +4558,65 @@ fn lower_call_expr(
         }
     };
 
+    if target_name == crate::core_ir::rust_arrays::JOIN_STRINGS {
+        use x86_64 as x;
+        let [receiver, separator] = args else {
+            return Err("x86_64-lower: Rust slice join requires two arguments".into());
+        };
+        // Value spilling may have saved the checked slice before an effectful separator.
+        let checked_view = match receiver {
+            Expr::Ident(name) => ctx.locals.contains_key(name),
+            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Ident(name)
+                if crate::core_ir::rust_arrays::slice_arity(name).is_some()),
+            _ => false,
+        };
+        if !checked_view
+            || ctx.functions.contains_key(&target_name)
+            || ctx.scalar_types.contains_key(&target_name)
+            || scalar_expr_type(receiver, ctx).map(|t| t.canonical())
+                != Some(Typ::Array(Box::new(Typ::String)))
+            || scalar_expr_type(separator, ctx).map(|t| t.canonical()) != Some(Typ::String)
+        {
+            return Err("x86_64-lower: invalid Rust slice join".into());
+        }
+        if x::is_32bit()
+            || ctx.is_interrupt
+            || ctx.string_layout != X86StringLayout::Instring
+            || !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+        {
+            return Err(
+                "x86_64-lower: Rust slice join requires hosted 64-bit Instring storage".into(),
+            );
+        }
+        lower_call_args(emitter, ctx, args, &target_name, pending_calls)?;
+        // in_vec_join takes (inline slots, count, separator). Null denotes an empty slice.
+        emitter.emit_insns(&x::mov_rr(RDX, RSI));
+        emitter.emit_insns(&x::zero_reg(RSI));
+        emitter.emit_insns(&x::test_rr(RDI, RDI));
+        let empty = emitter.len();
+        emitter.emit_insns(&x::jcc_near(4, 0));
+        emitter.emit_insns(&x::mov_r_m(RSI, RDI, 0));
+        emitter.emit_insns(&x::add_rmi8(RDI, 16));
+        emitter.patch_u32(empty + 2, emitter.len() - empty - 6);
+        if ctx.runtime == RuntimeAbi::Jit {
+            emit_aligned_host_call(
+                emitter,
+                crate::native_stdlib::in_vec_join as *const () as *const u8,
+            );
+        } else {
+            emit_aligned_register_call(emitter, |e| {
+                pending_calls.push(PendingCall {
+                    site: e.len(),
+                    target: "@rt_in_vec_join".into(),
+                });
+                e.emit_insns(&x::call_rel32(0));
+            });
+        }
+        if target_reg != RAX {
+            emitter.emit_insns(&x::mov_rr(target_reg, RAX));
+        }
+        return Ok(());
+    }
     if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(&target_name) {
         if args.len() != arity
             || ctx.functions.contains_key(&target_name)
@@ -7307,6 +7369,116 @@ fn main()->Int {return 42;}
             .unwrap()
             .contains("hosted 64-bit Instring")
         );
+    }
+
+    #[test]
+    fn rust_slice_join_requires_checked_arguments_and_hosted_storage() {
+        use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE_FROM};
+        let slice = |items| Expr::Call {
+            callee: Box::new(Expr::Ident(SLICE_FROM.into())),
+            args: vec![Expr::ArrayLit(items), Expr::IntLit(1)],
+        };
+        let parts = slice(
+            ["omit", "π\0", "", "z"]
+                .into_iter()
+                .map(|s| Expr::StringLit(s.into()))
+                .collect(),
+        );
+        let sep = Expr::StringLit("::".into());
+        let module = |args| {
+            UnifiedModule::new(vec![Decl::Function {
+                name: "main".into(),
+                type_params: vec![],
+                params: vec![],
+                ret: Typ::String,
+                body: vec![Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident(JOIN_STRINGS.into())),
+                    args,
+                }))],
+            }])
+        };
+        let mut valid = module(vec![parts.clone(), sep.clone()]);
+        assert!(lower_module(&valid, "main").unwrap().externs.is_empty());
+        let linux = lower_linux_module(&valid, "main", 0).unwrap();
+        assert!(linux.externs.iter().any(|s| s == "@rt_in_vec_join"));
+        let mut spilled = module(vec![Expr::Ident("view".into()), sep.clone()]);
+        let Decl::Function { body, .. } = &mut spilled.decls[0] else {
+            unreachable!()
+        };
+        body.insert(
+            0,
+            Stmt::Let(
+                "view".into(),
+                Some(Typ::Array(Box::new(Typ::String))),
+                parts.clone(),
+            ),
+        );
+        let jit = lower_module(&spilled, "main").unwrap();
+        assert!(jit.externs.is_empty());
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            let mut runtime = crate::jit_runtime::JitRuntime::new();
+            let relocations: Vec<_> = jit
+                .relocations
+                .iter()
+                .map(|&s| (s, jit.codegen_base))
+                .collect();
+            runtime
+                .load(
+                    &jit.code,
+                    &[("main".into(), jit.entry_offset, 0)],
+                    &relocations,
+                )
+                .unwrap();
+            let result = unsafe { runtime.invoke("main", &[]) }.unwrap() as *const u8;
+            let expected = "π\0::::z".as_bytes();
+            assert!(!result.is_null());
+            unsafe {
+                assert_eq!(result.cast::<u64>().read(), expected.len() as u64);
+                assert_eq!(
+                    std::slice::from_raw_parts(result.add(8), expected.len()),
+                    expected
+                );
+            }
+        }
+        lower_linux_module(&spilled, "main", 0).unwrap();
+        let Decl::Function { params, .. } = &mut spilled.decls[0] else {
+            unreachable!()
+        };
+        params.push((JOIN_STRINGS.into(), Typ::Int));
+        assert!(lower_module(&spilled, "main").is_err());
+        for (layout, runtime) in [
+            (X86StringLayout::Cstring, RuntimeAbi::Jit),
+            (X86StringLayout::Instring, RuntimeAbi::Freestanding),
+            (X86StringLayout::Instring, RuntimeAbi::Sci),
+        ] {
+            let error = lower_module_impl(&valid, "main", 0, 0, layout, runtime, false, false)
+                .err()
+                .unwrap();
+            assert!(error.contains("join requires hosted"), "{error}");
+        }
+        let old = x86_64::is_32bit();
+        x86_64::set_32bit(true);
+        let refused = lower_module(&valid, "main");
+        x86_64::set_32bit(old);
+        assert!(refused.is_err());
+        for args in [
+            vec![],
+            vec![parts, Expr::IntLit(1)],
+            vec![slice(vec![Expr::IntLit(1)]), sep.clone()],
+            vec![Expr::ArrayLit(vec![sep.clone()]), sep.clone()],
+            vec![sep.clone(), sep],
+        ] {
+            assert!(lower_linux_module(&module(args), "main", 0).is_err());
+        }
+        valid.decls.push(Decl::Function {
+            name: JOIN_STRINGS.into(),
+            type_params: vec![],
+            params: vec![],
+            ret: Typ::String,
+            body: vec![Stmt::Return(Some(Expr::StringLit("shadow".into())))],
+        });
+        assert!(lower_linux_module(&valid, "main", 0).is_err());
     }
 
     #[test]

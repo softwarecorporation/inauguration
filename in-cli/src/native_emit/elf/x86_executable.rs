@@ -60,6 +60,7 @@ fn lower_executable(
     for symbol in &lowered.externs {
         let code = match symbol.as_str() {
             "malloc" => linux_malloc(),
+            "@rt_in_vec_join" => linux_vec_join(),
             crate::inrt::INRT_STR_CONCAT | "@rt_in_str_concat" => linux_str_concat(),
             "@rt_in_str_contains" => linux_str_match(StringMatch::Contains),
             "@rt_in_str_starts_with" => linux_str_match(StringMatch::Prefix),
@@ -238,6 +239,85 @@ fn linux_malloc() -> Vec<u8> {
         0x0f, 0x05, 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0x72, 2, 0x31, 0xc0, 0xc3,
     ]);
     code
+}
+
+/// SysV in_vec_join(slots, count, separator). Size first, then copy into one mapping.
+fn linux_vec_join() -> Vec<u8> {
+    use crate::native_emit::x86_64::{
+        self as x, CodeEmitter, R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI,
+    };
+    let mut e = CodeEmitter::new();
+    let mut failures = Vec::new();
+    // Save all three arguments across mmap, aligning the stack for the call.
+    for reg in [RDI, RSI, RDX] {
+        e.emit_insns(&x::push_r(reg));
+    }
+    e.emit_insns(&x::mov_rr(R8, RDI));
+    e.emit_insns(&x::mov_rr(R9, RSI));
+    e.emit_insns(&x::mov_rr(R10, RDX));
+    e.emit_insns(&x::load_i64(RDI, 8)); // include the header in checked additions
+    let pass = |e: &mut CodeEmitter, failures: &mut Vec<u32>, copy: bool| {
+        e.emit_insns(&x::test_rr(R9, R9));
+        let empty = e.len();
+        e.emit_insns(&x::jcc_near(4, 0));
+        let mut append = |e: &mut CodeEmitter| {
+            let absent = emit_instring(e, RSI);
+            if copy {
+                e.emit_insns(&x::mov_rr(RCX, RDX));
+                e.emit_insns(&[0xfc, 0xf3, 0xa4]); // cld; rep movsb
+            } else {
+                e.emit_insns(&x::add_rr(RDI, RDX));
+                failures.push(e.len());
+                e.emit_insns(&x::jcc_near(2, 0)); // carry
+            }
+            for site in absent {
+                e.patch_u32(site + 2, e.len() - site - 6);
+            }
+        };
+        let next = e.len();
+        e.emit_insns(&x::mov_r_m(RSI, R8, 0));
+        e.emit_insns(&x::add_rmi8(R8, 8));
+        append(e);
+        e.emit_insns(&x::sub_rmi8(R9, 1));
+        let last = e.len();
+        e.emit_insns(&x::jcc_near(4, 0));
+        e.emit_insns(&x::mov_rr(RSI, R10));
+        append(e);
+        e.emit_insns(&x::jmp_rel32(next as i32 - e.len() as i32 - 5));
+        for site in [empty, last] {
+            e.patch_u32(site + 2, e.len() - site - 6);
+        }
+    };
+    pass(&mut e, &mut failures, false);
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::test_rr(RAX, RAX));
+    failures.push(e.len());
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_rr(R11, RAX));
+    e.emit_insns(&x::mov_rr(RDI, RAX));
+    e.emit_insns(&x::add_rmi8(RDI, 8));
+    for reg in [R10, R9, R8] {
+        e.emit_insns(&x::pop_r(reg));
+    }
+    pass(&mut e, &mut failures, true);
+    e.emit_insns(&x::sub_rr(RDI, R11));
+    e.emit_insns(&x::sub_rmi8(RDI, 8));
+    e.emit_insns(&x::mov_m_r(R11, 0, RDI));
+    e.emit_insns(&x::mov_rr(RAX, R11));
+    e.emit_insns(&[0xc3]);
+    for site in failures {
+        e.patch_u32(site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::load_i64(
+        RDI,
+        i64::from(crate::inrt::INRT_TRAP_EXIT_CODE),
+    ));
+    e.emit_insns(&x::load_i64(RAX, 231)); // exit_group
+    e.emit_insns(&[0x0f, 0x05, 0x0f, 0x0b]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
 }
 
 fn linux_str_concat() -> Vec<u8> {
@@ -935,6 +1015,34 @@ mod tests {
                 );
             }
             drop((haystack_words, needle_words));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rust_slice_join_matches_the_jit_wrapper() {
+        let join: unsafe extern "C" fn(*const *const u8, usize, *const u8) -> *const u8 =
+            unsafe { std::mem::transmute(routine(&linux_vec_join())) };
+        let strings = ["aπ\0", "", "z"].map(|s| instring(s.as_bytes()));
+        let slots = strings.each_ref().map(|(_, ptr)| *ptr as *const u8);
+        for separator in ["", "::", "雪\0"] {
+            let (_words, sep) = instring(separator.as_bytes());
+            for count in 0..=slots.len() {
+                let expected = unsafe {
+                    crate::native_stdlib::in_vec_join(slots.as_ptr(), count, sep as *const u8)
+                };
+                let actual = unsafe { join(slots.as_ptr(), count, sep as *const u8) };
+                assert!(!actual.is_null());
+                unsafe {
+                    let size = expected.cast::<u64>().read() as usize + 8;
+                    assert_eq!(actual.cast::<u64>().read(), expected.cast::<u64>().read());
+                    assert_eq!(
+                        std::slice::from_raw_parts(actual, size),
+                        std::slice::from_raw_parts(expected, size),
+                        "{separator:?} {count}"
+                    );
+                }
+            }
         }
     }
 
