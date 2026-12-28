@@ -307,7 +307,7 @@ impl RustPackage {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
             writeln!(lib, "pub extern crate dep{index};").unwrap();
-            // Borrow a prefix of a local word, never a pointer supplied by .in.
+            // Borrow only local storage, never a pointer supplied by .in.
             // Every u32 fits in Int, leaving -1 for an invalid byte count.
             if let Some(function) = &dependency.bytes_u32 {
                 let name = crate::package_discover::sanitize_symbol_component(&dependency.name);
@@ -315,11 +315,18 @@ impl RustPackage {
                     lib,
                     r#"#[no_mangle]
 pub extern "C" fn in_bytes_{name}_{function}(word: i64, count: i64) -> i64 {{
+    if count > 8 {{ return -1; }}
+    in_bytes16_{name}_{function}(word, 0, count)
+}}
+
+#[no_mangle]
+pub extern "C" fn in_bytes16_{name}_{function}(first: i64, second: i64, count: i64) -> i64 {{
     let call: fn(&[u8]) -> u32 = dep{index}::{function};
-    match word.to_le_bytes().get(..count as usize) {{
-        Some(bytes) => i64::from(call(bytes)),
-        None => -1,
-    }}
+    if !(0..=16).contains(&count) {{ return -1; }}
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&first.to_le_bytes());
+    bytes[8..].copy_from_slice(&second.to_le_bytes());
+    i64::from(call(&bytes[..count as usize]))
 }}"#
                 )
                 .unwrap();

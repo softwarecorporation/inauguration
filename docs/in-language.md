@@ -219,6 +219,13 @@ returns `2736509288`. Counts outside 0 through 8 return `-1` without calling
 Rust. Use a single ASCII function name at the crate root. In the wrapper name,
 replace hyphens in the crate name with underscores.
 
+For up to 16 bytes, the same dependency also provides
+`extern c fn in_bytes16_crc32fast_hash(first: Int, second: Int, count: Int) -> Int;`.
+The first eight bytes come from `first`, then the next eight from `second`,
+both little-endian. Counts outside 0 through 16 return `-1`. For example,
+`in_bytes16_crc32fast_hash(4050765991979987505, 57, 9)` hashes the ASCII
+digits `123456789` and returns `3421780262`.
+
 For other functions, the crate must export a C interface: a symbol that keeps its
 name and takes and returns C-compatible values. In `adder/src/lib.rs` (Rust
 2021 edition; use `#[unsafe(no_mangle)]` in the 2024 edition):

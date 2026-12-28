@@ -76,9 +76,11 @@ dependencies:
 EOF
     cat > "$online/main.in" <<'EOF'
 extern c fn in_bytes_crc32fast_hash(word: Int, count: Int) -> Int;
+extern c fn in_bytes16_crc32fast_hash(first: Int, second: Int, count: Int) -> Int;
 fn main() -> Int {
-    if in_bytes_crc32fast_hash(16711745, 3) == 2736509288 { return 42; }
-    return 1;
+    if in_bytes_crc32fast_hash(16711745, 3) != 2736509288 { return 1; }
+    if in_bytes16_crc32fast_hash(4050765991979987505, 57, 9) != 3421780262 { return 2; }
+    return 42;
 }
 EOF
     "$IN" build --path "$online"
@@ -194,18 +196,23 @@ EOF
 printf '    build:\n      bytes-u32: sum\n' >> "$tmp/path/inauguration.package"
 cat > "$tmp/path/main.in" <<'EOF'
 extern c fn in_bytes_fixture_add_sum(word: Int, count: Int) -> Int;
+extern c fn in_bytes16_fixture_add_sum(first: Int, second: Int, count: Int) -> Int;
 fn main() -> Int {
     if in_bytes_fixture_add_sum(513, 1) != 1 { return 1; }
     if in_bytes_fixture_add_sum(513, 0) != 0 { return 2; }
     if in_bytes_fixture_add_sum(-1, 8) != 2040 { return 3; }
     if in_bytes_fixture_add_sum(513, 9) != -1 { return 4; }
     if in_bytes_fixture_add_sum(513, -1) != -1 { return 5; }
+    if in_bytes16_fixture_add_sum(513, 1027, 9) != 6 { return 6; }
+    if in_bytes16_fixture_add_sum(-1, -1, 16) != 4080 { return 7; }
+    if in_bytes16_fixture_add_sum(0, 0, 17) != -1 { return 8; }
+    if in_bytes16_fixture_add_sum(0, 0, -1) != -1 { return 9; }
     return 42;
 }
 EOF
 "$IN" build --path "$tmp/path"
 exits "$tmp/path/.build/rust/app" 42
-echo 'slice: zero to eight bytes accepted, invalid lengths rejected'
+echo 'slice: one and two words accepted, invalid lengths rejected'
 sed -i.bak 's/bytes-u32: sum/bytes-u32: fixture_add/' "$tmp/path/inauguration.package"
 if "$IN" build --path "$tmp/path" > "$tmp/signature.log" 2>&1; then
     fail 'accepted an integer adder as a slice function'
