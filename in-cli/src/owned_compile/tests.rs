@@ -8001,6 +8001,84 @@ fn owned_c_numeric_casts_refuse_pointer_object_and_extended_types() {
 }
 
 #[test]
+fn rust_primitive_from_executes_only_proven_conversions() {
+    if !super::jit::host_supports_jit() || !native_backend::native_subset_host_available() {
+        return;
+    }
+    let path = temp_path("primitive-from.rs");
+    let out = temp_path("primitive-from-native");
+    for (source, expected) in [
+        (
+            "fn hash(data:&[u8])->u64{let mut n=0u64;for &byte in data{n^=u64::from(byte);}n}fn main()->i64{hash(&[255u8,213u8]) as i64}",
+            Some(42),
+        ),
+        (
+            "fn widen(byte:u8)->u64{u64::from(byte)}fn main()->i64{(widen(255)-213) as i64}",
+            Some(42),
+        ),
+        (
+            "fn delta(a:u32,b:u32)->i64{i64::from(a)-i64::from(b)}fn main()->i64{delta(2147483689,2147483647)}",
+            Some(42),
+        ),
+        (
+            "fn flag(b:bool)->usize{usize::from(b)}fn main()->i64{i64::from(u8::from(3u8>2u8))+flag(false) as i64+flag(true) as i64+40}",
+            Some(42),
+        ),
+        (
+            "fn main()->i64{core::primitive::i64::from(-8i8)+50}",
+            Some(42),
+        ),
+        (
+            "fn main()->u64{let mut n=0u64;for &byte in [42u8]{n+=u64::from(byte);}n}",
+            None,
+        ),
+        ("fn main()->u64{u64::from(42)}", None),
+        ("fn main()->u64{u64::from(&42u8)}", None),
+        ("fn main()->u64{let n=42;u64::from(n)}", None),
+        ("fn main()->u64{u64::from(42u8 as i8)}", None),
+        ("fn main()->u64{u64::from(42usize)}", None),
+        ("fn main()->usize{usize::from(42u32)}", None),
+        ("fn main()->u64{u64::from(42i8)}", None),
+        ("fn main()->i8{i8::from(42u8)}", None),
+        ("fn main()->u8{u8::from(42u16)}", None),
+        ("fn main()->u8{u8::from(1.0)}", None),
+        ("fn main()->u8{u8::from()}", None),
+        ("fn main()->u8{u8::from(true,false)}", None),
+    ] {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            if let Some(value) = expected {
+                assert!(
+                    report.success && report.degradations.is_empty(),
+                    "{source}: {report:?}"
+                );
+                if target == CompileTarget::Jit {
+                    assert_eq!(report.eval_result, Some(EvalValue::Int(value)));
+                } else {
+                    assert_eq!(
+                        std::process::Command::new(&out).status().unwrap().code(),
+                        Some(value as i32)
+                    );
+                    fs::remove_file(&out).unwrap();
+                }
+            } else {
+                assert!(
+                    !report.success && !report.execution_started && !out.exists(),
+                    "{source}: {report:?}"
+                );
+            }
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn owned_rust_integer_casts_truncate_and_extend() {
     if !native_backend::native_subset_host_available() {
         return;

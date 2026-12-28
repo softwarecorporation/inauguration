@@ -2914,9 +2914,11 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
             .symbol(),
         );
     }
-    let known_wrapping = call_target
+    let known_method = call_target
         && matches!(member.arguments, syn::PathArguments::None)
-        && crate::typecheck::rust_integers::wrapping_operator(&member.ident.to_string()).is_some();
+        && (member.ident == "from"
+            || crate::typecheck::rust_integers::wrapping_operator(&member.ident.to_string())
+                .is_some());
     let owner_type = type_aliases::resolve_value_owner(&owner);
     if call_target
         && matches!(member.arguments, syn::PathArguments::None)
@@ -2967,7 +2969,7 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
     {
         return Some(integer_parse::U64_PARSE.into());
     }
-    if !known_constant && !known_wrapping {
+    if !known_constant && !known_method {
         return Some(
             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                 "unresolved primitive associated value `{}`",
@@ -4474,6 +4476,22 @@ fn lower_expr_stmt(
                 let binding = format!("#tuple-for-{}", out.len());
                 lower_tuple_let_bindings(&f.pat, Expr::Ident(binding.clone()), &mut prefix);
                 binding
+            } else if let syn::Pat::Reference(reference) = f.pat.as_ref()
+                && reference.mutability.is_none()
+                && let syn::Pat::Ident(item) = reference.pat.as_ref()
+                && item.by_ref.is_none()
+                && item.subpat.is_none()
+            {
+                let binding = format!("#shared-for-{}", out.len());
+                prefix.push(Stmt::Let(
+                    item.ident.to_string(),
+                    None,
+                    Expr::Unary {
+                        op: crate::typecheck::rust_integers::COPY_SHARED_ITEM.into(),
+                        expr: Box::new(Expr::Ident(binding.clone())),
+                    },
+                ));
+                binding
             } else {
                 match f.pat.as_ref() {
                     syn::Pat::Ident(pattern) => pattern.ident.to_string(),
@@ -5065,7 +5083,19 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
-            let callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
+            let mut callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
+            if c.args.len() != 1
+                && let Expr::Ident(name) = &mut callee
+                && name
+                    .strip_suffix("::from")
+                    .and_then(crate::core_ir::rust_integer_type_name)
+                    .is_some()
+            {
+                *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "primitive From requires exactly one argument".into(),
+                )
+                .symbol();
+            }
             if !fallible_result
                 && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
             {

@@ -4,6 +4,8 @@ use crate::core_ir::{self, Decl, Expr, Stmt, Typ, UnifiedModule};
 use crate::integer_semantics::IntegerSemantics;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const COPY_SHARED_ITEM: &str = "#rust-copy-shared-item";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Kind {
     bits: u8,
@@ -18,6 +20,18 @@ impl Kind {
     fn source_compatible(self, other: Self) -> bool {
         self.same_width(other)
             && (!(self.source && other.source) || self.pointer_sized == other.pointer_sized)
+    }
+    fn implements_from(self, source: Self) -> bool {
+        if !source.source || source.pointer_sized {
+            return self == source;
+        }
+        // Rust only provides portable conversions to pointer-sized integers.
+        let bits = if self.pointer_sized { 16 } else { self.bits };
+        if self.signed == source.signed {
+            source.bits <= bits
+        } else {
+            self.signed && source.bits < bits
+        }
     }
     fn source_name(self) -> String {
         if self.pointer_sized {
@@ -139,6 +153,16 @@ fn wrapping_target(
     }
     let (kind, member) = primitive_member(name, semantics)?;
     Some((Some(kind), wrapping_operator(member)?))
+}
+
+fn from_target(callee: &Expr, semantics: IntegerSemantics) -> Option<Kind> {
+    let Expr::Ident(name) = callee else {
+        return None;
+    };
+    let (kind, "from") = primitive_member(name, semantics)? else {
+        return None;
+    };
+    Some(kind)
 }
 
 /// Only private, already-resolved primitive owners carry integer constants.
@@ -811,6 +835,9 @@ impl Pass<'_> {
         }
         match expr {
             Expr::Call { callee, .. } => {
+                if let Some(kind) = from_target(callee, self.semantics) {
+                    return Some(kind);
+                }
                 if let Expr::Ident(name) = callee.as_ref()
                     && let Some((Some(kind), _)) = wrapping_target(name, self.semantics)
                 {
@@ -1128,6 +1155,23 @@ impl Pass<'_> {
                     }
                     self.inferred.get(name).copied().or(known)
                 }
+            }
+            Expr::Unary { op, expr: value } if op == COPY_SHARED_ITEM => {
+                let element = self.checker.expr_type(value, self.facts, env);
+                let copied = element
+                    .as_ref()
+                    .and_then(core_ir::rust_references::view_read_type);
+                let kind = copied
+                    .as_ref()
+                    .and_then(|typ| typ_kind(typ, self.semantics));
+                if kind.is_none() && copied != Some(Typ::Bool) {
+                    mismatch = Some(core_ir::type_proofs::ResolutionFailure::Unsupported(
+                        "shared iteration pattern requires a proven scalar reference".into(),
+                    ));
+                } else if self.rewrite {
+                    *op = core_ir::rust_references::VIEW_READ.into();
+                }
+                kind
             }
             Expr::Unary { op, expr: value } if op.starts_with("rust-integer-value-") => {
                 let kind = op
@@ -1502,6 +1546,42 @@ impl Pass<'_> {
                 } else {
                     None
                 }
+            }
+            Expr::Call { callee, args } if from_target(callee, self.semantics).is_some() => {
+                let target = from_target(callee, self.semantics).unwrap();
+                if let [value] = args.as_mut_slice() {
+                    let boolean = self.checker.expr_type(value, self.facts, env) == Some(Typ::Bool);
+                    // The destination never constrains the source of a From call.
+                    let source = self.expression(value, None, env, ret);
+                    if self.rewrite {
+                        if boolean {
+                            *expr = Expr::Conditional {
+                                cond: Box::new(value.clone()),
+                                then_expr: Box::new(Expr::IntLit(1)),
+                                else_expr: Box::new(Expr::IntLit(0)),
+                            };
+                        } else if source.is_some_and(|kind| target.implements_from(kind)) {
+                            *expr = value.clone();
+                        } else {
+                            mismatch = Some(match source.filter(|kind| kind.source) {
+                                Some(kind) => {
+                                    core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                                        "{} does not implement From<{}>",
+                                        target.source_name(),
+                                        kind.source_name()
+                                    ))
+                                }
+                                None => core_ir::type_proofs::ResolutionFailure::Unsupported(
+                                    "primitive From requires a proven bool or integer source"
+                                        .into(),
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    bad = true;
+                }
+                Some(target)
             }
             Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if wrapping_target(name, self.semantics).is_some()) =>
             {
