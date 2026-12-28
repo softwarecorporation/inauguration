@@ -265,7 +265,12 @@ fn a_program_in_in_draws_through_the_hosted_interface_of_inuit() {
     let mut module = crate::in_lang_parse::parse_in_file(&path).unwrap();
     // A build gives the operations of `f32` their meaning in ordinary Core IR
     // before anything lowers them.
-    crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
+    crate::core_ir::float32::lower_module(
+        &mut module,
+        crate::parser_registry::ParserId::In,
+        cfg!(target_arch = "aarch64"),
+    )
+    .unwrap();
     let runtime = super::runtime_for_module(&module, EmitProfile::Default);
 
     let mut request = [0u8; 216];

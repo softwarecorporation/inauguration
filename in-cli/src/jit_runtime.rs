@@ -3012,8 +3012,12 @@ fn step(a: f32, b: f32) -> f32 {
         };
         for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
             let mut module = crate::in_lang_parse::parse_in_source(source).unwrap();
-            crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64"))
-                .unwrap();
+            crate::core_ir::float32::lower_module(
+                &mut module,
+                crate::parser_registry::ParserId::In,
+                cfg!(target_arch = "aarch64"),
+            )
+            .unwrap();
             // One runtime for the whole profile: each call is only an invocation.
             let runtime = runtime_for_module(&module, profile);
             for pattern in &patterns {
@@ -3047,7 +3051,12 @@ fn step(a: f32, b: f32) -> f32 {
             "fn direct(words: Int) -> Int {\n  let value: f32 = f32_from_bits(words[2])\n  return value.to_bits()\n}\nfn named(words: Int) -> Int {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value.to_bits()\n}\nfn main() -> Int { return 0 }\n",
         )
         .unwrap();
-        crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
+        crate::core_ir::float32::lower_module(
+            &mut module,
+            crate::parser_registry::ParserId::In,
+            cfg!(target_arch = "aarch64"),
+        )
+        .unwrap();
         let runtime = runtime_for_module(&module, crate::emit_profile::EmitProfile::Default);
         // A fraction, a signed zero, a quiet NaN with a payload, the smallest
         // subnormal and the largest finite number.

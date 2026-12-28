@@ -15,6 +15,7 @@
 //! every backend lowers it with operations it already has.
 
 use super::{Decl, Expr, FloatVal, LoopKind, Stmt, Typ, UnifiedModule};
+use crate::parser_registry::ParserId;
 use std::collections::HashMap;
 
 /// How every front spells the type.
@@ -122,7 +123,8 @@ pub(crate) fn call_result(name: &str) -> Option<Typ> {
 pub(crate) fn unary_result(op: &str) -> Option<Typ> {
     match op {
         ROUND | FROM_BITS | FROM_INT | "uint-to-float-f32" => Some(typ()),
-        BITS => Some(Typ::Int),
+        "int-to-float" | "bits-to-float-f64" => Some(Typ::Float),
+        BITS | "float-to-bits-f64" => Some(Typ::Int),
         op if op.starts_with("float-saturate-") => Some(Typ::Int),
         _ => None,
     }
@@ -134,9 +136,9 @@ pub(crate) fn unary_result(op: &str) -> Option<Typ> {
 /// literal takes the width of the type it is given to, and an integer becomes
 /// the nearest float where the type asks for one. A caller gives a parameter
 /// of the type an exact value, because the lowering rounds the argument at the
-/// call. After it, storage of every kind takes the built-in `Float`. A module
-/// without the type is left as it is, and lowering a module again changes
-/// nothing.
+/// call. After it, storage of every kind takes the built-in `Float`. In `.in`
+/// arithmetic, an integer beside a `Float` also needs an explicit conversion
+/// before the Core IR verifier checks the operands. Lowering is idempotent.
 ///
 /// The result names each function that has a float in its signature, with the
 /// width of each. A signature has lost the type by then, and the one who calls
@@ -215,9 +217,10 @@ pub(crate) fn lent_signatures() -> FloatSignatures {
 
 pub(crate) fn lower_module(
     module: &mut UnifiedModule,
+    parser: ParserId,
     quiet_nan: bool,
 ) -> Result<FloatSignatures, String> {
-    let pass = Pass::new(&module.decls, quiet_nan);
+    let pass = Pass::new(&module.decls, parser, quiet_nan);
     let mut signatures = FloatSignatures::default();
     for decl in &mut module.decls {
         match decl {
@@ -674,6 +677,8 @@ struct Pass {
     /// The fields of each struct and class, by name.
     fields: HashMap<String, HashMap<String, Typ>>,
     globals: HashMap<String, Typ>,
+    /// JSON Core IR already specifies conversions for 64-bit arithmetic.
+    promote_integers: bool,
     /// Tells the temporaries of one expansion from those of the next.
     expansions: std::cell::Cell<u32>,
     /// Whether a rounding leaves a float that is not a number quiet, as on
@@ -682,7 +687,7 @@ struct Pass {
 }
 
 impl Pass {
-    fn new(decls: &[Decl], quiet_nan: bool) -> Self {
+    fn new(decls: &[Decl], parser: ParserId, quiet_nan: bool) -> Self {
         let mut signatures = HashMap::new();
         let mut fields = HashMap::new();
         let mut globals = HashMap::new();
@@ -727,6 +732,7 @@ impl Pass {
             signatures,
             fields,
             globals,
+            promote_integers: matches!(parser, ParserId::In | ParserId::Inx),
             expansions: std::cell::Cell::new(0),
             quiet_nan,
         }
@@ -1119,8 +1125,12 @@ impl Pass {
         ] {
             if literal {
                 self.expr(operand, Some(&width), env, ret)?;
-            } else if is_narrow && typ == Some(&Typ::Int) {
-                **operand = unary(FROM_INT, take(operand));
+            } else if typ == Some(&Typ::Int) {
+                if is_narrow {
+                    **operand = unary(FROM_INT, take(operand));
+                } else if self.promote_integers && matches!(op.as_str(), "+" | "-" | "*" | "/") {
+                    **operand = unary("int-to-float", take(operand));
+                }
             }
         }
         if !is_narrow || !arithmetic {
@@ -1292,7 +1302,7 @@ mod tests {
 
     fn lowered(source: &str) -> UnifiedModule {
         let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-        lower_module(&mut module, QUIET).unwrap();
+        lower_module(&mut module, ParserId::In, QUIET).unwrap();
         module
     }
 
@@ -1410,7 +1420,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            lower_module(&mut module, QUIET)
+            lower_module(&mut module, ParserId::In, QUIET)
                 .unwrap_err()
                 .contains("out of range")
         );
@@ -1418,7 +1428,7 @@ mod tests {
             "fn main() -> Float { let big: Float = 1e39; return big; }",
         )
         .unwrap();
-        assert!(lower_module(&mut module, QUIET).is_ok());
+        assert!(lower_module(&mut module, ParserId::In, QUIET).is_ok());
     }
 
     #[test]
@@ -1541,12 +1551,12 @@ mod tests {
         let source = "fn main(a: Float) -> Float { let sum = a + 1.0; return sum; }";
         let mut plain = crate::in_lang_parse::parse_in_source(source).unwrap();
         let before = plain.clone();
-        lower_module(&mut plain, QUIET).unwrap();
+        lower_module(&mut plain, ParserId::In, QUIET).unwrap();
         assert_eq!(plain.decls, before.decls);
 
         let mut once = lowered("fn main(a: f32) -> f32 { return a + 1.0; }");
         let first = once.clone();
-        lower_module(&mut once, QUIET).unwrap();
+        lower_module(&mut once, ParserId::In, QUIET).unwrap();
         assert_eq!(once.decls, first.decls);
     }
 

@@ -30,6 +30,11 @@ fn human_and_canonical_sources_share_imports_types_and_results() {
             5,
         ),
         (
+            "add(a,b):\n  return a + b\nmain:\n  let total = if (add(7, 3.5) - 1) * 4 / 2 == 19.0 { 42 } else { 0 }\n  return total",
+            "fn add(a: Int, b: Float) -> Float",
+            42,
+        ),
+        (
             "import \"./typed.in\"\nmain:\n  let total = add(13, 29)\n  return total",
             "import \"./typed.in\";",
             42,

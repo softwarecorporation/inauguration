@@ -1448,8 +1448,12 @@ fn a_call_to_a_function_the_module_does_not_define_keeps_its_arguments() {
 fn c_program_calling(source: &str, program: &str) -> String {
     use crate::native_emit::NativeLinkage;
     let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-    let signatures =
-        crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64")).unwrap();
+    let signatures = crate::core_ir::float32::lower_module(
+        &mut module,
+        crate::parser_registry::ParserId::In,
+        cfg!(target_arch = "aarch64"),
+    )
+    .unwrap();
     let dir = temp_executable("c-call");
     std::fs::create_dir_all(&dir).unwrap();
     let library = dir.join("libcalled.a");
@@ -1503,7 +1507,12 @@ fn native_f32_arithmetic_keeps_intermediate_results_in_single_precision() {
     let mut module = crate::in_lang_parse::parse_in_library_source(
         "fn chain(a: f32, b: f32) -> f32 {\n  let sum: f32 = a + b;\n  let delta: f32 = sum - a;\n  return (delta * b) / a;\n}\nfn wide(a: Float, b: Float) -> f32 { return a - b; }",
     ).unwrap();
-    let widths = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    let widths = crate::core_ir::float32::lower_module(
+        &mut module,
+        crate::parser_registry::ParserId::In,
+        true,
+    )
+    .unwrap();
     let _guard = crate::core_ir::float32::SignatureGuard::lend(widths);
     let lowered = lower_native_module(&module, "chain", NativeLinkage::StaticLib).unwrap();
     let instructions = |name: &str| {
@@ -1803,7 +1812,12 @@ fn a_ninth_float_or_a_ninth_argument_is_refused() {
     };
     let refuses = |source: &str, message: &str| {
         let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-        let signatures = crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+        let signatures = crate::core_ir::float32::lower_module(
+            &mut module,
+            crate::parser_registry::ParserId::In,
+            true,
+        )
+        .unwrap();
         let _signatures = crate::core_ir::float32::SignatureGuard::lend(signatures);
         let error =
             lower_native_module(&module, "main", NativeLinkage::StaticLib).expect_err(source);
@@ -4236,7 +4250,8 @@ fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
         "fn take(words: Int) -> Float {\n  let value: f32 = f32_from_bits(words[2])\n  return value\n}\nfn named(words: Int) -> Float {\n  let word: Int = words[2]\n  let value: f32 = f32_from_bits(word)\n  return value\n}\n",
     )
     .unwrap();
-    crate::core_ir::float32::lower_module(&mut module, true).unwrap();
+    crate::core_ir::float32::lower_module(&mut module, crate::parser_registry::ParserId::In, true)
+        .unwrap();
     let lowered = lower_native_module(&module, "take", NativeLinkage::StaticLib)
         .expect("a word read through a pointer has the type of a word");
     assert!(lowered.exports.iter().any(|export| export.name == "take"));
