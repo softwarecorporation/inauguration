@@ -124,7 +124,7 @@ PY
 actual="$tmp_dir/actual.txt"
 : > "$actual"
 fixtures=0
-for fixture in $(grep -rl '@expect result:' conformance --include='*.in' | sort); do
+for fixture in $(grep -rl '@expect result:' conformance --include='*.in' --include='*.inx' | sort); do
   rel="${fixture#"$ROOT"/}"
   is_skipped "$rel" && continue
   fixtures=$((fixtures + 1))
