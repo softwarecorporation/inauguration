@@ -206,11 +206,24 @@ sed -i.bak 's/a + b$/a + b + 1/' "$tmp/path-crate/src/lib.rs"
 exits "$tmp/path/.build/rust/app" 43
 echo "path: an edited crate returns 43"
 
-# The crate has no C export for this Rust slice function.
+# The slice function requires an explicit feature and no hosted defaults.
+cat >> "$tmp/path-crate/Cargo.toml" <<'EOF'
+
+[features]
+default = ["hosted"]
+hosted = []
+checksum = []
+EOF
 cat >> "$tmp/path-crate/src/lib.rs" <<'EOF'
+#[cfg(all(feature = "checksum", not(feature = "hosted")))]
 pub fn sum(bytes: &[u8]) -> u32 { bytes.iter().map(|&b| u32::from(b)).sum() }
 EOF
-printf '    build:\n      bytes-u32: sum\n' >> "$tmp/path/inauguration.package"
+cat >> "$tmp/path/inauguration.package" <<'EOF'
+    build:
+      default-features: false
+      features: checksum
+      bytes-u32: sum
+EOF
 cat > "$tmp/path/main.in" <<'EOF'
 extern c fn in_bytes_fixture_add_sum(word: Int, count: Int) -> Int;
 extern c fn in_bytes16_fixture_add_sum(first: Int, second: Int, count: Int) -> Int;

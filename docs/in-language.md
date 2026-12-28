@@ -196,7 +196,12 @@ of Cargo. A crate comes from one of three places:
 
 When a crate hides its C functions behind features, name them under the
 dependency with `build:` and, indented below it, `features:` and the names
-separated by commas. `in install` leaves a Rust dependency alone: nothing of it
+separated by commas. Cargo enables the crate's defaults unless you also set
+`default-features: false` under `build:`. This affects that dependency only.
+Explicit features still apply, and another dependency can enable features
+of the same crate. Use unquoted `true` or `false`.
+
+`in install` leaves a Rust dependency alone: nothing of it
 is installed before a build. Build only packages that you trust, because Cargo
 runs the build scripts and the procedural macros of a crate.
 
@@ -341,7 +346,9 @@ Cargo build scripts run on the host.
 
 - Rust uses the same dependency sources and features as hosted builds. Install
   `rustup target add x86_64-unknown-none`. Supply `#![no_std]` library crates
-  with an rlib target and compatible default features. The generated release
+  with an rlib target. For example, add `default-features: false` alongside
+  `bytes-u32: hash` in the `crc32fast` example above to build without `std`.
+  The generated release
   staticlib supplies one panic handler that spins forever. No unwinding,
   allocator or hosted native libraries are supplied.
 - Each `kind: cpp` names one local `.cc`, `.cpp`, `.cxx` or `.a` file. `g++`

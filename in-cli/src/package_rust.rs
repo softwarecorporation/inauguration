@@ -52,6 +52,7 @@ struct Crate {
     /// The requirement of Cargo, as `0.1.0` or `=0.1.0`.
     version: String,
     source: Source,
+    default_features: bool,
     features: Vec<String>,
     bytes_u32: Option<String>,
 }
@@ -98,9 +99,18 @@ impl Crate {
                 ));
             }
         };
+        let mut default_features = true;
         let mut features = Vec::new();
         let mut bytes_u32 = None;
         for (option, value) in &dependency.build {
+            if option == "default-features" {
+                default_features = value.parse().map_err(|_| {
+                    format!(
+                        "Rust dependency `{key}` needs `true` or `false` for `default-features`"
+                    )
+                })?;
+                continue;
+            }
             if option == "bytes-u32" {
                 if syn::parse_str::<syn::Ident>(value).is_err()
                     || crate::package_discover::sanitize_symbol_component(value) != *value
@@ -114,7 +124,7 @@ impl Crate {
             }
             if option != "features" {
                 return Err(format!(
-                    "Rust dependency `{key}` takes `features` or `bytes-u32` under `build`, not `{option}`"
+                    "Rust dependency `{key}` takes `features`, `default-features` or `bytes-u32` under `build`, not `{option}`"
                 ));
             }
             features.extend(
@@ -129,6 +139,7 @@ impl Crate {
             name: key.to_string(),
             version: dependency.version.clone(),
             source,
+            default_features,
             features,
             bytes_u32,
         })
@@ -293,6 +304,9 @@ impl RustPackage {
                 Source::Git { url, rev } => {
                     writeln!(manifest, "git = {url:?}\nrev = {rev:?}").unwrap();
                 }
+            }
+            if !dependency.default_features {
+                manifest.push_str("default-features = false\n");
             }
             if !dependency.features.is_empty() {
                 writeln!(manifest, "features = {:?}", dependency.features).unwrap();
@@ -712,7 +726,11 @@ mod tests {
             ),
             (
                 "  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n    build:\n      default-features: \"false\"\n",
-                "takes `features` or `bytes-u32` under `build`, not `default-features`",
+                "needs `true` or `false` for `default-features`",
+            ),
+            (
+                "  adder:\n    kind: rust\n    version: 0.1.0\n    build:\n      default-feature: false\n",
+                "not `default-feature`",
             ),
             (
                 "  adder:\n    kind: rust\n    version: 0.1.0\n    build:\n      bytes-u32: hash();oops\n",
