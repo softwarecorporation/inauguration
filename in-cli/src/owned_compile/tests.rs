@@ -11965,6 +11965,8 @@ fn rust_retained_neg_dispatch_executes_generic_owned_shared_mutable_and_field_pr
 #[test]
 fn rust_callable_bounds_execute_exact_function_items_and_anonymous_parameters() {
     for source in [
+        "static mut ORDER:i32=0;fn visit<F:FnMut(i32)>(mut f:F){f(4);f(2);}fn record(x:i32){unsafe{ORDER=ORDER*10+x;}}fn main()->i32{visit(record);unsafe{ORDER}}",
+        "static mut VALUE:i64=0;fn visit<T>(x:T,mut f:impl FnMut(T)->()){f(x);}fn save(x:i64)->(){unsafe{VALUE=x;}}fn main()->i64{visit(42i64,save);unsafe{VALUE}}",
         "fn apply<F:FnMut(i64)->i64>(value:i64,mut f:F)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(40i64,plus)}",
         "fn apply(value:i64,mut f:impl FnMut(i64)->i64)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(40i64,plus)}",
         "use std::ops::FnMut as Callback;fn apply<F>(value:i64,mut f:F)->i64 where F:Callback(i64)->i64{f(value)}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(40i64,plus)}",
@@ -12017,6 +12019,15 @@ fn rust_callable_bounds_execute_exact_function_items_and_anonymous_parameters() 
 #[test]
 fn rust_callable_bounds_refuse_unproved_signatures_traits_and_explicit_anonymous_slots() {
     for source in [
+        "fn visit<F:FnMut(i32)>(mut f:F){f(1);}fn take(_:i32)->i32{1}fn main(){visit(take);}",
+        "fn visit<F:FnMut(i32)>(mut f:F){f(1);}fn take(_:u32){}fn main(){visit(take);}",
+        "fn visit<F:FnMut(i32)>(mut f:F){f(1u32);}fn take(_:i32){}fn main(){visit(take);}",
+        "fn visit<F:FnMut(i32)>(mut f:F){let unit=f(1);}fn take(_:i32){}fn main(){visit(take);}",
+        "fn visit<F:FnMut(())>(mut f:F){f(());}fn take(_:()){}fn main(){visit(take);}",
+        "fn visit<F:FnMut(i32)>(f:&mut F){f(1);}fn take(_:i32){}fn main(){visit(&mut take);}",
+        "fn visit<T>(x:T,mut f:impl FnMut(T)){f(x);}fn take(_:&i32){}fn main(){visit(&1i32,take);}",
+        "fn visit<F:FnMut(i32)>(mut f:F){f(1);}fn take(_:i32){}fn main(){visit(take as fn(i32));}",
+        "fn visit(f:fn(i32)){f(1);}fn take(_:i32){}fn main(){visit(take);}",
         "fn apply<F:FnMut(u64)->i64>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
         "fn apply<F:FnMut(i64)->u64>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",
         "fn apply<F:FnMut(i64)->i64+Unknown>(mut f:F)->i64{42}fn plus(value:i64)->i64{value+2}fn main()->i64{apply(plus)}",

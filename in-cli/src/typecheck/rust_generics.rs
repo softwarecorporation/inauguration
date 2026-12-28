@@ -1036,19 +1036,15 @@ fn validate_template(
                     let Typ::Named(receiver) = obligation.receiver else {
                         return Some(constraint_failure());
                     };
-                    // The rigid audit owns scalar and symbolic callable slots,
-                    // not source aggregate descriptors or their coercions. An
-                    // unproved representation is Unsupported, not a source
-                    // type contradiction against an unrelated runtime carrier.
-                    if obligation
-                        .signature
-                        .parameters
-                        .iter()
-                        .chain(std::iter::once(&obligation.signature.result))
-                        .any(|typ| {
-                            !rust_generics::is_rigid_type(typ)
-                                && !matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
-                        })
+                    // Unit can be discarded, not passed as an argument. Check
+                    // the concrete item again after substituting symbolic slots.
+                    let owned = |typ: &Typ| {
+                        rust_generics::is_rigid_type(typ)
+                            || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
+                    };
+                    if !obligation.signature.parameters.iter().all(owned)
+                        || (obligation.signature.result != Typ::Void
+                            && !owned(&obligation.signature.result))
                     {
                         return Some(ResolutionFailure::Unsupported(
                             "generic callable audit requires owned source argument and result storage"
@@ -1329,6 +1325,14 @@ fn discharge_obligations(
             }
             seen = true;
             for obligation in obligations {
+                if obligation.signature.result == Typ::Void {
+                    if super::rust_callables::unit_item(&obligation.receiver)
+                        .is_none_or(|item| item.signature != obligation.signature)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
                 let mut receiver = obligation.receiver;
                 while let Typ::Named(name) = &receiver
                     && let Some(reference) = crate::core_ir::rust_references::decode(name)

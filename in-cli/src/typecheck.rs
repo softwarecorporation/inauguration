@@ -273,6 +273,8 @@ impl Facts {
 enum ValueContext<'a> {
     Expression(Option<&'a Typ>),
     Destination(Option<&'a Typ>),
+    // Only a call statement discards its result. An unknown destination may still use it.
+    DiscardedCall,
     // A receiver projection or explicit borrow uses storage without moving it.
     Place,
 }
@@ -280,7 +282,7 @@ impl<'a> ValueContext<'a> {
     fn expected(self) -> Option<&'a Typ> {
         match self {
             Self::Expression(value) | Self::Destination(value) => value,
-            Self::Place => None,
+            Self::Place | Self::DiscardedCall => None,
         }
     }
     fn destination(self) -> bool {
@@ -2148,7 +2150,7 @@ impl TypeChecker {
             let typ = rust_callables::finish(
                 self,
                 expr,
-                context.destination().then_some(expected).flatten(),
+                context,
                 facts,
                 env,
                 &ResolvedInputs {
@@ -3329,6 +3331,20 @@ impl TypeChecker {
                     {
                         self.resolve_c_value(expr, typ, facts, env);
                     }
+                }
+                Stmt::Expr(expr @ Expr::Call { .. })
+                    if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. }) =>
+                {
+                    self.resolve_typed_expr_context(
+                        expr,
+                        facts,
+                        env,
+                        policy,
+                        ValueScope {
+                            return_type,
+                            context: ValueContext::DiscardedCall,
+                        },
+                    );
                 }
                 Stmt::Expr(expr) | Stmt::Throw(expr) => {
                     if policy.floats() {
