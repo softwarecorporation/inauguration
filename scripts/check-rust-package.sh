@@ -77,15 +77,32 @@ EOF
     cat > "$online/main.in" <<'EOF'
 extern c fn in_bytes_crc32fast_hash(word: Int, count: Int) -> Int;
 extern c fn in_bytes16_crc32fast_hash(first: Int, second: Int, count: Int) -> Int;
+extern c fn in_buffer_crc32fast_hash(address: Int, capacity: Int, count: Int) -> Int;
+extern c fn malloc(size: Int) -> Int;
+extern c fn free(address: Int) -> Void;
 fn main() -> Int {
     if in_bytes_crc32fast_hash(16711745, 3) != 2736509288 { return 1; }
     if in_bytes16_crc32fast_hash(4050765991979987505, 57, 9) != 3421780262 { return 2; }
+    if in_buffer_crc32fast_hash(0, 0, 0) != 0 { return 3; }
+    let base = malloc(4098);
+    if base == 0 { return 4; }
+    let data = base + 1;
+    let i = 0;
+    while i < 4097 {
+        store8(data + i, i & 255);
+        i += 1;
+    }
+    if in_buffer_crc32fast_hash(data, 4097, 17) != 739785241 { return 5; }
+    if in_buffer_crc32fast_hash(data, 24, 24) != 2190845590 { return 6; }
+    if in_buffer_crc32fast_hash(data, 4097, 4097) != 3507920033 { return 7; }
+    if in_buffer_crc32fast_hash(data, 23, 24) != -1 { return 8; }
+    free(base);
     return 42;
 }
 EOF
     "$IN" build --path "$online"
     exits "$online/.build/rust/app" 42
-    echo 'crates.io: crc32fast::hash matched the CRC of [65, 0, 255]'
+    echo 'crates.io: crc32fast::hash matched packed and borrowed inputs through 4097 bytes'
 fi
 
 # One copy of the crate for each of the three places it is found by. The copy
@@ -197,6 +214,9 @@ printf '    build:\n      bytes-u32: sum\n' >> "$tmp/path/inauguration.package"
 cat > "$tmp/path/main.in" <<'EOF'
 extern c fn in_bytes_fixture_add_sum(word: Int, count: Int) -> Int;
 extern c fn in_bytes16_fixture_add_sum(first: Int, second: Int, count: Int) -> Int;
+extern c fn in_buffer_fixture_add_sum(address: Int, capacity: Int, count: Int) -> Int;
+extern c fn malloc(size: Int) -> Int;
+extern c fn free(address: Int) -> Void;
 fn main() -> Int {
     if in_bytes_fixture_add_sum(513, 1) != 1 { return 1; }
     if in_bytes_fixture_add_sum(513, 0) != 0 { return 2; }
@@ -207,12 +227,27 @@ fn main() -> Int {
     if in_bytes16_fixture_add_sum(-1, -1, 16) != 4080 { return 7; }
     if in_bytes16_fixture_add_sum(0, 0, 17) != -1 { return 8; }
     if in_bytes16_fixture_add_sum(0, 0, -1) != -1 { return 9; }
+    if in_buffer_fixture_add_sum(0, 0, 0) != 0 { return 10; }
+    if in_buffer_fixture_add_sum(0, 1, 1) != -1 { return 11; }
+    if in_buffer_fixture_add_sum(0, -1, 0) != -1 { return 12; }
+    if in_buffer_fixture_add_sum(-1, 1, 1) != -1 { return 13; }
+    if in_buffer_fixture_add_sum(9223372036854775806, 2, 1) != -1 { return 14; }
+    let data = malloc(24);
+    if data == 0 { return 15; }
+    store64(data, 1);
+    store64(data + 8, 2);
+    store64(data + 16, -1);
+    if in_buffer_fixture_add_sum(data, 24, -1) != -1 { return 16; }
+    if in_buffer_fixture_add_sum(data, 23, 24) != -1 { return 17; }
+    if in_buffer_fixture_add_sum(data, 24, 17) != 258 { return 18; }
+    if in_buffer_fixture_add_sum(data, 24, 24) != 2043 { return 19; }
+    free(data);
     return 42;
 }
 EOF
 "$IN" build --path "$tmp/path"
 exits "$tmp/path/.build/rust/app" 42
-echo 'slice: one and two words accepted, invalid lengths rejected'
+echo 'slice: packed words and borrowed buffers accepted, invalid arguments rejected'
 sed -i.bak 's/bytes-u32: sum/bytes-u32: fixture_add/' "$tmp/path/inauguration.package"
 if "$IN" build --path "$tmp/path" > "$tmp/signature.log" 2>&1; then
     fail 'accepted an integer adder as a slice function'

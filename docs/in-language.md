@@ -226,6 +226,27 @@ both little-endian. Counts outside 0 through 16 return `-1`. For example,
 `in_bytes16_crc32fast_hash(4050765991979987505, 57, 9)` hashes the ASCII
 digits `123456789` and returns `3421780262`.
 
+For a caller-owned buffer, the same `bytes-u32` entry generates a third symbol:
+
+```in
+extern c fn in_buffer_crc32fast_hash(address: Int, capacity: Int, count: Int) -> Int;
+```
+
+All arguments and the result are signed 64-bit integers. Pass the address of
+the first byte, the available space in bytes starting there, and the number of
+bytes to read. For example, `in_buffer_crc32fast_hash(data, 24, 24)` hashes all
+24 bytes in memory order. The wrapper returns the crate's `u32` as a nonnegative
+`Int`. Negative lengths or `count > capacity` return `-1`. With valid lengths,
+zero `count` ignores the address and calls the crate with an empty slice, so
+`(0, 0, 0)` is valid. For nonempty input, a nonpositive address or an
+`address + capacity` that overflows `Int` returns `-1` before any read.
+
+**The caller must guarantee the storage is valid.** The wrapper cannot verify
+an allocation from an integer address or detect a false capacity. Keep the
+first `count` bytes initialized, readable in one live allocation and unchanged
+throughout the call. The wrapper borrows those bytes without copying, retaining
+or freeing them. Use the packed forms if you cannot guarantee that lifetime.
+
 For other functions, the crate must export a C interface: a symbol that keeps its
 name and takes and returns C-compatible values. In `adder/src/lib.rs` (Rust
 2021 edition; use `#[unsafe(no_mangle)]` in the 2024 edition):

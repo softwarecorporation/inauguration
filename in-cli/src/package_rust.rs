@@ -307,8 +307,7 @@ impl RustPackage {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
             writeln!(lib, "pub extern crate dep{index};").unwrap();
-            // Borrow only local storage, never a pointer supplied by .in.
-            // Every u32 fits in Int, leaving -1 for an invalid byte count.
+            // Every u32 fits in Int, leaving -1 for invalid arguments.
             if let Some(function) = &dependency.bytes_u32 {
                 let name = crate::package_discover::sanitize_symbol_component(&dependency.name);
                 writeln!(
@@ -327,6 +326,21 @@ pub extern "C" fn in_bytes16_{name}_{function}(first: i64, second: i64, count: i
     bytes[..8].copy_from_slice(&first.to_le_bytes());
     bytes[8..].copy_from_slice(&second.to_le_bytes());
     i64::from(call(&bytes[..count as usize]))
+}}
+
+/// # Safety
+/// For a valid nonempty range, the caller must keep the prefix initialized,
+/// readable in one allocation and unmodified until this call returns.
+#[no_mangle]
+pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64, count: i64) -> i64 {{
+    let call: fn(&[u8]) -> u32 = dep{index}::{function};
+    if count < 0 || count > capacity {{ return -1; }}
+    if count == 0 {{ return i64::from(call(&[])); }}
+    if address <= 0 || address.checked_add(capacity).is_none() {{ return -1; }}
+    // SAFETY: all package targets are 64-bit. The checks bound the length
+    // and exclude null and wraparound; the caller guarantees the storage.
+    let bytes = unsafe {{ core::slice::from_raw_parts(address as *const u8, count as usize) }};
+    i64::from(call(bytes))
 }}"#
                 )
                 .unwrap();
