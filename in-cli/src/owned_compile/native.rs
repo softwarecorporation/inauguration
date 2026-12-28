@@ -23,6 +23,17 @@ pub struct NativeCompileResult {
     pub degradations: Vec<LoweringDegradation>,
 }
 
+pub(super) fn check_callable_proofs(module: &UnifiedModule) -> Result<(), String> {
+    let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&module.decls);
+    if let Some((name, proof)) = proofs.iter().min_by_key(|(name, _)| *name) {
+        return Err(format!(
+            "unsupported Rust associated type in native callable `{name}`: {}",
+            proof.message()
+        ));
+    }
+    Ok(())
+}
+
 pub fn compile_native(
     module: &UnifiedModule,
     module_id: &str,
@@ -41,13 +52,7 @@ pub fn compile_native(
         NativeLinkage::StaticLib => module.clone(),
         _ => native_entry_module(module, entry),
     };
-    let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&native_module.decls);
-    if let Some((name, proof)) = proofs.iter().min_by_key(|(name, _)| *name) {
-        return Err(format!(
-            "unsupported Rust associated type in native callable `{name}`: {}",
-            proof.message()
-        ));
-    }
+    check_callable_proofs(&native_module)?;
     let eval_exit = (request.linkage == NativeLinkage::Executable)
         .then(|| native_entry_exit_code(&native_module, entry))
         .flatten();

@@ -11,6 +11,57 @@ fn fixed(typ: &Typ) -> Option<rust_arrays::FixedArray> {
         _ => None,
     }
 }
+
+/// The Rust front proved this place is writable. Check both lengths while
+/// source array and integer metadata still exist, before emitting any store.
+pub(super) fn byte_copy(args: &mut [Expr], types: &[Option<Typ>]) -> Option<Expr> {
+    use crate::core_ir::{Stmt, integer_spec, rust_integer_type_name};
+    let [Expr::Ident(dst), Expr::IntLit(lo), Expr::IntLit(hi), word] = args else {
+        return None;
+    };
+    let [Some(array), _, _, Some(Typ::Named(kind))] = types else {
+        return None;
+    };
+    let array = fixed(array)?;
+    let (bits, _) = integer_spec(rust_integer_type_name(kind)?)?;
+    if !matches!(array.element, Typ::Named(name) if rust_integer_type_name(&name) == Some("u8"))
+        || *lo < 0
+        || usize::try_from(*hi).ok()? > array.length
+        || hi.checked_sub(*lo)? != i64::from(bits / 8)
+    {
+        return None;
+    }
+
+    let temp = "#rust-le-word";
+    let mut body = vec![Stmt::Let(
+        temp.into(),
+        None,
+        std::mem::replace(word, Expr::UnitLit),
+    )];
+    for index in *lo..*hi {
+        let shifted = Expr::Binary {
+            op: ">>".into(),
+            lhs: Box::new(Expr::Ident(temp.into())),
+            rhs: Box::new(Expr::IntLit((index - *lo) * 8)),
+        };
+        body.push(Stmt::IndexAssign {
+            base: Expr::Ident(dst.clone()),
+            index: Expr::IntLit(index),
+            value: Expr::Unary {
+                op: "rust-integer-value-u8".into(),
+                expr: Box::new(Expr::Unary {
+                    op: "numeric-cast-u8".into(),
+                    expr: Box::new(shifted),
+                }),
+            },
+        });
+    }
+    Some(Expr::Block {
+        body,
+        result: Some(Box::new(Expr::UnitLit)),
+    })
+}
+
 fn scalar(typ: &Typ) -> bool {
     matches!(typ, Typ::Int | Typ::Float | Typ::Bool)
         || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() || crate::core_ir::rust_floats::is_proof(name))

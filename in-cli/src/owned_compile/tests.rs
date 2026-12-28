@@ -1515,6 +1515,55 @@ fn rust_slice_bounds_trap_before_access() {
 }
 
 #[test]
+fn rust_slice_copies_little_endian_words_into_the_original_array_once() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for source in [
+        r#"fn main() -> i64 {
+            let mut bytes = [99u8; 6];
+            let mut calls = 0i64;
+            bytes[1..5].copy_from_slice(&{ calls += 1; 0x81fe0201u32 }.to_le_bytes());
+            if calls == 1 && bytes[0] == 99 && bytes[1] == 1 && bytes[2] == 2
+                && bytes[3] == 254 && bytes[4] == 129 && bytes[5] == 99 { 42 } else { 7 }
+        }"#,
+        r#"fn fill(word: u64) -> i64 {
+            let mut bytes: [u8; 12] = [0; 12];
+            bytes[0..4].copy_from_slice(&(-2i32).to_le_bytes());
+            bytes[4..12].copy_from_slice(&word.to_le_bytes());
+            if bytes[0] == 254 && bytes[3] == 255 && bytes[4] == 8 && bytes[5] == 7
+                && bytes[10] == 2 && bytes[11] == 129 { 42 } else { 7 }
+        }
+        fn main() -> i64 { fill(0x8102030405060708u64) }"#,
+    ] {
+        let path = temp_path("slice-bytes.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("slice-bytes-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(report.success, "{source}: {report:?}");
+            if target == CompileTarget::Jit {
+                assert!(report.execution_started);
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn rust_slice_unsupported_sources_do_not_execute() {
     if !super::jit::host_supports_jit() {
         return;
@@ -1552,6 +1601,47 @@ fn rust_slice_unsupported_sources_do_not_execute() {
             !report.success && !report.execution_started,
             "{source}: {report:?}"
         );
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_slice_byte_stores_require_proven_storage_and_width_before_execution() {
+    for source in [
+        "fn main()->i64{let mut a=[0u8;4];a[1..5].copy_from_slice(&42u32.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8;4];a[3..1].copy_from_slice(&42u16.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8;4];a[0..3].copy_from_slice(&42u32.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8;4];a[0..4].copy_from_slice(&42u16.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8;4];a[0..4].copy_from_slice(&42.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u16;4];a[0..4].copy_from_slice(&42u32.to_le_bytes());42}",
+        "fn main()->i64{let a=[0u8;4];a[0..4].copy_from_slice(&42u32.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8;4];let a=[1u8;4];a[0..4].copy_from_slice(&42u32.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8;4];let b=&a;a[0..4].copy_from_slice(&42u32.to_le_bytes());b[0] as i64}",
+        "fn main()->i64{let mut a=[0u8;4];a[0..4].copy_from_slice(&{a=[1u8;4];42u32}.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8;4];#[cfg(any())]a[0..4].copy_from_slice(&1u32.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[0u8,#[cfg(any())]0u8];a[0..2].copy_from_slice(&1u16.to_le_bytes());42}",
+        "fn main()->i64{let w=1u16;#[cfg(any())]let w=2u32;let mut a=[0u8;4];a[0..4].copy_from_slice(&w.to_le_bytes());42}",
+        "fn main()->i64{let w=1u16;#[cfg(any())]let w=2u32;{let mut a=[0u8;4];a[0..4].copy_from_slice(&w.to_le_bytes());a[0] as i64}}",
+        "fn main()->i64{let mut a=[0u8;4];let word:u32=true;a[0..4].copy_from_slice(&word.to_le_bytes());42}",
+        "fn fill(w:u32){let mut a=[0u8;4];a[0..4].copy_from_slice(&w.to_le_bytes());}fn main()->i64{fill(true);42}",
+        "struct Row{x:u32}impl Row{fn fill(&self,w:u32)->i64{let mut a=[0u8;4];a[0..4].copy_from_slice(&w.to_le_bytes());a[0] as i64}}fn main()->i64{let row=Row{x:0u32};row.fill(true)}",
+        "fn write(a:&mut[u8;4]){a[0..4].copy_from_slice(&42u32.to_le_bytes());}fn main()->i64{let a=[0u8;2];write(&a);42}",
+    ] {
+        let path = temp_path("unsupported-byte-store.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("unsupported-byte-store");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                !report.success && !report.execution_started && !out.exists(),
+                "{source}: {report:?}"
+            );
+        }
         fs::remove_file(path).unwrap();
     }
 }

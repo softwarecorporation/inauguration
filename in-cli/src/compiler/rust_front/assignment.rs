@@ -11,6 +11,144 @@ fn ungroup(mut expr: &syn::Expr) -> &syn::Expr {
     }
 }
 
+fn byte_copy_parts(call: &syn::ExprMethodCall) -> Option<(&syn::Ident, i64, i64, &syn::Expr)> {
+    if call.method != "copy_from_slice" || call.turbofish.is_some() || call.args.len() != 1 {
+        return None;
+    }
+    let syn::Expr::Index(index) = ungroup(&call.receiver) else {
+        return None;
+    };
+    let syn::Expr::Path(base) = ungroup(&index.expr) else {
+        return None;
+    };
+    let syn::Expr::Range(range) = ungroup(&index.index) else {
+        return None;
+    };
+    let syn::Expr::Reference(source) = ungroup(call.args.first()?) else {
+        return None;
+    };
+    let syn::Expr::MethodCall(bytes) = ungroup(&source.expr) else {
+        return None;
+    };
+    if base.qself.is_some()
+        || !matches!(range.limits, syn::RangeLimits::HalfOpen(_))
+        || source.mutability.is_some()
+        || bytes.method != "to_le_bytes"
+        || bytes.turbofish.is_some()
+        || !bytes.args.is_empty()
+    {
+        return None;
+    }
+    let bound = |expr: &syn::Expr| {
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(lit),
+            ..
+        }) = ungroup(expr)
+        else {
+            return None;
+        };
+        if !matches!(lit.suffix(), "" | "usize") {
+            return None;
+        }
+        lit.base10_parse::<u32>().ok().map(i64::from)
+    };
+    Some((
+        base.path.get_ident()?,
+        bound(range.start.as_deref()?)?,
+        bound(range.end.as_deref()?)?,
+        &bytes.receiver,
+    ))
+}
+
+/// Core lets do not retain `mut`. Require fresh storage in this block and no
+/// intervening use that could rebind or borrow it. A previous store is harmless
+/// only if its source also leaves the destination alone.
+pub(super) fn byte_copy(
+    call: &syn::ExprMethodCall,
+    prefix: &[syn::Stmt],
+    types: &mut HashMap<String, String>,
+) -> Option<Expr> {
+    use syn::{ext::IdentExt, visit::Visit};
+    struct Uses {
+        name: syn::Ident,
+        count: usize,
+        opaque: bool,
+    }
+    impl<'ast> Visit<'ast> for Uses {
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            self.count += usize::from(ident.unraw() == self.name);
+        }
+        fn visit_macro(&mut self, _: &'ast syn::Macro) {
+            self.opaque = true;
+        }
+        fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
+            self.opaque = true;
+        }
+    }
+    let (name, lo, hi, word) = byte_copy_parts(call)?;
+    // A nested block's prefix omits outer, possibly conditional word bindings.
+    if BLOCK_DEPTH.get() != 1 {
+        return None;
+    }
+    let mut uses = Uses {
+        name: name.unraw(),
+        count: 0,
+        opaque: false,
+    };
+    uses.visit_expr_method_call(call);
+    if uses.opaque || uses.count != 1 {
+        return None;
+    }
+    // A conditional word binding even before the array could change the width.
+    let mut origin = None;
+    for stmt in prefix {
+        uses.count = 0;
+        uses.visit_stmt(stmt);
+        if uses.opaque {
+            return None;
+        }
+        match (uses.count, stmt) {
+            (0, _) => {}
+            (1, syn::Stmt::Expr(syn::Expr::MethodCall(prior), Some(_)))
+                if byte_copy_parts(prior).is_some_and(|(base, ..)| base == name) => {}
+            (1, syn::Stmt::Local(local)) => origin = Some(local),
+            _ => origin = None,
+        }
+    }
+    let local = origin?;
+    let pat = match &local.pat {
+        syn::Pat::Type(typed) => &*typed.pat,
+        pat => pat,
+    };
+    let syn::Pat::Ident(binding) = pat else {
+        return None;
+    };
+    let init = local.init.as_ref()?;
+    if binding.ident != *name
+        || binding.mutability.is_none()
+        || binding.by_ref.is_some()
+        || binding.subpat.is_some()
+        || init.diverge.is_some()
+        || !matches!(
+            ungroup(&init.expr),
+            syn::Expr::Repeat(_) | syn::Expr::Array(_)
+        )
+    {
+        return None;
+    }
+    Some(Expr::Call {
+        callee: Box::new(Expr::Ident(
+            crate::core_ir::rust_arrays::COPY_LE_BYTES.into(),
+        )),
+        args: vec![
+            Expr::Ident(name.to_string()),
+            Expr::IntLit(lo),
+            Expr::IntLit(hi),
+            lower_expr_with_types(word, types),
+        ],
+    })
+}
+
 fn field_name(field: &syn::Member) -> String {
     match field {
         syn::Member::Unnamed(index) => format!("_{}", index.index),

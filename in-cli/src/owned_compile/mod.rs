@@ -667,6 +667,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.error = Some(error);
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
+    // A byte store needs matching initializers, callers and returns even for
+    // native libraries. Detect it before desugaring expands the operation.
+    let verify_byte_stores = is_rust_source && request.target == CompileTarget::Native && {
+        let mut found = false;
+        crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+            found |= matches!(expr, crate::core_ir::Expr::Ident(name)
+                if name == crate::core_ir::rust_arrays::COPY_LE_BYTES);
+        });
+        found
+    };
     // Desugaring and optimization must evaluate constants in the same target word.
     crate::lower_core::desugar_module_with_semantics(&mut module, integer_semantics);
     if let parser_registry::ResolvedBuildParser::CoreIr(parser_id) = resolved
@@ -729,7 +739,11 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     // do not prevent verification of a supported entry's reachable functions.
     let effective_entry = request.entry.clone().or(pkg_entry);
     let requested_entry = effective_entry.as_deref().unwrap_or("main");
-    let rust_entry = if is_rust_source
+    let rust_entry = if verify_byte_stores {
+        proof_roots
+            .filter(|_| !matches!(request.emit, Some(OwnedEmit::Sci { .. })))
+            .map(str::to_owned)
+    } else if is_rust_source
         && (request.target == CompileTarget::Jit || request.linkage == NativeLinkage::Executable)
     {
         let entry = jit::resolve_jit_entry(&module, requested_entry);
@@ -738,7 +752,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         None
     };
     let skip_verify = is_rust_source || crate::config::env_config().skip_verify;
-    if !skip_verify || rust_entry.is_some() {
+    if !skip_verify || rust_entry.is_some() || verify_byte_stores {
         let reachable;
         let (verified_module, entry) = if let Some(entry) = rust_entry {
             reachable = native::native_entry_module(&module, &entry);
@@ -746,6 +760,14 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         } else {
             (&module, effective_entry.clone())
         };
+        // Keep an unsupported range's source diagnostic rather than reporting
+        // its private proof marker as an unresolved verifier symbol.
+        if verify_byte_stores && let Err(error) = native::check_callable_proofs(verified_module) {
+            report.reason_code = Some("native-lowering-failed".into());
+            report.reason = Some(error.clone());
+            report.error = Some(error);
+            return finalize_report(report, started, &cwd, &frontend_hash);
+        }
         let verify_opts = core_ir_verifier::VerifyOptions {
             require_entry: entry.is_some(),
             entry,

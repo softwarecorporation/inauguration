@@ -4201,7 +4201,13 @@ fn lower_block_inner_with_types_go(
                 }
             }
             syn::Stmt::Expr(expr, semi) => {
-                if wrap_implicit_return && semi.is_none() && index + 1 == block.stmts.len() {
+                if semi.is_some()
+                    && let syn::Expr::MethodCall(call) = expr
+                    && let Some(copy) =
+                        assignment::byte_copy(call, &block.stmts[..index], local_types)
+                {
+                    out.push(Stmt::Expr(copy));
+                } else if wrap_implicit_return && semi.is_none() && index + 1 == block.stmts.len() {
                     lower_tail_expr_with_types(expr, &mut out, local_types);
                 } else {
                     lower_expr_stmt(expr, &mut out, local_types);

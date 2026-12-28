@@ -1673,7 +1673,9 @@ impl TypeChecker {
                     .or(destination);
                 let context = if borrow
                     || (index == 0
-                        && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some()))
+                        && matches!(callee.as_ref(), Expr::Ident(name)
+                            if name == crate::core_ir::rust_arrays::COPY_LE_BYTES
+                                || crate::core_ir::rust_arrays::slice_arity(name).is_some()))
                 {
                     ValueContext::Place
                 } else if inline_const {
@@ -1820,6 +1822,24 @@ impl TypeChecker {
             crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
                 self.resolve_typed_expr(child, facts, env, policy, return_type);
             });
+        }
+        if policy == ResolvePolicy::RustFixedArrays
+            && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && name == crate::core_ir::rust_arrays::COPY_LE_BYTES
+        {
+            if let Some(copy) = resolved_arguments
+                .as_deref()
+                .and_then(|types| rust_arrays::byte_copy(args, types))
+            {
+                *expr = copy;
+            } else {
+                // Keep the operands so their independent source errors survive.
+                *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "Rust range indexing requires source-owned slice views".into(),
+                )
+                .symbol();
+            }
         }
         // A vec! binding can still be Vec<_> until ordinary vector inference.
         if policy == ResolvePolicy::Ordinary
