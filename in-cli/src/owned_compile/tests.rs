@@ -5122,6 +5122,43 @@ fn native_vector_clone_refuses_invalid_descriptors_and_failed_allocations() {
 }
 
 #[test]
+fn owned_jit_refuses_reachable_declarations_without_implementations() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for name in ["foreign.in", "foreign.inx"] {
+        let path = temp_path(name);
+        let request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+        let declarations = "extern c fn fixture_add(a: Int, b: Int) -> Int;\n\
+            fn indirect() -> Int { return fixture_add(19, 23); }";
+        fs::write(
+            &path,
+            format!("{declarations}\nmain:\n  return indirect()\n"),
+        )
+        .unwrap();
+        let report = compile_owned(&request);
+        assert!(!report.success && !report.execution_started, "{report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("fixture_add")),
+            "{report:?}"
+        );
+
+        fs::write(
+            &path,
+            format!("{declarations}\nfn noop() -> Void {{}}\nmain:\n  noop()\n  return 42\n"),
+        )
+        .unwrap();
+        let report = compile_owned(&request);
+        fs::remove_file(path).unwrap();
+        assert!(report.success && report.execution_started, "{report:?}");
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+    }
+}
+
+#[test]
 fn owned_jit_uses_runtime_builtin_result_types() {
     if !native_backend::native_subset_host_available() {
         return;
@@ -14505,6 +14542,34 @@ fn two_packages_may_not_offer_the_same_name() {
 }
 /// A manifest that makes a package depend on a crate of Rust.
 const RUST_PACKAGE_MANIFEST: &str = "name: sample\nversion: 0.1.0\ndependencies:\n  inuit-abi:\n    kind: rust\n    version: 0.1.0\n";
+
+#[test]
+fn jit_does_not_replace_a_nested_package_entry_with_a_sibling_source() {
+    let folder = temp_path("nested-package");
+    fs::create_dir_all(folder.join("src")).unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        format!("{RUST_PACKAGE_MANIFEST}entry: src/main.inx\n"),
+    )
+    .unwrap();
+    fs::write(folder.join("src/main.inx"), "main:\n  return 42\n").unwrap();
+    let request = default_request(folder.clone(), CompileTarget::Jit, Some("main"), None);
+    for sibling in [true, false] {
+        let path = folder.join("other.rs");
+        if sibling {
+            fs::write(&path, "fn main() -> i64 { 73 }").unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+        let report = compile_owned(&request);
+        assert!(!report.success && !report.execution_started, "{report:?}");
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some("jit-rust-package-unsupported")
+        );
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
 
 #[test]
 fn nine_argument_c_externs_work_with_and_without_a_rust_dependency() {

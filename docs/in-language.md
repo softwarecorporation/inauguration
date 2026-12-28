@@ -226,10 +226,10 @@ Which JavaScript this runs is listed in [Language fronts](languages.md#npm-packa
 
 ### Rust crates in native packages
 
-A package in `.in` can depend on a crate of Rust. Cargo fetches the crates and
-compiles them into one static library, `in build` links that library with the
-program it compiles, and the program calls a function of a crate through
-`extern c fn`.
+A package with an `.in` or `.inx` entry can depend on Rust crates. Cargo
+compiles the crates into one static library. `in build` links that library
+with the program, which calls the exported functions through `extern c fn`.
+An `.inx` program can use both local `rust { ... }` functions and crate exports.
 
 Run `in build --path . --out ./demo` in a directory with this `inauguration.package`.
 If the directory also contains `Cargo.toml`, the directory build selects Cargo.
@@ -377,8 +377,9 @@ Choose a custom output outside `.build/rust`. The rest of that directory is
 reserved for the build lock, compiler output and Cargo files.
 Cargo keeps its lockfile and what it compiled in `.build/rust`, so a second build
 compiles no crate that did not change. `--release` builds the crates in the
-release profile of Cargo. For hosted programs use `in build`. `in execute`
-refuses a program with Rust dependencies, and `--result-channel` is not supported.
+release profile of Cargo. Neither `in execute` nor `in compile --target jit`
+links a Cargo archive. Both refuse a package with Rust dependencies before
+running its entry. The native package build does not support `--result-channel`.
 
 ### Freestanding Rust and C++ in x86-64 boot images
 

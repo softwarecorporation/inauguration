@@ -802,15 +802,13 @@ pub fn lower_module_with_jobs(
             crate::core_opt::collect_calls_in_stmt(stmt, &mut called);
         }
     }
+    // Declarations supply signatures, not executable bodies. Native calls
+    // link externally; the JIT must report any call a builtin did not handle.
     names.retain(|name| {
-        !name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry
+        !functions[name].body.is_empty()
+            && (!name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry)
     });
     names.sort();
-    // A function without a body is a declaration. Native code does not define
-    // it: a call refers to the library that defines it.
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
-        names.retain(|name| !functions[name].body.is_empty());
-    }
     // The convention of C has eight registers of floats for arguments. A
     // ninth would reach a register that a caller in C does not use, so such a
     // function stops the lowering here, before its body would be skipped.

@@ -169,13 +169,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
 
     let mut multi_sources: Vec<(String, String)> = Vec::new(); // (path, source)
     if is_multi {
-        // Scan for .in, .c, .cpp, .rs files in directory
         if let Ok(dir) = std::fs::read_dir(&request.path) {
             for entry in dir.flatten() {
                 let path = entry.path();
                 if path.is_file() {
                     if let Some(ext) = path.extension() {
-                        if ext == "in" || ext == "c" || ext == "cpp" || ext == "rs" {
+                        if crate::package_rust::is_package_source(&path)
+                            || ext == "c"
+                            || ext == "cpp"
+                            || ext == "rs"
+                        {
                             if let Ok(src) = fs::read_to_string(&path) {
                                 multi_sources.push((path.to_string_lossy().to_string(), src));
                             }
@@ -184,40 +187,44 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 }
             }
         }
-        if multi_sources.is_empty() {
+    }
+
+    let mut report = base_report(request, jobs, started);
+    // Resolve dependencies before parsing. A failed frontend and a cache hit
+    // both need the current manifest, which can change independently of source.
+    if (request.target == CompileTarget::Jit || request.linkage == NativeLinkage::StaticLib)
+        && std::iter::once(request.path.as_path())
+            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
+            .any(crate::package_rust::depends_on_rust)
+    {
+        if request.target == CompileTarget::Jit {
+            let reason = format!(
+                "the hosted JIT cannot link the Rust crates this package depends on. Run `in build --path {}`.",
+                request.path.display()
+            );
+            return OwnedCompileReport {
+                reason_code: Some("jit-rust-package-unsupported".into()),
+                reason: Some(reason.clone()),
+                error: Some(reason),
+                ..report
+            };
+        }
+        report.rust_crate = true;
+    }
+
+    let source = if is_multi {
+        let Some((_, source)) = multi_sources.first() else {
             return OwnedCompileReport {
                 reason_code: Some("frontend-parse-failed".to_string()),
                 reason: Some(format!(
                     "no source files found in {}",
                     request.path.display()
                 )),
-                error: Some("no .in, .c, .cpp, or .rs files found".to_string()),
-                ..base_report(request, jobs, started)
+                error: Some("no .in, .inx, .c, .cpp, or .rs files found".to_string()),
+                ..report
             };
-        }
-    }
-
-    let mut report = base_report(request, jobs, started);
-    // Resolve dependencies before parsing. A failed frontend and a cache hit
-    // both need the current manifest, which can change independently of source.
-    report.rust_crate = request.target == CompileTarget::Native
-        && request.linkage == NativeLinkage::StaticLib
-        && std::iter::once(request.path.as_path())
-            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
-            .filter(|path| path.extension().is_some_and(|ext| ext == "in"))
-            .filter_map(crate::package_manifest::discover_package_root)
-            .filter_map(|root| {
-                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
-            })
-            .any(|manifest| {
-                manifest
-                    .dependencies
-                    .values()
-                    .any(crate::package_manifest::PackageDependency::is_rust)
-            });
-
-    let source = if is_multi {
-        multi_sources[0].1.clone()
+        };
+        source.clone()
     } else {
         match fs::read_to_string(&request.path) {
             Ok(content) => content,

@@ -261,6 +261,36 @@ EOF
 "$IN" build --path "$tmp/path"
 exits "$tmp/path/.build/rust/app" 42
 echo 'slice: packed words and borrowed buffers accepted, invalid arguments rejected'
+
+# The mixed entry calls a local Rust function and a Cargo dependency. Only
+# the native package build links the latter, even after the archive exists.
+cat > "$tmp/path/mixed.INX" <<'EOF'
+rust {
+    fn twice(x: i64) -> i64 { x * 2 }
+}
+extern c fn in_bytes16_fixture_add_sum(first: Int, second: Int, count: Int) -> Int;
+main:
+    return in_bytes16_fixture_add_sum(513, twice(513) + 1, 9)
+EOF
+sed -i.bak 's/entry: main.in/entry: mixed.INX/' "$tmp/path/inauguration.package"
+for path in "$tmp/path" "$tmp/path/mixed.INX"; do
+    "$IN" build --path "$path" --out "$tmp/mixed"
+    exits "$tmp/mixed" 6
+done
+for path in "$tmp/registry/main.in" "$tmp/path/mixed.INX"; do
+    if "$IN" execute "$path" > "$tmp/execute.log" 2>&1; then
+        fail "executed $path without its crate"
+    fi
+    grep -q 'in build --path' "$tmp/execute.log" || fail "missing build instructions for $path"
+    if "$IN" compile --path "$path" --target jit --entry main --out "$tmp/jit" --json > "$tmp/jit.log" 2>&1; then
+        fail "compiled $path for JIT without its crate"
+    fi
+    grep -q 'jit-rust-package-unsupported' "$tmp/jit.log" || fail "wrong JIT refusal for $path"
+    grep -Eq '"execution_started":[[:space:]]*false' "$tmp/jit.log" || fail "JIT ran $path"
+done
+sed -i.bak 's/entry: mixed.INX/entry: main.in/' "$tmp/path/inauguration.package"
+echo 'mixed: Cargo and local Rust returned 6; neither JIT entry executed a package'
+
 sed -i.bak 's/bytes-u32: sum/bytes-u32: fixture_add/' "$tmp/path/inauguration.package"
 if "$IN" build --path "$tmp/path" > "$tmp/signature.log" 2>&1; then
     fail 'accepted an integer adder as a slice function'

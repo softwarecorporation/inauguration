@@ -1,4 +1,4 @@
-//! Rust crates that a package in `.in` depends on.
+//! Rust crates that a package in `.in` or `.inx` depends on.
 //!
 //! Cargo fetches the crates that the `inauguration.package` of a package names
 //! with `kind: rust`, and compiles them into one static library, so that they
@@ -22,15 +22,35 @@ mod boot;
 const BUILD_DIR: &str = ".build/rust";
 const BOOT_TARGET: &str = "x86_64-unknown-none";
 
+pub(crate) fn is_package_source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("in"))
+        || crate::compiler::inx::is_inx(path)
+}
+
 /// True when the package that holds `source` depends on a crate of Rust. The
 /// dependencies are not checked here: a program that depends on one is refused
 /// before it runs in the hosted JIT, which has no crate to call.
 pub fn depends_on_rust(source: &Path) -> bool {
-    if !source.extension().is_some_and(|ext| ext == "in") {
+    let directory = source.is_dir();
+    if !directory && !is_package_source(source) {
         return false;
     }
     discover_package_root(source).is_some_and(|root| {
+        if directory && root.root != source {
+            return false;
+        }
         load_package_manifest(&root.manifest_path).is_ok_and(|manifest| {
+            // A directory may have no source at its top level, or only an
+            // unrelated Rust file. Follow its own entry, as `in build` does.
+            if directory
+                && !manifest.entry.as_ref().is_some_and(|entry| {
+                    let path = source.join(entry);
+                    is_package_source(&path) && path.is_file()
+                })
+            {
+                return false;
+            }
             manifest
                 .dependencies
                 .values()
@@ -166,7 +186,7 @@ impl RustPackage {
     /// Select the source and its Rust dependencies from one manifest snapshot.
     pub fn resolve(path: &Path) -> Result<(PathBuf, Option<Self>), String> {
         let directory = path.is_dir();
-        if !directory && !path.extension().is_some_and(|ext| ext == "in") {
+        if !directory && !is_package_source(path) {
             return Ok((path.to_owned(), None));
         }
         let Some(root) = discover_package_root(path).filter(|root| !directory || root.root == path)
@@ -215,7 +235,7 @@ impl RustPackage {
                     ),
                 );
             }
-            if !source.extension().is_some_and(|ext| ext == "in") {
+            if !is_package_source(&source) {
                 return Ok((source, None));
             }
             let canonical = source.canonicalize().map_err(|err| err.to_string())?;

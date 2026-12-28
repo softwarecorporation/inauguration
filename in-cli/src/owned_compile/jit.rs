@@ -393,8 +393,8 @@ pub(super) fn compile_jit_with_execution_state(
     if !compile_only && let Some(first) = degradations.iter().find(|d| d.reachable) {
         let live = degradations.iter().filter(|d| d.reachable).count();
         return Err(format!(
-            "jit-degraded: {live} reachable function(s) could not be compiled to native code, starting with `{}` ({}); refusing to execute code that would trap",
-            first.function, first.code
+            "jit-degraded: {live} reachable function(s) could not be compiled to native code. {}; refusing to execute code that would trap",
+            first.describe()
         ));
     }
     let (exit_code, eval_result) = if compile_only {
