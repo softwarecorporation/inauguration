@@ -9,6 +9,9 @@ pub(crate) fn parse_in_type(s: &str) -> Typ {
     if s.starts_with('[') && s.ends_with(']') {
         return Typ::Array(Box::new(parse_in_type(&s[1..s.len() - 1])));
     }
+    if let Some(item) = s.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
+        return Typ::Vector(Box::new(parse_in_type(item)));
+    }
     match s {
         "Int" => Typ::Int,
         "Float" => Typ::Float,
@@ -40,7 +43,7 @@ fn explicit_ident(name: &str) -> bool {
 fn explicit_type(text: &str) -> Option<Typ> {
     let ty = parse_in_type(text);
     let mut element = &ty;
-    while let Typ::Array(inner) = element {
+    while let Typ::Array(inner) | Typ::Vector(inner) = element {
         element = inner;
     }
     if let Typ::Named(name) = element
@@ -69,8 +72,19 @@ pub(super) fn parse_signature(
 ) -> Result<(String, Vec<(String, Typ)>, Typ), String> {
     let after = trim(after_fn_keyword).trim_end_matches(';').trim();
     let open_idx = after.find('(');
-    // In `fn flush(token: ()) -> ()`, the last `)` belongs to the result.
-    let close_idx = after.split('>').next().and_then(|head| head.rfind(')'));
+    // Parameters may contain both `()` and `Vec<T>`; neither ends the list.
+    let close_idx = open_idx.and_then(|open| {
+        let mut depth = 0;
+        for (i, byte) in after.bytes().enumerate().skip(open) {
+            match byte {
+                b'(' => depth += 1,
+                b')' if depth == 1 => return Some(i),
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+        None
+    });
     let (name, param_blob, tail) = match (open_idx, close_idx) {
         (Some(i), Some(j)) if j > i => (
             trim(&after[..i]),
@@ -136,8 +150,31 @@ mod tests {
     use crate::in_lang_parse::parse_in_source;
 
     #[test]
+    fn vector_signatures_and_inferred_locals_round_trip() {
+        let source = "fn cap(xs: Vec<Int>) -> Int { return vector-capacity(xs); }\n\
+                      fn make(n: Int) -> Vec<Int> { return vector-with-capacity-int(n); }\n\
+                      main:\n  let v = make(3)\n  return cap(v)";
+        let canonical = crate::in_canonical::canonicalize_in_source(source).unwrap();
+        assert!(
+            canonical.contains("let v: Vec<Int> = make(3)"),
+            "{canonical}"
+        );
+        let replay = parse_in_source(&canonical).unwrap();
+        assert_eq!(parse_in_source(source).unwrap(), replay);
+        assert_eq!(
+            crate::in_canonical::canonicalize_in_source(&canonical).unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
     fn explicit_signatures_reject_malformed_declarations_before_inference() {
         for (declaration, diagnostic) in [
+            ("fn task(x: Vec<>) {}", "name: Type"),
+            ("fn task(x: Vec<Int) {}", "name: Type"),
+            ("fn task(x: Vec<[Bad..Name]>) {}", "name: Type"),
+            ("fn task() -> Vec<Int>> {}", "-> Type"),
+            ("fn task() -> Vec<Int, Bool> {}", "-> Type"),
             ("fn task() => Int {}", "-> Type"),
             ("fn task() junk -> Int { return 42 }", "-> Type"),
             ("extern c fn task() -> Int -> Bool;", "-> Type"),
