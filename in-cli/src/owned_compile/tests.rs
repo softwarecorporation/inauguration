@@ -5040,6 +5040,16 @@ fn owned_jit_uses_runtime_builtin_result_types() {
             "__inrt_str_contains(\"abcd\", \"bc\")",
             EvalValue::Bool(true),
         ),
+        (
+            "Bool",
+            "__inrt_str_starts_with(\"abcd\", \"cd\")",
+            EvalValue::Bool(false),
+        ),
+        (
+            "Bool",
+            "__inrt_str_ends_with(\"abcd\", \"cd\")",
+            EvalValue::Bool(true),
+        ),
     ] {
         let source = temp_path("builtin-result.in");
         fs::write(

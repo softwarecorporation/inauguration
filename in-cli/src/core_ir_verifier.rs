@@ -672,7 +672,10 @@ fn intrinsic_ret(name: &str) -> Option<IntrinsicRet> {
         crate::inrt::INRT_STR_CONCAT | crate::inrt::INRT_INT_TO_STRING | "__inrt_str_substr" => {
             Some(IntrinsicRet::String)
         }
-        crate::inrt::INRT_STR_EQ | crate::inrt::INRT_STR_CONTAINS => Some(IntrinsicRet::Bool),
+        crate::inrt::INRT_STR_EQ
+        | crate::inrt::INRT_STR_CONTAINS
+        | crate::inrt::INRT_STR_STARTS_WITH
+        | crate::inrt::INRT_STR_ENDS_WITH => Some(IntrinsicRet::Bool),
         crate::inrt::INRT_PRINT | crate::inrt::INRT_PRINT_INT | crate::inrt::INRT_TRAP_BUILTIN => {
             Some(IntrinsicRet::Void)
         }
