@@ -1195,6 +1195,7 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "struct Row{left:i64,right:i64}fn read<'a>(row:&'a mut Row)->Option<&'a mut Row>{while row.left<19{row.left+=1;}Some(row)}fn main()->i64{let mut row=Row{left:17,right:23};let Some(value)=read(&mut row)else{return 9;};value.right+=value.left;row.right}",
         "mod data{pub struct Row{pub left:i64,pub right:i64}}type Pair=data::Row;fn read<'a>(row:&'a mut Pair)->Option<&'a Pair>{Some(row)}fn main()->i64{let mut row=Pair{left:19,right:23};let Some(value)=read(&mut row)else{return 9;};value.left+value.right}",
         "mod data{pub struct Row{pub x:i64,pub y:i64}}use data::Row as Pair;fn read()->Option<Pair>{Some(data::Row{x:19,y:23})}fn main()->i64{let Some(value)=read()else{return 9;};value.x+value.y}",
+        "mod data{pub struct Row{pub x:i64,pub y:i64}}use data::Row as Pair;type Record=(Pair,i64);fn read()->Option<Record>{Some((data::Row{x:13,y:7},22))}fn main()->i64{let Some(value)=read()else{return 9;};value.0.x+value.0.y+value.1}",
         "struct Pair{x:i64,y:i64}fn read()->Option<Pair>{None}fn main()->i64{let Some(value)=read()else{return 42;};value.x+value.y}",
         "struct Row{name:String,items:Vec<i64>}fn read()->Option<Row>{None}fn main()->i64{let Some(value)=read()else{return 42;};value.name.len()as i64+value.items.len()as i64}",
     ] {
@@ -5635,28 +5636,43 @@ fn owned_rust_compile_only_preserves_unsupported_pattern_shadowing() {
 }
 
 #[test]
-fn owned_rust_jit_verifies_before_execution() {
+fn owned_rust_verifies_before_execution_or_emission() {
     if !native_backend::native_subset_host_available() {
         return;
     }
-    let path = temp_path("rust-unresolved.rs");
-    fs::write(&path, "fn main() -> i64 { return missing_value; }").unwrap();
-    let report = compile_owned(&default_request(
-        path.clone(),
-        CompileTarget::Jit,
-        Some("main"),
-        None,
-    ));
-    fs::remove_file(&path).unwrap();
-    assert!(!report.success, "{report:?}");
-    assert!(
-        report
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("unresolved identifier")),
-        "{report:?}"
-    );
-    assert_eq!(report.eval_exit_code, None);
+    for (source, message) in [
+        (
+            "fn main() -> i64 { return missing_value; }",
+            "unresolved identifier",
+        ),
+        (
+            "struct Pair{x:i64,y:i64}struct Other{x:i64,y:i64}type Record=(Pair,i64);fn read()->Record{(Other{x:13,y:7},22)}fn main()->i64{let value=read();value.0.x+value.0.y+value.1}",
+            "return type mismatch in `read`",
+        ),
+    ] {
+        let path = temp_path("rust-invalid.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("rust-invalid-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(!report.success && !report.execution_started, "{report:?}");
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(message)),
+                "{report:?}"
+            );
+            assert_eq!(report.eval_exit_code, None);
+            assert!(!out.exists());
+        }
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]

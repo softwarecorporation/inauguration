@@ -727,7 +727,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     // do not prevent verification of a supported entry's reachable functions.
     let effective_entry = request.entry.clone().or(pkg_entry);
     let requested_entry = effective_entry.as_deref().unwrap_or("main");
-    let rust_entry = if is_rust_source && matches!(request.target, CompileTarget::Jit) {
+    let rust_entry = if is_rust_source
+        && (request.target == CompileTarget::Jit || request.linkage == NativeLinkage::Executable)
+    {
         let entry = jit::resolve_jit_entry(&module, requested_entry);
         jit::rust_entry_can_execute(&module, &entry, requested_entry).then_some(entry)
     } else {

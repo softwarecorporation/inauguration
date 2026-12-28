@@ -532,7 +532,11 @@ pub(super) fn rhs_type(
                             failure,
                             structural_failure(value.clone()),
                         );
-                        if let Some(typ) = concrete(&value) {
+                        let field = concrete(&value).or_else(|| match value.visibility().0 {
+                            Resolved::Nominal(obligations) => nominal_runtime_type(&obligations),
+                            _ => None,
+                        });
+                        if let Some(typ) = field {
                             bytes = bytes.saturating_add(format!("{typ:?}").len());
                             types.push(typ);
                         } else {
