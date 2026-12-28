@@ -14,11 +14,11 @@ pub const INRT_VECTOR_PUSH: &str = "__inrt_vector_push";
 pub const INRT_VECTOR_EXTEND: &str = "__inrt_vector_extend";
 pub const INRT_VECTOR_CLONE: &str = "__inrt_vector_clone";
 
-/// String equality and substring search, embedded for the same reason as
-/// [`INRT_STR_CONCAT`]: `str-eq` and `str-contains` are Rust-side helpers that a
-/// native artifact has no way to link against.
+/// String predicates embedded for the same reason as [`INRT_STR_CONCAT`].
 pub const INRT_STR_EQ: &str = "__inrt_str_eq";
 pub const INRT_STR_CONTAINS: &str = "__inrt_str_contains";
+pub const INRT_STR_STARTS_WITH: &str = "__inrt_str_starts_with";
+pub const INRT_STR_ENDS_WITH: &str = "__inrt_str_ends_with";
 
 /// Standard-output writers, embedded so a native artifact can print: the JIT's
 /// `in_print` and `in_print_int` wrappers do not exist outside the compiler.
@@ -46,6 +46,8 @@ pub const INRT_BUILTINS: &[&str] = &[
     INRT_VECTOR_CLONE,
     INRT_STR_EQ,
     INRT_STR_CONTAINS,
+    INRT_STR_STARTS_WITH,
+    INRT_STR_ENDS_WITH,
     INRT_PRINT,
     INRT_PRINT_INT,
     INRT_INT_TO_STRING,
@@ -68,7 +70,8 @@ pub fn inrt_builtin_param_slots(name: &str) -> Option<usize> {
         "__inrt_array_store" | INRT_VECTOR_CLONE => Some(3),
         "__inrt_array_push" | INRT_VECTOR_PUSH => Some(2),
         INRT_VECTOR_EXTEND => Some(4),
-        INRT_STR_CONCAT | INRT_STR_EQ | INRT_STR_CONTAINS => Some(2),
+        INRT_STR_CONCAT | INRT_STR_EQ | INRT_STR_CONTAINS | INRT_STR_STARTS_WITH
+        | INRT_STR_ENDS_WITH => Some(2),
         INRT_PRINT | INRT_PRINT_INT | INRT_INT_TO_STRING => Some(1),
         "__inrt_str_substr" => Some(3),
         INRT_TRAP_BUILTIN => Some(2),
@@ -248,21 +251,31 @@ fn build_inrt_str_concat() -> Vec<u8> {
     buf
 }
 
-/// `__inrt_str_eq(a, b) -> i64` — 1 when both instrings hold the same bytes.
-///
-/// An instring is `[u64 byte length][bytes]` and its payload is *not*
-/// NUL-terminated, so equality is a length check followed by a byte-wise
-/// comparison. `x2` is the remaining count, which doubles as the loop counter.
-fn build_inrt_str_eq() -> Vec<u8> {
+enum StringMatch {
+    Exact,
+    Prefix,
+    Suffix,
+}
+
+/// Compare exactly the pattern's byte length (X3), including embedded NULs.
+fn build_inrt_str_match(kind: StringMatch) -> Vec<u8> {
     let mut e = aarch64::CodeEmitter::new();
     e.emit_u32(aarch64::ldr64(X2, X0, 0)); // len(a)
     e.emit_u32(aarch64::ldr64(X3, X1, 0)); // len(b)
     e.emit_u32(aarch64::cmp_reg64(X2, X3));
-    let lengths_differ = e.emit_insn(aarch64::b_cond(aarch64::COND_NE, 0));
+    let reject = match kind {
+        StringMatch::Exact => aarch64::COND_NE,
+        StringMatch::Prefix | StringMatch::Suffix => 3, // B.LO: a is shorter than b
+    };
+    let length_mismatch = e.emit_insn(aarch64::b_cond(reject, 0));
     e.emit_u32(aarch64::add_imm64(X4, X0, 8)); // a payload
     e.emit_u32(aarch64::add_imm64(X5, X1, 8)); // b payload
-    e.emit_u32(aarch64::cmp_reg64(X2, XZR));
-    let both_empty = e.emit_insn(aarch64::b_cond(aarch64::COND_EQ, 0));
+    if matches!(kind, StringMatch::Suffix) {
+        e.emit_u32(aarch64::sub_reg64(X2, X2, X3));
+        e.emit_u32(aarch64::add_reg64(X4, X4, X2));
+    }
+    e.emit_u32(aarch64::cmp_reg64(X3, XZR));
+    let empty_pattern = e.emit_insn(aarch64::b_cond(aarch64::COND_EQ, 0));
     let loop_head = e.len();
     e.emit_u32(aarch64::ldrb(X6, X4, 0));
     e.emit_u32(aarch64::ldrb(X7, X5, 0));
@@ -270,8 +283,8 @@ fn build_inrt_str_eq() -> Vec<u8> {
     let byte_differs = e.emit_insn(aarch64::b_cond(aarch64::COND_NE, 0));
     e.emit_u32(aarch64::add_imm64(X4, X4, 1));
     e.emit_u32(aarch64::add_imm64(X5, X5, 1));
-    e.emit_u32(aarch64::sub_imm64(X2, X2, 1));
-    e.emit_u32(aarch64::cmp_reg64(X2, XZR));
+    e.emit_u32(aarch64::sub_imm64(X3, X3, 1));
+    e.emit_u32(aarch64::cmp_reg64(X3, XZR));
     let back = loop_head as i32 - e.len() as i32;
     e.emit_u32(aarch64::b_cond(aarch64::COND_NE, back));
 
@@ -282,15 +295,12 @@ fn build_inrt_str_eq() -> Vec<u8> {
     e.emit_u32(aarch64::mov_zero64(X0));
     e.emit_u32(aarch64::ret());
 
-    for (site, cond) in [
-        (lengths_differ, aarch64::COND_NE),
-        (byte_differs, aarch64::COND_NE),
-    ] {
+    for (site, cond) in [(length_mismatch, reject), (byte_differs, aarch64::COND_NE)] {
         let offset = different as i32 - site as i32;
         e.patch_u32(site, aarch64::b_cond(cond, offset));
     }
-    let offset = equal as i32 - both_empty as i32;
-    e.patch_u32(both_empty, aarch64::b_cond(aarch64::COND_EQ, offset));
+    let offset = equal as i32 - empty_pattern as i32;
+    e.patch_u32(empty_pattern, aarch64::b_cond(aarch64::COND_EQ, offset));
     e.bytes
 }
 
@@ -1002,7 +1012,15 @@ pub fn build_runtime_blob() -> (Vec<u8>, BTreeMap<String, u32>) {
     add_fn!(INRT_VECTOR_PUSH, build_inrt_vector_push());
     add_fn!(INRT_VECTOR_EXTEND, build_inrt_vector_extend());
     add_fn!(INRT_VECTOR_CLONE, build_inrt_vector_clone());
-    add_fn!(INRT_STR_EQ, build_inrt_str_eq());
+    add_fn!(INRT_STR_EQ, build_inrt_str_match(StringMatch::Exact));
+    add_fn!(
+        INRT_STR_STARTS_WITH,
+        build_inrt_str_match(StringMatch::Prefix)
+    );
+    add_fn!(
+        INRT_STR_ENDS_WITH,
+        build_inrt_str_match(StringMatch::Suffix)
+    );
     add_fn!(INRT_STR_CONTAINS, build_inrt_str_contains());
     add_fn!(INRT_PRINT, build_inrt_print());
     add_fn!(INRT_PRINT_INT, build_inrt_print_int());
@@ -1114,7 +1132,9 @@ mod tests {
                 INRT_VECTOR_PUSH => build_inrt_vector_push(),
                 INRT_VECTOR_EXTEND => build_inrt_vector_extend(),
                 INRT_VECTOR_CLONE => build_inrt_vector_clone(),
-                INRT_STR_EQ => build_inrt_str_eq(),
+                INRT_STR_EQ => build_inrt_str_match(StringMatch::Exact),
+                INRT_STR_STARTS_WITH => build_inrt_str_match(StringMatch::Prefix),
+                INRT_STR_ENDS_WITH => build_inrt_str_match(StringMatch::Suffix),
                 INRT_STR_CONTAINS => build_inrt_str_contains(),
                 INRT_PRINT => build_inrt_print(),
                 INRT_PRINT_INT => build_inrt_print_int(),
