@@ -23,8 +23,10 @@ main:
   return total
 ```
 
-`in execute apps/in-sample/add.in --verbose` reports `Int(5)`. The program
-returns 5 as its exit status. To see what the compiler inferred, run
+`in execute apps/in-sample/add.in --verbose` reports `Int(5)`. The CLI
+exits with status 1 for a nonzero result. A native executable built with
+`in build --path apps/in-sample/add.in --out /tmp/add` exits with status 5.
+To see what the compiler inferred, run
 `in canonicalize --path apps/in-sample/add.in`. It writes the explicit
 agent form to standard output and leaves the source alone:
 
