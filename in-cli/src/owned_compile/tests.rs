@@ -1297,6 +1297,69 @@ fn rust_borrowed_record_parameters_preserve_caller_storage() {
 }
 
 #[test]
+fn rust_option_and_then_checks_function_items_and_short_circuits() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (valid, source) in [
+        (
+            true,
+            "static mut CALLS:i64=0;fn read()->Option<i64>{unsafe{CALLS+=10;}Some(0)}fn next(x:i64)->Option<i64>{unsafe{CALLS+=1;}Some(x+31)}fn main()->i64{let Some(v)=read().and_then(next)else{return 9;};v+unsafe{CALLS}}",
+        ),
+        (
+            true,
+            "static mut CALLS:i64=0;fn read()->Option<i64>{unsafe{CALLS+=10;}None}fn next(x:i64)->Option<i64>{unsafe{CALLS+=1;}Some(x)}fn main()->i64{if read().and_then(next).is_none(){32+unsafe{CALLS}}else{9}}",
+        ),
+        (
+            true,
+            "fn next(x:u16)->Option<u8>{None}fn main()->i64{let x:Option<u16>=Some(300);if x.and_then(next).is_none(){42}else{9}}",
+        ),
+        (
+            false,
+            "fn next(x:u8)->Option<u8>{Some(x)}fn main()->i64{let x:Option<u16>=Some(300);let _=x.and_then(next);42}",
+        ),
+        (
+            false,
+            "fn next(x:u16)->Option<u16>{Some(x)}fn main()->i64{let x:Option<u16>=Some(300);let y:Option<u8>=x.and_then(next);42}",
+        ),
+        (
+            false,
+            "fn next(x:i64)->i64{x}fn main()->i64{let x:Option<i64>=None;let _=x.and_then(next);42}",
+        ),
+        (
+            false,
+            "struct Row{tag:bool,value:i64}fn next(x:i64)->Option<i64>{Some(x)}fn main()->i64{let x=Row{tag:true,value:42};let _=x.and_then(next);42}",
+        ),
+    ] {
+        let path = temp_path("option-and-then.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("option-and-then-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert_eq!(report.success, valid, "{source}: {report:?}");
+            if !valid {
+                assert!(!report.execution_started && !out.exists());
+            } else if target == CompileTarget::Jit {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
     if !super::jit::host_supports_jit() {
         return;

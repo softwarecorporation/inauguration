@@ -2258,6 +2258,21 @@ impl TypeChecker {
             {
                 *expr = Expr::Ident(proof.symbol());
             }
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(name) = callee.as_ref()
+                && name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("and_then")
+                && let [_, Expr::Ident(callback)] = args.as_slice()
+                && !env.contains_key(callback)
+                && let Some([Some(Typ::Named(receiver)), Some(Typ::Named(item))]) =
+                    resolved_arguments.as_deref()
+                && let Some(item) = crate::core_ir::rust_callables::decode_item(item)
+                && item.identity == *callback
+                && let Some((_, Typ::Named(result))) = facts.functions.get(callback)
+                && let Some(value) = rust_options::and_then(receiver, &item, result, args)
+            {
+                *expr = value;
+                typ = Some(Typ::Named(result.clone()));
+            }
             // Forwarded Options bypass Some. An inferred local has no destination,
             // so compare the live branches even when their ordinary join failed.
             let mut sources = live.iter().flatten().chain(&typ);

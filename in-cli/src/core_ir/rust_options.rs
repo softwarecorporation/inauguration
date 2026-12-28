@@ -168,6 +168,49 @@ fn value(name: String, tag: bool, payload: Expr) -> Expr {
     }
 }
 
+/// Stage the receiver once and keep the callback inside the live branch.
+pub(crate) fn and_then(
+    receiver: &str,
+    item: &super::rust_callables::Item,
+    result: &str,
+    args: &mut Vec<Expr>,
+) -> Option<Expr> {
+    let signature = &item.signature;
+    let input = payload(receiver)?;
+    let output = payload(result)?;
+    // The callable records the source constructor separately from its tagged layout.
+    let option = Typ::Named("#rust-source-signature:std:option:Option".into());
+    if !signature.ordinary_rust_form()
+        || signature.parameters != std::slice::from_ref(&input)
+        || signature.result != tuples::typ(&[option, output.clone()])
+        || !matches!(input, Typ::Named(ref name) if super::rust_integer_type_name(name).is_some())
+        || !matches!(output, Typ::Named(ref name) if super::rust_integer_type_name(name).is_some())
+    {
+        return None;
+    }
+    let inactive = zero(&output, &|_| None, &mut Default::default())?;
+    let local = "#option-and-then";
+    let field = |name: &str| Expr::Field {
+        base: Box::new(Expr::Ident(local.into())),
+        name: name.into(),
+    };
+    Some(Expr::Block {
+        body: vec![super::Stmt::Let(
+            local.into(),
+            Some(Typ::Named(receiver.into())),
+            args.remove(0),
+        )],
+        result: Some(Box::new(Expr::Conditional {
+            cond: Box::new(field("tag")),
+            then_expr: Box::new(Expr::Call {
+                callee: Box::new(Expr::Ident(item.identity.clone())),
+                args: vec![field("value")],
+            }),
+            else_expr: Box::new(value(result.into(), false, inactive)),
+        })),
+    })
+}
+
 /// Use the destination's source payload before integer widths are erased.
 pub(crate) fn constructor(
     expr: &mut Expr,
