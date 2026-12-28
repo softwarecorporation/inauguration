@@ -292,7 +292,7 @@ impl<'a> Inference<'a> {
             Expr::Unary { op, expr } => {
                 let value = self.expression(expr, env, owner)?;
                 if op == "!" {
-                    self.expect(value, Typ::Bool, owner);
+                    // Negation yields Bool without determining the operand's type.
                     Typ::Bool
                 } else if op == "-" {
                     let result = self.slot(None);

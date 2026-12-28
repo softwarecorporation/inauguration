@@ -302,6 +302,14 @@ fn human_constraints_flow_through_calls_returns_and_scopes() {
             "fn relay(a: Bool) -> Bool",
         ),
         (
+            "zero(x):\n  return !x\nmain:\n  return zero(0)",
+            "fn zero(x: Int) -> Bool",
+        ),
+        (
+            "main:\n  return zero(-0.0)\nzero(x):\n  return !x",
+            "fn zero(x: Float) -> Bool",
+        ),
+        (
             "keep(x):\n  let copy = x\n  return copy\nfn main() -> Int { return keep(7); }",
             "fn keep(x: Int) -> Int",
         ),
@@ -498,6 +506,7 @@ fn human_inference_does_not_guess_or_relax_strict_declarations() {
             "name: Type",
         ),
         ("unused(x):\n  return x\nmain:\n  done", "cannot infer"),
+        ("zero(x):\n  return !x\nmain:\n  done", "cannot infer"),
         ("add(a,b):\n  return a + b\nmain:\n  done", "cannot infer"),
         ("write(x):\n  x[0] = 42\nmain:\n  done", "cannot infer"),
         (
