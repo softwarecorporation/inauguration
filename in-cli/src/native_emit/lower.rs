@@ -78,6 +78,7 @@ mod lower_stmt;
 mod lower_util;
 pub(crate) use lower_util::{ensure_unit_sequence_layout, field_path};
 
+pub(crate) use lower_compile::compile_native_artifact_with_options;
 pub use lower_compile::{
     NativeArtifactOutcome, compile_native_artifact, compile_native_artifact_for_host,
     compile_native_artifact_for_host_with_report, compile_native_artifact_with_report,

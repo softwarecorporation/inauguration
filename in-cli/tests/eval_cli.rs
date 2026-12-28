@@ -288,7 +288,6 @@ fn standalone_in_runs_without_an_external_toolchain() {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn result_channel_captures_void_and_float() {
     let root = std::env::temp_dir().join(format!("in-result-types-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -340,7 +339,6 @@ fn result_channel_captures_void_and_float() {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn result_channel_captures_executed_native_and_jit_values() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -443,7 +441,6 @@ fn result_channel_captures_executed_native_and_jit_values() {
 
 /// Run a command with descriptor 3 captured to `frame`, as the backend
 /// differential does.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn with_result_channel(command: &Command, frame: &std::path::Path) -> std::process::Output {
     let mut shell = Command::new("sh");
     shell.args(["-c", "exec \"$@\" 3>\"$FRAME\"", "sh"]);
@@ -457,7 +454,6 @@ fn with_result_channel(command: &Command, frame: &std::path::Path) -> std::proce
     shell.env("FRAME", frame).output().unwrap()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn string_record(text: &str) -> Vec<u8> {
     let mut record = b"INR1".to_vec();
     record.push(5);
@@ -467,7 +463,6 @@ fn string_record(text: &str) -> Vec<u8> {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn result_channel_captures_string_results() {
     let root = std::env::temp_dir().join(format!("in-result-string-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -533,7 +528,6 @@ fn result_channel_captures_string_results() {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn backend_differential_agrees_on_previously_refused_fixtures() {
     let root = std::env::temp_dir().join(format!("in-refused-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();

@@ -63,10 +63,11 @@ alone do not prove a provider's signature, provenance, or authority. See the
 
 ### Differential result channel
 
-On Linux x86-64, `in execute --result-channel` writes the JIT entry result to
-file descriptor 3. `in build --result-channel --out <path>` emits an executable
-that writes its entry result to descriptor 3 after it runs. Both accept Int,
-Bool, Void, Float and String results. A Linux executable also accepts a String
+On Linux x86-64 and macOS arm64, `in execute --result-channel` writes the JIT
+entry result to file descriptor 3. `in build --result-channel --out <path>`
+emits a host executable that writes its entry result to descriptor 3 after the
+entry returns. Both accept no-argument entries with Int, Bool, Void, Float and
+String results. A Linux executable also accepts a String
 entry without the channel and exits 0, which is the status the JIT gives a
 string result. Without the flag, execution and emitted executables do not use
 the channel.

@@ -5,7 +5,7 @@ use super::{
     lower_native_module, native_link_name,
 };
 use crate::boundary_emit;
-use crate::core_ir::UnifiedModule;
+use crate::core_ir::{Decl, Typ, UnifiedModule};
 use crate::native_emit::macho::{self, MachOImage};
 use std::path::{Path, PathBuf};
 
@@ -82,6 +82,17 @@ pub fn compile_native_artifact_with_report(
     linkage: NativeLinkage,
     out_path: &Path,
 ) -> Result<NativeArtifactOutcome, String> {
+    compile_native_artifact_with_options(module, module_id, entry, linkage, out_path, false)
+}
+
+pub(crate) fn compile_native_artifact_with_options(
+    module: &UnifiedModule,
+    module_id: &str,
+    entry: &str,
+    linkage: NativeLinkage,
+    out_path: &Path,
+    result_channel: bool,
+) -> Result<NativeArtifactOutcome, String> {
     if cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && linkage == NativeLinkage::Executable
     {
@@ -93,7 +104,7 @@ pub fn compile_native_artifact_with_report(
             degradations: Vec::new(),
         });
     }
-    let lowered = lower_native_module(module, entry, linkage)?;
+    let mut lowered = lower_native_module(module, entry, linkage)?;
     let degradations = lowered.degradations;
 
     if linkage == NativeLinkage::Executable && cfg!(target_os = "macos") {
@@ -111,8 +122,81 @@ pub fn compile_native_artifact_with_report(
             .map(|e| (native_link_name(&e.name), e.offset))
             .collect();
 
-        // Build assembly source from lowered code
-        let asm = build_assembly(
+        let mut channel = String::new();
+        if result_channel {
+            let ret = module.decls.iter().find_map(|decl| match decl {
+                Decl::Function {
+                    name, params, ret, ..
+                } if name == entry && params.is_empty() => Some(ret.canonical()),
+                _ => None,
+            });
+            let tag = match ret {
+                Some(Typ::Int) => 1,
+                Some(Typ::Bool) => 2,
+                Some(Typ::Void) => 3,
+                Some(Typ::Float) => 4,
+                Some(Typ::String) => 5,
+                _ => return Err("Darwin result channel requires a no-argument Int, Bool, Void, Float or String entry".into()),
+            };
+            // The first stub instruction calls the real entry. Replace only the
+            // next instruction, before the ordinary stub can clear x0 for exit.
+            lowered.external_refs.push((4, "in$result".into()));
+            channel.push_str(".text\n.p2align 2\nin$result:\n");
+            if !lowered.error_slot_refs.is_empty() {
+                let slot = super::INRT_ERROR_SLOT_SYMBOL;
+                channel.push_str(&format!(
+                    "adrp x9, {slot}@PAGE\nldr x9, [x9, {slot}@PAGEOFF]\ncbnz x9, Luncaught\n"
+                ));
+            }
+            // x0 carries the full result (including Float bits). A String
+            // points at a byte count followed by its bytes; null means empty.
+            channel.push_str("sub sp, sp, #16\nmov x19, #0\n");
+            match ret {
+                Some(Typ::Int | Typ::Bool) => channel.push_str("mov x19, x0\n"),
+                Some(Typ::Void) => channel.push_str("mov x0, #0\n"),
+                Some(Typ::String) => channel.push_str(
+                    "add x20, x0, #8\ncbz x0, Lempty\nldr x0, [x0]\nLempty:\nmov x21, x0\n",
+                ),
+                _ => {}
+            }
+            channel.push_str(&format!(
+                "\
+                mov w9, #0x4e49\nmovk w9, #0x3152, lsl #16\nstr w9, [sp]\n\
+                mov w9, #{tag}\nstrb w9, [sp, #4]\nstur x0, [sp, #5]\n\
+                mov x1, sp\nmov x2, #13\nbl Lwrite_all\n"
+            ));
+            if ret == Some(Typ::String) {
+                channel.push_str("cbz x21, Ldone\nmov x1, x20\nmov x2, x21\nbl Lwrite_all\n");
+            }
+            channel.push_str(
+                r#"
+Ldone:
+    mov x0, x19
+    b Lexit
+Luncaught:
+    mov x0, #1
+    b Lexit
+Lwrite_all:
+    mov x22, x1
+    mov x0, #3
+    mov x16, #4
+    svc #0x80
+    b.cs Lfailed
+    cbz x0, Lfailed
+    add x1, x22, x0
+    subs x2, x2, x0
+    b.ne Lwrite_all
+    ret
+Lfailed:
+    mov x0, #125
+Lexit:
+    mov x16, #1
+    svc #0x80
+    brk #0
+"#,
+            );
+        }
+        let mut asm = build_assembly(
             &lowered.code,
             &mapped_exports,
             &lowered.external_refs,
@@ -122,6 +206,7 @@ pub fn compile_native_artifact_with_report(
             &lowered.global_relocs,
             entry,
         );
+        asm.push_str(&channel);
         let asm_path = out_path.with_extension("s");
         std::fs::write(&asm_path, &asm).map_err(|e| format!("write assembly: {e}"))?;
 

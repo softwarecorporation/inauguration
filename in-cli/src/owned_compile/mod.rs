@@ -48,7 +48,7 @@ pub enum CompileTarget {
 pub enum OwnedEmit {
     /// Emit a raw SCI component binary loaded at the given virtual base address.
     Sci { base: u64 },
-    /// Emit a Linux executable that writes its typed result to descriptor 3.
+    /// Write the executed entry's typed result to descriptor 3.
     ResultChannel,
     /// Emit the program object that supplies `main` to the package linker.
     PackageProgram,

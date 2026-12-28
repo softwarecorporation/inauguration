@@ -56,6 +56,34 @@ pub fn compile_native(
         .as_ref()
         .ok_or_else(|| "native compile requires --out executable path".to_string())?;
     if matches!(request.emit, Some(super::OwnedEmit::ResultChannel)) {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && request.linkage == NativeLinkage::Executable
+            && request
+                .target_triple
+                .as_deref()
+                .is_none_or(|triple| triple == native_emit::lower::TARGET_TRIPLE)
+        {
+            let outcome = native_emit::lower::compile_native_artifact_with_options(
+                &native_module,
+                module_id,
+                entry,
+                request.linkage,
+                out_path,
+                true,
+            )?;
+            set_native_artifact_permissions(out_path, request.linkage)?;
+            return Ok(NativeCompileResult {
+                artifact_path: out_path.display().to_string(),
+                eval_exit_code: eval_exit,
+                eval_result: None,
+                abi_path: None,
+                backend_level: "owned-native-subset-aarch64".into(),
+                runtime_level: "darwin-syscall-result-channel".into(),
+                reason_code: "native-aarch64-darwin-result-channel".into(),
+                reason: "Darwin executable emits its typed entry result on descriptor 3".into(),
+                degradations: outcome.degradations,
+            });
+        }
         if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
             || request.linkage != NativeLinkage::Executable
             || request
@@ -63,7 +91,9 @@ pub fn compile_native(
                 .as_deref()
                 .is_some_and(|triple| triple != "x86_64-unknown-linux-gnu")
         {
-            return Err("result channel requires a Linux x86-64 executable".into());
+            return Err(
+                "result channel requires a host Linux x86-64 or macOS arm64 executable".into(),
+            );
         }
         let bytes =
             native_emit::elf::lower_x86_executable_with_result_channel(&native_module, entry)?;
