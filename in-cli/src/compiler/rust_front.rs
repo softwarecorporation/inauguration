@@ -5149,8 +5149,11 @@ fn lower_expr_with_types_inner(
                 };
             }
             let mut args = Vec::with_capacity(m.args.len() + 1);
+            let pattern =
+                m.method == "starts_with" || m.method == "ends_with" || m.method == "contains";
             let shared = m.method == "len"
                 || m.method == "is_empty"
+                || pattern
                 || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
             args.push(if shared {
                 lower_expr_in_position(&m.receiver, local_types, ExprPosition::SharedPlace)
@@ -5158,7 +5161,15 @@ fn lower_expr_with_types_inner(
                 lower_expr_with_types(&m.receiver, local_types)
             });
             args.extend(m.args.iter().map(|a| lower_expr_with_types(a, local_types)));
-            let method_name = format!("{}{}", crate::core_ir::METHOD_PREFIX, m.method);
+            let method_name = if pattern && m.turbofish.is_some() {
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                    "explicit Rust pattern type for `{}` requires source proof",
+                    m.method
+                ))
+                .symbol()
+            } else {
+                format!("{}{}", crate::core_ir::METHOD_PREFIX, m.method)
+            };
             Expr::Call {
                 callee: Box::new(Expr::Ident(method_name)),
                 args,

@@ -218,6 +218,7 @@ impl Typ {
             return Typ::Array(Box::new(array.element.canonical()));
         }
         match self {
+            Typ::Named(name) if source_types::is_path(name) => Typ::String,
             Typ::Named(name) if rust_floats::is_proof(name) => Typ::Float,
             Typ::Named(name)
                 if integer_type_name(name).is_some() || rust_integer_type_name(name).is_some() =>
@@ -244,6 +245,7 @@ impl Typ {
         match self {
             Typ::Named(name)
                 if rust_integer_type_name(name).is_some()
+                    || source_types::is_path(name)
                     || rust_floats::is_proof(name)
                     || rust_references::decode(name).is_some()
                     || rust_boxes::address_payload(name).is_some()
@@ -359,6 +361,17 @@ pub(crate) fn bitwise_result_type(lhs: Option<Typ>, rhs: Option<Typ>) -> Option<
     }
 }
 
+/// Inspect the original type: a nominal Rust struct named `String` is not a string.
+pub(crate) fn string_view(typ: &Typ) -> bool {
+    match typ {
+        Typ::String => true,
+        Typ::Named(name) => rust_references::decode(name).is_some_and(|reference| {
+            reference.referent == Typ::String && reference.runtime == Typ::String
+        }),
+        _ => false,
+    }
+}
+
 /// A resolved comparison mismatch. Equality retains original type identity;
 /// numeric ordering accepts compatible scalar aliases and divergent operands.
 #[derive(Debug, PartialEq, Eq)]
@@ -379,13 +392,6 @@ pub(crate) fn comparison_operand_mismatch(
         // Rust &str keeps its existing String-view representation while unary
         // dispatch retains a separate source reference identity. Compare view
         // contents without weakening equality for nominal or width-bearing types.
-        let string_view = |typ: &Typ| match typ {
-            Typ::String => true,
-            Typ::Named(name) => rust_references::decode(name).is_some_and(|reference| {
-                reference.referent == Typ::String && reference.runtime == Typ::String
-            }),
-            _ => false,
-        };
         return match (lhs, rhs) {
             (Some(left), Some(right))
                 if left != right && !(string_view(left) && string_view(right)) =>

@@ -1838,13 +1838,29 @@ impl TypeChecker {
             )
             .symbol();
         }
-        // Index stores still retain the source receiver before place spills.
+        // Resolve while arguments still retain their source references, before place spills.
         if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
             && let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
         {
             use crate::core_ir::{self, rust_references, type_proofs::ResolutionFailure};
-            if matches!(
+            if let Some(method @ ("starts_with" | "ends_with" | "contains")) =
+                name.strip_prefix(core_ir::METHOD_PREFIX)
+                && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
+                && core_ir::string_view(receiver)
+            {
+                *name = if matches!(patterns, [Some(Typ::Named(pattern))]
+                    if rust_references::decode(pattern).is_some_and(|reference|
+                        !reference.mutable && reference.referent == Typ::String && reference.runtime == Typ::String))
+                {
+                    format!("str-{}", method.replace('_', "-"))
+                } else {
+                    ResolutionFailure::Unsupported(format!(
+                        "Rust str::{method} requires one borrowed string pattern"
+                    ))
+                    .symbol()
+                };
+            } else if matches!(
                 name.as_str(),
                 core_ir::INDEX_ASSIGN_VALUE_FIRST
                     | core_ir::INDEX_MODIFY_VALUE_FIRST
@@ -2268,6 +2284,7 @@ impl TypeChecker {
             } else if let Some(target) = target {
                 **callee = Expr::Ident(target);
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
+                && !matches!(method, "starts_with" | "ends_with" | "contains")
                 && facts.functions.get(method).is_some_and(|(params, _)| {
                     params.len() == args.len()
                         && params.iter().zip(args.iter()).all(|((_, expected), arg)| {

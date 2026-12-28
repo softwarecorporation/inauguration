@@ -1433,6 +1433,14 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
                fn main() -> i64 {
                    if suffix("@str_πabc") == "πabc" && suffix("@str_").is_empty() { 42 } else { 7 }
                }"#,
+            r#"fn starts_with(_s: &str, _p: &str) -> bool { false }
+               fn matches(text: &str, pattern: &str) -> bool {
+                   text[1..].starts_with(pattern) && text[..4].ends_with(pattern)
+                       && text.contains("π\0x") && !text.ends_with(pattern)
+                       && !text.starts_with(pattern) && text[5..].starts_with("")
+                       && !starts_with(text, "a")
+               }
+               fn main() -> i64 { if matches("aπ\0x", "π\0") { 42 } else { 7 } }"#,
         ]);
     }
     for source in sources {
@@ -1515,6 +1523,18 @@ fn rust_slice_unsupported_sources_do_not_execute() {
         "fn main()->i64{let a=[1,2];a[1u32..].len() as i64}",
         "fn main()->i64{let a=[1,2];let b=a[1..].to_string();42}",
         "fn main()->i64{let b=\"abc\"[1..].to_string(7);42}",
+        r#"fn main()->i64{let b="abc"[1..].starts_with(7);42}"#,
+        r#"fn main()->i64{let b="abc"[1..].ends_with("b", "c");42}"#,
+        r#"fn main()->i64{let b="abc".contains("bc"[..].to_string());42}"#,
+        r#"fn main()->i64{let b="abc".starts_with::<i32>("a");42}"#,
+        r#"fn starts_with(_: &[i64], _: &str) -> bool { true }
+           fn main()->i64{let a=[1,2];if a[1..].starts_with("a"){42}else{7}}"#,
+        r#"type P = std::path::Path;
+           fn check(p: &P) -> bool { p.starts_with("a") }
+           fn main()->i64{if check("abc"){42}else{7}}"#,
+        r#"use std::path::PathBuf as P;
+           fn check(p: P) -> bool { p.ends_with("c") }
+           fn main()->i64{if check("abc"[..].to_string()){42}else{7}}"#,
         "fn main()->i64{let a=[1,2];let b=a[1..];42}",
         "fn main()->i64{let mut a=[1,2];let b=&mut a[1..];b[0]=42;a[1]}",
         "fn main()->i64{let mut a=[1,2];let b=&a[1..];b[0]=42;a[1]}",

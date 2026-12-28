@@ -226,6 +226,9 @@ pub(crate) fn has_reference_proof(typ: &Typ) -> bool {
 pub(crate) fn erase_type(value: Typ) -> Typ {
     match value {
         Typ::Named(name) => {
+            if super::source_types::is_path(&name) {
+                return Typ::String;
+            }
             if let Some(reference) = decode(&name) {
                 if aggregate_referent(&Typ::Named(name.clone())).is_some() {
                     return address_type(ReferenceType {
@@ -305,7 +308,8 @@ pub(crate) fn qualify_receiver_identity(
 pub(crate) fn erase_declarations(decls: &mut Vec<super::Decl>) {
     super::tuples::project_declarations(decls, |decls| {
         crate::core_bindings::rewrite_named_types(decls, &|name| {
-            decode(name).map(|_| erase_type(Typ::Named(name.into())))
+            (super::source_types::is_path(name) || decode(name).is_some())
+                .then(|| erase_type(Typ::Named(name.into())))
         });
         crate::core_opt::map_decl_exprs_mut(decls, &mut erase_value);
     });

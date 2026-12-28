@@ -1902,14 +1902,23 @@ fn primitive(parts: &[String], generic: bool) -> Result<Resolved, Failure> {
         {
             Some("String")
         }
-        // A path is its text, as `str` and `String` are. The library's own
-        // definition of these aliases depends on the target and is not read.
+        // Path methods compare components, not string prefixes. Keep the
+        // source identity through alias resolution until projecting storage.
         [root, module, name]
             if matches!(root.as_str(), "std" | "alloc")
                 && module == "path"
                 && matches!(name.as_str(), "Path" | "PathBuf") =>
         {
-            Some("Path")
+            if generic {
+                return Err(Failure::Invalid(
+                    "path type requires zero generic arguments".into(),
+                ));
+            }
+            return Ok(Resolved::Type(Typ::Named(if name == "Path" {
+                crate::core_ir::source_types::PATH.into()
+            } else {
+                crate::core_ir::source_types::PATH_BUF.into()
+            })));
         }
         _ => None,
     };
@@ -1917,18 +1926,14 @@ fn primitive(parts: &[String], generic: bool) -> Result<Resolved, Failure> {
         .map_err(|_| unsupported("unresolved type path"))?;
     let integer = rust_integer_path(&path);
     if generic
-        && (integer.is_some()
-            || matches!(
-                builtin,
-                Some("bool" | "f32" | "f64" | "str" | "String" | "Path")
-            ))
+        && (integer.is_some() || matches!(builtin, Some("bool" | "f32" | "f64" | "str" | "String")))
     {
         return Err(Failure::Invalid(
             "primitive type requires zero generic arguments".into(),
         ));
     }
     match builtin {
-        Some("String" | "str" | "Path") => return Ok(Resolved::Type(Typ::String)),
+        Some("String" | "str") => return Ok(Resolved::Type(Typ::String)),
         Some("bool") => return Ok(Resolved::Type(Typ::Bool)),
         Some("f32") => {
             return Ok(Resolved::Type(crate::core_ir::rust_floats::typ(
@@ -2627,9 +2632,14 @@ mod tests {
 
     #[test]
     fn path_types_resolve_to_their_text_without_the_library_source() {
+        use crate::core_ir::rust_references::erase_type;
         for name in ["std::path::PathBuf", "std::path::Path"] {
             let root = frame("type Unused=u8;");
-            assert_eq!(query(&root, name), Ok(Some(Typ::String)), "{name}");
+            let typ = query(&root, name).unwrap().unwrap();
+            let source =
+                source_signatures::source_type(&syn::parse_str(name).unwrap(), &root).unwrap();
+            assert_eq!(typ, source, "{name}");
+            assert_eq!(erase_type(typ), Typ::String, "{name}");
         }
         // A path is the payload of a `Result`, written out in full or named
         // by an alias, as the functions of a program that return a path use it.
@@ -2644,7 +2654,13 @@ mod tests {
             ),
         ] {
             let root = frame(source);
-            assert_eq!(query(&root, path), Ok(Some(Typ::String)), "{source}");
+            let typ = query(&root, path).unwrap().unwrap();
+            assert_eq!(
+                typ,
+                Typ::Named(crate::core_ir::source_types::PATH_BUF.into()),
+                "{source}"
+            );
+            assert_eq!(erase_type(typ), Typ::String, "{source}");
         }
         // A path type takes no type arguments.
         let root = frame("type Unused=u8;");

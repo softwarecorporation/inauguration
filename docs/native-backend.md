@@ -95,13 +95,22 @@ it rejects missing or malformed records.
 
 A Linux executable with a lowered body embeds the machine-code routines for the
 calls the JIT resolves through its wrapper table where a Linux routine exists:
-`print`, `print-int`, `str-concat`, `str-contains` and `+` on strings, with
-`str-eq` expanded inline. Each routine keeps its JIT wrapper's contract, so a
+`print`, `print-int`, `str-concat`, `str-contains`, `str-starts-with`,
+`str-ends-with` and `+` on strings, with `str-eq` expanded inline.
+Each routine keeps its JIT wrapper's contract, so a
 program prints and compares the same bytes in both builds. A call with another
 contract is refused, a function the program defines keeps its own body, and a
 wrapper with no embedded routine, such as `read-file`, is refused by name as an
 unresolved runtime import. The runtime's own names, such as `__inrt_print`, are
 not wrapper calls and are refused the same way.
+
+On macOS arm64 and Linux x86-64, `str-starts-with` and `str-ends-with`
+compare the prefix or suffix by byte length. An empty pattern matches any
+string, and an embedded NUL counts as a byte. Rust `str` receivers can call
+`starts_with`, `ends_with` and `contains` with a borrowed string pattern,
+including after a checked range such as `text[1..].starts_with("π")`.
+The range must still start and end on UTF-8 boundaries. This support does
+not implement arbitrary Rust `Pattern` types.
 
 `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf` also emit minimal Linux executables for the same const-evaluated scalar subset. They use target-native Linux `exit` syscalls and are checked structurally on all hosts, with QEMU runtime checks when `qemu-aarch64` or `qemu-arm` is installed.
 

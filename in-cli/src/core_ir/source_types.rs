@@ -1,5 +1,13 @@
 //! Private source nominal identities, independent of runtime layout carriers.
 use super::Typ;
+
+pub(crate) const PATH: &str = "#rust-source-signature:std:path:Path";
+pub(crate) const PATH_BUF: &str = "#rust-source-signature:std:path:PathBuf";
+
+pub(crate) fn is_path(name: &str) -> bool {
+    matches!(name, PATH | PATH_BUF)
+}
+
 const NOMINAL: &str = "#rust-source-signature:nominal:";
 pub(crate) fn nominal(identity: &str) -> Typ {
     Typ::Named(format!("{NOMINAL}{identity}"))
