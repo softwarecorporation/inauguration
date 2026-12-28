@@ -3055,12 +3055,14 @@ fn scoped_vector_path(
     for segment in &mut result.segments {
         if let syn::PathArguments::AngleBracketed(arguments) = &mut segment.arguments {
             for argument in &mut arguments.args {
-                if let syn::GenericArgument::Type(syn::Type::Path(ty)) = argument
-                    && ty.qself.is_none()
-                    && let Some(Typ::Named(name)) = type_aliases::resolve(&ty.path)?
+                if let syn::GenericArgument::Type(ty) = argument
+                    && let syn::Type::Path(path) = &*ty
+                    && path.qself.is_none()
+                    && let Some(mapped) = type_aliases::resolve(&path.path)?
+                    && let Typ::Named(name) = type_aliases::checked_vector_element(ty, mapped)?
                     && let Some(kind) = crate::core_ir::rust_integer_type_name(&name)
                 {
-                    ty.path = syn::parse_str(kind).map_err(|_| {
+                    *ty = syn::parse_str(kind).map_err(|_| {
                         crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                             "unresolved primitive vector element".into(),
                         )
@@ -3226,7 +3228,10 @@ fn map_type(ty: &syn::Type) -> Typ {
                     .and_then(|segment| match &segment.arguments {
                         syn::PathArguments::AngleBracketed(arguments) => {
                             arguments.args.iter().find_map(|arg| match arg {
-                                syn::GenericArgument::Type(ty) => Some(map_type(ty)),
+                                syn::GenericArgument::Type(ty) => Some(
+                                    type_aliases::checked_vector_element(ty, map_type(ty))
+                                        .unwrap_or_else(|failure| failure.typ()),
+                                ),
                                 _ => None,
                             })
                         }

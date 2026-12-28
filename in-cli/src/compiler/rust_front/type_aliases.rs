@@ -1790,6 +1790,31 @@ fn nominal_runtime_type(obligations: &[NominalObligation]) -> Option<Typ> {
     (typ.canonical() == typ).then_some(typ)
 }
 
+fn vector_numeric_or_bool(typ: &Typ) -> bool {
+    matches!(typ, Typ::Bool)
+        || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some()
+            || crate::core_ir::rust_floats::is_proof(name))
+}
+
+fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
+    match source {
+        Typ::Named(name) if name == "#rust-source-signature:std:string:String" => Ok(Typ::String),
+        scalar if vector_numeric_or_bool(&scalar) => Ok(scalar),
+        _ => Err(unsupported("vector element lacks owned scalar storage")),
+    }
+}
+
+/// A return-slot Result<T, E> maps to T, and str maps to String. Neither
+/// projection proves scalar storage for a vector annotation or constructor.
+pub(super) fn checked_vector_element(source: &syn::Type, mapped: Typ) -> Result<Typ, Failure> {
+    if (mapped == Typ::String || vector_numeric_or_bool(&mapped))
+        && let Some(frame) = current()
+    {
+        return owned_vector_scalar(source_signatures::source_type(source, &frame)?);
+    }
+    Ok(mapped)
+}
+
 /// Result uses the error slot; Option and Box retain owned storage identities.
 /// Resolve aliases after lexical lookup, retaining every source dependency.
 fn runtime_enum(
@@ -1836,9 +1861,7 @@ fn runtime_enum(
             return Err(Failure::Invalid(format!("{name} requires type arguments")));
         };
         if name == "Vec" {
-            // A return-slot Result<T, E> looks like T at runtime, and str looks
-            // like String. Neither is proof of a storable vector element. Alias
-            // parameters already substituted in runtime mode lack this distinction.
+            // Parameters substituted in runtime mode no longer have source identity.
             if frame.locals.iter().any(|scope| scope.parameters) {
                 return Err(unsupported(
                     "vector element requires source alias substitution",
@@ -1847,19 +1870,7 @@ fn runtime_enum(
             let _source = source_signatures::ensure_source_context(frame);
             let value = source_signatures::rhs_type(argument, frame, active)?;
             let dependencies = value.dependencies();
-            let element = match source_signatures::exact(value)? {
-                Typ::Named(name) if name == "#rust-source-signature:std:string:String" => {
-                    Typ::String
-                }
-                Typ::Bool => Typ::Bool,
-                Typ::Named(name)
-                    if crate::core_ir::rust_integer_type_name(&name).is_some()
-                        || crate::core_ir::rust_floats::is_proof(&name) =>
-                {
-                    Typ::Named(name)
-                }
-                _ => return Err(unsupported("vector element lacks owned scalar storage")),
-            };
+            let element = owned_vector_scalar(source_signatures::exact(value)?)?;
             return Ok(Some(
                 Resolved::VectorElement(element).with_dependencies(dependencies),
             ));
@@ -2900,6 +2911,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn option_vector_aliases_do_not_trust_projected_input_storage() {
+        let source = "
+            use std::path::PathBuf as PathName;
+            type Entry = Result<u8, bool>;
+            type Bytes = Option<Vec<u8>>;
+            fn paths(v: Vec<std::path::PathBuf>) -> Option<Vec<String>> { Some(v) }
+            fn names() -> Option<Vec<String>> { let v: Vec<PathName> = Vec::new(); Some(v) }
+            fn text(v: Vec<str>) -> Option<Vec<String>> { Some(v) }
+            fn entries(v: Vec<Result<u8, bool>>) -> Bytes { Some(v) }
+            fn local() -> Bytes { let v: Vec<Entry> = Vec::new(); Some(v) }
+            fn explicit() -> Bytes { Some(Vec::<Result<u8, bool>>::new()) }
+            fn reserved() -> Bytes { Some(Vec::<Entry>::with_capacity(2)) }
+            fn strings(v: Vec<String>) -> Option<Vec<String>> { Some(v) }
+            fn bytes() -> Bytes { type Byte = u8; Some(Vec::<Byte>::new()) }";
+        let parsed = super::super::parse_rust_artifact_source(source, "inputs").unwrap();
+        let normalized = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+        for name in [
+            "paths", "names", "text", "entries", "local", "explicit", "reserved",
+        ] {
+            assert!(proofs.contains_key(name), "{name}: {proofs:?}");
+        }
+        assert!(!proofs.contains_key("strings"), "{proofs:?}");
+        assert!(!proofs.contains_key("bytes"), "{proofs:?}");
     }
 
     #[test]
