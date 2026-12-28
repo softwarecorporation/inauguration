@@ -5227,7 +5227,25 @@ fn lower_expr_with_types_inner(
             } else {
                 lower_expr_with_types(&m.receiver, local_types)
             });
-            args.extend(m.args.iter().map(|a| lower_expr_with_types(a, local_types)));
+            let prefix = if pattern
+                && m.args.len() == 1
+                && let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Char(ch),
+                    ..
+                }) = unparenthesized(&m.args[0])
+                && ch.suffix().is_empty()
+            {
+                // Only a proven str receiver may consume the UTF-8 spelling.
+                args.push(Expr::StringLit(ch.value().to_string()));
+                crate::core_ir::RUST_CHAR_PATTERN
+            } else {
+                args.extend(
+                    m.args
+                        .iter()
+                        .map(|arg| lower_expr_with_types(arg, local_types)),
+                );
+                crate::core_ir::METHOD_PREFIX
+            };
             let method_name = if pattern && m.turbofish.is_some() {
                 crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                     "explicit Rust pattern type for `{}` requires source proof",
@@ -5235,7 +5253,7 @@ fn lower_expr_with_types_inner(
                 ))
                 .symbol()
             } else {
-                format!("{}{}", crate::core_ir::METHOD_PREFIX, m.method)
+                format!("{prefix}{}", m.method)
             };
             Expr::Call {
                 callee: Box::new(Expr::Ident(method_name)),

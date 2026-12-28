@@ -1517,6 +1517,8 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
                fn matches(text: &str, pattern: &str) -> bool {
                    text[1..].starts_with(pattern) && text[..4].ends_with(pattern)
                        && text.contains("π\0x") && !text.ends_with(pattern)
+                       && text[1..].starts_with('π') && text.ends_with('\u{78}')
+                       && text.contains('\0') && !text.contains('>')
                        && !text.starts_with(pattern) && text[5..].starts_with("")
                        && !starts_with(text, "a")
                }
@@ -1652,6 +1654,8 @@ fn rust_slice_unsupported_sources_do_not_execute() {
         r#"fn main()->i64{let b="abc"[1..].starts_with(7);42}"#,
         r#"fn main()->i64{let b="abc"[1..].ends_with("b", "c");42}"#,
         r#"fn main()->i64{let b="abc".contains("bc"[..].to_string());42}"#,
+        r#"struct S { n: i64 } impl S { fn contains(&self, _: &str) -> bool { true } }
+           fn main()->i64{let s=S{n:7};if s.contains('a'){42}else{7}}"#,
         r#"fn main()->i64{let b="abc".starts_with::<i32>("a");42}"#,
         r#"fn starts_with(_: &[i64], _: &str) -> bool { true }
            fn main()->i64{let a=[1,2];if a[1..].starts_with("a"){42}else{7}}"#,

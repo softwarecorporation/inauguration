@@ -46,6 +46,7 @@ pub(crate) fn compiler_print_callee(name: &str) -> Option<&'static str> {
 }
 pub(crate) const BORROW: &str = "#rust-borrow";
 pub(crate) const METHOD_PREFIX: &str = "#receiver-method:";
+pub(crate) const RUST_CHAR_PATTERN: &str = "#rust-char-pattern:";
 /// Legacy source helpers become private operations only after lexical resolution.
 pub(crate) fn legacy_compiler_callee(name: &str) -> Option<&'static str> {
     Some(match name {

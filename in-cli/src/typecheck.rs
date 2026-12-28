@@ -1917,19 +1917,21 @@ impl TypeChecker {
             && let Expr::Ident(name) = callee.as_mut()
         {
             use crate::core_ir::{self, rust_references, type_proofs::ResolutionFailure};
-            if let Some(method @ ("starts_with" | "ends_with" | "contains")) =
-                name.strip_prefix(core_ir::METHOD_PREFIX)
+            if let Some(method @ ("starts_with" | "ends_with" | "contains")) = name
+                .strip_prefix(core_ir::METHOD_PREFIX)
+                .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
                 && core_ir::string_view(receiver)
             {
-                *name = if matches!(patterns, [Some(Typ::Named(pattern))]
-                    if rust_references::decode(pattern).is_some_and(|reference|
-                        !reference.mutable && reference.referent == Typ::String && reference.runtime == Typ::String))
+                *name = if name.starts_with(core_ir::RUST_CHAR_PATTERN)
+                    || matches!(patterns, [Some(Typ::Named(pattern))]
+                        if rust_references::decode(pattern).is_some_and(|reference|
+                            !reference.mutable && reference.referent == Typ::String && reference.runtime == Typ::String))
                 {
                     format!("str-{}", method.replace('_', "-"))
                 } else {
                     ResolutionFailure::Unsupported(format!(
-                        "Rust str::{method} requires one borrowed string pattern"
+                        "Rust str::{method} requires one borrowed string or character literal"
                     ))
                     .symbol()
                 };
