@@ -1200,6 +1200,59 @@ impl TypeChecker {
         let expected = context.expected();
         if let Expr::Unary { op, expr: inner } = expr
             && op == "*"
+            && let Some(Typ::Named(reference)) = self.expr_type(inner, facts, env)
+            && let Some(reference) = crate::core_ir::rust_references::decode(&reference)
+            && let Typ::Named(name) = &reference.referent
+            && let Some(fields) = rust_options::fields(name)
+        {
+            use crate::core_ir::type_proofs::ResolutionFailure;
+            let copy_scalar = |typ: &Typ| match typ {
+                Typ::Int | Typ::Bool => true,
+                Typ::Named(n) => crate::core_ir::rust_integer_type_name(n).is_some(),
+                _ => false,
+            };
+            let failure = if context.destination()
+                && expected.is_some_and(|dest| dest != &reference.referent)
+            {
+                Some(ResolutionFailure::Invalid(
+                    "borrowed Option copy disagrees with its destination".into(),
+                ))
+            } else if !matches!(inner.as_ref(), Expr::Ident(_))
+                || matches!(context, ValueContext::Place)
+                || !fields.iter().all(|(_, typ)| copy_scalar(typ))
+            {
+                Some(ResolutionFailure::Unsupported(
+                    "borrowed Option copy requires a named reference and a proven Copy scalar"
+                        .into(),
+                ))
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                *expr = Expr::Ident(failure.symbol());
+                return ResolvedValue {
+                    typ: Some(failure.typ()),
+                    c_kind: None,
+                    values: None,
+                };
+            }
+            // A scalar load would turn the tag into the address used by match.
+            *expr = Expr::StructInit {
+                name: name.clone(),
+                fields: fields
+                    .into_iter()
+                    .map(|(name, _)| {
+                        let field = Expr::Field {
+                            base: inner.clone(),
+                            name: name.clone(),
+                        };
+                        (name, field)
+                    })
+                    .collect(),
+            };
+        }
+        if let Expr::Unary { op, expr: inner } = expr
+            && op == "*"
             && self
                 .expr_type(inner, facts, env)
                 .as_ref()
