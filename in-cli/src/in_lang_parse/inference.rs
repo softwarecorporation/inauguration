@@ -31,10 +31,8 @@ enum Rule {
     ToFloat32(Slot),
     Compare(Slot, Slot),
     Branches {
-        left: Slot,
-        right: Slot,
+        arms: Vec<(Slot, bool)>,
         result: Slot,
-        literals: [bool; 2],
     },
     Arithmetic {
         operands: [Slot; 3],
@@ -179,6 +177,16 @@ impl<'a> Inference<'a> {
     }
 
     fn expression(&mut self, expr: &'a mut Expr, env: &Scope, owner: &str) -> Result<Slot, String> {
+        self.expression_into(expr, env, owner, None)
+    }
+
+    fn expression_into(
+        &mut self,
+        expr: &'a mut Expr,
+        env: &Scope,
+        owner: &str,
+        returned: Option<Slot>,
+    ) -> Result<Slot, String> {
         let typ = match expr {
             Expr::UnitLit => Typ::Void,
             Expr::IntLit(_) => Typ::Int,
@@ -330,17 +338,8 @@ impl<'a> Inference<'a> {
                 if right_exits {
                     return Ok(left);
                 }
-                let result = self.slot(None);
-                self.rules.push((
-                    owner.to_owned(),
-                    Rule::Branches {
-                        left,
-                        right,
-                        result,
-                        literals,
-                    },
-                ));
-                return Ok(result);
+                let arms = vec![(left, literals[0]), (right, literals[1])];
+                return Ok(self.branches(arms, returned, owner));
             }
             Expr::StructInit { name, fields } => {
                 let base = self.slot(Some(Typ::Named(name.clone())));
@@ -398,20 +397,38 @@ impl<'a> Inference<'a> {
             }
             Expr::MatchValue { scrutinee, arms } => {
                 let input = self.expression(scrutinee, env, owner)?;
-                let result = self.slot(None);
+                let mut values = Vec::new();
                 for arm in arms {
                     let inner = self.arm_scope(input, &arm.pattern, &mut arm.guard, env, owner)?;
                     let diverges = crate::core_ir::expr_diverges(&arm.value);
+                    let literal = float_literal(&arm.value);
                     let value = self.expression(&mut arm.value, &inner, owner)?;
                     if !diverges {
-                        self.same(result, value, owner);
+                        values.push((value, literal));
                     }
                 }
-                return Ok(result);
+                return Ok(self.branches(values, returned, owner));
             }
             Expr::Closure { .. } => return Ok(self.slot(None)),
         };
         Ok(self.slot(Some(typ)))
+    }
+
+    fn branches(
+        &mut self,
+        mut arms: Vec<(Slot, bool)>,
+        returned: Option<Slot>,
+        owner: &str,
+    ) -> Slot {
+        // A direct recursive return contributes the join itself, not a new width.
+        arms.retain(|&(slot, _)| Some(slot) != returned);
+        if let [(value, _)] = arms.as_slice() {
+            return *value;
+        }
+        let result = self.slot(None);
+        self.rules
+            .push((owner.to_owned(), Rule::Branches { arms, result }));
+        result
     }
 
     fn body(&mut self, body: &'a mut [Stmt], mut env: Scope, owner: &str) -> Result<Scope, String> {
@@ -444,15 +461,16 @@ impl<'a> Inference<'a> {
                     }
                 }
                 Stmt::Return(expr) => {
-                    let value = match expr {
-                        Some(expr) => self.expression(expr, &env, owner)?,
-                        None => self.slot(Some(Typ::Void)),
-                    };
                     let Some(signature) = self.signatures.get_mut(owner) else {
                         return Err(format!(".in: return in global initializer `{owner}`"));
                     };
                     signature.has_return = true;
                     let result = signature.result;
+                    let returned = self.types[result].is_none().then_some(result);
+                    let value = match expr {
+                        Some(expr) => self.expression_into(expr, &env, owner, returned)?,
+                        None => self.slot(Some(Typ::Void)),
+                    };
                     self.rules
                         .push((owner.to_owned(), self.assignment(result, value)));
                 }
@@ -580,25 +598,40 @@ impl<'a> Inference<'a> {
                             bind(&mut types[*a], &ty)?;
                         }
                     }
-                    Rule::Branches {
-                        left,
-                        right,
-                        result,
-                        literals,
-                    } => {
-                        if let (Some(a), Some(b)) = (&types[*left], &types[*right])
-                            && let Some(ty) = float_result(a, b, *literals)
-                        {
-                            bind(&mut types[*result], &ty)?;
-                        } else if let Some(ty) = [*left, *right, *result]
-                            .into_iter()
+                    Rule::Branches { arms, result } => {
+                        if let Some(ty) = arms
+                            .iter()
+                            .map(|&(slot, _)| slot)
+                            .chain([*result])
                             .filter_map(|slot| types[slot].as_ref())
                             .find(|ty| **ty != Typ::Float && !float32::is_f32(ty))
                             .cloned()
                         {
-                            for slot in [*left, *right, *result] {
+                            bind(&mut types[*result], &ty)?;
+                            for &(slot, _) in arms.iter() {
                                 bind(&mut types[slot], &ty)?;
                             }
+                            continue;
+                        }
+                        // A nonliteral Float fixes the join even before recursive
+                        // operands resolve. Literals alone must wait for a width.
+                        if arms
+                            .iter()
+                            .any(|&(slot, literal)| !literal && types[slot] == Some(Typ::Float))
+                        {
+                            bind(&mut types[*result], &Typ::Float)?;
+                        } else if let Some((&(first, literal), rest)) = arms.split_first()
+                            && let Some(initial) = types[first].clone()
+                            && let Some((ty, _)) =
+                                rest.iter()
+                                    .try_fold((initial, literal), |(left, x), &(slot, y)| {
+                                        Some((
+                                            float_result(&left, types[slot].as_ref()?, [x, y])?,
+                                            x && y,
+                                        ))
+                                    })
+                        {
+                            bind(&mut types[*result], &ty)?;
                         }
                     }
                     Rule::ToFloat32(value) => {

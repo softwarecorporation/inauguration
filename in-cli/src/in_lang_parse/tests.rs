@@ -365,6 +365,52 @@ fn human_constraints_flow_through_calls_returns_and_scopes() {
 }
 
 #[test]
+fn human_float_joins_preserve_width_through_recursion_and_canonical_replay() {
+    for (rate, step, width) in [
+        ("1.25", "price(n - 1) + 0.5", "Float"),
+        ("f32_from_bits(1067450368)", "price(n - 1)", "f32"),
+    ] {
+        for (condition, left, right) in [("n == 0", "rate()", step), ("n != 0", step, "rate()")] {
+            let source = format!(
+                "price(n):\n  return if {condition} {{ {left} }} else {{ {right} }}\nmain:\n  return price(3)\nrate():\n  return {rate}"
+            );
+            let canonical = crate::in_canonical::canonicalize_in_source(&source).unwrap();
+            assert!(
+                canonical.contains(&format!("fn price(n: Int) -> {width}")),
+                "{canonical}"
+            );
+            assert_eq!(
+                parse_in_source(&source).unwrap(),
+                parse_in_source(&canonical).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn human_match_float_literals_follow_the_other_arm_but_calls_keep_their_width() {
+    for (value, width) in [("2.5", "f32"), ("other()", "Float")] {
+        for arms in [
+            format!("true {{ rate() }} false {{ {value} }}"),
+            format!("false {{ {value} }} true {{ rate() }}"),
+        ] {
+            let source = format!(
+                "choose(b):\n  return match b {{ {arms} }}\nmain:\n  return choose(false).to_bits()\nrate():\n  return f32_from_bits(1067450368)\nother():\n  return 2.5"
+            );
+            let canonical = crate::in_canonical::canonicalize_in_source(&source).unwrap();
+            assert!(
+                canonical.contains(&format!("fn choose(b: Bool) -> {width}")),
+                "{canonical}"
+            );
+            assert_eq!(
+                parse_in_source(&source).unwrap(),
+                parse_in_source(&canonical).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn human_method_types_follow_receivers_and_canonical_calls_remain_source() {
     for (source, signature, call) in [
         (
@@ -427,6 +473,22 @@ fn human_inference_does_not_guess_or_relax_strict_declarations() {
         ),
         ("bad(x) -> Int -> Bool:\n  done\nmain:\n  done", "-> Type"),
         ("main:\n  return if true { 42 } else { false }", "conflict"),
+        (
+            "main:\n  return match true { true { f32_from_bits(1067450368) } false { false } }",
+            "conflict",
+        ),
+        (
+            "main:\n  return match true { true { 1.25 } false { 2 } }",
+            "conflict",
+        ),
+        (
+            "looping(b):\n  return if b { looping(false) } else { looping(true) }\nmain:\n  return looping(true)",
+            "cannot infer",
+        ),
+        (
+            "looping(b):\n  return if b { 1.25 } else { looping(true) + 0.5 }\nmain:\n  return looping(false)",
+            "cannot infer",
+        ),
         (
             "fn bad(a, b) -> Int { return a + b; }\nmain:\n  return bad(1, 2)",
             "name: Type",
