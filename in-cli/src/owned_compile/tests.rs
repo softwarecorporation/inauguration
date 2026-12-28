@@ -1419,7 +1419,10 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
         "fn sum(items:&[i64])->i64{items[0]+items[1]}fn main()->i64{sum(&[20,22])}",
         "fn put(items:&mut[i64]){items[0]=40;}fn main()->i64{let mut items=[20,2];put(&mut items);items[0]+items[1]}",
     ];
-    if cfg!(target_arch = "aarch64") {
+    if cfg!(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_os = "linux")
+    )) {
         sources.extend([
             "fn sum(a:&[i64])->i64{a[0]+a[1]}fn main()->i64{let a=[9,20,22,4];sum(&a[1..3])}",
             "fn main()->i64{let a=vec![9,20,22,4];let b=&a[1..];let c=&b[..=1];c[0]+c[1]}",
@@ -1459,7 +1462,10 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
     }
 }
 
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(any(
+    all(unix, target_arch = "aarch64"),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
 #[test]
 fn rust_slice_bounds_trap_before_access() {
     use std::os::unix::process::ExitStatusExt;
@@ -1485,7 +1491,12 @@ fn rust_slice_bounds_trap_before_access() {
         ));
         assert!(report.success, "{expression}: {report:?}");
         let status = std::process::Command::new(&out).status().unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGTRAP), "{expression}");
+        let trap = if cfg!(target_arch = "x86_64") {
+            libc::SIGILL
+        } else {
+            libc::SIGTRAP
+        };
+        assert_eq!(status.signal(), Some(trap), "{expression}");
         fs::remove_file(out).unwrap();
         fs::remove_file(path).unwrap();
     }

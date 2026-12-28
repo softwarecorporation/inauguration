@@ -2929,7 +2929,14 @@ fn scalar_expr_type_with_bindings(
             }
             Some(typ)
         }
-        Expr::Call { callee, .. } => match callee.as_ref() {
+        Expr::Call { callee, args } => match callee.as_ref() {
+            Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some() => {
+                crate::core_ir::rust_arrays::slice_type(scalar_expr_type_with_bindings(
+                    args.first()?,
+                    ctx,
+                    bindings,
+                )?)
+            }
             Expr::Ident(name) => ctx
                 .functions
                 .get(name)
@@ -4548,6 +4555,24 @@ fn lower_call_expr(
         }
     };
 
+    if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(&target_name) {
+        if args.len() != arity
+            || ctx.functions.contains_key(&target_name)
+            || args[1..]
+                .iter()
+                .any(|bound| scalar_expr_type(bound, ctx).map(|t| t.canonical()) != Some(Typ::Int))
+        {
+            return Err("x86_64-lower: invalid Rust slice operation".into());
+        }
+        return lower_shared_slice(
+            emitter,
+            ctx,
+            target_reg,
+            args,
+            target_name == crate::core_ir::rust_arrays::SLICE_INCLUSIVE,
+            pending_calls,
+        );
+    }
     if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(&target_name) {
         let [value] = args else {
             return Err("x86_64-lower: Box allocation requires one value".into());
@@ -5993,6 +6018,135 @@ fn lower_array_elem_read(
     Ok(())
 }
 
+/// x86 sequences have inline payloads, not a separate data pointer. Only a
+/// shared range can be materialized without losing writes to the receiver.
+fn lower_shared_slice(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    target: u8,
+    args: &[Expr],
+    inclusive: bool,
+    pending_calls: &mut Vec<PendingCall>,
+) -> Result<(), String> {
+    use x86_64 as x;
+    let view = scalar_expr_type(&args[0], ctx)
+        .and_then(crate::core_ir::rust_arrays::slice_type)
+        .ok_or("x86_64-lower: unsupported Rust slice receiver")?;
+    let string = view == Typ::String;
+    if x::is_32bit()
+        || ctx.is_interrupt
+        || !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+        || (string && ctx.string_layout != X86StringLayout::Instring)
+    {
+        return Err("x86_64-lower: Rust slices require hosted 64-bit sequence storage".into());
+    }
+    if ctx.runtime == RuntimeAbi::Linux && ctx.functions.contains_key("malloc") {
+        return Err("x86_64-lower: Rust slice allocation cannot use a shadowed malloc".into());
+    }
+    let slot = |ctx: &mut LowerCtx<'_>| {
+        u16::try_from(ctx.alloc_slot()).map_err(|_| "x86_64-lower: slice spill frame is too large")
+    };
+    let source = slot(ctx)?;
+    let length = slot(ctx)?;
+    lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
+    emitter.emit_insns(&x::str64(RAX, source));
+    lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+    emitter.emit_insns(&x::str64(RAX, length));
+    if let Some(end) = args.get(2) {
+        lower_expr_into(emitter, ctx, end, RAX, pending_calls)?;
+    }
+    emitter.emit_insns(&x::ldr64(RSI, source));
+    emitter.emit_insns(&x::ldr64(RCX, length));
+    // A null header denotes the empty sequence. Never read its length word.
+    emitter.emit_insns(&x::load_i64(RDX, 0));
+    emitter.emit_insns(&x::test_rr(RSI, RSI));
+    let empty = emitter.len();
+    emitter.emit_insns(&x::jcc_near(4, 0));
+    emitter.emit_insns(&x::mov_r_m(RDX, RSI, 0));
+    emitter.patch_u32(empty + 2, emitter.len() - empty - 6);
+    // Trap on invalid bounds rather than returning a scalar that a caller
+    // could mistake for a header. Unsigned checks precede inclusive addition.
+    let require = |e: &mut CodeEmitter, condition| {
+        e.emit_insns(&x::jcc(condition, 2));
+        e.emit_insns(&[0x0f, 0x0b]); // ud2
+    };
+    if args.len() == 2 {
+        emitter.emit_insns(&x::mov_rr(RAX, RDX));
+    } else {
+        emitter.emit_insns(&x::cmp_rr(RAX, RDX));
+        require(emitter, if inclusive { 2 } else { 6 }); // below / below or equal
+        if inclusive {
+            emitter.emit_insns(&x::add_rmi8(RAX, 1));
+        }
+    }
+    emitter.emit_insns(&x::cmp_rr(RCX, RAX));
+    require(emitter, 6);
+    let header = if string { 8 } else { 16 };
+    emitter.emit_insns(&x::add_rmi8(RSI, header));
+    if string {
+        for offset in [RCX, RAX] {
+            emitter.emit_insns(&x::cmp_rr(offset, RDX));
+            let end = emitter.len();
+            emitter.emit_insns(&x::jcc_near(4, 0));
+            emitter.emit_insns(&x::mov_rr(RDI, RSI));
+            emitter.emit_insns(&x::add_rr(RDI, offset));
+            emitter.emit_insns(&x::movzx_m8(RDI, RDI));
+            emitter.emit_insns(&x::shr_reg_imm(RDI, 6));
+            emitter.emit_insns(&x::cmp_rmi8(RDI, 2)); // UTF-8 continuation: 10xxxxxx
+            require(emitter, 5);
+            emitter.patch_u32(end + 2, emitter.len() - end - 6);
+        }
+    }
+    emitter.emit_insns(&x::sub_rr(RAX, RCX));
+    if !string {
+        emitter.emit_insns(&x::shl_reg_imm(RCX, 3));
+    }
+    emitter.emit_insns(&x::add_rr(RSI, RCX));
+    emitter.emit_insns(&x::str64(RSI, source));
+    emitter.emit_insns(&x::str64(RAX, length));
+    if ctx.runtime == RuntimeAbi::Jit {
+        emitter.emit_insns(&x::mov_rr(RDI, 15));
+        emitter.emit_insns(&x::mov_rr(RSI, RAX));
+        if string {
+            // The arena reserves two header words, one more than a string needs.
+            emitter.emit_insns(&x::shr_reg_imm(RSI, 3));
+        }
+        emit_aligned_host_call(
+            emitter,
+            crate::jit_runtime::allocate_array as *const () as *const u8,
+        );
+    } else {
+        emitter.emit_insns(&x::mov_rr(RDI, RAX));
+        if !string {
+            emitter.emit_insns(&x::shl_reg_imm(RDI, 3));
+        }
+        emitter.emit_insns(&x::add_rmi8(RDI, header));
+        emit_aligned_register_call(emitter, |e| {
+            pending_calls.push(PendingCall {
+                site: e.len(),
+                target: "malloc".into(),
+            });
+            e.emit_insns(&x::call_rel32(0));
+        });
+        emitter.emit_insns(&x::test_rr(RAX, RAX));
+        require(emitter, 5);
+    }
+    emitter.emit_insns(&x::ldr64(RSI, source));
+    emitter.emit_insns(&x::ldr64(RCX, length));
+    emitter.emit_insns(&x::mov_m_r(RAX, 0, RCX));
+    if !string {
+        emitter.emit_insns(&x::mov_m_r(RAX, 8, RCX));
+        emitter.emit_insns(&x::shl_reg_imm(RCX, 3));
+    }
+    emitter.emit_insns(&x::mov_rr(RDI, RAX));
+    emitter.emit_insns(&x::add_rmi8(RDI, header));
+    emitter.emit_insns(&[0xfc, 0xf3, 0xa4]); // cld; rep movsb
+    if target != RAX {
+        emitter.emit_insns(&x::mov_rr(target, RAX));
+    }
+    Ok(())
+}
+
 /// The x86 owned Array value is a pointer to [len, capacity, word payload...].
 fn lower_array_copy(
     emitter: &mut CodeEmitter,
@@ -7153,6 +7307,27 @@ fn main()->Int {return 42;}
             .unwrap()
             .contains("hosted 64-bit Instring")
         );
+    }
+
+    #[test]
+    fn shared_rust_slices_require_hosted_storage() {
+        let module = crate::compiler::rust_front::parse_rust_source(
+            "fn main()->i64{let s=\"aπb\";s[1..3].len() as i64}",
+        )
+        .unwrap();
+        for (layout, runtime) in [
+            (X86StringLayout::Cstring, RuntimeAbi::Jit),
+            (X86StringLayout::Instring, RuntimeAbi::Freestanding),
+            (X86StringLayout::Instring, RuntimeAbi::Sci),
+        ] {
+            let error = lower_module_impl(&module, "main", 0, 0, layout, runtime, false, false)
+                .err()
+                .unwrap();
+            assert!(error.contains("Rust slices require hosted"), "{error}");
+        }
+        let result = lower_linux_module(&module, "main", 0).unwrap();
+        assert!(result.degradations.is_empty());
+        assert_eq!(result.externs, ["malloc"]);
     }
 
     #[test]
