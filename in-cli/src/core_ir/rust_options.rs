@@ -140,16 +140,22 @@ fn zero(
         Typ::Float => Expr::FloatLit(super::FloatVal(0.0)),
         Typ::String => Expr::StringLit(String::new()),
         Typ::Void => Expr::UnitLit,
-        Typ::Vector(_) => Expr::Block {
-            body: vec![super::Stmt::Let(
-                "#option-inactive-vector".into(),
-                Some(typ.clone()),
-                Expr::ArrayLit(vec![]),
-            )],
-            result: Some(Box::new(Expr::Ident("#option-inactive-vector".into()))),
-        },
+        Typ::Vector(_) => vector_literal(typ, Expr::ArrayLit(vec![])),
         _ => return None,
     })
+}
+
+// A spill before the aggregate store must materialize the vector header,
+// not a fixed array inferred from the literal's first element.
+fn vector_literal(typ: &Typ, literal: Expr) -> Expr {
+    Expr::Block {
+        body: vec![super::Stmt::Let(
+            "#option-vector".into(),
+            Some(typ.clone()),
+            literal,
+        )],
+        result: Some(Box::new(Expr::Ident("#option-vector".into()))),
+    }
 }
 
 fn value(name: String, tag: bool, payload: Expr) -> Expr {
@@ -234,7 +240,12 @@ pub(crate) fn constructor(
         unreachable!()
     };
     let payload = if some {
-        args[0].clone()
+        let source = args.remove(0);
+        if matches!(payload_type, Typ::Vector(_)) && matches!(source, Expr::ArrayLit(_)) {
+            vector_literal(&payload_type, source)
+        } else {
+            source
+        }
     } else {
         zero(&payload_type, schema, &mut std::collections::HashSet::new())?
     };

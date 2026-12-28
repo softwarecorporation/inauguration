@@ -135,15 +135,25 @@ impl ResolvePolicy {
         if !self.destinations() {
             return None;
         }
-        let vector = live
+        let mut vector = live
             .iter()
             .flatten()
-            .find(|typ| matches!(typ, Typ::Vector(_)))?;
+            .find(|typ| matches!(typ, Typ::Vector(_)))?
+            .clone();
         let mut failure = None;
         for typ in live {
             let next = match typ {
-                Some(actual @ Typ::Vector(_)) => {
-                    rust_options::vector_payload_failure(vector, actual)
+                Some(actual @ Typ::Vector(right)) => {
+                    // Empty literals and unsuffixed integer literals can take
+                    // the other arm's element. Two explicit kinds must agree.
+                    if let Typ::Vector(left) = &mut vector
+                        && let Ok(element) = rust_arrays::merge_element(left, right, 0)
+                    {
+                        **left = element;
+                        None
+                    } else {
+                        rust_options::vector_payload_failure(&vector, actual)
+                    }
                 }
                 _ => Some(type_proofs::ResolutionFailure::Unsupported(
                     "Option payload branch lacks a proven vector element type".into(),
@@ -153,7 +163,7 @@ impl ResolvePolicy {
         }
         Some(match failure {
             Some(failure) => Typ::Vector(Box::new(failure.typ())),
-            None => vector.clone(),
+            None => vector,
         })
     }
 }
@@ -1893,13 +1903,45 @@ impl TypeChecker {
                     resolved.typ
                 });
             }
-            scoped_result = Some(Some(Typ::Array(Box::new(
-                values
-                    .first()
-                    .cloned()
-                    .unwrap_or(Some(Typ::Void))
-                    .unwrap_or(Typ::Generic("_".into())),
-            ))));
+            let first = values.first().cloned().unwrap_or(Some(Typ::Void));
+            // Before fixed-array erasure, [..] carries its own length wrapper.
+            // A bare Rust literal is vec![..]; keep every element's source type
+            // so a later branch or Some cannot hide a conflicting final item.
+            scoped_result = Some(Some(
+                if policy.destinations()
+                    && !matches!(
+                        policy,
+                        ResolvePolicy::RustFloatLower
+                            | ResolvePolicy::RustCallables { lower: true, .. }
+                    )
+                {
+                    let initial = match expected {
+                        Some(Typ::Vector(item)) if resolved_closure_type(item) => {
+                            Some((**item).clone())
+                        }
+                        _ => first,
+                    };
+                    let item = values.iter().try_fold(initial, |selected, actual| {
+                        match (selected, actual) {
+                            (_, Some(Typ::Void)) => {
+                                Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                                    "Rust vector of unit values has no element storage".into(),
+                                ))
+                            }
+                            (Some(left), Some(right)) => {
+                                rust_arrays::merge_element(&left, right, values.len()).map(Some)
+                            }
+                            _ => Ok(None),
+                        }
+                    });
+                    Typ::Vector(Box::new(match item {
+                        Ok(item) => item.unwrap_or_else(|| Typ::Generic("_".into())),
+                        Err(proof) => proof.typ(),
+                    }))
+                } else {
+                    Typ::Array(Box::new(first.unwrap_or_else(|| Typ::Generic("_".into()))))
+                },
+            ));
             resolved_values = Some(values);
         } else if let Expr::Field { base, .. } = expr {
             self.resolve_typed_expr_context(
@@ -2208,6 +2250,14 @@ impl TypeChecker {
                     .or(resolved_call_type.clone())
                     .unwrap_or_else(|| self.expr_type(expr, facts, env)),
             };
+            // Keep a contradictory branch visible even when the result is only
+            // indexed locally and never reaches a typed destination like Some.
+            if let Some(Typ::Vector(item)) = &typ
+                && let Some(proof) = crate::core_ir::type_proofs::failure_in_type(item)
+                && proof.is_invalid()
+            {
+                *expr = Expr::Ident(proof.symbol());
+            }
             // Forwarded Options bypass Some. An inferred local has no destination,
             // so compare the live branches even when their ordinary join failed.
             let mut sources = live.iter().flatten().chain(&typ);
@@ -3016,10 +3066,9 @@ impl TypeChecker {
     ) {
         #[cfg(test)]
         TYPED_BODY_VISITS.with(|visits| visits.set(visits.get() + 1));
-        if !policy.arrays()
-            && !policy.floats()
-            && policy != ResolvePolicy::RustGenericArguments
-            && !policy.callables()
+        if !policy.destinations()
+            || matches!(return_type, Some(Typ::Named(name))
+                if matches!(rust_options::payload(name), Some(Typ::Vector(_))))
         {
             vector_inference::infer(self, body, facts, env, return_type);
         }
@@ -3044,20 +3093,19 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
-                        // `vec![..]` carries a Vec<_> marker until vector inference.
-                        // Resolve its methods now, before losing the source element type.
-                        if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
-                            && matches!(typ, Some(Typ::Vector(item)) if matches!(item.as_ref(), Typ::Generic(name) if name == "_"))
-                            && let Some(actual @ Typ::Array(item)) = &inferred
-                            && resolved_closure_type(actual)
-                        {
-                            env.insert(name.clone(), Typ::Vector(item.clone()));
-                            continue;
-                        }
                         // A local annotation cannot repair contradictory source
                         // elements. Keep that proof until the Option consumes it.
-                        let selected = if let (Some(expected), Some(actual)) =
-                            (typ.as_ref(), &inferred)
+                        let selected = if matches!(typ, Some(Typ::Vector(item)) if matches!(item.as_ref(), Typ::Generic(name) if name == "_"))
+                            && matches!(inferred, Some(Typ::Vector(_)))
+                        {
+                            if let Some(actual) = &inferred
+                                && resolved_closure_type(actual)
+                                && crate::core_ir::type_proofs::failure_in_type(actual).is_none()
+                            {
+                                *typ = Some(actual.clone());
+                            }
+                            inferred
+                        } else if let (Some(expected), Some(actual)) = (typ.as_ref(), &inferred)
                             && let Some(failure) =
                                 rust_options::vector_payload_failure(expected, actual)
                         {
@@ -5121,6 +5169,13 @@ impl TypeChecker {
                             facts,
                             env,
                         )?);
+                    }
+                    if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("to_string")
+                        && let [slice @ Expr::Call { callee, .. }] = args.as_slice()
+                        && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some())
+                        && self.expr_type(slice, facts, env) == Some(Typ::String)
+                    {
+                        return Some(Typ::String);
                     }
                     if name == "c-numeric-cast"
                         && !facts.functions.contains_key(name)

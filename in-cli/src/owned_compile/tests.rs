@@ -3382,6 +3382,16 @@ fn jit_executes_typed_saturating_float_casts() {
 #[cfg(all(unix, target_arch = "aarch64"))]
 fn jit_compiles_contextual_vector_literals_through_validation() {
     for source in [
+        "fn bytes() -> Option<Vec<u8>> { let xs = vec![11, 31]; let ys = xs; Some(ys) }
+         fn main() -> i64 { match bytes() { Some(xs) => (xs[0] + xs[1]) as i64, None => 9 } }",
+        "fn choose(p: bool, other: Vec<u8>) -> Option<Vec<u8>> {
+             let empty = vec![];
+             let xs = match p { true => if p { vec![11, 31] } else { other }, false => empty };
+             Some(xs)
+         }
+         fn main() -> i64 { match choose(true, vec![1, 2]) { Some(xs) => (xs[0] + xs[1]) as i64, None => 9 } }",
+        r#"fn words() -> Option<Vec<String>> { Some(vec!["ab"[1..].to_string()]) }
+           fn main() -> i64 { match words() { Some(xs) => if xs[0] == "b" { 42 } else { 3 }, None => 9 } }"#,
         "fn main() -> i64 { let values: Vec<i64> = vec![20, 22]; let mut sum = 0; for value in values { sum += value; } return sum; }",
         "struct Bag { items: Vec<i64> } fn main() -> i64 { let bag = Bag { items: vec![20, 22] }; return bag.items[0] + bag.items[1]; }",
         "fn values() -> Vec<i64> { return vec![20, 22]; } fn main() -> i64 { let items: Vec<i64> = values(); let mut sum = 0; for value in items { sum += value; } return sum; }",

@@ -2967,6 +2967,10 @@ mod tests {
             fn local() -> Bytes { let v: Vec<Entry> = Vec::new(); Some(v) }
             fn explicit() -> Bytes { Some(Vec::<Result<u8, bool>>::new()) }
             fn reserved() -> Bytes { Some(Vec::<Entry>::with_capacity(2)) }
+            fn wrong_tail() -> Bytes { let v = vec![11u8, 31u16]; Some(v) }
+            fn overflow() -> Bytes { let v = vec![11, 287]; let moved = v; Some(moved) }
+            fn conflict() -> u8 { let a = vec![11u8]; let b = if false { vec![31u16] } else { a }; b[0] }
+            fn empty(p: bool) -> Bytes { let v = if p { vec![] } else { vec![11, 31u8] }; Some(v) }
             fn strings(v: Vec<String>) -> Option<Vec<String>> { Some(v) }
             fn bytes() -> Bytes { type Byte = u8; Some(Vec::<Byte>::new()) }";
         let parsed = super::super::parse_rust_artifact_source(source, "inputs").unwrap();
@@ -2976,10 +2980,20 @@ mod tests {
         );
         let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
         for name in [
-            "paths", "names", "text", "entries", "local", "explicit", "reserved",
+            "paths",
+            "names",
+            "text",
+            "entries",
+            "local",
+            "explicit",
+            "reserved",
+            "wrong_tail",
+            "overflow",
+            "conflict",
         ] {
             assert!(proofs.contains_key(name), "{name}: {proofs:?}");
         }
+        assert!(!proofs.contains_key("empty"), "{proofs:?}");
         assert!(!proofs.contains_key("strings"), "{proofs:?}");
         assert!(!proofs.contains_key("bytes"), "{proofs:?}");
     }
