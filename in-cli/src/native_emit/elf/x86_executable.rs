@@ -61,7 +61,9 @@ fn lower_executable(
         let code = match symbol.as_str() {
             "malloc" => linux_malloc(),
             crate::inrt::INRT_STR_CONCAT | "@rt_in_str_concat" => linux_str_concat(),
-            "@rt_in_str_contains" => linux_str_contains(),
+            "@rt_in_str_contains" => linux_str_match(StringMatch::Contains),
+            "@rt_in_str_starts_with" => linux_str_match(StringMatch::Prefix),
+            "@rt_in_str_ends_with" => linux_str_match(StringMatch::Suffix),
             "@rt_in_print" => linux_print(),
             "@rt_in_print_int" => linux_print_int(),
             // SysV memcpy returns its original destination and clears DF.
@@ -335,6 +337,8 @@ pub(crate) fn linux_runtime_builtin(wrapper: &str) -> Option<&'static str> {
     match wrapper {
         "in_str_concat" => Some("@rt_in_str_concat"),
         "in_str_contains" => Some("@rt_in_str_contains"),
+        "in_str_starts_with" => Some("@rt_in_str_starts_with"),
+        "in_str_ends_with" => Some("@rt_in_str_ends_with"),
         "in_print" => Some("@rt_in_print"),
         "in_print_int" => Some("@rt_in_print_int"),
         _ => None,
@@ -622,11 +626,15 @@ fn linux_print_int() -> Vec<u8> {
     e.bytes
 }
 
-/// `str-contains(haystack, needle)` keeps the contract of the JIT's
-/// `in_str_contains`: an absent argument, or invalid UTF-8 in either string,
-/// is never a match. The search compares bytes, which for valid UTF-8 is the
-/// same as comparing characters.
-fn linux_str_contains() -> Vec<u8> {
+enum StringMatch {
+    Contains,
+    Prefix,
+    Suffix,
+}
+
+/// As in the JIT wrappers, reject absent arguments and invalid UTF-8 even
+/// outside the matching window. Valid UTF-8 can then be compared bytewise.
+fn linux_str_match(kind: StringMatch) -> Vec<u8> {
     use crate::native_emit::x86_64::{self as x, CodeEmitter};
     let mut e = CodeEmitter::new();
     let mut absent = Vec::new();
@@ -660,14 +668,21 @@ fn linux_str_contains() -> Vec<u8> {
     // R8 is the start of the window, R9 the start of the last one that fits,
     // RCX the start of the needle and R11 its end.
     e.emit_insns(&x::mov_r_m(8, x::RSP, 24));
-    e.emit_insns(&x::mov_rr(9, 8));
-    e.emit_insns(&x::add_rr(9, x::RAX));
-    e.emit_insns(&x::sub_rr(9, x::RDX));
+    if !matches!(kind, StringMatch::Prefix) {
+        e.emit_insns(&x::mov_rr(9, 8));
+        e.emit_insns(&x::add_rr(9, x::RAX));
+        e.emit_insns(&x::sub_rr(9, x::RDX));
+    }
     e.emit_insns(&x::mov_rr(x::RCX, x::RSI));
     e.emit_insns(&x::mov_rr(11, x::RSI));
     e.emit_insns(&x::add_rr(11, x::RDX));
     let outer = e.len();
-    e.emit_insns(&x::mov_rr(x::RSI, 8));
+    let window = if matches!(kind, StringMatch::Suffix) {
+        9
+    } else {
+        8
+    };
+    e.emit_insns(&x::mov_rr(x::RSI, window));
     e.emit_insns(&x::mov_rr(x::RDI, x::RCX));
     let inner = e.len();
     e.emit_insns(&x::cmp_rr(x::RDI, 11));
@@ -681,12 +696,16 @@ fn linux_str_contains() -> Vec<u8> {
     e.emit_insns(&x::add_rmi8(x::RSI, 1));
     e.emit_insns(&x::add_rmi8(x::RDI, 1));
     e.emit_insns(&x::jmp_rel32(inner as i32 - e.len() as i32 - 5));
-    e.patch_u32(differs + 2, e.len() - differs - 6);
-    e.emit_insns(&x::cmp_rr(8, 9));
-    absent.push(e.len());
-    e.emit_insns(&x::jcc_near(3, 0)); // no window is left
-    e.emit_insns(&x::add_rmi8(8, 1));
-    e.emit_insns(&x::jmp_rel32(outer as i32 - e.len() as i32 - 5));
+    if matches!(kind, StringMatch::Contains) {
+        e.patch_u32(differs + 2, e.len() - differs - 6);
+        e.emit_insns(&x::cmp_rr(8, 9));
+        absent.push(e.len());
+        e.emit_insns(&x::jcc_near(3, 0)); // no window is left
+        e.emit_insns(&x::add_rmi8(8, 1));
+        e.emit_insns(&x::jmp_rel32(outer as i32 - e.len() as i32 - 5));
+    } else {
+        absent.push(differs);
+    }
     let present = e.len();
     e.emit_insns(&x::load_i64(x::RAX, 1));
     let done = e.len();
@@ -871,17 +890,32 @@ mod tests {
     }
 
     #[test]
-    fn str_contains_agrees_with_the_jit_wrapper() {
-        let native = unsafe { routine(&linux_str_contains()) };
+    fn string_matches_agree_with_the_jit_wrappers() {
+        use crate::native_stdlib::{in_str_contains, in_str_ends_with, in_str_starts_with};
+        type Wrapper = unsafe extern "C" fn(*const u8, *const u8) -> i64;
+        let predicates = [
+            (StringMatch::Contains, in_str_contains as Wrapper),
+            (StringMatch::Prefix, in_str_starts_with),
+            (StringMatch::Suffix, in_str_ends_with),
+        ]
+        .map(|(kind, wrapper)| (unsafe { routine(&linux_str_match(kind)) }, wrapper));
         for (haystack, needle) in [
             (Some(&b"hello world"[..]), Some(&b"world"[..])),
+            (Some(&b"hello world"[..]), Some(&b"hello"[..])),
+            (Some(&b"equal"[..]), Some(&b"equal"[..])),
             (Some(&b"hello world"[..]), Some(&b""[..])),
             (Some(&b""[..]), Some(&b""[..])),
             (Some(&b"abc"[..]), Some(&b"abcd"[..])),
             (Some(&b"abcabc"[..]), Some(&b"abc"[..])),
             (Some(&b"abcabc"[..]), Some(&b"cabc"[..])),
             (Some("λ雪花".as_bytes()), Some("雪".as_bytes())),
+            (Some("λ雪花".as_bytes()), Some("λ雪".as_bytes())),
+            (Some("λ雪花".as_bytes()), Some("雪花".as_bytes())),
             (Some(&b"a\0b"[..]), Some(&b"\0"[..])),
+            (Some(&b"a\0b"[..]), Some(&b"\0b"[..])),
+            (Some(&b"a\0b"[..]), Some(&b"a\0c"[..])),
+            (Some(&b"ab\xFF"[..]), Some(&b"ab"[..])),
+            (Some(&b"\xFF"[..]), Some(&b""[..])),
             (Some(&b"\xFFab"[..]), Some(&b"ab"[..])),
             (Some(&b"ab"[..]), Some(&b"a\xFF"[..])),
             (Some(&b""[..]), None),
@@ -890,20 +924,16 @@ mod tests {
         ] {
             let (haystack_words, haystack) = haystack.map(instring).unzip();
             let (needle_words, needle) = needle.map(instring).unzip();
-            let (haystack, needle) = (haystack.unwrap_or(0), needle.unwrap_or(0));
-            let actual = unsafe {
-                let contains: unsafe extern "C" fn(usize, usize) -> u8 =
-                    std::mem::transmute(native);
-                contains(haystack, needle)
-            };
-            let expected = unsafe {
-                crate::native_stdlib::in_str_contains(haystack as *const u8, needle as *const u8)
-            };
-            assert_eq!(
-                i64::from(actual),
-                expected,
-                "{haystack:02x?} in {needle:02x?}"
-            );
+            let haystack = haystack.unwrap_or(0) as *const u8;
+            let needle = needle.unwrap_or(0) as *const u8;
+            for (index, (native, wrapper)) in predicates.into_iter().enumerate() {
+                let predicate: Wrapper = unsafe { std::mem::transmute(native) };
+                assert_eq!(
+                    unsafe { predicate(haystack, needle) },
+                    unsafe { wrapper(haystack, needle) },
+                    "predicate {index}: {haystack_words:?}, {needle_words:?}"
+                );
+            }
             drop((haystack_words, needle_words));
         }
     }
