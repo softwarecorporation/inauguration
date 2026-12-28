@@ -158,7 +158,7 @@ pub(super) fn expand_struct(
         return;
     }
     let enums = enum_items(items);
-    let library = library_enums(base_dir);
+    let library = library_enums(base_dir, &imports);
     let consts = string_consts(items);
     let expansion = Expansion {
         enums: &enums,
@@ -206,7 +206,7 @@ pub(super) fn expand_enum(
         return;
     }
     let enums = enum_items(items);
-    let library = library_enums(base_dir);
+    let library = library_enums(base_dir, &imports);
     let consts = string_consts(items);
     let expansion = Expansion {
         enums: &enums,
@@ -289,12 +289,26 @@ struct DeclaredEnum<'a> {
 
 fn enum_items(items: &[syn::Item]) -> HashMap<String, DeclaredEnum<'_>> {
     let mut enums = HashMap::new();
-    collect_enums(items, &mut enums);
+    let module = type_aliases::current_module_path()
+        .unwrap_or_default()
+        .join("::");
+    collect_enums(items, &module, &mut enums);
     enums
 }
 
-fn collect_enums<'a>(items: &'a [syn::Item], enums: &mut HashMap<String, DeclaredEnum<'a>>) {
+fn collect_enums<'a>(
+    items: &'a [syn::Item],
+    module: &str,
+    enums: &mut HashMap<String, DeclaredEnum<'a>>,
+) {
     let scope = ClapImports::of(items);
+    let qualify = |ident: &syn::Ident| {
+        if module.is_empty() {
+            ident.to_string()
+        } else {
+            format!("{module}::{ident}")
+        }
+    };
     for item in items {
         // An enum that is not compiled is not declared. One whose presence
         // depends on a predicate the front end cannot decide is kept, and
@@ -304,14 +318,14 @@ fn collect_enums<'a>(items: &'a [syn::Item], enums: &mut HashMap<String, Declare
         }
         match item {
             syn::Item::Enum(item) => {
-                enums.entry(item.ident.to_string()).or_insert(DeclaredEnum {
+                enums.entry(qualify(&item.ident)).or_insert(DeclaredEnum {
                     item,
                     derives: owned(&item.attrs, &scope),
                 });
             }
             syn::Item::Mod(module) => {
                 if let Some((_, items)) = &module.content {
-                    collect_enums(items, enums);
+                    collect_enums(items, &qualify(&module.ident), enums);
                 }
             }
             _ => {}
@@ -369,11 +383,26 @@ fn value_variants(item: &syn::ItemEnum) -> Result<Vec<(usize, String)>, String> 
 /// The enums of the package's library that derive `ValueEnum`, each with the
 /// variants it offers as values. A command line may name them by value without
 /// declaring them in its own file.
-fn library_enums(base_dir: &Path) -> HashMap<String, Vec<(usize, String)>> {
+fn library_enums(base_dir: &Path, imports: &ClapImports) -> HashMap<String, Vec<(usize, String)>> {
     let mut enums = HashMap::new();
     let Some(directory) = crate::cargo_linker::find_crate_dir(base_dir) else {
         return enums;
     };
+    let Some(package) = crate::cargo_linker::crate_package_name(&directory) else {
+        return enums;
+    };
+    let package = package.replace('-', "_");
+    let mut imported = imports
+        .names
+        .iter()
+        .filter_map(|(alias, binding)| {
+            let (path, _) = binding.as_ref()?;
+            (path.first()? == &package).then(|| (alias, path.join("::")))
+        })
+        .peekable();
+    if imported.peek().is_none() {
+        return enums;
+    }
     let Ok(source) = std::fs::read_to_string(directory.join("src").join("lib.rs")) else {
         return enums;
     };
@@ -392,14 +421,17 @@ fn library_enums(base_dir: &Path) -> HashMap<String, Vec<(usize, String)>> {
     {
         return enums;
     }
-    for (name, declared) in enum_items(&file.items) {
-        if declared
-            .derives
-            .iter()
-            .any(|macro_| macro_.path == "clap::ValueEnum")
+    let mut declarations = HashMap::new();
+    collect_enums(&file.items, &package, &mut declarations);
+    for (alias, path) in imported {
+        if let Some(declared) = declarations.get(&path)
+            && declared
+                .derives
+                .iter()
+                .any(|macro_| macro_.path == "clap::ValueEnum")
             && let Ok(values) = value_variants(declared.item)
         {
-            enums.insert(name, values);
+            enums.insert(alias.clone(), values);
         }
     }
     enums
@@ -422,10 +454,17 @@ enum Shape {
 }
 
 impl Shape {
-    fn of(ty: &syn::Type) -> Result<Self, String> {
+    fn of(ty: &syn::Type, expansion: &Expansion<'_>) -> Result<Self, String> {
         let syn::Type::Path(path) = ty else {
             return Err(format!("`{}`", type_name(ty)));
         };
+        let resolved = path_type_name(ty, expansion.enums);
+        if let Some(name) = resolved
+            .as_ref()
+            .filter(|name| expansion.enums.contains_key(*name))
+        {
+            return Ok(Shape::Named(name.clone()));
+        }
         let Some(segment) = (path.qself.is_none()
             && path.path.leading_colon.is_none()
             && path.path.segments.len() == 1)
@@ -443,7 +482,7 @@ impl Shape {
             let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
                 return Err(format!("`{}`", type_name(ty)));
             };
-            Ok(shape(Box::new(Shape::of(inner)?)))
+            Ok(shape(Box::new(Shape::of(inner, expansion)?)))
         };
         match segment.ident.to_string().as_str() {
             "bool" => Ok(Shape::Flag),
@@ -457,7 +496,10 @@ impl Shape {
             )),
             "Option" => single(Shape::Optional),
             "Vec" => single(Shape::Multiple),
-            other => Ok(Shape::Named(other.to_string())),
+            name if expansion.library.contains_key(name) => Ok(Shape::Named(name.to_string())),
+            _ => resolved
+                .map(Shape::Named)
+                .ok_or_else(|| format!("`{}`", type_name(ty))),
         }
     }
 }
@@ -683,13 +725,22 @@ fn option_inner(ty: &syn::Type) -> Option<&syn::Type> {
     }
 }
 
-/// The name a path type ends with.
-fn path_type_name(ty: &syn::Type) -> Option<String> {
+/// Resolve in the field's source scope, before looking up its derive.
+fn path_type_name(ty: &syn::Type, enums: &HashMap<String, DeclaredEnum<'_>>) -> Option<String> {
     let syn::Type::Path(path) = ty else {
         return None;
     };
-    let segment = path.path.segments.last()?;
-    (segment.arguments.is_none() && path.qself.is_none()).then(|| segment.ident.to_string())
+    if path.qself.is_some() || !path.path.segments.last()?.arguments.is_none() {
+        return None;
+    }
+    if let Ok(Some(Typ::Named(name))) = type_aliases::resolve(&path.path) {
+        return Some(name);
+    }
+    // Preserve the specific refusal for a cfg-dependent local declaration.
+    let name = path.path.get_ident()?.to_string();
+    let declared = enums.get(&name)?;
+    (type_aliases::attrs_presence(&declared.item.attrs) == type_aliases::Presence::Conditional)
+        .then_some(name)
 }
 
 /// The active variants of an enum, each with its discriminant.
@@ -723,6 +774,7 @@ fn variants(item: &syn::ItemEnum) -> Result<Vec<(usize, &syn::Variant)>, String>
 /// discriminant, its own fields set and every other field left at zero.
 fn variant_value(
     item: &syn::ItemEnum,
+    name: &str,
     index: usize,
     fields: &[(&str, Expr)],
     enums: &HashMap<String, DeclaredEnum<'_>>,
@@ -747,7 +799,7 @@ fn variant_value(
         }
     }
     Ok(Expr::StructInit {
-        name: item.ident.to_string(),
+        name: name.to_string(),
         fields: values,
     })
 }
@@ -789,7 +841,7 @@ fn zero(typ: &Typ, enums: &HashMap<String, DeclaredEnum<'_>>) -> Result<Expr, St
                     ],
                 }
             } else if let Some(declared) = enums.get(name) {
-                variant_value(declared.item, 0, &[], enums)?
+                variant_value(declared.item, name, 0, &[], enums)?
             } else {
                 return Err(unknown());
             }
@@ -901,7 +953,7 @@ impl Expansion<'_> {
     /// `Option<E>` adds, one for each variant of `E`.
     fn subcommands(&self, field: &syn::Field) -> Result<Vec<Command>, String> {
         let ty = option_inner(&field.ty).unwrap_or(&field.ty);
-        let name = path_type_name(ty).ok_or_else(|| {
+        let name = path_type_name(ty, self.enums).ok_or_else(|| {
             Self::refuse(
                 "clap::Subcommand",
                 &field_name(field),
@@ -1028,7 +1080,7 @@ impl Expansion<'_> {
     ) -> Result<Arg, String> {
         let label = format!("field `{}`", field_name(field));
         let unsupported = |reason: String| Self::refuse(macro_, owner, reason);
-        let shape = Shape::of(&field.ty)
+        let shape = Shape::of(&field.ty, self)
             .map_err(|reason| unsupported(format!("{label} has an unsupported type {reason}")))?;
         let mut description = Arg {
             id: field_name(field),
@@ -1240,9 +1292,10 @@ impl Expansion<'_> {
             {
                 value_variants(declared.item)
             }
-            _ => self.library.get(name).cloned().ok_or_else(|| {
-                format!("`{name}` must derive `ValueEnum` in this file or in the package's library")
-            }),
+            None if let Some(values) = self.library.get(name) => Ok(values.clone()),
+            _ => Err(format!(
+                "`{name}` must derive `ValueEnum` in this file or in the package's library"
+            )),
         }
     }
 
@@ -1302,7 +1355,7 @@ impl Expansion<'_> {
     ) -> Result<Expr, String> {
         let label = format!("field `{}`", field_name(field));
         let ty = option_inner(&field.ty).unwrap_or(&field.ty);
-        let name = path_type_name(ty).ok_or_else(|| {
+        let name = path_type_name(ty, self.enums).ok_or_else(|| {
             Self::refuse("clap::Subcommand", &label, "the field must name an enum")
         })?;
         let from = call(
@@ -1341,7 +1394,7 @@ impl Expansion<'_> {
         let id = || Expr::StringLit(description.id.clone());
         let text = || call("clap-value", vec![Expr::Ident(own.into()), id()]);
         let present = || call("clap-present", vec![Expr::Ident(own.into()), id()]);
-        let shape = Shape::of(&field.ty).map_err(|reason| {
+        let shape = Shape::of(&field.ty, self).map_err(|reason| {
             Self::refuse("clap::Parser", &label, format!("unsupported type {reason}"))
         })?;
         let leaf = match &shape {
@@ -1427,7 +1480,7 @@ impl Expansion<'_> {
     fn enum_value(&self, enum_name: &str, kind: &str, positions: &[usize]) -> Expr {
         let item = self.enums.get(enum_name).map(|declared| declared.item);
         let variant = |position: &usize| match item {
-            Some(item) => variant_value(item, *position, &[], self.enums).ok(),
+            Some(item) => variant_value(item, enum_name, *position, &[], self.enums).ok(),
             // An enum of another file offers unit variants only.
             None => Some(Expr::StructInit {
                 name: enum_name.to_string(),
@@ -1494,7 +1547,7 @@ impl Expansion<'_> {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.clone()))
                 .collect();
-            let value = variant_value(item, position, &slots, self.enums)?;
+            let value = variant_value(item, &item.ident.to_string(), position, &slots, self.enums)?;
             then.push(Stmt::Return(Some(value)));
             body.push(Stmt::If {
                 cond: equals(Expr::Ident(index.into()), position as i64),
@@ -1771,12 +1824,68 @@ mod tests {
         .unwrap();
         let enums = enum_items(&file.items);
         for (name, expected) in [
-            ("Mode", true),
-            ("Foreign", false),
-            ("Missing", false),
-            ("Unimported", false),
+            ("child::Mode", true),
+            ("child::Foreign", false),
+            ("sibling::Missing", false),
+            ("sibling::Unimported", false),
         ] {
             assert_eq!(!enums[name].derives.is_empty(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn local_value_enum_uses_its_owner_for_active_and_inactive_fields() {
+        for (import, ty) in [
+            ("use crate::registry::Mode;", "Mode"),
+            ("use crate::registry::Mode as Selection;", "Selection"),
+            ("", "crate::registry::Mode"),
+        ] {
+            let source = format!(
+                r#"
+                use clap::{{Parser, Subcommand}};
+                mod unrelated {{ #[derive(clap::ValueEnum)] pub enum Mode {{ Wrong }} }}
+                mod registry {{ #[derive(clap::ValueEnum)] pub enum Mode {{ Auto, #[value(skip)] Force(i64), Manual }} }}
+                {import}
+                #[derive(Parser)] struct Cli {{ #[command(subcommand)] action: Action }}
+                #[derive(Subcommand)] enum Action {{ List, Run {{ #[arg(long, value_enum)] mode: {ty} }} }}
+            "#
+            );
+            let module = super::super::parse_rust_source(&source).unwrap();
+            let generated: HashMap<_, _> = functions(&module).into_iter().collect();
+            let parse = &generated["Cli::parse"];
+            assert!(
+                parse.contains(r#"\"variants\":[\"auto\",\"manual\"]"#),
+                "{parse}"
+            );
+            let body = &generated["Action::__in_clap_from"];
+            // List needs one zero; Run offers both non-skipped variants.
+            assert_eq!(
+                body.matches(r#"StructInit { name: "registry::Mode""#)
+                    .count(),
+                3,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_value_enum_cannot_be_borrowed_by_leaf_name() {
+        for import in ["", "use crate::missing::Mode;", "use crate::private::Mode;"] {
+            let source = format!(
+                r#"
+                mod unrelated {{ #[derive(clap::ValueEnum)] pub enum Mode {{ Wrong }} }}
+                mod private {{ #[derive(clap::ValueEnum)] enum Mode {{ Hidden }} }}
+                {import}
+                #[derive(clap::Parser)] struct Cli {{ #[arg(long, value_enum)] mode: Mode }}
+            "#
+            );
+            let module = super::super::parse_rust_source(&source).unwrap();
+            let generated: HashMap<_, _> = functions(&module).into_iter().collect();
+            let parse = &generated["Cli::parse"];
+            assert!(
+                parse.contains("unsupported:derive `clap::Parser`"),
+                "{import}: {parse}"
+            );
         }
     }
 
@@ -1826,7 +1935,8 @@ mod tests {
     #[test]
     fn the_package_library_offers_its_value_enums() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let enums = library_enums(&root);
+        let file = syn::parse_file("use inauguration::parser_registry::ParserCli;").unwrap();
+        let enums = library_enums(&root, &ClapImports::of(&file.items));
         assert_eq!(
             enums.get("ParserCli"),
             Some(&vec![

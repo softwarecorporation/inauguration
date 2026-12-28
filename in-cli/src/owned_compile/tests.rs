@@ -273,6 +273,31 @@ fn clap_derives_parse_arguments_like_clap() {
             "{arguments:?}"
         );
     }
+    let local = r#"
+        use clap::{Parser, Subcommand};
+        mod other { #[derive(clap::ValueEnum)] pub enum Mode { Wrong } }
+        mod registry { #[derive(clap::ValueEnum)] pub enum Mode { Auto, Manual } }
+        use crate::registry::Mode;
+        #[derive(Parser)] struct Cli { #[command(subcommand)] action: Action }
+        #[derive(Subcommand)] enum Action { List, Run { #[arg(long, value_enum)] mode: Mode } }
+        fn main() -> i64 {
+            let cli = Cli::parse();
+            let mut score = 0;
+            match cli.action {
+                Action::List => score = 7,
+                Action::Run { mode } => match mode { Mode::Auto => score = 19, Mode::Manual => score = 42 },
+            }
+            score
+        }
+    "#;
+    for (arguments, expected) in [(&["list"][..], 7), (&["run", "--mode=manual"][..], 42)] {
+        let report = compile(local, arguments);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(report.eval_result, Some(EvalValue::Int(expected)));
+    }
     // An integer option is read as its type, with its default when it was
     // not given.
     let integers = r#"use clap::{Parser, Subcommand};#[derive(Parser)]#[command(name = "sample")]struct Numbers{#[arg(long,default_value_t = 3)]count:u8,#[command(subcommand)]action:Action}#[derive(Subcommand)]enum Action{Run}fn main()->i64{let numbers=Numbers::parse();if numbers.count==7{256}else{numbers.count as i64}}"#;
