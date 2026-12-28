@@ -1297,6 +1297,49 @@ fn rust_borrowed_record_parameters_preserve_caller_storage() {
 }
 
 #[test]
+fn rust_option_coerces_function_items_only_at_construction() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("option-callback.rs");
+    let shape = "struct Shape{decoder:Option<fn(i64)->i64>}fn decode(x:i64)->i64{x+1}";
+    for operator in ["", "fn negate(x:i64)->i64{-x}"] {
+        for (valid, program) in [
+            (
+                true,
+                "fn main()->i64{let s=Shape{decoder:Some(decode)};match s.decoder{Some(f)=>f(41),None=>9}}",
+            ),
+            (
+                false,
+                "fn main()->i64{let d=Some(decode);let s=Shape{decoder:d};42}",
+            ),
+            (
+                false,
+                "fn wrong(x:u64)->u64{x}const S:Shape=Shape{decoder:Some(wrong)};fn main()->i64{42}",
+            ),
+        ] {
+            let source = format!("{shape}{operator}{program}");
+            fs::write(&path, &source).unwrap();
+            let report = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            if valid {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+            } else {
+                assert!(
+                    !report.success && !report.execution_started,
+                    "{source}: {report:?}"
+                );
+            }
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn rust_option_and_then_checks_function_items_and_short_circuits() {
     if !super::jit::host_supports_jit() {
         return;

@@ -136,7 +136,7 @@ pub(super) fn generic_function_value_type(
 fn unsupported(reason: &str) -> ResolutionFailure {
     ResolutionFailure::Unsupported(reason.into())
 }
-fn agreement(expected: &Typ, actual: &Typ) -> Option<ResolutionFailure> {
+pub(super) fn agreement(expected: &Typ, actual: &Typ) -> Option<ResolutionFailure> {
     if let Some(failure) = type_proofs::prefer_failure(
         type_proofs::failure_in_type(expected),
         type_proofs::failure_in_type(actual),

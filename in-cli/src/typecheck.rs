@@ -2093,7 +2093,23 @@ impl TypeChecker {
         });
         if let Some(typ) = resolved_arguments.as_deref().and_then(|arguments| {
             crate::core_ir::rust_boxes::constructor(expr, expected, arguments).or_else(|| {
-                crate::core_ir::rust_options::constructor(expr, expected, arguments, &|name| {
+                // The early operator walk has no field or local destination. It must
+                // not freeze Some(item) as Option<item> before fn-pointer coercion.
+                if !policy.destinations() {
+                    return None;
+                }
+                if let [Some(actual)] = arguments
+                    && matches!(expr, Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::SOME))
+                    && let Some(Typ::Named(name)) = expected
+                    && let Some(payload) = rust_options::payload(name)
+                    && rust_callables::signature(&payload).is_some()
+                    && let Some(failure) = rust_callables::agreement(&payload, actual)
+                {
+                    *expr = Expr::Ident(failure.symbol());
+                    return Some(failure.typ());
+                }
+                rust_options::constructor(expr, expected, arguments, &|name| {
                     facts.structs.get(name).cloned()
                 })
             })

@@ -165,8 +165,8 @@ fn explicit_call_failure(
     failure
 }
 
-// Only authoritative source operator edges use this check. Ordinary calls keep
-// their existing inference/coercion policy, and cast operands have no destination.
+// Only proven operator, trait and callable signature types use this check.
+// Ordinary calls keep their existing inference and coercion policy.
 pub(super) fn proven_operator_result_failure(
     actual: &Typ,
     expected: Option<&Typ>,
@@ -179,7 +179,7 @@ pub(super) fn proven_operator_result_failure(
     Some(source_conflict(
         actual,
         expected,
-        "proven Rust unary operator result conflicts with its destination type".into(),
+        "Rust source type conflicts with its destination".into(),
     ))
 }
 
