@@ -1,0 +1,10 @@
+rust {
+  fn twice(x: i64) -> i64 { x * 2 }
+}
+
+add(a, b):
+  return a + b
+
+main:
+  let total = add(8, 13)
+  return twice(total)

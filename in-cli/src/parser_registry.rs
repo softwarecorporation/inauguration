@@ -28,6 +28,8 @@ use std::path::Path;
 pub enum ParserId {
     /// `.in` v0 — implemented.
     In,
+    /// Explicit Rust regions embedded in `.in`, only in `.inx` files.
+    Inx,
     /// JSON **icore** interchange — implemented ([`crate::compiler::icore`]).
     Icore,
     // C family
@@ -84,6 +86,7 @@ impl ParserId {
     pub const fn as_str(self) -> &'static str {
         match self {
             ParserId::In => "in",
+            ParserId::Inx => "inx",
             ParserId::Icore => "icore",
             ParserId::C => "c",
             ParserId::Cpp => "cpp",
@@ -133,6 +136,7 @@ impl ParserId {
     pub const fn family_label(self) -> &'static str {
         match self {
             ParserId::In => "inauguration .in",
+            ParserId::Inx => "inauguration mixed .inx",
             ParserId::Icore => "JSON Core IR (icore)",
             ParserId::C | ParserId::Cpp | ParserId::ObjC | ParserId::ObjCpp => "C-like",
             ParserId::Java | ParserId::Kotlin | ParserId::Scala => "JVM / class-based",
@@ -166,6 +170,7 @@ impl ParserId {
     pub const fn default_extension(self) -> &'static str {
         match self {
             ParserId::In => "in",
+            ParserId::Inx => "inx",
             ParserId::Icore => "icore",
             ParserId::C => "c",
             ParserId::Cpp => "cpp",
@@ -218,6 +223,7 @@ pub fn parser_id_from_extension(ext: &str) -> Option<ParserId> {
     match ext {
         "swift" => Some(ParserId::Swift),
         "in" => Some(ParserId::In),
+        "inx" => Some(ParserId::Inx),
         "icore" => Some(ParserId::Icore),
         "c" | "h" => Some(ParserId::C),
         "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "h++" | "ipp" => Some(ParserId::Cpp),
@@ -503,6 +509,9 @@ pub fn parse_with_resolved(
     match resolved {
         ResolvedBuildParser::Swift => Ok(None),
         ResolvedBuildParser::CoreIr(ParserId::In) => in_lang_parse::parse_in_file(path)
+            .map_err(ParserRegistryError::Msg)
+            .map(Some),
+        ResolvedBuildParser::CoreIr(ParserId::Inx) => crate::compiler::inx::parse_inx_file(path)
             .map_err(ParserRegistryError::Msg)
             .map(Some),
         ResolvedBuildParser::CoreIr(ParserId::Icore) => {

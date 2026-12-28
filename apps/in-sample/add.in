@@ -1,0 +1,6 @@
+add(a, b):
+  return a + b
+
+main:
+  let total = add(2, 3)
+  return total

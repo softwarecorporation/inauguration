@@ -86,7 +86,16 @@ fn parse_rust_source_unit(
     base_dir: &Path,
     owns_crate_root: bool,
 ) -> Result<CompileArtifact, String> {
-    let mut file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
+    let file = syn::parse_file(src).map_err(|e| format!("rust parse failed: {e}"))?;
+    lower_rust_file(file, module_id, base_dir, owns_crate_root)
+}
+
+pub(super) fn lower_rust_file(
+    mut file: syn::File,
+    module_id: &str,
+    base_dir: &Path,
+    owns_crate_root: bool,
+) -> Result<CompileArtifact, String> {
     // Build one source catalog before lowering any module. Parsing external files
     // as independent roots loses crate/super imports, visibility and alias proofs.
     load_source_modules(&mut file.items, base_dir, base_dir, &mut HashSet::new(), 0)?;

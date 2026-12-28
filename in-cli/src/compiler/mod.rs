@@ -16,6 +16,7 @@ pub mod boundary_common;
 pub mod core;
 pub mod driver;
 pub mod icore;
+pub mod inx;
 pub mod metadata;
 pub mod mir;
 pub mod mir_emit;

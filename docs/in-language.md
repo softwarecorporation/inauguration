@@ -6,11 +6,51 @@
 
 **Crepuscularity** is the sibling UI stack (`.crepus`, GPUI, WASM sites). Inauguration owns compilation; crepuscularity owns rendering. The **docs-site** is a crepuscularity web target (`crepus web build` / `web serve`), same as crepuscularity’s own docs-site.
 
-Workflow flags and CI entry points stay in the repo [README](../../README.md#core-commands). This page is grammar, imports, and IR shape.
+Workflow flags and CI entry points stay in the repo [README](../README.md#core-commands). This page covers grammar, imports, and IR shape.
 
 ## Quick start (human-readable)
 
-Indent with spaces. Headers end with **`:`**; the compiler expands this to brace form internally (`normalize_human_in_source` in `in_lang_parse`).
+End a function header with `:` and indent its body with spaces. In the
+[addition example](../apps/in-sample/add.in), neither the arguments nor
+the result need a type annotation:
+
+```in
+add(a, b):
+  return a + b
+
+main:
+  let total = add(2, 3)
+  return total
+```
+
+`in execute apps/in-sample/add.in --verbose` reports `Int(5)`. The program
+returns 5 as its exit status. To see what the compiler inferred, run
+`in canonicalize --path apps/in-sample/add.in`. It writes the explicit
+agent form to standard output and leaves the source alone:
+
+```in
+fn add(a: Int, b: Int) -> Int {
+  return (a + b)
+}
+
+fn main() -> Int {
+  let total: Int = add(2, 3)
+  return total
+}
+```
+
+The compiler resolves local imports before it infers types. Each function
+has one signature shared by all calls. Calling `add(2, 3)` and then
+`add("a", "b")` gives a type conflict. If nothing calls `add` and the
+body leaves several types possible, the compiler asks for a concrete call
+or an explicit type. It never guesses a type for an omitted parameter.
+
+`in canonicalize --path agent.in --check` checks whether the file already
+matches the explicit output. Imported definitions stay in their own files.
+The compiler uses the same parser and type rules for both forms. It does
+not retry an invalid brace declaration as an indented function.
+
+### Declare capabilities and call a host function
 
 ```in
 import std.io
@@ -53,6 +93,40 @@ in execute --path hello.in
 in graph --path hello.in --json
 ```
 
+## Call Rust from a mixed `.inx` file
+
+In [mixed.inx](../apps/in-sample/mixed.inx), the indented `main` calls
+`add` in `.in` and passes 21 to the Rust function `twice`:
+
+```inx
+rust {
+  fn twice(x: i64) -> i64 { x * 2 }
+}
+
+add(a, b):
+  return a + b
+
+main:
+  let total = add(8, 13)
+  return twice(total)
+```
+
+`in execute apps/in-sample/mixed.inx --verbose` reports `Int(42)`.
+`in build --path apps/in-sample/mixed.inx --out /tmp/mixed` builds a
+native program that exits with 42.
+
+`in canonicalize --path apps/in-sample/mixed.inx` prints the explicit
+`.in` declarations followed by the original Rust regions in source order.
+Keep the `.inx` extension when saving this output. The compiler checks the
+Rust signatures before using them to infer the `.in` types.
+
+Start each `rust { ... }` region in column one. Each region must contain
+complete functions. Rust functions take and return `i64` or `bool` and
+can call one another. Their bodies support scalar expressions and returns.
+Keep `main` outside the Rust regions. Local Rust bindings, macros, generics,
+and calls from Rust back into `.in` are outside this subset. Only `.inx`
+accepts mixed source. `.in` and `.rs` keep their own grammars.
+
 ## Values from conditions and blocks
 
 Brace-form expressions can select a value with `if` or evaluate statements before a trailing block value:
@@ -69,7 +143,9 @@ A semicolon discards the last expression, leaving a unit value. A block-local bi
 
 ## Syntax by example
 
-Params are always **`name: Type`** in signatures. Prefer **human-readable** for docs and scripts; use **brace form** when you want explicit `{` / `}` or C-like bodies.
+Brace functions and external declarations use `name: Type` parameters.
+Indented functions can omit any or all of their parameter types and the
+return type. The first statement in each block sets its indentation.
 
 ### Human-readable rules
 
@@ -79,8 +155,9 @@ Params are always **`name: Type`** in signatures. Prefer **human-readable** for 
 | `needs capability.name` | `capability capability.name;` |
 | `enable my-extension` | `enable my-extension;` |
 | `Name:` then indented lines | Struct (`field: Type` per line) or function body |
+| `add(a, b):` | Function with inferred parameters and result |
 | `fn name(a: Int) -> String:` | Function with indented body |
-| `main:` | Entry function (same as `fn main() -> void`) |
+| `main:` | Entry function with inferred result, `void` when it returns no value |
 | `print "text"` | Call — becomes `print("text")` |
 | `host-log "msg"` | Bare words → call with string arg |
 | `bump` on its own line | Bare identifier → `bump()` |
@@ -701,7 +778,7 @@ See [orchestration-compiler.md](orchestration-compiler.md).
 ## Types and bodies
 
 - Types: `Int`, `String`, `Bool`, `void` / `Void`, named structs, fixed-size array types (`[Type]`).
-- Params: `name: Type`.
+- Parameters: `name: Type`, or just `name` in an indented function.
 - Bodies: `let`, assign, `return`, `if` / `else`, `while`, calls, literals, array indexing, field access and assignment (bounded subset).
 
 ## Runtime boundaries

@@ -174,7 +174,9 @@ pub fn coverage_for_path(
     // `f32` takes its exact meaning in ordinary Core IR before any other step
     // reads the types, as in a build.
     if let parser_registry::ResolvedBuildParser::CoreIr(
-        parser_registry::ParserId::In | parser_registry::ParserId::Icore,
+        parser_registry::ParserId::In
+        | parser_registry::ParserId::Inx
+        | parser_registry::ParserId::Icore,
     ) = resolved
         && let Err(error) =
             crate::core_ir::float32::lower_module(&mut module, cfg!(target_arch = "aarch64"))

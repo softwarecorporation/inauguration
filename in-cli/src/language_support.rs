@@ -43,6 +43,16 @@ pub const LANGUAGE_SUPPORT: &[LanguageSupport] = &[
         next_step: "Deepen closure runtime semantics, package binding execution boundaries, and richer class/interface lowering",
     },
     LanguageSupport {
+        language: "inx",
+        parser_id: Some("inx"),
+        extensions: &["inx"],
+        capabilities: &["jit", "parse", "lower", "typecheck"],
+        front: "compiler::inx",
+        runtime_boundary: "An .in entry point calls scalar Rust functions in the same Core IR module",
+        example: "apps/in-sample/mixed.inx",
+        next_step: "Extend Rust regions beyond i64 and bool expressions",
+    },
+    LanguageSupport {
         language: "icore",
         parser_id: Some("icore"),
         extensions: &["icore"],
@@ -485,6 +495,7 @@ mod tests {
     fn matrix_tracks_every_parser_id() {
         for parser_id in [
             ParserId::In,
+            ParserId::Inx,
             ParserId::Icore,
             ParserId::C,
             ParserId::Cpp,
@@ -618,7 +629,7 @@ mod tests {
     fn test_all_language_support() {
         let all = all_language_support();
         assert!(!all.is_empty());
-        assert_eq!(all.len(), 43);
+        assert_eq!(all.len(), 44);
     }
 
     #[test]

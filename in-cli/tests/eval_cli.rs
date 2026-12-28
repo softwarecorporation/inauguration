@@ -6,6 +6,88 @@
 use std::process::Command;
 
 #[test]
+fn human_and_canonical_sources_share_imports_types_and_results() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-human-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .env_remove("IN_PARSER")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(
+        root.join("typed.in"),
+        "fn add(a: Int, b: Int) -> Int { return a + b; }",
+    )
+    .unwrap();
+    for (human, signature, expected) in [
+        (
+            include_str!("../../apps/in-sample/add.in"),
+            "fn add(a: Int, b: Int) -> Int",
+            5,
+        ),
+        (
+            "import \"./typed.in\"\nmain:\n  let total = add(13, 29)\n  return total",
+            "import \"./typed.in\";",
+            42,
+        ),
+    ] {
+        fs::write(root.join("human.in"), human).unwrap();
+        let output = run(&["canonicalize", "--path", "human.in"]);
+        assert!(output.status.success(), "{output:?}");
+        let agent = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            agent.contains(signature)
+                && agent.contains("let total: Int")
+                && agent.contains("fn main() -> Int"),
+            "{agent}"
+        );
+        assert_eq!(agent.contains("fn add("), !human.starts_with("import"));
+        fs::write(root.join("agent.in"), agent).unwrap();
+        let check = run(&["canonicalize", "--path", "agent.in", "--check"]);
+        assert!(check.status.success(), "{check:?}");
+        for path in ["human.in", "agent.in"] {
+            let jit = run(&[
+                "compile",
+                "--path",
+                path,
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ]);
+            assert!(jit.status.success(), "{jit:?}");
+            let report: serde_json::Value = serde_json::from_slice(&jit.stdout).unwrap();
+            assert_eq!(report["execution_started"], true, "{report}");
+            assert_eq!(report["eval_result"]["Int"], expected, "{report}");
+            let build = run(&["build", "--path", path, "--out", "program"]);
+            assert!(build.status.success(), "{build:?}");
+            assert_eq!(
+                Command::new(root.join("program")).status().unwrap().code(),
+                Some(expected)
+            );
+            fs::remove_file(root.join("program")).unwrap();
+        }
+    }
+    fs::write(
+        root.join("human.in"),
+        "import \"./typed.in\"\nmain:\n  let result: Int = add(true, 2)\n  return result",
+    )
+    .unwrap();
+    let refused = run(&["canonicalize", "--path", "human.in"]);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("argument 1 of `add`"),
+        "{refused:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn indexed_float_bits_emit_linkable_words_and_report_invalid_input() {
     let root = std::env::temp_dir().join(format!("in-word-bits-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

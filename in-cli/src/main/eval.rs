@@ -55,14 +55,10 @@ pub(crate) fn cmd_eval_source_or_path(
             }
             if resolved.exists() {
                 let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if ext == "in"
-                    || ext == "rs"
-                    || ext == "zig"
-                    || ext == "blood"
-                    || ext == "go"
-                    || ext == "v"
-                    || ext == "swift"
-                {
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "in" | "inx" | "rs" | "zig" | "blood" | "go" | "v" | "swift"
+                ) {
                     let module_id = resolved
                         .file_stem()
                         .unwrap_or_default()
@@ -95,6 +91,9 @@ pub(crate) fn cmd_eval(
     }
 
     let parser_id = parse_eval_parser(parser, code)?;
+    if parser_id == parser_registry::ParserId::Inx {
+        return Err(InError::Message("mixed syntax requires a .inx file".into()));
+    }
 
     #[cfg(unix)]
     if inauguration::daemon_client::daemon_is_running() {

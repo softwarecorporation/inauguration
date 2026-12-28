@@ -165,7 +165,7 @@ fn try_lang_for(id: ParserId) -> Option<Language> {
 
 pub fn parse_polyglot_file(id: ParserId, path: &Path) -> Result<UnifiedModule, String> {
     match id {
-        ParserId::In | ParserId::Icore => Err(format!(
+        ParserId::In | ParserId::Inx | ParserId::Icore => Err(format!(
             "internal: `{}` must use the dedicated front, not tree_front",
             id.as_str()
         )),

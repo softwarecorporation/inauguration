@@ -1239,7 +1239,7 @@ fn literal_value(expr: &Expr) -> bool {
 /// An expression that is a literal or a choice between literals. It has no
 /// width of its own and takes the width of the other operand. The `.in` front
 /// writes a branch in parentheses as a block with no statement.
-fn literal_operand(expr: &Expr) -> bool {
+pub(crate) fn literal_operand(expr: &Expr) -> bool {
     match unpacked(expr) {
         Expr::Conditional {
             then_expr,

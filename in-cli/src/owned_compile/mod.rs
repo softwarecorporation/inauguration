@@ -655,7 +655,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         |triple| triple.starts_with("aarch64") || triple.starts_with("arm64"),
     );
     if let parser_registry::ResolvedBuildParser::CoreIr(
-        parser_registry::ParserId::In | parser_registry::ParserId::Icore,
+        parser_registry::ParserId::In
+        | parser_registry::ParserId::Inx
+        | parser_registry::ParserId::Icore,
     ) = resolved
         && let Err(error) = crate::core_ir::float32::lower_module(&mut module, quiet_nan)
             .map(|signatures| float_signatures = signatures)

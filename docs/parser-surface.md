@@ -1,6 +1,8 @@
 # Parser surface (`in build`)
 
-`in-cli/src/parser_registry.rs` resolves which **front** runs before the hybrid SIL pipeline. All 37 tracked languages go through the same unified path: Tree-sitter grammar (or dedicated front) → `UnifiedModule` → `family_typecheck` → Core IR → SIL → codegen.
+[`parser_registry.rs`](../in-cli/src/parser_registry.rs) selects the parser
+before lowering. The `.in`, `.inx`, and Rust parsers feed the same Core IR
+and native backends.
 
 Resolution order:
 1. `--parser in` / `--parser icore` → force that Core IR front  
@@ -15,11 +17,24 @@ Resolution order:
 - `#!in parser=auto` — defer to steps 3–5.  
 - `#!in parser=<slug>` — force a tracked front when `<slug>` matches a [`ParserId`](../../in-cli/src/parser_registry.rs) (`java`, `cpp`, `objc`, …). Unrecognized values are ignored (fall through).
 
+## Mixed source requires `.inx`
+
+The [mixed example](../apps/in-sample/mixed.inx) calls a Rust function from
+an indented `.in` entry point. The parser recognizes top-level `rust { ... }`
+regions outside strings and comments. It checks each region for complete
+Rust syntax, then resolves the regions together with the Rust front. The
+`.in` parser uses those signatures and local imports to infer omitted types.
+
+The [supported subset](in-language.md#call-rust-from-a-mixed-inx-file)
+requires scalar Rust functions. A syntax or type error stops compilation.
+The compiler never switches a failed `.rs` or `.in` parse to mixed syntax.
+
 ## Extension → front
 
 | Family | Extensions | `ParserId` | Front |
 |--------|------------|------------|-------|
 | inauguration | `in` | `in` | dedicated (`in_lang_parse`) |
+| Mixed inauguration and Rust | `inx` | `inx` | `compiler::inx` with `in_lang_parse` and `rust_front` |
 | Core IR JSON | `icore` | `icore` | dedicated (`compiler::icore`) |
 | Swift | `swift` | `swift` | Tree-sitter |
 | C / headers | `c`, `h` | `c` | Tree-sitter |
@@ -65,16 +80,11 @@ The V Tree-sitter frontend is enabled by the `parse-extended` feature, which is
 included by `extended`. Python and `.in` use frontends that are available in a
 default build.
 
-## Current compatibility ladder
+## Check support for a language
 
-All 37 languages run the same pipeline: grammar → `UnifiedModule` → `family_typecheck` → Core IR → SIL → codegen. Difference is extraction depth:
-
-| Level | Meaning | Languages |
-|-------|---------|-----------|
-| 5 | Dedicated front or dedicated boundary front with verified extraction | `in`, `icore`, `V`, `JavaScript`, `TypeScript`, `Odin` |
-| 4 | Tree-sitter body extraction + family typecheck + SIL artifact emission | All other 31 languages |
-
-Run **`in languages --json`** for the full machine-readable split.
+Run `in languages --json` for each front's extensions, supported stages,
+runtime limits, and example. A parser can recognize more syntax than the
+backend can execute.
 
 ## `.in` binary operator precedence
 

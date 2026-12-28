@@ -1,3 +1,4 @@
+use crate::core_ir::float32::{is_f32 as f32, literal_operand as float_literal};
 use crate::core_ir::{Decl, Expr, MethodSig, Stmt, Typ, UnifiedModule, looks_like_int_literal};
 use std::collections::{HashMap, HashSet};
 
@@ -33,26 +34,19 @@ pub(crate) fn duplicate_top_level_names(module: &UnifiedModule) -> Vec<String> {
     dups
 }
 
-fn f32(typ: &Typ) -> bool {
-    crate::core_ir::float32::is_f32(typ)
-}
-
-/// A float literal in an expression has no width of its own, and neither has
-/// a choice between literals.
-fn float_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::FloatLit(_) => true,
-        Expr::Unary { op, expr } if op == "-" => float_literal(expr),
-        Expr::Conditional {
-            then_expr,
-            else_expr,
-            ..
-        } => float_literal(then_expr) && float_literal(else_expr),
-        Expr::Block {
-            body,
-            result: Some(result),
-        } if body.is_empty() => float_literal(result),
-        _ => false,
+/// A decimal takes the other operand's width. A computed Float stays wide.
+pub(super) fn float_result(left: &Typ, right: &Typ, literals: [bool; 2]) -> Option<Typ> {
+    match (left, right) {
+        (Typ::Float, Typ::Float) => Some(Typ::Float),
+        (Typ::Float, other) if f32(other) && !literals[0] => Some(Typ::Float),
+        (other, Typ::Float) if f32(other) && !literals[1] => Some(Typ::Float),
+        _ if [left, right]
+            .into_iter()
+            .all(|ty| f32(ty) || *ty == Typ::Float) =>
+        {
+            Some(crate::core_ir::float32::typ())
+        }
+        _ => None,
     }
 }
 
@@ -135,7 +129,7 @@ pub(crate) fn validate_class_contracts(module: &UnifiedModule) -> Result<(), Str
     Ok(())
 }
 
-fn value_arm_environment(
+pub(super) fn value_arm_environment(
     pattern: &str,
     typ: &Typ,
     env: &HashMap<String, Typ>,
@@ -642,6 +636,33 @@ pub(crate) fn desugar_method_calls_in_expr(
     }
 }
 
+pub(super) fn arithmetic_result(
+    op: &str,
+    left: &Typ,
+    right: &Typ,
+    literals: [bool; 2],
+) -> Option<Typ> {
+    match (left, right) {
+        (Typ::String, Typ::String) if op == "+" => Some(Typ::String),
+        (Typ::Int, Typ::Int) => Some(Typ::Int),
+        _ if !matches!(op, "+" | "-" | "*" | "/") => None,
+        (Typ::Int, value) | (value, Typ::Int) if *value == Typ::Float || f32(value) => {
+            Some(value.clone())
+        }
+        _ => float_result(left, right, literals),
+    }
+}
+
+pub(super) fn scalar_method_result(receiver: &Typ, method: &str, arguments: usize) -> Option<Typ> {
+    match (receiver, method, arguments) {
+        (Typ::Int | Typ::Float | Typ::Bool | Typ::String, "toStr", 0) => Some(Typ::String),
+        (Typ::Float, "to_bits", 0) => Some(Typ::Int),
+        _ if f32(receiver) => crate::core_ir::float32::operation(method, arguments)
+            .and_then(crate::core_ir::float32::call_result),
+        _ => None,
+    }
+}
+
 pub(crate) fn infer_in_expr_type(
     expr: &Expr,
     env: &HashMap<String, Typ>,
@@ -677,20 +698,16 @@ fn infer_in_expr_type_scoped(
             infer_in_expr_type_scoped(cond, env, structs, fn_rets, shadowed)?;
             let then_type = infer_in_expr_type_scoped(then_expr, env, structs, fn_rets, shadowed);
             let else_type = infer_in_expr_type_scoped(else_expr, env, structs, fn_rets, shadowed);
-            match (then_type, else_type) {
-                // The shared rule would widen the type to its storage.
-                (Some(left), Some(right)) if f32(&left) && f32(&right) => Some(left),
-                // A literal branch takes the width of the other branch.
-                (Some(left), Some(Typ::Float)) if f32(&left) && float_literal(else_expr) => {
-                    Some(left)
-                }
-                (Some(Typ::Float), Some(right)) if float_literal(then_expr) && f32(&right) => {
-                    Some(right)
-                }
-                (then_type, else_type) => {
-                    crate::core_ir::conditional_type(then_expr, then_type, else_expr, else_type)
-                }
+            if let (Some(left), Some(right)) = (&then_type, &else_type)
+                && let Some(result) = float_result(
+                    left,
+                    right,
+                    [float_literal(then_expr), float_literal(else_expr)],
+                )
+            {
+                return Some(result);
             }
+            crate::core_ir::conditional_type(then_expr, then_type, else_expr, else_type)
         }
         Expr::Block { body, result } => {
             let mut inner = env.clone();
@@ -781,32 +798,9 @@ fn infer_in_expr_type_scoped(
                 infer_in_expr_type_scoped(rhs, env, structs, fn_rets, shadowed),
             ),
             "+" | "-" | "*" | "/" | "%" | "<<" | ">>" => {
-                let left = infer_in_expr_type_scoped(lhs, env, structs, fn_rets, shadowed);
-                let right = infer_in_expr_type_scoped(rhs, env, structs, fn_rets, shadowed);
-                match (left, right) {
-                    (Some(Typ::String), Some(Typ::String)) if op == "+" => Some(Typ::String),
-                    (Some(Typ::Int), Some(Typ::Int)) => Some(Typ::Int),
-                    (Some(left), Some(right))
-                        if matches!(op.as_str(), "+" | "-" | "*" | "/")
-                            && (f32(&left) || f32(&right))
-                            && [(lhs.as_ref(), &left), (rhs.as_ref(), &right)].iter().all(
-                                |(expr, typ)| {
-                                    f32(typ)
-                                        || **typ == Typ::Int
-                                        || (**typ == Typ::Float && float_literal(expr))
-                                },
-                            ) =>
-                    {
-                        Some(crate::core_ir::float32::typ())
-                    }
-                    (Some(Typ::Float), Some(Typ::Int | Typ::Float))
-                    | (Some(Typ::Int), Some(Typ::Float))
-                        if matches!(op.as_str(), "+" | "-" | "*" | "/") =>
-                    {
-                        Some(Typ::Float)
-                    }
-                    _ => None,
-                }
+                let left = infer_in_expr_type_scoped(lhs, env, structs, fn_rets, shadowed)?;
+                let right = infer_in_expr_type_scoped(rhs, env, structs, fn_rets, shadowed)?;
+                arithmetic_result(op, &left, &right, [float_literal(lhs), float_literal(rhs)])
             }
             "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => {
                 infer_in_expr_type_scoped(lhs, env, structs, fn_rets, shadowed)?;
@@ -827,13 +821,12 @@ fn infer_in_expr_type_scoped(
                     let receiver =
                         infer_in_expr_type_scoped(args.first()?, env, structs, fn_rets, shadowed)?
                             .canonical();
-                    return match receiver {
-                        Typ::Named(owner) => fn_rets.get(&format!("{owner}-{method}")).cloned(),
-                        Typ::Int | Typ::Float | Typ::Bool | Typ::String if method == "toStr" => {
-                            Some(Typ::String)
+                    return scalar_method_result(&receiver, method, args.len() - 1).or_else(|| {
+                        match receiver {
+                            Typ::Named(owner) => fn_rets.get(&format!("{owner}-{method}")).cloned(),
+                            _ => None,
                         }
-                        _ => None,
-                    };
+                    });
                 }
                 crate::core_ir_verifier::intrinsic_return_type(name).cloned()
             } else {
