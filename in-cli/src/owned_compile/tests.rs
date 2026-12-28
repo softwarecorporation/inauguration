@@ -1158,6 +1158,32 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
         "struct Pair{x:i64,y:i64}fn main()->i64{let Pair{x,y}=(Pair{x:20,y:22})else{return 9;};x+y}",
         "struct Row{tag:i64,value:i64}fn main()->i64{let Row{tag:0,value}=(Row{tag:1,value:9})else{return 42;};value}",
         "fn main()->i64{let value=41;let (0,value)=(1,9)else{return value+1;};value}",
+        r#"enum Item { Use(i64), Other }
+        static mut ORDER:i64=0;
+        fn read(n:i64)->Option<Item>{unsafe{ORDER=ORDER*10+1;}Some(Item::Use(n))}
+        fn main()->i64{
+            let item=30;
+            let Some(item @ Item::Use(_))=read(item) else{return 9;};
+            unsafe{ORDER=ORDER*10+2;}
+            match item {Item::Use(n)=>n+unsafe{ORDER},_=>0}
+        }"#,
+        r#"enum Item { Use(i64), Other }
+        fn check(value:Option<Item>,item:i64)->i64{
+            let Some(item @ Item::Use(_))=value else{return item;};
+            9
+        }
+        fn main()->i64{check(Some(Item::Other),40)+check(None,2)}"#,
+        r#"enum Item { Use(i64), Other }
+        fn main()->i64{
+            let mut n=0;
+            while n<2 {
+                n+=1;
+                let statement:Option<Item>=Some(Item::Other);
+                let Some(item @ Item::Use(_))=&statement else{continue;};
+                return 9;
+            }
+            40+n
+        }"#,
         "static mut CALLS:i64=0;fn read()->(i64,i64){unsafe{CALLS+=1;}(0,41)}fn main()->i64{let(0,value)=read()else{return 9;};value+unsafe{CALLS}}",
         "fn main()->i64{let mut n=0;while n<2{n+=1;let(0,value)=(n,9)else{continue;};return value;}42}",
         "enum Node{Number(i64),Ident(String),End}fn read(node:&Node)->i64{let Node::Ident(text)=node else{return 9;};text.len()as i64+40}fn main()->i64{read(&Node::Ident(\"2a\".to_string()))}",
@@ -1235,6 +1261,12 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
     }
     for source in [
         "fn main()->i64{let (0,value)=(1,9)else{(0,42)};value}",
+        "enum Item{Use(i64)}fn main()->i64{let Some(item @ Item::Use(n))=Some(Item::Use(42))else{return 0;};n}",
+        "enum Item{Use(i64)}fn main()->i64{let Some(ref item @ Item::Use(_))=Some(Item::Use(42))else{return 0;};42}",
+        "enum Item{Use(i64)}fn main()->i64{let Some(item @ Item::Missing(_))=Some(Item::Use(42))else{return 0;};42}",
+        "enum Item{Use(i64)}enum Other{Use(i64)}fn main()->i64{let Some(item @ Other::Use(_))=Some(Item::Use(42))else{return 0;};42}",
+        "enum Item{Use(i64)}fn read()->Result<Item,i64>{Ok(Item::Use(42))}fn main()->i64{let Ok(item @ Item::Use(_))=read()else{return 0;};42}",
+        "enum Item{Use(i64)}fn main()->i64{let Some(item @ Item::Use(_))=Some(Item::Use(42))else{9};42}",
         "const FLAG:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),true));if let Some((Some(x),FLAG))=&v{f(x)}else{42}}",
         "const flag:bool=false;fn f<T>(_:&T)->i64{7}fn main()->i64{let v:Option<(Option<i64>,bool)>=Some((Some(1),false));if let Some((Some(x),flag))=&v{f(x)}else{42}}",
         "mod hidden{pub const flag:bool=false;pub fn unrelated(){}}use hidden::*;fn main()->i64{let v:Option<bool>=Some(true);if let Some(flag)=&v{7}else{0}}",

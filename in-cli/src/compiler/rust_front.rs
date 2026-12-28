@@ -3988,6 +3988,42 @@ fn lower_let_else(
     if matches!(pattern, syn::Pat::Type(_)) {
         return None;
     }
+    // Outer(item @ Inner(_)) binds the entire payload. Test its tag in the
+    // arm scope so either mismatch reaches the same, unshadowed else branch.
+    let outer_pattern;
+    let mut guard = None;
+    let pattern = if let syn::Pat::TupleStruct(outer) = pattern
+        && outer.elems.len() == 1
+        && let syn::Pat::Ident(binding) = &outer.elems[0]
+        && let Some((_, subpattern)) = &binding.subpat
+    {
+        let syn::Pat::TupleStruct(inner) = subpattern.as_ref() else {
+            return None;
+        };
+        for constructor in [outer, inner] {
+            let (_, variant, _) = type_aliases::enum_variant(&constructor.path)?;
+            if constructor.qself.is_some()
+                || !matches!(variant.fields, syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1)
+            {
+                return None;
+            }
+        }
+        let name = &binding.ident;
+        if binding.by_ref.is_some()
+            || binding.mutability.is_some()
+            || type_aliases::enum_variant(&syn::Path::from(name.clone())).is_some()
+            || inner.elems.len() != 1
+            || !matches!(inner.elems[0], syn::Pat::Wild(_))
+        {
+            return None;
+        }
+        let path = &outer.path;
+        outer_pattern = syn::parse_quote!(#path(#name));
+        guard = Some(quote::quote!(if match #name { #inner => true, _ => false }));
+        &outer_pattern
+    } else {
+        pattern
+    };
     struct Bindings {
         names: Vec<syn::Ident>,
         unsupported: bool,
@@ -4035,7 +4071,7 @@ fn lower_let_else(
     let value = &init.expr;
     let block: syn::Block = syn::parse_quote!({
         let (#(#names,)*) = match #value {
-            #pattern => (#(#names,)*),
+            #pattern #guard => (#(#names,)*),
             _ => #otherwise,
         };
     });
