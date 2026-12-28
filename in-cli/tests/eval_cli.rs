@@ -536,6 +536,78 @@ fn with_result_channel(command: &Command, frame: &std::path::Path) -> std::proce
     shell.env("FRAME", frame).output().unwrap()
 }
 
+#[test]
+fn rust_option_branches_infer_only_matching_payloads() {
+    let root = std::env::temp_dir().join(format!("in-option-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("main.rs");
+    let native = root.join("native");
+    let frame = root.join("result");
+    let bin = env!("CARGO_BIN_EXE_in");
+    std::fs::write(
+        &source,
+        r#"
+        fn relay(p: bool, v: Option<u16>) -> Option<u16> {
+            let x = if p { v } else { None };
+            x
+        }
+        fn select(p: bool, v: Option<u16>) -> Option<u16> {
+            let x = match p { true => None, false => v };
+            x
+        }
+        fn read(v: Option<u16>) -> i64 {
+            match v { Some(n) => n as i64, None => 17 }
+        }
+        fn main() -> i64 {
+            read(relay(true, Some(56789u16))) + 100000 * read(relay(false, Some(123u16)))
+                + 10000000 * read(select(true, Some(456u16)))
+                + 1000000000 * read(select(false, Some(43210u16)))
+        }
+    "#,
+    )
+    .unwrap();
+    let build = Command::new(bin)
+        .args(["build", "--path"])
+        .arg(&source)
+        .arg("--out")
+        .arg(&native)
+        .arg("--result-channel")
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut expected = b"INR1\x01".to_vec();
+    expected.extend_from_slice(&43_210_171_756_789i64.to_le_bytes());
+    for command in [
+        Command::new(bin)
+            .arg("execute")
+            .arg(&source)
+            .arg("--result-channel"),
+        &mut Command::new(&native),
+    ] {
+        let output = with_result_channel(command, &frame);
+        assert_eq!(std::fs::read(&frame).unwrap(), expected, "{output:?}");
+    }
+    for value in [
+        "if p { a } else { b }",
+        "match p { true => b, false => a }",
+        "if p { None } else { None }",
+    ] {
+        std::fs::write(&source, format!("fn probe(p:bool,a:Option<u16>,b:Option<u8>)->i64{{let x={value};match x{{Some(_)=>1,None=>0}}}} fn main()->i64{{probe(true,None,None)}}")).unwrap();
+        let output = with_result_channel(
+            Command::new(bin)
+                .arg("execute")
+                .arg(&source)
+                .arg("--result-channel"),
+            &frame,
+        );
+        assert!(
+            !output.status.success() && std::fs::read(&frame).unwrap().is_empty(),
+            "{value}: {output:?}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn string_record(text: &str) -> Vec<u8> {
     let mut record = b"INR1".to_vec();
     record.push(5);

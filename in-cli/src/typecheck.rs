@@ -2111,6 +2111,35 @@ impl TypeChecker {
             };
         }
         if policy == ResolvePolicy::RustGenericArguments {
+            if live.iter().any(Option::is_none)
+                && let Some(option @ Typ::Named(name)) = live.iter().flatten().next()
+                && rust_options::payload(name).is_some()
+                && rust_generics::owned_type(option, 0)
+                && live.iter().flatten().all(|typ| typ == option)
+            {
+                let mut types = live.iter();
+                let mut resolve = |value: &mut Expr| {
+                    crate::core_ir::expr_diverges(value)
+                        || types.next().is_some_and(Option::is_some)
+                        || rust_options::resolve_none_tail(value, option, &|name| {
+                            facts.structs.get(name).cloned()
+                        })
+                };
+                let resolved = match expr {
+                    Expr::Conditional {
+                        then_expr,
+                        else_expr,
+                        ..
+                    } => resolve(then_expr) && resolve(else_expr),
+                    Expr::MatchValue { arms, .. } => {
+                        arms.iter_mut().all(|arm| resolve(&mut arm.value))
+                    }
+                    _ => false,
+                };
+                if resolved {
+                    scoped_result = Some(Some(option.clone()));
+                }
+            }
             // Affirmative source impl metadata still carries the raw Output here.
             // Resolve before numeric erasure, while ambiguous/unproven operators
             // remain available to the authoritative owned unary resolver.
@@ -2192,16 +2221,26 @@ impl TypeChecker {
                     }
                     let expected = rust_options::payload(dest)?;
                     let actual = rust_options::payload(src)?;
-                    if let (Typ::Named(left), Typ::Named(right)) = (&expected, &actual)
-                        && let Some(expected) = crate::core_ir::rust_integer_type_name(left)
-                        && let Some(actual) = crate::core_ir::rust_integer_type_name(right)
-                        && expected != actual
-                    {
-                        return Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
-                            format!("Option payload: expected {expected}, found {actual}"),
-                        ));
+                    if let Some(proof) = rust_options::vector_payload_failure(&expected, &actual) {
+                        return Some(proof);
                     }
-                    rust_options::vector_payload_failure(&expected, &actual)
+                    if !rust_generics::owned_type(&expected, 0)
+                        || !rust_generics::owned_type(&actual, 0)
+                        || crate::core_ir::rust_references::same_source_type(&expected, &actual)
+                    {
+                        return None;
+                    }
+                    let detail = if let (Typ::Named(left), Typ::Named(right)) = (&expected, &actual)
+                        && let Some(left) = crate::core_ir::rust_integer_type_name(left)
+                        && let Some(right) = crate::core_ir::rust_integer_type_name(right)
+                    {
+                        format!("Option payload: expected {left}, found {right}")
+                    } else {
+                        "Option payload disagrees with its source destination".into()
+                    };
+                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        detail,
+                    ))
                 })
             {
                 *expr = Expr::Ident(failure.symbol());

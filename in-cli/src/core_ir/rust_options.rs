@@ -30,6 +30,41 @@ pub(crate) fn fields(name: &str) -> Option<Vec<(String, Typ)>> {
     ])
 }
 
+/// Resolve only value tails. Rechecking a block would lose its local bindings
+/// and repeat the work of the scoped resolver for each enclosing branch.
+pub(crate) fn resolve_none_tail(
+    expr: &mut Expr,
+    expected: &Typ,
+    schema: &impl Fn(&str) -> Option<Vec<(String, Typ)>>,
+) -> bool {
+    if super::expr_diverges(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Block {
+            result: Some(tail), ..
+        } => resolve_none_tail(tail, expected, schema),
+        Expr::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            resolve_none_tail(then_expr, expected, schema)
+                && resolve_none_tail(else_expr, expected, schema)
+        }
+        Expr::MatchValue { arms, .. } => {
+            !arms.is_empty()
+                && arms
+                    .iter_mut()
+                    .all(|arm| resolve_none_tail(&mut arm.value, expected, schema))
+        }
+        Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == NONE) => {
+            constructor(expr, Some(expected), &[], schema).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// A vector's storage alone cannot prove its source borrows or integer widths.
 pub(crate) fn vector_payload_failure(expected: &Typ, actual: &Typ) -> Option<ResolutionFailure> {
     let (Typ::Vector(expected), Typ::Vector(actual)) = (expected, actual) else {

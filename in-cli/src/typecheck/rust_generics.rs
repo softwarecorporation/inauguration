@@ -246,7 +246,7 @@ fn reference_coercion_uncertain(left: &Typ, right: &Typ, depth: usize) -> bool {
     }
 }
 
-fn owned_type(typ: &Typ, depth: usize) -> bool {
+pub(super) fn owned_type(typ: &Typ, depth: usize) -> bool {
     if depth >= 128 {
         return false;
     }
