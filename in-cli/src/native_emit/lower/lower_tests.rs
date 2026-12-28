@@ -2737,6 +2737,123 @@ fn build_inrt_call_module(target: &str, args: Vec<Expr>, ret: Typ) -> UnifiedMod
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn rust_slice_join_preserves_bytes_and_evaluation_order() {
+    use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE};
+    let call = |name: &str, args| Expr::Call {
+        callee: Box::new(Expr::Ident(name.into())),
+        args,
+    };
+    for (end, spill, expected) in [(1, false, ""), (2, true, "π\0"), (4, false, "π\0☃\0☃\0雪")]
+    {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "var trace:Int=0;
+             fn start()->Int{trace=trace*10+1;return 1;}
+             fn sep()->String{trace=trace*10+2;return \"☃\0\";}
+             fn joined(parts:[String])->Bool{return false;}
+             fn main()->Int{let a:[String]=[\"skip\",\"π\0\",\"\",\"雪\",\"skip\"];
+             if joined(a) && trace==12{return 42;}return 7;}",
+        )
+        .unwrap();
+        for decl in &mut module.decls {
+            if let Decl::Function { name, body, .. } = decl
+                && name == "joined"
+            {
+                let mut slice = call(
+                    SLICE,
+                    vec![
+                        Expr::Ident("parts".into()),
+                        call("start", vec![]),
+                        Expr::IntLit(end),
+                    ],
+                );
+                body.clear();
+                if spill {
+                    body.push(Stmt::Let(
+                        "view".into(),
+                        Some(Typ::Array(Box::new(Typ::String))),
+                        slice,
+                    ));
+                    slice = Expr::Ident("view".into());
+                }
+                body.push(Stmt::Return(Some(Expr::Binary {
+                    op: "==".into(),
+                    lhs: Box::new(call(JOIN_STRINGS, vec![slice, call("sep", vec![])])),
+                    rhs: Box::new(Expr::StringLit(expected.into())),
+                })));
+            }
+        }
+        let lowered = lower_module(&module, "main", NativeLinkage::Executable).unwrap();
+        assert!(lowered.degradations.is_empty());
+        let offsets = lowered
+            .function_offsets
+            .iter()
+            .map(|(name, offset)| (name.clone(), *offset, 0))
+            .collect::<Vec<_>>();
+        let mut runtime = crate::jit_runtime::JitRuntime::new();
+        runtime
+            .load_with_data_relocations(
+                &lowered.code,
+                &offsets,
+                &lowered.relocations,
+                &lowered.data,
+                &lowered.global_relocs,
+                &lowered.data_relocations,
+            )
+            .unwrap();
+        assert_eq!(
+            unsafe { runtime.invoke("main", &[]) }.unwrap(),
+            42,
+            "JIT end={end}"
+        );
+        let path = temp_executable("slice-join");
+        compile_native_executable_for_host(&module, "main", &path).unwrap();
+        let output = run_native_exe(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "native end={end}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_slice_join_refuses_invalid_arguments() {
+    use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE_FROM};
+    let slice = |item| Expr::Call {
+        callee: Box::new(Expr::Ident(SLICE_FROM.into())),
+        args: vec![Expr::ArrayLit(vec![item]), Expr::IntLit(0)],
+    };
+    let text = Expr::StringLit("a".into());
+    for args in [
+        vec![],
+        vec![slice(Expr::IntLit(1)), text.clone()],
+        vec![slice(text.clone()), Expr::IntLit(1)],
+        vec![Expr::ArrayLit(vec![text.clone()]), text.clone()],
+    ] {
+        let module = build_inrt_call_module(JOIN_STRINGS, args, Typ::String);
+        assert!(lower_module(&module, "main", NativeLinkage::Executable).is_err());
+    }
+    let mut shadowed = build_inrt_call_module(
+        JOIN_STRINGS,
+        vec![slice(text.clone()), text.clone()],
+        Typ::String,
+    );
+    shadowed.decls.push(Decl::Function {
+        name: JOIN_STRINGS.into(),
+        params: vec![
+            ("parts".into(), Typ::Array(Box::new(Typ::String))),
+            ("sep".into(), Typ::String),
+        ],
+        ret: Typ::String,
+        body: vec![Stmt::Return(Some(text))],
+        type_params: vec![],
+    });
+    assert!(lower_module(&shadowed, "main", NativeLinkage::Executable).is_err());
+}
+
 #[test]
 fn inrt_call_emits_bl_placeholder() {
     let m = build_inrt_call_module(

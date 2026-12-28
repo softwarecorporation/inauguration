@@ -153,6 +153,85 @@ fn build_inrt_str_len() -> Vec<u8> {
     buf
 }
 
+// x0 = pointer to string pointers, x1 = count, x2 = separator. Generate the
+// same traversal twice: measure including the header, then copy exact bytes.
+fn build_inrt_slice_join() -> Vec<u8> {
+    let mut e = aarch64::CodeEmitter::new();
+    let mut failures = Vec::new();
+    e.emit_insns(&aarch64::load_i64(X9, 1 << 60));
+    e.emit_u32(aarch64::cmp_reg64(X1, X9));
+    failures.push((e.emit_insn(aarch64::b_cond(2, 0)), 2));
+    e.emit_u32(aarch64::stp_pre(FP, LR, -48));
+    e.emit_u32(aarch64::add_imm64(FP, SP, 0));
+    e.emit_u32(aarch64::mov_reg64(X3, X0));
+    e.emit_u32(aarch64::movz64(X5, 8, 0));
+    e.emit_insns(&aarch64::load_i64(X9, i64::MAX));
+    let saved = [(X3, 16), (X1, 24), (X2, 32), (X5, 40)];
+    for copying in [false, true] {
+        e.emit_u32(aarch64::mov_zero64(X4));
+        let next = e.len();
+        e.emit_u32(aarch64::cmp_reg64(X4, X1));
+        let done = e.emit_insn(aarch64::b_cond(0, 0));
+        e.emit_u32(aarch64::cmp_reg64(X4, XZR));
+        let first = e.emit_insn(aarch64::b_cond(0, 0));
+        for separator in [true, false] {
+            if separator {
+                e.emit_u32(aarch64::mov_reg64(X6, X2));
+            } else {
+                e.patch_u32(first, aarch64::b_cond(0, (e.len() - first) as i32));
+                e.emit_u32(aarch64::ldr64_reg_offset(X6, X3, X4));
+            }
+            e.emit_u32(aarch64::ldr64(X7, X6, 0));
+            if copying {
+                e.emit_u32(aarch64::add_imm64(X6, X6, 8));
+                let byte = e.len();
+                e.emit_u32(aarch64::cmp_reg64(X7, XZR));
+                let end = e.emit_insn(aarch64::b_cond(0, 0));
+                e.emit_u32(aarch64::ldrb(X8, X6, 0));
+                e.emit_u32(aarch64::strb(X8, X5, 0));
+                e.emit_u32(aarch64::add_imm64(X6, X6, 1));
+                e.emit_u32(aarch64::add_imm64(X5, X5, 1));
+                e.emit_u32(aarch64::sub_imm64(X7, X7, 1));
+                e.emit_u32(aarch64::b(byte as i32 - e.len() as i32));
+                e.patch_u32(end, aarch64::b_cond(0, (e.len() - end) as i32));
+            } else {
+                e.emit_u32(aarch64::sub_reg64(X8, X9, X5));
+                e.emit_u32(aarch64::cmp_reg64(X7, X8));
+                failures.push((e.emit_insn(aarch64::b_cond(8, 0)), 8)); // unsigned above
+                e.emit_u32(aarch64::add_reg64(X5, X5, X7));
+            }
+        }
+        e.emit_u32(aarch64::add_imm64(X4, X4, 1));
+        e.emit_u32(aarch64::b(next as i32 - e.len() as i32));
+        e.patch_u32(done, aarch64::b_cond(0, (e.len() - done) as i32));
+        if !copying {
+            for (reg, offset) in saved {
+                e.emit_u32(aarch64::str64(reg, SP, offset));
+            }
+            e.emit_u32(aarch64::mov_zero64(X0));
+            e.emit_u32(aarch64::mov_reg64(X1, X5));
+            emit_inline_mmap(&mut e.bytes);
+            failures.push((e.emit_insn(aarch64::b_cond(2, 0)), 2));
+            e.emit_u32(aarch64::cmp_reg64(X0, XZR));
+            failures.push((e.emit_insn(aarch64::b_cond(0, 0)), 0));
+            for (reg, offset) in saved {
+                e.emit_u32(aarch64::ldr64(reg, SP, offset));
+            }
+            e.emit_u32(aarch64::sub_imm64(X5, X5, 8));
+            e.emit_u32(aarch64::str64(X5, X0, 0));
+            e.emit_u32(aarch64::add_imm64(X5, X0, 8));
+        }
+    }
+    e.emit_u32(aarch64::ldp_post(FP, LR, 48));
+    e.emit_u32(aarch64::ret());
+    emit_runtime_failure(
+        &mut e,
+        failures,
+        b"inrt: slice join size or allocation failure\n",
+    );
+    e.bytes
+}
+
 fn build_inrt_str_concat() -> Vec<u8> {
     // Layout: [u64 byte length][bytes][padding]. The copy works a word at a time
     // because the payload is 8-byte aligned on both sides; the header length is
@@ -1008,6 +1087,11 @@ pub fn build_runtime_blob() -> (Vec<u8>, BTreeMap<String, u32>) {
     }
     add_fn!("__inrt_str_len", build_inrt_str_len());
     add_fn!(INRT_STR_CONCAT, build_inrt_str_concat());
+    // Private to checked Rust calls; do not expose a raw three-word builtin.
+    add_fn!(
+        crate::core_ir::rust_arrays::JOIN_STRINGS,
+        build_inrt_slice_join()
+    );
     add_fn!(INRT_VECTOR_ALLOC, build_inrt_vector_alloc());
     add_fn!(INRT_VECTOR_PUSH, build_inrt_vector_push());
     add_fn!(INRT_VECTOR_EXTEND, build_inrt_vector_extend());

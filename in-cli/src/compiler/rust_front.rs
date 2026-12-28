@@ -5220,6 +5220,7 @@ fn lower_expr_with_types_inner(
                 m.method == "starts_with" || m.method == "ends_with" || m.method == "contains";
             let shared = m.method == "len"
                 || m.method == "is_empty"
+                || m.method == "join"
                 || pattern
                 || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
             args.push(if shared {
@@ -5246,9 +5247,9 @@ fn lower_expr_with_types_inner(
                 );
                 crate::core_ir::METHOD_PREFIX
             };
-            let method_name = if pattern && m.turbofish.is_some() {
+            let method_name = if (pattern || m.method == "join") && m.turbofish.is_some() {
                 crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
-                    "explicit Rust pattern type for `{}` requires source proof",
+                    "explicit Rust type for `{}` requires source proof",
                     m.method
                 ))
                 .symbol()

@@ -2458,6 +2458,34 @@ fn check_expr_with_array_borrow(
         }
         Expr::Call { callee, args, .. } => {
             if let Expr::Ident(name) = callee.as_ref() {
+                if name == crate::core_ir::rust_arrays::JOIN_STRINGS {
+                    if facts.declared_functions.contains(name.as_str())
+                        || env.contains_key(name)
+                        || args.len() != 2
+                    {
+                        return Err((
+                            "invalid-slice".into(),
+                            "invalid private Rust slice join".into(),
+                        ));
+                    }
+                    check_expr_with_array_borrow(
+                        fn_name, &args[0], facts, env, call_edges, true, loop_depth,
+                    )?;
+                    check_expr_in_loop(fn_name, &args[1], facts, env, call_edges, loop_depth)?;
+                    if expr_type(&args[0], facts, env).map(|t| t.canonical())
+                        != Some(Typ::Array(Box::new(Typ::String)))
+                        || expr_type(&args[1], facts, env).map(|t| t.canonical())
+                            != Some(Typ::String)
+                    {
+                        return Err((
+                            "type-mismatch".into(),
+                            format!(
+                                "Rust slice join in `{fn_name}` requires strings and a string separator"
+                            ),
+                        ));
+                    }
+                    return Ok(());
+                }
                 if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(name) {
                     if facts.declared_functions.contains(name.as_str())
                         || env.contains_key(name)
@@ -2921,6 +2949,11 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             }
         }
         Expr::Call { callee, args } => {
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::rust_arrays::JOIN_STRINGS
+            {
+                return Some(Typ::String);
+            }
             if let Expr::Ident(name) = callee.as_ref()
                 && crate::core_ir::rust_arrays::slice_arity(name).is_some()
             {

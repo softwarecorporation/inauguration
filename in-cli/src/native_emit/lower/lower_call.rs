@@ -29,6 +29,72 @@ pub(crate) fn lower_call(
             "native-lower: dynamic call target unsupported in `{fn_name}`"
         ));
     };
+    if target == crate::core_ir::rust_arrays::JOIN_STRINGS {
+        use aarch64::REG_SP;
+        let [slice, separator] = args else {
+            return Err("native-lower: invalid Rust slice join arity".into());
+        };
+        // A later effectful argument can spill the checked view into a local.
+        let checked_view = match slice {
+            Expr::Ident(name) => ctx.locals.contains_key(name),
+            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Ident(name)
+                if crate::core_ir::rust_arrays::slice_arity(name).is_some()),
+            _ => false,
+        };
+        if !checked_view
+            || functions.contains_key(target)
+            || ctx.locals.contains_key(target)
+            || ctx.scalar_type(target).is_some()
+            || native_expr_type(slice, ctx, functions).map(|t| t.canonical())
+                != Some(Typ::Array(Box::new(Typ::String)))
+            || native_expr_type(separator, ctx, functions).map(|t| t.canonical())
+                != Some(Typ::String)
+        {
+            return Err("native-lower: invalid Rust slice join".into());
+        }
+        let slots = ctx.acquire_call_arg_slots(fn_name, 2)?;
+        let ptr = ctx.call_arg_temps[slots];
+        let len = ctx.call_arg_temps[slots + 1];
+        lower_slice_array(
+            emitter,
+            ctx,
+            slice,
+            &Typ::String,
+            functions,
+            pending_calls,
+            fn_name,
+        )?;
+        emitter.emit_u32(aarch64::str64(0, REG_SP, ptr));
+        emitter.emit_u32(aarch64::str64(1, REG_SP, len));
+        lower_expr_into(
+            emitter,
+            ctx,
+            separator,
+            2,
+            functions,
+            pending_calls,
+            fn_name,
+        )?;
+        emitter.emit_u32(aarch64::ldr64(0, REG_SP, ptr));
+        emitter.emit_u32(aarch64::ldr64(1, REG_SP, len));
+        ctx.release_call_arg_temps();
+        if !TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+            return lower_stdlib::emit_stdlib_wrapper_register_call(
+                emitter,
+                ctx,
+                "in_vec_join",
+                rd,
+            );
+        }
+        ctx.pending_inrt_calls.push(PendingInrtCall {
+            site: emitter.emit_insn(aarch64::bl(0)),
+            target: target.clone(),
+        });
+        if rd != 0 {
+            emitter.emit_u32(aarch64::mov_reg64(rd, 0));
+        }
+        return Ok(());
+    }
     if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(target) {
         use aarch64::{REG_SP, REG_XZR};
         if args.len() != arity
@@ -55,18 +121,12 @@ pub(crate) fn lower_call(
                 emitter.emit_u32(aarch64::ldr64(1, 0, 0));
                 emitter.emit_u32(aarch64::add_imm64(0, 0, 8));
             }
-            Typ::Array(_) if matches!(&args[0], Expr::Ident(name) if matches!(ctx.locals.get(name), Some(LocalSlot::Array { offsets, .. }) if offsets.is_empty())) =>
-            {
-                emitter.emit_u32(aarch64::mov_zero64(0));
-                emitter.emit_u32(aarch64::mov_zero64(1));
-            }
             Typ::Array(elem) => {
-                lower_array_call_arg(
+                lower_slice_array(
                     emitter,
                     ctx,
                     &args[0],
                     &elem,
-                    0,
                     functions,
                     pending_calls,
                     fn_name,
@@ -1390,6 +1450,36 @@ pub(crate) fn lower_struct_ptr_arg(
         }
     }
     Ok(reg + 1)
+}
+
+fn lower_slice_array(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    source: &Expr,
+    elem: &Typ,
+    functions: &HashMap<String, FunctionInfo>,
+    pending_calls: &mut Vec<PendingCall>,
+    fn_name: &str,
+) -> Result<(), String> {
+    if let Expr::Ident(name) = source
+        && let Some(LocalSlot::Array { offsets, .. }) = ctx.locals.get(name)
+        && offsets.is_empty()
+    {
+        emitter.emit_u32(aarch64::mov_zero64(0));
+        emitter.emit_u32(aarch64::mov_zero64(1));
+    } else {
+        lower_array_call_arg(
+            emitter,
+            ctx,
+            source,
+            elem,
+            0,
+            functions,
+            pending_calls,
+            fn_name,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn lower_array_call_arg(

@@ -8,6 +8,7 @@ pub(crate) const PENDING_REPEAT: &str = "#rust-pending-array-repeat";
 pub(crate) const SLICE: &str = "#rust-slice";
 pub(crate) const SLICE_INCLUSIVE: &str = "#rust-slice-inclusive";
 pub(crate) const SLICE_FROM: &str = "#rust-slice-from";
+pub(crate) const JOIN_STRINGS: &str = "#rust-slice-join";
 pub(crate) const COPY_LE_BYTES: &str = "#rust-copy-le-bytes";
 
 pub(crate) fn slice_arity(name: &str) -> Option<usize> {

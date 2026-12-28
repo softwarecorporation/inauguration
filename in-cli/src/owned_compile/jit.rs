@@ -573,6 +573,12 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
             || matches!(typ.canonical(), Typ::Vector(item)
             if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String))
     };
+    // Callers own a string slice's storage for the duration of the call.
+    // This doesn't establish that the backing storage survives a return.
+    let internal_parameter = |typ: &Typ| {
+        internal_type(typ)
+            || matches!(typ.canonical(), Typ::Array(item) if item.canonical() == Typ::String)
+    };
     let supported_return = |ret: &Typ| {
         if internal_type(ret) {
             return true;
@@ -615,13 +621,13 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
             if !supported_return(ret) {
                 return false;
             }
-            if params.iter().all(|(_, typ)| internal_type(typ)) {
+            if params.iter().all(|(_, typ)| internal_parameter(typ)) {
                 return true;
             }
             // Aggregate fields may carry a known vector header. Standalone
             // vectors of records still require their own element-transfer ABI.
             if params.iter().any(|(_, typ)| {
-                !internal_type(typ)
+                !internal_parameter(typ)
                     && (!matches!(typ.canonical(), Typ::Named(_))
                         || layout_words(
                             typ,
@@ -638,7 +644,7 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                 // pointer ABI, including receivers; unsupported fields stay compile-only.
                 return params.len() <= 16
                     && params.iter().all(|(_, typ)| {
-                        if internal_type(typ) {
+                        if internal_parameter(typ) {
                             return true;
                         }
                         let Typ::Named(name) = typ.canonical() else {

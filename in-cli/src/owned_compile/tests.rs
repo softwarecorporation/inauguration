@@ -1524,6 +1524,19 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
                        && !starts_with(text, "a")
                }
                fn main() -> i64 { if matches("aπ\0x", "π\0") { 42 } else { 7 } }"#,
+            r#"fn join(xs: &[&str], sep: &str) -> String { xs[1..=3].join(sep) }
+               fn main() -> i64 {
+                   let xs = ["omit", "π\0", "", "end", "skip"];
+                   if join(&xs, "::") == "π\0::::end" && xs[2..2].join("x") == ""
+                       && xs[3..4].join("!") == "end" && xs[..2].join("") == "omitπ\0"
+                   { 42 } else { 7 }
+               }"#,
+            r#"fn main() -> i64 {
+                   let xs = vec!["skip", "ab", "z"];
+                   let mut n = 0usize;
+                   let joined = xs[{ n += 1; n }..].join({ n += 1; "λ" });
+                   if n == 2 && joined == "abλz" && xs.join("-") == "skip-ab-z" { 42 } else { 7 }
+               }"#,
         ]);
     }
     for source in sources {
@@ -1660,6 +1673,12 @@ fn rust_slice_unsupported_sources_do_not_execute() {
         r#"fn main()->i64{let b="abc".starts_with::<i32>("a");42}"#,
         r#"fn starts_with(_: &[i64], _: &str) -> bool { true }
            fn main()->i64{let a=[1,2];if a[1..].starts_with("a"){42}else{7}}"#,
+        r#"fn join(_: &[i64], _: &str) -> i64 { 42 }
+           fn main()->i64{let a=[1,2];a[..].join("x")}"#,
+        r#"fn main()->i64{let a=["abc"];a[..].join();42}"#,
+        r#"fn main()->i64{let a=["abc"];a[..].join("a", "b");42}"#,
+        r#"fn main()->i64{let a=["abc"];a[..].join("a"[..].to_string());42}"#,
+        r#"fn main()->i64{let a=["abc"];a[..].join::<i32>("a");42}"#,
         r#"type P = std::path::Path;
            fn check(p: &P) -> bool { p.starts_with("a") }
            fn main()->i64{if check("abc"){42}else{7}}"#,

@@ -1916,17 +1916,44 @@ impl TypeChecker {
             && let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
         {
-            use crate::core_ir::{self, rust_references, type_proofs::ResolutionFailure};
-            if let Some(method @ ("starts_with" | "ends_with" | "contains")) = name
+            use crate::core_ir::{
+                self, rust_arrays, rust_references, type_proofs::ResolutionFailure,
+            };
+            let borrowed_string = |patterns: &[Option<Typ>]| {
+                matches!(patterns, [Some(Typ::Named(pattern))]
+                    if rust_references::decode(pattern).is_some_and(|reference|
+                        !reference.mutable && reference.referent == Typ::String && reference.runtime == Typ::String))
+            };
+            if name.strip_prefix(core_ir::METHOD_PREFIX) == Some("join")
+                && let Some([Some(receiver), rest @ ..]) = resolved_arguments.as_deref()
+                && let Some(Typ::Array(element)) = rust_arrays::slice_type(receiver.clone())
+            {
+                if core_ir::string_view(&element) && borrowed_string(rest) {
+                    // A whole array or vector uses the same checked view as `items[..]`.
+                    if !matches!(&args[0], Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(slice) if rust_arrays::slice_arity(slice).is_some()))
+                    {
+                        let base = std::mem::replace(&mut args[0], Expr::UnitLit);
+                        args[0] = Expr::Call {
+                            callee: Box::new(Expr::Ident(rust_arrays::SLICE_FROM.into())),
+                            args: vec![base, Expr::IntLit(0)],
+                        };
+                    }
+                    *name = rust_arrays::JOIN_STRINGS.into();
+                } else {
+                    *name = ResolutionFailure::Unsupported(
+                        "Rust slice::join requires strings and one borrowed string separator"
+                            .into(),
+                    )
+                    .symbol();
+                }
+            } else if let Some(method @ ("starts_with" | "ends_with" | "contains")) = name
                 .strip_prefix(core_ir::METHOD_PREFIX)
                 .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
                 && core_ir::string_view(receiver)
             {
-                *name = if name.starts_with(core_ir::RUST_CHAR_PATTERN)
-                    || matches!(patterns, [Some(Typ::Named(pattern))]
-                        if rust_references::decode(pattern).is_some_and(|reference|
-                            !reference.mutable && reference.referent == Typ::String && reference.runtime == Typ::String))
+                *name = if name.starts_with(core_ir::RUST_CHAR_PATTERN) || borrowed_string(patterns)
                 {
                     format!("str-{}", method.replace('_', "-"))
                 } else {
@@ -2387,7 +2414,7 @@ impl TypeChecker {
             } else if let Some(target) = target {
                 **callee = Expr::Ident(target);
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
-                && !matches!(method, "starts_with" | "ends_with" | "contains")
+                && !matches!(method, "starts_with" | "ends_with" | "contains" | "join")
                 && facts.functions.get(method).is_some_and(|(params, _)| {
                     params.len() == args.len()
                         && params.iter().zip(args.iter()).all(|((_, expected), arg)| {
@@ -2925,6 +2952,16 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
+                        // `vec![..]` carries a Vec<_> marker until vector inference.
+                        // Resolve its methods now, before losing the source element type.
+                        if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+                            && matches!(typ, Some(Typ::Vector(item)) if matches!(item.as_ref(), Typ::Generic(name) if name == "_"))
+                            && let Some(actual @ Typ::Array(item)) = &inferred
+                            && resolved_closure_type(actual)
+                        {
+                            env.insert(name.clone(), Typ::Vector(item.clone()));
+                            continue;
+                        }
                         // A local annotation cannot repair contradictory source
                         // elements. Keep that proof until the Option consumes it.
                         let selected = if let (Some(expected), Some(actual)) =
@@ -4983,6 +5020,9 @@ impl TypeChecker {
                     return Some(typ);
                 }
                 if let Expr::Ident(name) = callee.as_ref() {
+                    if name == crate::core_ir::rust_arrays::JOIN_STRINGS {
+                        return Some(Typ::String);
+                    }
                     if crate::core_ir::rust_arrays::slice_arity(name).is_some() {
                         return crate::core_ir::rust_arrays::slice_type(self.expr_type(
                             args.first()?,
