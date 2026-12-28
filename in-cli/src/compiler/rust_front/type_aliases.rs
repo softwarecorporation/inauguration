@@ -2741,6 +2741,43 @@ mod tests {
     }
 
     #[test]
+    fn option_paths_only_coerce_borrowed_buffers_to_paths() {
+        let source = "
+            use std::path::{Path, PathBuf as Buffer};
+            fn stage(_: Option<&Path>) {}
+            fn build(bin: Buffer) { stage(Some(&bin)); }
+            fn edit(bin: &mut Buffer) -> Option<&mut Path> { Some(bin) }
+            fn view(bin: &mut Buffer) -> Option<&Path> { Some(bin) }
+            fn reverse(p: &Path) -> Option<&Buffer> { Some(p) }
+            fn shared(p: &Buffer) -> Option<&mut Path> { Some(p) }
+            fn missing_borrow(p: Buffer) { stage(Some(p)); }
+            fn text(p: &str) { stage(Some(p)); }
+            fn owned(p: &Buffer) -> Option<Buffer> { Some(p) }
+            fn projected(p: Buffer) -> Option<String> { Some(p) }";
+        let parsed = super::super::parse_rust_artifact_source(source, "paths").unwrap();
+        let normalized = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+        let invalid = [
+            "reverse",
+            "shared",
+            "missing_borrow",
+            "text",
+            "owned",
+            "projected",
+        ];
+        assert_eq!(proofs.len(), invalid.len(), "{proofs:?}");
+        for name in invalid {
+            assert!(
+                proofs.get(name).is_some_and(Failure::is_invalid),
+                "{name}: {proofs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_vector_aliases_preserve_owned_elements_and_integer_widths() {
         let root = frame(
             "use std::vec::Vec as List; type Word = u16; type Words = List<Word>;

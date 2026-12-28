@@ -149,21 +149,36 @@ pub(crate) fn constructor(
     let payload_type =
         destination.or_else(|| some.then(|| arguments.first().cloned().flatten()).flatten())?;
     if some && let Some(actual) = arguments.first().and_then(Option::as_ref) {
+        use super::source_types::{PATH, PATH_BUF, is_path};
         let reference = |typ: &Typ| match typ {
             Typ::Named(name) => super::rust_references::decode(name),
             _ => None,
         };
+        let path = |typ: &Typ| matches!(typ, Typ::Named(name) if is_path(name));
         let agrees = match (reference(&payload_type), reference(actual)) {
             (Some(expected), Some(actual)) => {
+                // PathBuf dereferences to Path only through a borrow. The two
+                // types share string storage but are not interchangeable values.
+                let deref = matches!((&expected.referent, &actual.referent),
+                    (Typ::Named(to), Typ::Named(from)) if to == PATH && from == PATH_BUF);
                 (!expected.mutable || actual.mutable)
-                    && super::rust_references::same_source_type(
-                        &expected.referent,
-                        &actual.referent,
-                    )
+                    && (deref
+                        || super::rust_references::same_source_type(
+                            &expected.referent,
+                            &actual.referent,
+                        ))
             }
-            (Some(_), None) => super::rust_references::aggregate_referent(&payload_type).is_none(),
-            (None, Some(_)) => super::rust_references::aggregate_referent(actual).is_none(),
-            _ => true,
+            (Some(expected), None) => {
+                !path(&expected.referent)
+                    && !path(actual)
+                    && super::rust_references::aggregate_referent(&payload_type).is_none()
+            }
+            (None, Some(source)) => {
+                !path(&source.referent)
+                    && !path(&payload_type)
+                    && super::rust_references::aggregate_referent(actual).is_none()
+            }
+            (None, None) => payload_type == *actual || (!path(&payload_type) && !path(actual)),
         };
         let failure = if agrees {
             vector_payload_failure(&payload_type, actual)
