@@ -45,6 +45,10 @@ enum Rule {
         array: Slot,
         item: Slot,
     },
+    Index {
+        base: Slot,
+        item: Slot,
+    },
     Destructure {
         scrutinee: Slot,
         pattern: String,
@@ -376,12 +380,12 @@ impl<'a> Inference<'a> {
                 return Ok(array);
             }
             Expr::Index { base, index } => {
-                let array = self.expression(base, env, owner)?;
+                let base = self.expression(base, env, owner)?;
                 let index = self.expression(index, env, owner)?;
                 self.expect(index, Typ::Int, owner);
                 let item = self.slot(None);
                 self.rules
-                    .push((owner.to_owned(), Rule::Element { array, item }));
+                    .push((owner.to_owned(), Rule::Index { base, item }));
                 return Ok(item);
             }
             Expr::Block { body, result } => {
@@ -499,12 +503,12 @@ impl<'a> Inference<'a> {
                     ));
                 }
                 Stmt::IndexAssign { base, index, value } => {
-                    let array = self.expression(base, &env, owner)?;
+                    let base = self.expression(base, &env, owner)?;
                     let index = self.expression(index, &env, owner)?;
                     self.expect(index, Typ::Int, owner);
                     let item = self.expression(value, &env, owner)?;
                     self.rules
-                        .push((owner.to_owned(), Rule::Element { array, item }));
+                        .push((owner.to_owned(), Rule::Index { base, item }));
                 }
                 Stmt::Break | Stmt::Continue | Stmt::Propagate => {}
             }
@@ -636,6 +640,16 @@ impl<'a> Inference<'a> {
                             bind(&mut types[*array], &Typ::Array(Box::new(ty)))?;
                         }
                     }
+                    // An indexed word can come from an array or an Int address.
+                    // Only the base (possibly supplied by a later caller) tells us which.
+                    Rule::Index { base, item } => match types[*base].clone() {
+                        Some(Typ::Array(ty) | Typ::Vector(ty)) => bind(&mut types[*item], &ty)?,
+                        Some(Typ::Int) => bind(&mut types[*item], &Typ::Int)?,
+                        Some(ty) => {
+                            return Err(format!(".in: cannot index {ty:?} in `{context}`"));
+                        }
+                        None => {}
+                    },
                     Rule::Destructure {
                         scrutinee,
                         pattern,

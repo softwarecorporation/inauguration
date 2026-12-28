@@ -334,6 +334,14 @@ fn human_constraints_flow_through_calls_returns_and_scopes() {
             "fn mask(x: Int) -> Int",
         ),
         (
+            "pick(buf):\n  buf[0] = 19\n  return buf[1]\nfn main(buf: Int) -> Int { return pick(buf); }",
+            "fn pick(buf: Int) -> Int",
+        ),
+        (
+            "pick(buf):\n  buf[0] = 19\n  return buf[1]\nmain:\n  return pick([0, 42])",
+            "fn pick(buf: [Int]) -> Int",
+        ),
+        (
             "const ready = same(true)\nmain:\n  return ready\nsame(a):\n  return a",
             "fn same(a: Bool) -> Bool",
         ),
@@ -429,6 +437,11 @@ fn human_inference_does_not_guess_or_relax_strict_declarations() {
         ),
         ("unused(x):\n  return x\nmain:\n  done", "cannot infer"),
         ("add(a,b):\n  return a + b\nmain:\n  done", "cannot infer"),
+        ("write(x):\n  x[0] = 42\nmain:\n  done", "cannot infer"),
+        (
+            "read(x):\n  return x[0]\nmain:\n  return read(true)",
+            "cannot index Bool",
+        ),
         (
             "looping():\n  return looping()\nmain:\n  return looping()",
             "cannot infer",

@@ -3072,6 +3072,20 @@ fn step(a: f32, b: f32) -> f32 {
 
     #[test]
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn inferred_indexing_reads_and_writes_the_callers_words() {
+        let module = crate::in_lang_parse::parse_in_source(
+            "update(words):\n  words[1] = 19\n  let first = words[0]\n  return first + words[1]\nfn main(p: Int) -> Int { return update(p); }",
+        )
+        .unwrap();
+        let runtime = runtime_for_module(&module, crate::emit_profile::EmitProfile::Default);
+        let mut words = [23_i64, 99, 7];
+        let address = words.as_mut_ptr() as i64;
+        assert_eq!(unsafe { runtime.invoke("main", &[address]) }, Some(42));
+        assert_eq!(words, [23, 19, 7]);
+    }
+
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn floating_width_casts_execute_rounding_without_folding() {
         use crate::core_ir::{Decl, Expr, Stmt};
         for target in ["f32", "f64"] {
