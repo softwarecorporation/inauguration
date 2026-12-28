@@ -1,5 +1,8 @@
 //! Owned Option values retain a tag even when the payload itself is zero.
-use super::{Expr, MatchPattern, Typ, tuples};
+use super::{
+    Expr, MatchPattern, Typ, tuples,
+    type_proofs::{self, ResolutionFailure},
+};
 
 pub(crate) const SOME: &str = "#rust-option-some";
 pub(crate) const NONE: &str = "#rust-option-none";
@@ -25,6 +28,31 @@ pub(crate) fn fields(name: &str) -> Option<Vec<(String, Typ)>> {
         ("tag".into(), Typ::Bool),
         ("value".into(), payload(name)?),
     ])
+}
+
+/// A vector's storage alone cannot prove its source borrows or integer widths.
+pub(crate) fn vector_payload_failure(expected: &Typ, actual: &Typ) -> Option<ResolutionFailure> {
+    let (Typ::Vector(expected), Typ::Vector(actual)) = (expected, actual) else {
+        return None;
+    };
+    // A failed branch join keeps the proof in the element until Some consumes it.
+    if let Some(failure) = type_proofs::prefer_failure(
+        type_proofs::failure_in_type(expected),
+        type_proofs::failure_in_type(actual),
+    ) {
+        return Some(failure);
+    }
+    if super::rust_references::same_source_type(expected, actual) {
+        return None;
+    }
+    if matches!(expected.as_ref(), Typ::Generic(_)) || matches!(actual.as_ref(), Typ::Generic(_)) {
+        return Some(ResolutionFailure::Unsupported(
+            "Option payload requires a proven vector element type".into(),
+        ));
+    }
+    Some(ResolutionFailure::Invalid(
+        "Option payload vector element disagrees with its source destination".into(),
+    ))
 }
 
 /// Initialize inactive storage without allocating or following a Box pointee.
@@ -137,10 +165,14 @@ pub(crate) fn constructor(
             (None, Some(_)) => super::rust_references::aggregate_referent(actual).is_none(),
             _ => true,
         };
-        if !agrees {
-            let failure = super::type_proofs::ResolutionFailure::Invalid(
+        let failure = if agrees {
+            vector_payload_failure(&payload_type, actual)
+        } else {
+            Some(ResolutionFailure::Invalid(
                 "Option payload reference disagrees with its source destination".into(),
-            );
+            ))
+        };
+        if let Some(failure) = failure {
             *expr = Expr::Ident(failure.symbol());
             return Some(failure.typ());
         }

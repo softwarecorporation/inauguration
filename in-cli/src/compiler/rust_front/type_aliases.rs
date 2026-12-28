@@ -805,7 +805,7 @@ fn structural_failure(value: Resolved) -> Option<Failure> {
                 crate::core_ir::type_proofs::prefer_failure(failure, result.err())
             })
         }
-        Resolved::Type(_) => None,
+        Resolved::Type(_) | Resolved::VectorElement(_) => None,
         Resolved::Value | Resolved::Constant(_) => Some(Failure::Invalid(
             "source alias names a value instead of a type".into(),
         )),
@@ -823,6 +823,8 @@ enum Resolved {
     Dependencies(Box<Resolved>, generic_aliases::Dependencies),
     Visible(Box<Resolved>, Extent),
     Type(Typ),
+    // Only Option currently checks a vector's source element before ABI erasure.
+    VectorElement(Typ),
     Module(Vec<String>),
     Nominal(Vec<NominalObligation>),
     ImportedTrait(String),
@@ -916,12 +918,18 @@ fn visibility_extent(visibility: &syn::Visibility, declared: &[String]) -> Resul
     Ok(Extent::Module(owner))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupOrigin {
+    Direct,
+    Import,
+    AliasRhs,
+}
 #[derive(Clone, Copy)]
 struct LookupContext<'a> {
     arguments: Option<(&'a syn::PathArguments, &'a Frame)>,
     caller_active: Option<&'a HashSet<Key>>,
     declaration: bool,
-    alias_target: bool,
+    origin: LookupOrigin,
     source_qualified: bool,
     ordinary_value_owner: bool,
     constant_value: bool,
@@ -986,7 +994,11 @@ fn path_type_with_mode(
             arguments: path.segments.last().map(|part| (&part.arguments, frame)),
             caller_active: Some(&caller_active),
             declaration,
-            alias_target,
+            origin: if alias_target {
+                LookupOrigin::AliasRhs
+            } else {
+                LookupOrigin::Direct
+            },
             source_qualified: false,
             ordinary_value_owner,
             constant_value: false,
@@ -1065,7 +1077,7 @@ fn scope_binding(
                     arguments: None,
                     caller_active: None,
                     declaration: true,
-                    alias_target: true,
+                    origin: LookupOrigin::Import,
                     source_qualified: false,
                     ordinary_value_owner: false,
                     constant_value,
@@ -1133,7 +1145,7 @@ fn glob_candidates(
             arguments: None,
             caller_active: None,
             declaration: true,
-            alias_target: false,
+            origin: LookupOrigin::Direct,
             source_qualified: false,
             ordinary_value_owner: false,
             constant_value: false,
@@ -1275,7 +1287,7 @@ fn scope_glob(
     context: LookupContext<'_>,
 ) -> Result<Option<Resolved>, Failure> {
     if scope.glob_sources.is_empty()
-        || (!context.alias_target
+        || (context.origin == LookupOrigin::Direct
             && !source_signatures::active()
             && !matches!(primitive(parts, generic)?, Resolved::Missing))
     {
@@ -1607,7 +1619,10 @@ fn resolve_parts(
                         arguments: context.arguments,
                         caller_active: context.caller_active,
                         declaration: context.declaration,
-                        alias_target: true,
+                        origin: match context.origin {
+                            LookupOrigin::Direct => LookupOrigin::Import,
+                            origin => origin,
+                        },
                         source_qualified: false,
                         ordinary_value_owner: context.ordinary_value_owner && parts.len() == 1,
                         constant_value: context.constant_value && parts.len() == 1,
@@ -1702,7 +1717,12 @@ fn resolve_parts(
             }
         });
     }
-    if context.source_qualified {
+    if context.source_qualified
+        || (context.origin == LookupOrigin::AliasRhs
+            && parts.len() == 1
+            && matches!(first.as_str(), "Vec" | "String")
+            && !frame.implicit_prelude())
+    {
         return Ok(Resolved::Missing);
     }
     let result = if source_signatures::active() {
@@ -1786,6 +1806,9 @@ fn runtime_enum(
         ["Result"] | ["std" | "core", "result", "Result"] => ("Result", 2),
         ["Option"] | ["std" | "core", "option", "Option"] => ("Option", 1),
         ["Box"] | ["std" | "alloc", "boxed", "Box"] => ("Box", 1),
+        ["Vec"] | ["std" | "alloc", "vec", "Vec"] if context.origin == LookupOrigin::AliasRhs => {
+            ("Vec", 1)
+        }
         _ => return Ok(None),
     };
     let Some((arguments, frame)) = context.arguments else {
@@ -1812,11 +1835,40 @@ fn runtime_enum(
         let syn::GenericArgument::Type(argument) = argument else {
             return Err(Failure::Invalid(format!("{name} requires type arguments")));
         };
+        if name == "Vec" {
+            // A return-slot Result<T, E> looks like T at runtime, and str looks
+            // like String. Neither is proof of a storable vector element. Alias
+            // parameters already substituted in runtime mode lack this distinction.
+            if frame.locals.iter().any(|scope| scope.parameters) {
+                return Err(unsupported(
+                    "vector element requires source alias substitution",
+                ));
+            }
+            let _source = source_signatures::ensure_source_context(frame);
+            let value = source_signatures::rhs_type(argument, frame, active)?;
+            let dependencies = value.dependencies();
+            let element = match source_signatures::exact(value)? {
+                Typ::Named(name) if name == "#rust-source-signature:std:string:String" => {
+                    Typ::String
+                }
+                Typ::Bool => Typ::Bool,
+                Typ::Named(name)
+                    if crate::core_ir::rust_integer_type_name(&name).is_some()
+                        || crate::core_ir::rust_floats::is_proof(&name) =>
+                {
+                    Typ::Named(name)
+                }
+                _ => return Err(unsupported("vector element lacks owned scalar storage")),
+            };
+            return Ok(Some(
+                Resolved::VectorElement(element).with_dependencies(dependencies),
+            ));
+        }
         // The error slot returns T directly. A parameter proves its opaque
         // identity, not a layout, and cannot supply E or nested alias arguments.
         if name == "Result"
             && index == 0
-            && !context.alias_target
+            && context.origin == LookupOrigin::Direct
             && (parts.len() > 1 || frame.implicit_prelude())
             && let Some(scope) = frame.locals.last()
             && !scope.input_owners.is_empty()
@@ -1858,8 +1910,14 @@ fn runtime_enum(
         if let Some(failure) = structural_failure(value.clone()) {
             return Err(failure);
         }
-        if index == 0 {
-            let typ = match value.visibility().0 {
+        let value = value.visibility().0;
+        if let Resolved::VectorElement(element) = value {
+            if name != "Option" || (parts.len() == 1 && !frame.implicit_prelude()) {
+                return Err(unsupported("vector aliases require an Option payload"));
+            }
+            payload = Some(Typ::Vector(Box::new(element)));
+        } else if index == 0 {
+            let typ = match value {
                 Resolved::Type(typ) => typ,
                 Resolved::Nominal(obligations) => {
                     nominal_runtime_type(&obligations).ok_or_else(|| {
@@ -1962,6 +2020,7 @@ pub(super) fn resolve_in(frame: &Frame, path: &syn::Path) -> Result<Option<Typ>,
         .0
     {
         Resolved::Type(typ) => Ok(Some(typ)),
+        Resolved::VectorElement(_) => Err(unsupported("vector aliases require an Option payload")),
         Resolved::Nominal(obligations) => {
             let failure = obligations
                 .iter()
@@ -2008,7 +2067,7 @@ pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
         }),
         caller_active: None,
         declaration: true,
-        alias_target: false,
+        origin: LookupOrigin::Direct,
         source_qualified: false,
         ordinary_value_owner: true,
         constant_value: false,
@@ -2080,7 +2139,7 @@ pub(super) fn source_module_path(path: &syn::Path) -> Result<Option<Vec<String>>
             arguments: None,
             caller_active: None,
             declaration: false,
-            alias_target: false,
+            origin: LookupOrigin::Direct,
             source_qualified: false,
             ordinary_value_owner: true,
             constant_value: false,
@@ -2170,7 +2229,7 @@ pub(super) fn resolve_value_owner(path: &syn::Path) -> Result<Option<Typ>, Failu
                 .map(|segment| (&segment.arguments, &frame)),
             caller_active: Some(&caller_active),
             declaration: false,
-            alias_target: false,
+            origin: LookupOrigin::Direct,
             source_qualified: false,
             ordinary_value_owner: true,
             constant_value: false,
@@ -2342,7 +2401,7 @@ pub(super) fn usize_length(
                     arguments: None,
                     caller_active: None,
                     declaration: false,
-                    alias_target: false,
+                    origin: LookupOrigin::Direct,
                     source_qualified: false,
                     ordinary_value_owner: false,
                     constant_value: true,
@@ -2668,6 +2727,179 @@ mod tests {
             query(&root, "std::path::PathBuf<u8>"),
             Err(Failure::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn nested_vector_aliases_preserve_owned_elements_and_integer_widths() {
+        let root = frame(
+            "use std::vec::Vec as List; type Word = u16; type Words = List<Word>;
+             type Maybe<T> = Option<T>; type Flags = Maybe<Words>;",
+        );
+        assert_eq!(
+            query(&root, "Option<Vec<String>>"),
+            Ok(Some(crate::core_ir::rust_options::typ(Typ::Vector(
+                Box::new(Typ::String)
+            ))))
+        );
+        let words = Typ::Vector(Box::new(Typ::Named("#rust-integer-u16".into())));
+        for path in ["Option<Words>", "Flags"] {
+            assert_eq!(
+                query(&root, path),
+                Ok(Some(crate::core_ir::rust_options::typ(words.clone())))
+            );
+        }
+        for path in [
+            "Words",
+            "Box<Words>",
+            "Result<Words, bool>",
+            "Result<u8, Words>",
+        ] {
+            assert!(
+                matches!(query(&root, path), Err(Failure::Unsupported(_))),
+                "{path}"
+            );
+        }
+        // Ordinary Vec annotations keep the frontend's existing inference path.
+        let root = frame("use std::vec::Vec;");
+        assert_eq!(query(&root, "Vec<_>"), Ok(None));
+        assert_eq!(query(&root, "Vec<&str>"), Ok(None));
+    }
+
+    #[test]
+    fn vector_aliases_require_a_standard_owner_and_exact_element_storage() {
+        let root = frame("#![no_implicit_prelude] use ::std::string::String;");
+        assert_eq!(
+            query(&root, "::core::option::Option<::std::vec::Vec<String>>"),
+            Ok(Some(crate::core_ir::rust_options::typ(Typ::Vector(
+                Box::new(Typ::String)
+            ))))
+        );
+        for source in [
+            "#![no_implicit_prelude] type Bad = ::core::option::Option<Vec<u8>>;",
+            "#![no_implicit_prelude] type Bad = ::core::option::Option<::std::vec::Vec<String>>;",
+            "#![no_implicit_prelude] type Bad = Option<::std::vec::Vec<u8>>;",
+            "struct Vec<T>(T); type Bad = Option<Vec<u8>>;",
+            "struct String; type Bad = Option<Vec<String>>;",
+            "mod std {pub mod vec {}} type Bad = Option<std::vec::Vec<u8>>;",
+            "type Bad = Option<Vec<Missing>>;",
+            "type Text = str; type Bad = Option<Vec<Text>>;",
+            "type Bad = Option<Vec<&i64>>;",
+            "type Bad = Option<Vec<std::path::PathBuf>>;",
+            "type Bad = Option<Vec<Result<i64, bool>>>;",
+            "type List<T> = Vec<T>; type Bad = Option<List<Result<i64, bool>>>;",
+        ] {
+            assert!(
+                matches!(query(&frame(source), "Bad"), Err(Failure::Unsupported(_))),
+                "{source}"
+            );
+        }
+        for source in [
+            "type Bad = Option<Vec<u8, u16>>;",
+            "mod m { type Private = u8; } type Bad = Option<Vec<m::Private>>;",
+            "type Bad = Option<Vec<Bad>>;",
+        ] {
+            assert!(
+                matches!(query(&frame(source), "Bad"), Err(Failure::Invalid(_))),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn option_vector_aliases_check_construction_and_forwarding_before_erasure() {
+        for (element, wrong) in [("String", "&str"), ("u8", "u16")] {
+            for (aliases, output) in [
+                (String::new(), format!("Option<Vec<{element}>>")),
+                (
+                    format!("type Item = {element}; type Flags = Option<std::vec::Vec<Item>>;"),
+                    "Flags".into(),
+                ),
+            ] {
+                let source = format!(
+                    "{aliases}
+                    fn present(items: Vec<{element}>) -> {output} {{ Some(items) }}
+                    fn absent() -> {output} {{ None }}
+                    fn mismatch(items: Vec<{wrong}>) -> {output} {{ Some(items) }}
+                    fn choose(p: bool, a: Vec<{element}>, b: Vec<{element}>) -> {output} {{
+                        Some(if p {{ a }} else {{ b }})
+                    }}
+                    fn select(p: bool, a: Vec<{element}>, b: Vec<{element}>) -> {output} {{
+                        Some(match p {{ true => a, false => b }})
+                    }}
+                    fn via_local(p: bool, a: Vec<{element}>, b: Vec<{element}>) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        Some(selected)
+                    }}
+                    fn wrong_if(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        Some(if p {{ a }} else {{ b }})
+                    }}
+                    fn wrong_match(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        Some(match p {{ true => b, false => a }})
+                    }}
+                    fn wrong_inferred(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected = Some(if p {{ a }} else {{ b }});
+                        selected
+                    }}
+                    fn wrong_local(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        Some(selected)
+                    }}
+                    fn wrong_typed(p: bool, a: Vec<{element}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected: Vec<{element}> = match p {{ true => b, false => a }};
+                        Some(selected)
+                    }}
+                    fn wrong_annotation(p: bool, a: Vec<{wrong}>, b: Vec<{wrong}>) -> {output} {{
+                        let selected: Vec<{element}> = if p {{ a }} else {{ b }};
+                        Some(selected)
+                    }}
+                    fn wrong_binding(a: Vec<{wrong}>) -> {output} {{
+                        let selected: Vec<{element}> = a;
+                        Some(selected)
+                    }}
+                    fn joined(p: bool, a: {output}, b: {output}) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        selected
+                    }}
+                    fn wrong_joined(p: bool, a: {output}, b: Option<Vec<u16>>) -> {output} {{
+                        let selected = if p {{ a }} else {{ b }};
+                        selected
+                    }}
+                    fn forward(items: {output}) -> {output} {{ items }}
+                    fn wrong_return(p: bool, items: Option<Vec<u16>>) -> {output} {{
+                        if p {{ items }} else {{ None }}
+                    }}
+                    fn wrong_argument(items: Option<Vec<u16>>) -> {output} {{ forward(items) }}"
+                );
+                // The semantic-only parser intentionally erases reference proofs.
+                let parsed = super::super::parse_rust_artifact_source(&source, "options").unwrap();
+                let normalized = crate::typecheck::normalize_module(
+                    crate::parser_registry::ParserId::Rust,
+                    &parsed.semantic,
+                );
+                let proofs =
+                    crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+                let invalid_names = [
+                    "mismatch",
+                    "wrong_if",
+                    "wrong_match",
+                    "wrong_inferred",
+                    "wrong_local",
+                    "wrong_typed",
+                    "wrong_annotation",
+                    "wrong_binding",
+                    "wrong_joined",
+                    "wrong_return",
+                    "wrong_argument",
+                ];
+                assert_eq!(proofs.len(), invalid_names.len(), "{source}: {proofs:?}");
+                for invalid in invalid_names {
+                    assert!(
+                        proofs.get(invalid).is_some_and(Failure::is_invalid),
+                        "{source}: {proofs:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

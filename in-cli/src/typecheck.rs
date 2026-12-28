@@ -8,7 +8,7 @@ mod rust_trait_methods;
 mod type_proofs;
 #[path = "typecheck/vector_inference.rs"]
 mod vector_inference;
-use crate::core_ir::{Decl, Expr, MatchPattern, MethodSig, Stmt, Typ, UnifiedModule};
+use crate::core_ir::{Decl, Expr, MatchPattern, MethodSig, Stmt, Typ, UnifiedModule, rust_options};
 use crate::parser_registry::{ParserId, ResolvedBuildParser};
 use std::collections::{HashMap, HashSet};
 
@@ -127,6 +127,34 @@ impl ResolvePolicy {
             self,
             Self::RustFixedArrays | Self::RustArrayInference | Self::RustArrayValidate
         )
+    }
+    // Keep source elements in the scoped result of a Rust branch. A local may
+    // carry it to Some later, after the ordinary join would have erased it.
+    fn vector_join(self, live: &[Option<Typ>]) -> Option<Typ> {
+        use crate::core_ir::type_proofs;
+        if !self.destinations() {
+            return None;
+        }
+        let vector = live
+            .iter()
+            .flatten()
+            .find(|typ| matches!(typ, Typ::Vector(_)))?;
+        let mut failure = None;
+        for typ in live {
+            let next = match typ {
+                Some(actual @ Typ::Vector(_)) => {
+                    rust_options::vector_payload_failure(vector, actual)
+                }
+                _ => Some(type_proofs::ResolutionFailure::Unsupported(
+                    "Option payload branch lacks a proven vector element type".into(),
+                )),
+            };
+            failure = type_proofs::prefer_failure(failure, next);
+        }
+        Some(match failure {
+            Some(failure) => Typ::Vector(Box::new(failure.typ())),
+            None => vector.clone(),
+        })
     }
 }
 
@@ -1228,6 +1256,7 @@ impl TypeChecker {
             crate::core_ir::rust_boxes::coerce(expr, expected, &actual);
         }
         let mut scoped_result = None;
+        let mut live = Vec::new();
         let mut resolved_arguments = None;
         let mut resolved_callee = None;
         let mut resolved_operands = None;
@@ -1318,7 +1347,7 @@ impl TypeChecker {
                     types.push(None);
                 }
             }
-            let live: Vec<_> = arms
+            live = arms
                 .iter()
                 .zip(&types)
                 .filter(|(arm, _)| !crate::core_ir::expr_diverges(&arm.value))
@@ -1332,6 +1361,7 @@ impl TypeChecker {
                 })
                 .or_else(|| rust_arrays::join_types(&live))
                 .or_else(|| rust_floats::join_types(&live))
+                .or_else(|| policy.vector_join(&live))
                 .or_else(|| crate::core_ir::match_value_type(arms, types.clone())),
             );
             resolved_operands = Some(types);
@@ -1541,7 +1571,7 @@ impl TypeChecker {
             if policy == ResolvePolicy::CValues {
                 c_kind = CIntegerKind::common(left.c_kind, right.c_kind);
             }
-            let live: Vec<_> = [
+            live = [
                 (&**then_expr, left.typ.clone()),
                 (&**else_expr, right.typ.clone()),
             ]
@@ -1557,6 +1587,7 @@ impl TypeChecker {
                 })
                 .or_else(|| rust_arrays::join_types(&live))
                 .or_else(|| rust_floats::join_types(&live))
+                .or_else(|| policy.vector_join(&live))
                 .or_else(|| {
                     crate::core_ir::conditional_type(
                         then_expr,
@@ -2045,7 +2076,7 @@ impl TypeChecker {
             let inferred = resolved_arguments.as_deref().and_then(|arguments| {
                 rust_generics::infer_call(expr, arguments, expected, facts, env)
             });
-            let typ = match inferred {
+            let mut typ = match inferred {
                 Some(Ok((arguments, result))) => {
                     if let Expr::Call { callee, .. } = expr {
                         **callee = Expr::Unary {
@@ -2066,6 +2097,26 @@ impl TypeChecker {
                     .or(resolved_call_type.clone())
                     .unwrap_or_else(|| self.expr_type(expr, facts, env)),
             };
+            // Forwarded Options bypass Some. An inferred local has no destination,
+            // so compare the live branches even when their ordinary join failed.
+            let mut sources = live.iter().flatten().chain(&typ);
+            if let Some(Typ::Named(dest)) = expected
+                .filter(|_| context.destination())
+                .or_else(|| sources.next())
+                && let Some(failure) = sources.find_map(|src| {
+                    let Typ::Named(src) = src else { return None };
+                    if dest == src {
+                        return None;
+                    }
+                    rust_options::vector_payload_failure(
+                        &rust_options::payload(dest)?,
+                        &rust_options::payload(src)?,
+                    )
+                })
+            {
+                *expr = Expr::Ident(failure.symbol());
+                typ = Some(failure.typ());
+            }
             return ResolvedValue {
                 typ,
                 c_kind,
@@ -2864,7 +2915,18 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
-                        if let Some(selected) = typ.clone().or(inferred) {
+                        // A local annotation cannot repair contradictory source
+                        // elements. Keep that proof until the Option consumes it.
+                        let selected = if let (Some(expected), Some(actual)) =
+                            (typ.as_ref(), &inferred)
+                            && let Some(failure) =
+                                rust_options::vector_payload_failure(expected, actual)
+                        {
+                            Some(Typ::Vector(Box::new(failure.typ())))
+                        } else {
+                            typ.clone().or(inferred)
+                        };
+                        if let Some(selected) = selected {
                             if policy.callables() && rust_callables::signature(&selected).is_some()
                             {
                                 *typ = Some(selected.clone());

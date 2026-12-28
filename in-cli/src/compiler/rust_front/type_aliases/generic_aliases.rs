@@ -32,7 +32,9 @@ impl Resolved {
         match self {
             Self::Dependencies(_, dependencies) => dependencies.clone(),
             Self::Visible(value, _) => value.dependencies(),
-            Self::Type(_) | Self::Value | Self::Constant(_) => Dependencies::default(),
+            Self::Type(_) | Self::VectorElement(_) | Self::Value | Self::Constant(_) => {
+                Dependencies::default()
+            }
             _ => Dependencies::unknown(),
         }
     }
@@ -128,6 +130,7 @@ fn value_key(value: &Resolved) -> String {
             format!("{:?}:{}", dependencies, value_key(value))
         }
         Resolved::Type(typ) => format!("{typ:?}"),
+        Resolved::VectorElement(element) => format!("vector-element:{element:?}"),
         _ => structural_failure(value.clone())
             .map_or_else(|| "nominal".into(), |failure| failure.symbol()),
     }
