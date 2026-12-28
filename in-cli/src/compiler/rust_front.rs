@@ -25,6 +25,7 @@ pub(crate) mod integer_parse;
 mod item_macros;
 mod type_aliases;
 mod unary_methods;
+mod vector_borrows;
 
 type RustLayoutSpecs = HashMap<String, (BoundaryRepr, Vec<(String, syn::Type)>)>;
 
@@ -428,7 +429,10 @@ fn lower_file_items_at(
             }
         }
     }
+    let first_constructor = module.decls.len();
     register_explicit_vector_constructors(module);
+    let (decls, constructors) = module.decls.split_at_mut(first_constructor);
+    vector_borrows::lower(decls, constructors, owns_crate_root.then_some(file));
     refuse_static_array_value_uses(module);
     crate::typecheck::rust_integers::mark_declaration_origins(&mut module.decls);
     crate::typecheck::TypeChecker::new().resolve_unary_methods(module, &artifact.unary_methods)?;
@@ -3274,11 +3278,8 @@ fn map_type(ty: &syn::Type) -> Typ {
                 map_type(&r.elem)
             };
             if matches!(&typ, Typ::Vector(_)) {
-                // shortcut: vector borrows need an address ABI before header mutations can be shared.
-                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "borrowed Rust vectors require shared header storage".into(),
-                )
-                .typ()
+                // Only a proved direct or forwarded argument owns a shared header.
+                vector_borrows::unsupported().typ()
             } else if matches!(&typ, Typ::Named(name) if crate::core_ir::tuples::fields(name).is_some())
             {
                 // shortcut: tuple borrows need reference types and an address ABI before native execution.
@@ -4237,6 +4238,7 @@ fn lower_block_inner_with_types_go(
                         local_types.insert(name.clone(), type_to_string(typ));
                     }
                     local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                    let expr = vector_borrows::mark_local(&local.pat, local_ty.as_ref(), expr);
                     out.push(Stmt::Let(name, local_ty, expr));
                 } else if let syn::Pat::Type(typed) = &local.pat
                     && let syn::Pat::Ident(binding) = typed.pat.as_ref()
@@ -6852,7 +6854,22 @@ fn main() {
     #[test]
     fn vector_references_do_not_silently_copy_mutable_headers() {
         for source in [
-            "fn fill(items:&mut Vec<i64>){items.push(22);} fn main()->i64{let mut items=vec![20];fill(&mut items);if items.len()==2{items[0]+items[1]}else{0}}",
+            "fn fill(v:&mut Vec<i64>){v.push({v.push(1);21});} fn main()->i64{let mut v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];fill(&mut v);v[{v.push(1);0}]+v[1]}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn relay(v:&mut Vec<i64>){fill(&mut v);} fn main()->i64{let mut v=vec![20];relay(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn relay(v:&mut Vec<u8>){fill(v);} fn main()->i64{let mut v=vec![20u8];relay(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22u8);} fn main()->i64{let mut v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![1];let v=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let r=&v[0];fill(&mut v);*r}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let get=||v[0];fill(&mut v);get()}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v:Vec<u8>=vec![20];fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let f=fill;fill(&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let r=&v;fill(&mut v);r.len()}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let w=v;fill(&mut v);w.len()}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![20];let r=&mut v;fill(r);42}",
+            "fn fill(a:&mut Vec<i64>,b:&mut Vec<i64>){a.push(22);} fn main()->i64{let mut v=vec![20];fill(&mut v,&mut v);42}",
+            "fn fill(v:&mut Vec<i64>){v.push(22);} fn main()->i64{let mut v=vec![true];fill(&mut v);42}",
             "fn read(items:&Vec<i64>)->i64{items.len()} fn main()->i64{let items=vec![42];read(&items)}",
             "fn main()->i64{let mut items=vec![20];let borrowed=&mut items;borrowed.push(22);if items.len()==2{42}else{0}}",
             "fn main()->i64{let mut items=vec![20];let borrowed=&items;items.push(22);if borrowed.len()==2{42}else{0}}",

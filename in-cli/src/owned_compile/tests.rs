@@ -3437,6 +3437,22 @@ fn owned_compile_rejects_unknown_field_write_before_execution() {
 ))]
 fn rust_jit_executes_explicit_scalar_vector_constructors() {
     for text in [
+        "fn v()->i64 { 20 } fn push(_items:Vec<i64>, _n:i64) {}
+         fn fill(v:&mut Vec<i64>){v.push(v[0]+2);}
+         fn main()->i64{let mut v=vec![v()];fill(&mut v);if v.len()==2{v[0]+v[1]}else{0}}",
+        "fn fill(v:&mut Vec<bool>){v.push(true);}
+         fn main()->i64{let mut v=Vec::<bool>::new();fill(&mut v);if v.len()==1 && v[0]{42}else{0}}",
+        "mod numbers { pub fn start()->i64 {20} } use numbers::start;
+         struct Batch { extra:i64 } #[inline] fn pick(b:Batch)->i64 { b.extra }
+         fn fill(v:&mut Vec<i64>) { v.push(2); v.push(3); v.push(4); v.push(5); v.push(6); }
+         fn relay(v:&mut Vec<i64>) { fill(v); v.push(16); }
+         fn main()->i64 {
+             let mut v:Vec<i64> = Vec::with_capacity(1);
+             v.push(pick(Batch{ extra:start() }));
+             let before=v.capacity();
+             relay(&mut v);
+             if v.len()==7 && v.capacity()>=7 && v.capacity()>before {v[0]+v[5]+v[6]} else {0}
+         }",
         "fn main()->i64{let mut items=vec![20];items.extend(vec![22]);items[0]+items[1]}",
         "struct Bag{tag:i64,items:Vec<i64>}fn make()->Bag{Bag{tag:7,items:vec![13,22]}}fn take(bag:Bag)->i64{bag.tag+bag.items[0]+bag.items[1]}fn main()->i64{take(make())}",
         "mod Vec{pub fn with_capacity(value:i64)->i64{value}} fn main()->i64{Vec::with_capacity(42)}",
@@ -5223,6 +5239,13 @@ fn substring_builtin_copies_bytes_and_checks_ranges() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn native_vectors_construct_grow_and_preserve_fields() {
     for text in [
+        "fn fill(v:&mut Vec<i64>) {let mut n=1;while n<=16 {v.push(n);n+=1;}}
+         fn relay(v:&mut Vec<i64>) {fill(v);v.push(3);}
+         fn main()->i64 {
+             let mut v=Vec::<i64>::with_capacity(1);
+             v.push(20);let before=v.capacity();relay(&mut v);v.push(3);
+             if v.len()==19 && v.capacity()>=19 && v.capacity()>before {v[0]+v[16]+v[17]+v[18]} else {0}
+         }",
         "fn main()->i64 {let mut items=Vec::new();items.push(20);items.push(22);items[0]+items[1]}",
         "fn main()->i64 {let items=vec![20,22];items[0]+items[1]}",
         "fn main()->i64 {let mut items=Vec::new();let mut index=0;while index<10 {items.push(index);index+=1;}items.len()+items[8]+items[9]+15}",
