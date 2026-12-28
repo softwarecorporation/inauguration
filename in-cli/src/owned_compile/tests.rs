@@ -1557,6 +1557,165 @@ fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
 }
 
 #[test]
+fn rust_result_let_else_distinguishes_success_from_error_before_binding() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("result-let-else.rs");
+    let source = r#"
+        mod fs {
+            pub fn metadata(path: i64) -> Result<i64, i64> {
+                if path == 0 { return Err(0); }
+                Ok(path + 1)
+            }
+            pub struct Entries { pub count: i64 }
+            pub fn read_dir(path: i64) -> Result<Entries, i64> {
+                if path == 0 { return Err(9); }
+                Ok(Entries { count: path })
+            }
+            pub fn available(entries: &Entries) -> Result<i64, i64> {
+                if entries.count < 0 { return Err(0); }
+                Ok(entries.count)
+            }
+        }
+        fn is_unix_executable_file(path: i64) -> bool {
+            let Ok(meta) = fs::metadata(path) else { return false; };
+            meta & 0o111 != 0
+        }
+        fn count(path: i64) -> i64 {
+            let bins = 0;
+            let Ok(entries) = fs::read_dir(path) else { return bins; };
+            let Ok(bins) = fs::available(&entries) else { return bins + 2; };
+            bins
+        }
+        fn nested(path: i64) -> Result<i64, i64> {
+            let Ok(value) = fs::metadata(fs::metadata(path)?) else { return Ok(99); };
+            Ok(value)
+        }
+        fn handle(path: i64) -> i64 {
+            let Ok(value) = nested(path) else { return 17; };
+            value
+        }
+        enum Other { Ok(i64), Missing }
+        fn other(path: i64) -> Other {
+            if path == 0 { return Other::Missing; }
+            Other::Ok(path)
+        }
+        fn custom(path: i64) -> i64 {
+            use Other::Ok;
+            let Ok(value) = other(path) else { return 19; };
+            value
+        }
+        static mut ORDER: i64 = 0;
+        fn mark(digit: i64, value: i64) -> i64 {
+            unsafe { ORDER = ORDER * 10 + digit; }
+            value
+        }
+        fn read(n: i64, add: i64) -> core::result::Result<u32, i64> {
+            mark(3, 0);
+            if n == 11 { return Err(0); }
+            Ok((n + add) as u32)
+        }
+        fn checked(value: i64) -> i64 {
+            let Ok(value) = read(mark(1, value), mark(2, 5)) else {
+                return mark(4, value + 5);
+            };
+            mark(5, value as i64)
+        }
+        fn main() -> i64 {
+            if is_unix_executable_file(0) || !is_unix_executable_file(7) { return 7; }
+            if count(0) != 0 || count(-1) != 2 || count(13) != 13 { return 10; }
+            if handle(0) != 17 || handle(-1) != 99 || handle(5) != 7 { return 11; }
+            if custom(0) != 19 || custom(13) != 13 { return 12; }
+            let a = checked(21);
+            let b = checked(11);
+            if unsafe { ORDER } != 12351234 { return 8; }
+            let mut n = 0;
+            let mut sum = 0;
+            while n < 3 {
+                n += 1;
+                let Ok(step) = fs::metadata(n - 1) else { continue; };
+                sum += step;
+            }
+            if sum != 5 { return 9; }
+            a + b
+        }
+    "#;
+    let shadowed = r#"
+        enum Other { Ok(i64), Missing }
+        fn read() -> Result<Other, i64> { Err(0) }
+        fn main() -> i64 {
+            let read = || -> Other { Other::Ok(42) };
+            let Other::Ok(x) = read() else { return 7; };
+            x
+        }
+    "#;
+    for source in [source, shadowed] {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("result-let-else-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(report.success, "{source}: {report:?}");
+            if target == CompileTarget::Jit {
+                assert!(report.execution_started, "{report:?}");
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+            } else {
+                let status = std::process::Command::new(&out).status().unwrap();
+                fs::remove_file(out).unwrap();
+                assert_eq!(status.code(), Some(42));
+            }
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_result_let_else_rejects_unproven_calls_and_patterns() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("unproven-result-let-else.rs");
+    for source in [
+        "fn read()->i64{42}fn main()->i64{let Ok(x)=read()else{return 7;};x}",
+        "enum Result{Ok(i64),Err(i64)}fn read()->Result{Result::Ok(42)}fn main()->i64{let Ok(x)=read()else{return 7;};42}",
+        "enum Other{Ok(i64)}fn read()->Result<i64,i64>{Ok(42)}fn main()->i64{use Other::Ok;let Ok(x)=read()else{return 7;};42}",
+        "enum Other{Ok(i64)}fn read()->Result<Other,i64>{Ok(Other::Ok(42))}fn main()->i64{use Other::Ok;let Ok(x)=read()else{return 7;};x}",
+        "struct Ok(i64);fn read()->Result<i64,i64>{Err(0)}fn main()->i64{let Ok(x)=read()else{return 7;};42}",
+        "fn read()->Result<i64,i64>{Ok(42)}fn main()->i64{let read=||42;let Ok(x)=read()else{return 7;};42}",
+        "fn read()->Result<i64,i64>{Ok(42)}mod fs{pub fn read()->i64{42}}fn main()->i64{let Ok(x)=fs::read()else{return 7;};x}",
+        "mod fs{fn read()->Result<i64,i64>{Ok(42)}}fn main()->i64{let Ok(x)=fs::read()else{return 7;};x}",
+        "#[cfg(custom)]fn read()->Result<i64,i64>{Ok(42)}fn main()->i64{let Ok(x)=read()else{return 7;};x}",
+        "fn read()->Result<i64,i64>{Ok(42)}fn main()->i64{let Ok(x)=read()else{7};x}",
+        "fn read()->Result<i64,i64>{Ok(42)}fn main()->i64{let r=read();let Ok(x)=r else{return 7;};x}",
+        "fn read()->Result<i64,i64>{Ok(42)}fn main()->i64{let Ok(ref x)=read()else{return 7;};42}",
+        "const X:i64=9;fn read()->Result<i64,i64>{Ok(42)}fn main()->i64{let Ok(X)=read()else{return 7;};42}",
+        "use std::fs;fn main()->i64{let Ok(meta)=fs::metadata(\".\")else{return 7;};42}",
+        "use std::fs;fn main()->i64{let Ok(entries)=fs::read_dir(\".\")else{return 7;};42}",
+    ] {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("unproven-result-let-else-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                !report.success && !report.execution_started && !out.exists(),
+                "{source}: {report:?}"
+            );
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn rust_ordered_map_aliases_construct_owned_empty_storage() {
     if !super::jit::host_supports_jit() {
         return;

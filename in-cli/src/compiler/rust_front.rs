@@ -289,6 +289,7 @@ fn lower_file_items_at(
         .collect();
     rewrite_global_references(&mut module.decls, &references, file);
     let function_names = crate::core_bindings::module_names(&module.decls);
+    let mut result_patterns = HashSet::new();
     for declaration in &mut module.decls {
         let caller = match declaration {
             Decl::Function { name, .. } | Decl::Global { name, .. } => name.clone(),
@@ -335,7 +336,14 @@ fn lower_file_items_at(
             }
         }
         crate::core_opt::map_decl_exprs_mut(std::slice::from_mut(declaration), &mut |expr| {
+            if let Some((target, _)) = matched_source_call(expr) {
+                result_patterns.insert(target.clone());
+            }
             if let Expr::Ident(name) = expr {
+                if let Some(target) = name.strip_prefix(LET_OK) {
+                    result_patterns.insert(target.to_owned());
+                    return;
+                }
                 let target = name.strip_prefix("crate::").unwrap_or(name);
                 if name.contains("::")
                     && (owns_crate_root || !name.starts_with("crate::"))
@@ -366,6 +374,9 @@ fn lower_file_items_at(
                 );
             }
         });
+    }
+    if !result_patterns.is_empty() {
+        resolve_result_patterns(module, &access, &result_patterns);
     }
     if owns_crate_root {
         let private_root_fns: HashSet<String> = file
@@ -2168,10 +2179,10 @@ impl Drop for PrimitiveRootScope {
     }
 }
 
-// Like the Neg root proof, unresolved imports/globs cannot establish an external identity.
+// Unresolved imports/globs cannot establish a standard root or prelude constructor.
 fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> HashSet<String> {
     fn binding(name: &syn::Ident, roots: &mut HashSet<String>) {
-        if name == "std" || name == "core" {
+        if name == "std" || name == "core" || name == "Ok" {
             roots.insert(name.to_string());
         }
     }
@@ -2186,7 +2197,7 @@ fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> Ha
                 }
             }
             syn::UseTree::Glob(_) => {
-                roots.extend(["std".into(), "core".into()]);
+                roots.extend(["std".into(), "core".into(), "Ok".into()]);
             }
         }
     }
@@ -2196,6 +2207,11 @@ fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> Ha
             continue;
         }
         match item {
+            syn::Item::Fn(value) if value.sig.ident == "Ok" => {
+                binding(&value.sig.ident, &mut roots)
+            }
+            syn::Item::Const(value) if value.ident == "Ok" => binding(&value.ident, &mut roots),
+            syn::Item::Static(value) if value.ident == "Ok" => binding(&value.ident, &mut roots),
             syn::Item::Mod(value) => binding(&value.ident, &mut roots),
             syn::Item::Struct(value) => binding(&value.ident, &mut roots),
             syn::Item::Enum(value) => binding(&value.ident, &mut roots),
@@ -3998,6 +4014,185 @@ fn lower_tuple_let_bindings(pattern: &syn::Pat, value: Expr, out: &mut Vec<Stmt>
     }
 }
 
+// A direct Result call returns T and signals Err through the error slot. Keep
+// the expected source path until module prefixes and access checks are final.
+const LET_OK: &str = "#rust-let-ok:";
+
+fn result_pattern_call(
+    pattern: &syn::Pat,
+    value: &syn::Expr,
+    locals: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    let (syn::Pat::TupleStruct(ok), syn::Expr::Call(call)) = (pattern, value) else {
+        return None;
+    };
+    let syn::Pat::Ident(binding) = ok.elems.first()? else {
+        return None;
+    };
+    let syn::Expr::Path(function) = call.func.as_ref() else {
+        return None;
+    };
+    let name = syn::Path::from(binding.ident.clone());
+    if ok.qself.is_some()
+        || !ok.path.is_ident("Ok")
+        || !type_aliases::current()?.implicit_prelude()
+        || ambiguous_primitive_root(&ok.path)
+        || locals.contains_key(&format!("{LENGTH_LOCAL}Ok"))
+        || ok.elems.len() != 1
+        || binding.by_ref.is_some()
+        || binding.subpat.is_some()
+        || type_aliases::resolve_enum_variant(&name, type_aliases::VariantUse::ValuePattern)
+            .ok()?
+            .is_some()
+        || type_aliases::source_type_owned(&name).ok()?
+        || function.qself.is_some()
+        || function.path.leading_colon.is_some()
+    {
+        return None;
+    }
+    let mut owner = function.path.clone();
+    let target = owner.segments.pop()?.into_value();
+    if !matches!(target.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    let mut module = if owner.segments.is_empty() {
+        if locals.contains_key(&format!("{LENGTH_LOCAL}{}", target.ident)) {
+            return None;
+        }
+        type_aliases::current_module_path()?
+    } else {
+        owner.segments.pop_punct();
+        type_aliases::source_module_path(&owner).ok()??
+    };
+    module.push(target.ident.to_string());
+    Some((binding.ident.to_string(), module.join("::")))
+}
+
+fn matched_source_call(expr: &mut Expr) -> Option<(&mut String, &[MatchValueArm])> {
+    let Expr::MatchValue { scrutinee, arms } = expr else {
+        return None;
+    };
+    let Expr::Call { callee, .. } = scrutinee.as_mut() else {
+        return None;
+    };
+    let Expr::Ident(name) = callee.as_mut() else {
+        return None;
+    };
+    Some((name, arms))
+}
+
+fn resolve_result_patterns(
+    module: &mut UnifiedModule,
+    access: &function_access::FunctionAccessFacts,
+    targets: &HashSet<String>,
+) {
+    // The runtime return type alone cannot distinguish Result<T, E> from T.
+    let payloads: HashMap<_, _> = module
+        .decls
+        .iter()
+        .filter_map(|decl| {
+            let Decl::Function {
+                name,
+                body,
+                ret,
+                type_params,
+                ..
+            } = decl
+            else {
+                return None;
+            };
+            if !targets.contains(name) || !type_params.is_empty() || !access.contains_function(name)
+            {
+                return None;
+            }
+            let Stmt::Expr(Expr::Unary { op, expr }) = body.first()? else {
+                return None;
+            };
+            let signature = crate::core_ir::rust_callables::decode_declaration(op)?;
+            if !matches!(expr.as_ref(), Expr::UnitLit) || !signature.ordinary_rust_form() {
+                return None;
+            }
+            let Typ::Named(result) = signature.result else {
+                return None;
+            };
+            let fields = crate::core_ir::tuples::fields(&result)?;
+            let [(_, Typ::Named(owner)), (_, payload), _] = fields.as_slice() else {
+                return None;
+            };
+            (owner == "#rust-source-signature:std:result:Result"
+                && collections::storage(payload).as_ref() == Some(ret))
+            .then(|| (name.clone(), ret.clone()))
+        })
+        .collect();
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        // A source enum variant such as Other::Ok follows ordinary match
+        // lowering. It cannot match the erased T of a Result<T, E> call.
+        if let Some((target, arms)) = matched_source_call(expr)
+            && payloads.contains_key(target)
+            && arms.iter().any(|arm| {
+                matches!(
+                    crate::core_ir::MatchPattern::parse(&arm.pattern),
+                    Ok(crate::core_ir::MatchPattern::StructPat { .. })
+                )
+            })
+        {
+            *target = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "a source variant cannot match a Result call's success payload".into(),
+            )
+            .symbol();
+            return;
+        }
+        let Expr::Call { callee, args } = expr else {
+            return;
+        };
+        let Expr::Ident(marker) = callee.as_mut() else {
+            return;
+        };
+        let Some(target) = marker.strip_prefix(LET_OK) else {
+            return;
+        };
+        if let Some(typ) = payloads.get(target)
+            && let [call, otherwise] = args.as_mut_slice()
+            && let Expr::Call {
+                callee,
+                args: inputs,
+            } = call
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == target)
+        {
+            // Arguments run left to right outside the handler. In particular, an
+            // argument's `?` exits the caller, not the let-else initializer.
+            let mut body = Vec::new();
+            for (index, argument) in inputs.iter_mut().enumerate() {
+                let name = format!("#rust-let-ok-arg-{index}");
+                let value = std::mem::replace(argument, Expr::Ident(name.clone()));
+                body.push(Stmt::Let(name, None, value));
+            }
+            let value = "#rust-let-ok-value".to_string();
+            body.push(Stmt::Declare(value.clone(), typ.clone()));
+            body.push(Stmt::Try {
+                body: vec![Stmt::Assign(
+                    value.clone(),
+                    std::mem::replace(call, Expr::UnitLit),
+                )],
+                catches: vec![CatchArm {
+                    pattern: "_".into(),
+                    body: vec![Stmt::Expr(std::mem::replace(otherwise, Expr::UnitLit))],
+                }],
+            });
+            *expr = Expr::Block {
+                body,
+                result: Some(Box::new(Expr::Ident(value))),
+            };
+        } else {
+            *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "let Ok requires an owned source Result call".into(),
+            )
+            .symbol();
+            args.truncate(1);
+        }
+    });
+}
+
 /// Match-bound names are scoped to an arm in Core IR. Return them as a tuple
 /// before introducing the surrounding let bindings, preserving the old scope
 /// for both the initializer and the diverging else branch.
@@ -4078,9 +4273,11 @@ fn lower_let_else(
         unsupported: false,
     };
     syn::visit::Visit::visit_pat(&mut bindings, pattern);
-    if bindings.unsupported {
-        return None;
-    }
+    let result = if bindings.unsupported {
+        Some(result_pattern_call(pattern, &init.expr, local_types)?)
+    } else {
+        None
+    };
     let otherwise_value = lower_expr_with_types(otherwise, &mut local_types.clone());
     if !crate::core_ir::expr_diverges(&otherwise_value) {
         return Some(vec![Stmt::Expr(Expr::Ident(
@@ -4089,6 +4286,18 @@ fn lower_let_else(
             )
             .symbol(),
         ))]);
+    }
+    if let Some((name, target)) = result {
+        let value = Expr::Call {
+            callee: Box::new(Expr::Ident(format!("{LET_OK}{target}"))),
+            args: vec![
+                lower_fallible_expr(&init.expr, local_types),
+                otherwise_value,
+            ],
+        };
+        local_types.remove(&name);
+        local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+        return Some(vec![Stmt::Let(name, None, value)]);
     }
     let names = &bindings.names;
     let value = &init.expr;
