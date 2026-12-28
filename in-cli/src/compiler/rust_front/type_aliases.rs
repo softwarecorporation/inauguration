@@ -2748,6 +2748,9 @@ mod tests {
             fn build(bin: Buffer) { stage(Some(&bin)); }
             fn edit(bin: &mut Buffer) -> Option<&mut Path> { Some(bin) }
             fn view(bin: &mut Buffer) -> Option<&Path> { Some(bin) }
+            fn keep(p: Buffer) -> Option<Buffer> { Some(p) }
+            fn empty() -> Option<Buffer> { None }
+            fn unconverted(p: String) -> Option<Buffer> { Some(p) }
             fn reverse(p: &Path) -> Option<&Buffer> { Some(p) }
             fn shared(p: &Buffer) -> Option<&mut Path> { Some(p) }
             fn missing_borrow(p: Buffer) { stage(Some(p)); }
@@ -2761,6 +2764,7 @@ mod tests {
         );
         let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
         let invalid = [
+            "unconverted",
             "reverse",
             "shared",
             "missing_borrow",

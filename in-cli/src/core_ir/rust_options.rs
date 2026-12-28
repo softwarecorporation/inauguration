@@ -65,6 +65,9 @@ fn zero(
         if super::rust_boxes::address_payload(name).is_some() {
             return Some(Expr::IntLit(0));
         }
+        if super::source_types::is_path(name) {
+            return Some(Expr::StringLit(String::new()));
+        }
         if let Some(kind) = super::rust_integer_type_name(name) {
             return Some(Expr::Unary {
                 op: format!("rust-integer-literal-{kind}"),
