@@ -259,6 +259,28 @@ fn rust_fieldless_matches_cover_only_active_unguarded_variants_of_one_enum() {
 }
 
 #[test]
+fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main()->i64{let mut calls=0;let n=11i64;(match n{11|11 if {calls+=1;calls==2}=>40,_=>5})+calls}",
+        ),
+        (
+            true,
+            "enum E{L(i64,i64),R(i64,i64),End}fn read(e:E)->i64{match e{E::End=>5,E::L(x,_)|E::R(_,x)=>x}}fn main()->i64{read(E::L(13,7))+read(E::R(8,29))}",
+        ),
+        (
+            false,
+            "enum E{L(i64),R(u8)}fn main()->i64{match E::L(13){E::L(x)|E::R(x)=>42,_=>9}}",
+        ),
+        (
+            false,
+            "enum E{L(i64),R(i64),End}fn main()->i64{match E::R(42){E::L(x)|E::R(x) if x>7=>x,E::End=>9}}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proof() {
     if !super::jit::host_supports_jit() {
         return;

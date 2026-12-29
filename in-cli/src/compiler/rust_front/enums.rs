@@ -147,23 +147,76 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
 
 pub(super) fn match_arms(arms: &[syn::Arm]) -> impl Iterator<Item = (&syn::Arm, String)> {
     let mut covered = HashMap::new();
-    arms.iter().filter_map(move |arm| {
-        let pattern = match type_aliases::attrs_presence(&arm.attrs) {
-            type_aliases::Presence::Inactive => return None,
-            type_aliases::Presence::Conditional => {
-                Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "conditional match arm".into(),
-                ))
-            }
-            type_aliases::Presence::Active => {
-                lower_pattern(&arm.pat, arm.guard.is_none().then_some(&mut covered))
-            }
+    let mut result = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let presence = type_aliases::attrs_presence(&arm.attrs);
+        if presence == type_aliases::Presence::Inactive {
+            continue;
+        }
+        // A failed guard tries the next alternative, even if the same value
+        // matched both. Expanding in order keeps the original single scrutinee.
+        let mut push = |pat| {
+            let pattern = lower_pattern(pat, arm.guard.is_none().then_some(&mut covered))
+                .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()));
+            result.push((arm, pattern));
         };
-        Some((
-            arm,
-            pattern.unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol())),
-        ))
-    })
+        if presence == type_aliases::Presence::Conditional {
+            result.push((arm, "#unowned-enum-pattern:conditional match arm".into()));
+        } else if let syn::Pat::Or(or) = &arm.pat
+            && let Some(bindings) = or.cases.first().and_then(alternative_bindings)
+            && or
+                .cases
+                .iter()
+                .skip(1)
+                .all(|pat| alternative_bindings(pat).as_ref() == Some(&bindings))
+        {
+            or.cases.iter().for_each(push);
+        } else {
+            push(&arm.pat);
+        }
+    }
+    result.into_iter()
+}
+
+// Splitting an or-pattern must not turn inconsistent bindings into separate
+// legal arms. Resolve field types in their declaration's module, not the caller.
+fn alternative_bindings(pattern: &syn::Pat) -> Option<HashMap<String, (bool, Typ)>> {
+    let mut bindings = HashMap::new();
+    match pattern {
+        syn::Pat::Lit(_) | syn::Pat::Wild(_) => {}
+        syn::Pat::Path(path) if path.qself.is_none() => {
+            type_aliases::enum_variant(&path.path)?;
+        }
+        syn::Pat::Ident(value)
+            if value.by_ref.is_none() && value.mutability.is_none() && value.subpat.is_none() =>
+        {
+            type_aliases::enum_variant(&syn::Path::from(value.ident.clone()))?;
+        }
+        syn::Pat::TupleStruct(value) if value.qself.is_none() => {
+            let (owner, variant, _) = type_aliases::enum_variant(&value.path)?;
+            let (frame, _) = type_aliases::enum_declaration(&owner)?;
+            if variant.fields.len() != value.elems.len() {
+                return None;
+            }
+            let _scope = frame.enter();
+            for (pat, (_, typ)) in value.elems.iter().zip(variant_fields(&variant)) {
+                match pat {
+                    syn::Pat::Wild(_) => {}
+                    syn::Pat::Ident(id) if id.by_ref.is_none() && id.subpat.is_none() => {
+                        if bindings
+                            .insert(id.ident.to_string(), (id.mutability.is_some(), typ))
+                            .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(bindings)
 }
 
 fn lower_pattern(
@@ -173,6 +226,9 @@ fn lower_pattern(
     let identifier_path;
     let (path, payload) = match pattern {
         syn::Pat::Paren(value) => return lower_pattern(&value.pat, covered),
+        syn::Pat::Lit(value) if matches!(value.lit, syn::Lit::Int(_)) => {
+            return Ok(compact_rust_tokens(value));
+        }
         syn::Pat::Tuple(value) => {
             let items = value
                 .elems
@@ -276,11 +332,14 @@ fn lower_pattern(
                 .join(",")
         ));
     }
-    // Only the source catalog knows the closed set of variants. Once every
-    // active unit variant is covered, keep the owner check but drop the last
-    // tag test. The verifier must never infer coverage from arbitrary integers.
+    // Only the source catalog knows the closed set of variants. Keep the last
+    // arm's owner and bindings but omit its redundant discriminant test.
+    let mut tag = tag.to_string();
     if let Some(covered) = covered
-        && matches!(variant.fields, syn::Fields::Unit)
+        && payload.iter().all(|(_, value)| {
+            crate::core_ir::MatchPattern::parse(value)
+                .is_ok_and(|pat| pat.irrefutable_after_shape_check())
+        })
         && let Some((_, declared)) = type_aliases::enum_declaration(&owner)
         && type_aliases::attrs_presence(&declared.item.attrs) == type_aliases::Presence::Active
     {
@@ -296,7 +355,7 @@ fn lower_pattern(
                     type_aliases::Presence::Active => seen.contains(&v.ident.to_string()),
                 })
         {
-            return Ok(format!("{owner}{{__discriminant:_}}"));
+            tag = "_".into();
         }
     }
     let mut fields = vec![format!("__discriminant:{tag}")];
