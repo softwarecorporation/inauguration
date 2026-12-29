@@ -807,9 +807,9 @@ impl Commands {
                 debug,
                 result_channel,
             } => crate::compile::cmd_execute(
-                invocation_cwd,
-                &path,
+                &crate::util::resolve_invocation_path(invocation_cwd, &path),
                 &module_id,
+                ParserCli::Auto,
                 verbose,
                 debug,
                 result_channel,
