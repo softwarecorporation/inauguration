@@ -1987,6 +1987,39 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_let_chains_short_circuit_and_scope_each_pattern() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn label() -> Option<&'static str> { Some("one") }
+               fn main() -> i64 {
+                   if let Some(s) = label() && let Some(n) = Some(s.len() as i64) && n == 3 {
+                       39 + n
+                   } else { 9 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main() -> i64 {
+                   let n = 37; let mut trace = 0;
+                   let result = if let Some(n) = Some(11) && n > 14
+                       && let Some(b) = { trace += 100; Some(true) } && b { 9 } else { n };
+                   while let Some(k) = Some(5) && trace < 3 && let Some(b) = Some(k == 5) && b {
+                       trace += k;
+                   }
+                   result + trace
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main() -> i64 {
+                   if let Some(n) = Some(11) && let Some(b) = Some(false) && b { n } else { n + 31 }
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_let_else_preserves_matching_scope_effects_and_divergence() {
     if !super::jit::host_supports_jit() {
         return;

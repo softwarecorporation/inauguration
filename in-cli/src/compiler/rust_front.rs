@@ -4661,10 +4661,121 @@ fn lower_match_with_types(
     out.push(Stmt::Match { scrutinee, arms });
 }
 
+/// The RHS of each `&&` runs in the scope of every successful pattern to
+/// its left. A failed pattern never evaluates another scrutinee.
+fn lower_let_chain(
+    condition: &syn::Expr,
+    locals: &HashMap<String, String>,
+    success: impl FnOnce(&mut HashMap<String, String>) -> Expr,
+    failure: impl FnOnce() -> Expr,
+) -> Option<Expr> {
+    let mut head = condition;
+    let mut tests = Vec::new();
+    while let syn::Expr::Binary(binary) = head
+        && matches!(binary.op, syn::BinOp::And(_))
+    {
+        tests.push(binary.right.as_ref());
+        head = &binary.left;
+    }
+    if tests.is_empty() {
+        return None;
+    }
+    tests.push(head);
+    if !tests.iter().any(|test| matches!(test, syn::Expr::Let(_))) {
+        return None;
+    }
+    let mut inner = locals.clone();
+    let mut bound = HashSet::new();
+    let mut steps = Vec::with_capacity(tests.len());
+    for test in tests.into_iter().rev() {
+        if let syn::Expr::Let(binding) = test {
+            let scrutinee = lower_expr_with_types(&binding.expr, &mut inner);
+            let pattern = enums::pattern(&binding.pat);
+            crate::core_bindings::reserve_pattern(&pattern, &mut bound);
+            inner = match_locals(&binding.pat, &binding.expr, &inner);
+            steps.push((scrutinee, Some(pattern)));
+        } else {
+            steps.push((lower_expr_with_types(test, &mut inner), None));
+        }
+    }
+    let mut value = success(&mut inner);
+    let count = steps.len();
+    for (test, pattern) in steps.into_iter().rev() {
+        value = if let Some(pattern) = pattern {
+            Expr::MatchValue {
+                scrutinee: Box::new(test),
+                arms: vec![MatchValueArm {
+                    pattern,
+                    guard: None,
+                    value,
+                }],
+            }
+        } else {
+            Expr::Conditional {
+                cond: Box::new(test),
+                then_expr: Box::new(value),
+                else_expr: Box::new(Expr::UnitLit),
+            }
+        };
+    }
+    let fallback = failure();
+    if !matches!(fallback, Expr::BoolLit(_)) {
+        // Close over the pattern bindings before inserting the outer else.
+        // Its references must not see a same-named binding in the chain.
+        crate::core_bindings::normalize_initializer_with_references(
+            &mut value,
+            &bound,
+            &HashMap::new(),
+        );
+    }
+    let mut branch = &mut value;
+    for _ in 0..count {
+        branch = match branch {
+            Expr::MatchValue { arms, .. } => {
+                arms.push(MatchValueArm {
+                    pattern: "_".into(),
+                    guard: None,
+                    value: fallback.clone(),
+                });
+                &mut arms[0].value
+            }
+            Expr::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                **else_expr = fallback.clone();
+                then_expr
+            }
+            _ => unreachable!(),
+        };
+    }
+    Some(value)
+}
+
 /// The loop statement of a `while`. `while let Pat = Expr { ... }` loops
 /// while the value matches: every turn matches the value again and breaks
 /// when it does not, so a `continue` tests the value once more.
 fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, String>) -> Stmt {
+    if let Some(cond) = lower_let_chain(
+        &w.cond,
+        local_types,
+        |inner| Expr::Block {
+            body: lower_block_no_implicit_return_with_types(&w.body, inner),
+            result: Some(Box::new(Expr::BoolLit(true))),
+        },
+        || Expr::BoolLit(false),
+    ) {
+        return Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body: vec![Stmt::If {
+                cond,
+                then_body: vec![],
+                else_body: vec![Stmt::Break],
+            }],
+        };
+    }
     if let syn::Expr::Let(expr_let) = &*w.cond {
         let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
         let body = lower_block_no_implicit_return_with_types(
@@ -4704,6 +4815,36 @@ fn lower_if_with_types(
     out: &mut Vec<Stmt>,
     local_types: &mut HashMap<String, String>,
 ) {
+    if let Some(cond) = lower_let_chain(
+        &eif.cond,
+        local_types,
+        |inner| Expr::Block {
+            body: lower_block_inner_with_types(&eif.then_branch, tail, inner),
+            result: Some(Box::new(Expr::BoolLit(true))),
+        },
+        || Expr::BoolLit(false),
+    ) {
+        // Keep the else body outside the nested matches, even for long
+        // else-if ladders. Its code and its lexical scope occur only once.
+        let else_body = eif
+            .else_branch
+            .as_ref()
+            .map(|(_, branch)| lower_else_body_with_types(branch, local_types, tail))
+            .unwrap_or_default();
+        if tail {
+            // The success block already returns. Only a failed test falls
+            // through, so the enclosing block can see the final return.
+            out.push(Stmt::Expr(cond));
+            out.extend(else_body);
+        } else {
+            out.push(Stmt::If {
+                cond,
+                then_body: vec![],
+                else_body,
+            });
+        }
+        return;
+    }
     // Handle `if let` (condition is Expr::Let)
     if let syn::Expr::Let(expr_let) = &*eif.cond {
         if eif.else_branch.is_none()
@@ -5726,6 +5867,22 @@ fn lower_expr_with_types_inner(
             captures: vec![],
         },
         syn::Expr::If(eif) if !matches!(eif.cond.as_ref(), syn::Expr::Let(_)) => {
+            if let Some(value) = lower_let_chain(
+                &eif.cond,
+                local_types,
+                |inner| lower_block_value(&eif.then_branch, inner),
+                || {
+                    eif.else_branch
+                        .as_ref()
+                        .map(|(_, branch)| lower_match_arm_value(branch, local_types))
+                        .unwrap_or(Expr::Block {
+                            body: vec![],
+                            result: None,
+                        })
+                },
+            ) {
+                return value;
+            }
             Expr::Conditional {
                 cond: Box::new(lower_expr_with_types(&eif.cond, local_types)),
                 then_expr: Box::new(lower_block_value(&eif.then_branch, local_types)),
