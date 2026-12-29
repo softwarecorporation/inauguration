@@ -93,7 +93,7 @@ pub(super) fn infer_call(
     }
     for (((_, declared), actual), arg) in signature.iter().zip(arguments).zip(args) {
         if let Some(actual) = actual {
-            let view = shared_array_argument(declared, actual, arg, result, context);
+            let view = shared_call_argument(declared, actual, arg, result, context);
             let actual = view.as_ref().unwrap_or(actual);
             failures = crate::core_ir::type_proofs::prefer_failure(
                 failures,
@@ -143,7 +143,7 @@ pub(super) fn infer_call(
             return None;
         }
         if let Some(actual) = actual {
-            let view = shared_array_argument(declared, actual, arg, &ret, context);
+            let view = shared_call_argument(declared, actual, arg, &ret, context);
             if !source_argument_agrees(declared, view.as_ref().unwrap_or(actual)) {
                 return Some(Err(source_conflict(
                     declared,
@@ -156,19 +156,43 @@ pub(super) fn infer_call(
     Some(Ok((types, ret)))
 }
 
-// Only project a direct call argument. The array stays live in the caller,
-// and lower_array_call_arg passes its data and length as the slice descriptor.
-// Nested unification and result destinations are not coercion sites.
-fn shared_array_argument(
+// Only project a direct call argument. Nested unification and result
+// destinations must retain their exact source identity.
+fn shared_call_argument(
     declared: &Typ,
     actual: &Typ,
     arg: &Expr,
     result: &Typ,
     context: super::ValueContext<'_>,
 ) -> Option<Typ> {
-    use crate::core_ir::{rust_arrays, rust_references};
-    let (Typ::Named(param), Typ::Named(source), Expr::Unary { op, expr }) = (declared, actual, arg)
-    else {
+    use crate::core_ir::{rust_arrays, source_types};
+    let (Typ::Named(param), Typ::Named(source)) = (declared, actual) else {
+        return None;
+    };
+    let param = rust_references::decode(param)?;
+    let source = rust_references::decode(source)?;
+    if param.mutable || source.mutable {
+        return None;
+    }
+    // A shared String can dereference to str, never the reverse. Both
+    // already use the same string carrier, even through another shared borrow.
+    let wants_str = matches!(&param.referent, Typ::Named(name) if name == source_types::STR);
+    if wants_str || param.referent == Typ::String {
+        let mut value = source.referent;
+        while let Typ::Named(name) = &value
+            && let Some(view) = rust_references::decode(name)
+            && !view.mutable
+        {
+            value = view.referent;
+        }
+        return (value == Typ::String || value == param.referent).then(|| declared.clone());
+    }
+    // The array stays live in the caller. lower_array_call_arg passes its
+    // data and length as the slice descriptor.
+    let Typ::Array(element) = &param.referent else {
+        return None;
+    };
+    let Expr::Unary { op, expr } = arg else {
         return None;
     };
     let Expr::Call { callee, args } = expr.as_ref() else {
@@ -180,10 +204,6 @@ fn shared_array_argument(
     {
         return None;
     }
-    let param = rust_references::decode(param)?;
-    let Typ::Array(element) = &param.referent else {
-        return None;
-    };
     let scalar = |ty: &Typ| {
         matches!(ty, Typ::Bool)
             || matches!(ty, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() || crate::core_ir::rust_floats::is_proof(name))
@@ -197,17 +217,11 @@ fn shared_array_argument(
             return None;
         }
     }
-    let source = rust_references::decode(source)?;
     let Typ::Named(array) = &source.referent else {
         return None;
     };
     let fixed = rust_arrays::decode(array)?;
-    if param.mutable
-        || source.mutable
-        || fixed.length == 0
-        || !owned_type(&fixed.element, 0)
-        || !scalar(&fixed.element)
-    {
+    if fixed.length == 0 || !owned_type(&fixed.element, 0) || !scalar(&fixed.element) {
         return None;
     }
     let view = rust_arrays::slice_type(rust_arrays::SLICE_FROM, source.referent)?;
@@ -269,7 +283,7 @@ fn explicit_call(
     let mut bindings = HashMap::new();
     for (((_, declared), actual), arg) in params.iter().zip(actuals).zip(args) {
         if let Some(actual) = actual {
-            let view = shared_array_argument(declared, actual, arg, &ret, context);
+            let view = shared_call_argument(declared, actual, arg, &ret, context);
             let actual = view.as_ref().unwrap_or(actual);
             failure = crate::core_ir::type_proofs::prefer_failure(
                 failure,

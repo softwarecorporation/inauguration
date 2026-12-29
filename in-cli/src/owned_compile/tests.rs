@@ -13569,6 +13569,7 @@ fn rust_private_module_function_calls_refuse_after_root_binding() {
 #[test]
 fn rust_explicit_generic_calls_preserve_concrete_kinds_and_scopes() {
     for source in [
+        r#"fn size<T>(s:&str,n:T)->i64{s.len() as i64}fn main()->i64{let text="abc".to_string();let alias=&text;size::<u8>(&text,7u8)*10+size(alias,4i64)*4}"#,
         "struct Row{n:i64}impl Row{fn pick<T>(&self,v:T)->T{v}}fn main()->i64{let r=Row{n:7};r.pick::<u8>(20u8) as i64+r.pick(22i64)}",
         "struct Row{n:i64}impl Row{fn read<T>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:21};Row::read::<bool>(&r)+r.read::<u8>()}",
         "type Byte=u8;fn choose<Byte>(value:Byte)->Byte{value}fn main()->i64{if choose::<u16>(65535u16)==65535u16 && Byte::MAX==255u8{42}else{7}}",
@@ -13616,6 +13617,8 @@ fn rust_explicit_generic_calls_preserve_concrete_kinds_and_scopes() {
 #[test]
 fn rust_explicit_generic_type_errors_cannot_disappear_in_cold_branches() {
     for source in [
+        r#"fn read<T>(s:&String,n:T)->T{n}fn main()->i64{read("abc",42i64)}"#,
+        r#"fn read<T>(s:Option<&str>,n:T)->T{n}fn main()->i64{let s="abc".to_string();let v=Some(&s);read::<i64>(v,42i64)}"#,
         "struct Row{n:i64}impl Row{fn pick<T>(&self,v:T)->i64{self.n}}fn main()->i64{let r=Row{n:42};r.pick::<u8>(9i64)}",
         "struct Row{n:i64}impl Row{fn read<T>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:42};r.read::<u8,bool>()}",
         "struct Row{n:i64}impl Row{fn read<T>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:42};r.read()}",
