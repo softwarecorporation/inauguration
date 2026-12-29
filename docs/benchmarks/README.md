@@ -23,6 +23,25 @@ The [comparison runner](../../scripts/benchmarks/compare.py) reverses order each
 
 Set `BENCH_JSON=measurements.json` to save versions and individual samples, `BENCH_RUNS=7` to change repetitions, or `BENCH_IN_BASELINE=/path/to/previous/in` to compare two compilers in the same run. With at least five samples the runner flags non-overlapping ranges as leads for investigation, not statistical proof.
 
+## Compare native Rust, C and `.in` programs
+
+On Apple Silicon, build the [self-hosting `.in` compiler](../../apps/in-compiler-bootstrap/) and compare its verified third generation with the release CLI, rustc and Clang:
+
+```sh
+IN_BIN="$PWD/in-cli/target/release/in"
+IN_BIN="$IN_BIN" bash scripts/check-native-bootstrap.sh --out ./compiler
+BENCH_SUITE=native-rust BENCH_BOOTSTRAP=./compiler BENCH_RUNS=12 \
+  BENCH_JSON=native-rust.json "$IN_BIN" bench --compare
+```
+
+Inauguration and rustc compile the same [Rust source](../../scripts/benchmarks/native-rust/Main.rs). Clang and GCC compile [C](../../scripts/benchmarks/native-rust/Main.c). The bootstrap compiler reads [`.in`](../../scripts/benchmarks/native-rust/Main.in) without a toolchain on its `PATH`. Apple `as` and `ld` run separately. The runner includes both steps in `build_ms` and reports each step for the bootstrap. The CLI also uses the system assembler and linker on macOS. The timed builds exclude building the compilers themselves.
+
+Each fresh executable reads a mode and a seed from stdin. It runs a 6,000,003-step integer recurrence or counts primes through 400,000 + 997 × seed. The runner checks all eight output bytes for both modes with seeds 65 and 122, including warmup. `total_ms` adds the first recurrence launch to the build. `recurrence_user_ms` and `primes_user_ms` measure separate launches with seed 122. They include startup and I/O. The runner computes the reference answers outside the timers.
+
+Set `BENCH_BOOTSTRAP_BASELINE` to include a second verified `.in` compiler. Set `BENCH_GCC` to a GCC executable if `gcc` is an alias for Clang. The runner skips missing peers and reports which compilers ran. This workload needs macOS arm64 because the static Linux backend cannot link `getchar` and `write`.
+
+For an even number of compilers, use a multiple of that number of rounds. For an odd number, double the multiple. In each complete block every compiler runs equally often in every position and immediately after every other compiler. The JSON records versions, input hashes, flags, answers, machine load, run order (warmup first) and individual trials.
+
 ## Apple M5 Pro, 0.9.323
 
 The prime loop used less CPU time than the previous main build. The mixed workload did not improve. Optimized C, Rust and V used less CPU time than In on both workloads.
