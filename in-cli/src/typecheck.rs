@@ -1457,9 +1457,14 @@ impl TypeChecker {
         // Adapter shortcuts can erase a call while resolving the receiver. Only
         // a direct iter().count() may use the original sequence's length.
         let direct_iter_count = matches!(expr, Expr::Call { callee, args }
-            if matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:count")
-                && matches!(args.as_slice(), [Expr::Call { callee, args }]
-                    if args.len() == 1 && matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:iter")));
+        if matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:count")
+            && match args.as_slice() {
+                [Expr::Call { callee, args }] => args.len() == 1
+                    && matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:iter"),
+                // Range receivers already carry the shared iterator proof.
+                [Expr::Unary { op, .. }] => op == crate::core_ir::rust_references::ITER_SHARED,
+                _ => false,
+            });
         let argument_contexts = if policy.floats() {
             rust_floats::argument_contexts(self, expr, expected, facts, env, policy)
         } else {
@@ -2811,11 +2816,29 @@ impl TypeChecker {
                 && let [Expr::Unary { op, expr: source }] = args.as_slice()
                 && op == crate::core_ir::rust_references::ITER_SHARED
             {
+                // array-len reads the sequence descriptor itself. An immediate
+                // borrow can still have its place wrapper at this point.
+                let source = match source.as_ref() {
+                    Expr::Unary { op, expr }
+                        if op == crate::core_ir::rust_references::SHARED_VALUE =>
+                    {
+                        match expr.as_ref() {
+                            Expr::Call { callee, args }
+                                if args.len() == 1
+                                    && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
+                            {
+                                &args[0]
+                            }
+                            other => other,
+                        }
+                    }
+                    other => other,
+                };
                 *expr = Expr::Unary {
                     op: "rust-integer-value-usize".into(),
                     expr: Box::new(Expr::Call {
                         callee: Box::new(Expr::Ident("array-len".into())),
-                        args: vec![(**source).clone()],
+                        args: vec![source.clone()],
                     }),
                 };
             } else if method == "to_vec"

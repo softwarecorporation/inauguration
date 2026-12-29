@@ -14613,6 +14613,8 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
     for source in [
         "fn main()->i64{let rows=vec![1,2];let n=rows.iter().count();if n as f64==2.0f64{42}else{7}}",
         "fn size(a:&[i64])->f32{a.iter().count() as f32}fn main()->i64{if size(&[5,3,9])==3.0f32{42}else{7}}",
+        "fn main()->i64{let a=[4u8,9,2,1];((&a).iter().count()*10+a[1..3].iter().count()) as i64}",
+        "fn main()->i64{let a=vec![17,3,8,1];let mut n=0;let k=(&a[{n+=1;2}..]).iter().count();n*40+k as i64}",
         "static mut CALLS:i64=0;fn make()->Vec<i64>{unsafe{CALLS+=1;}Vec::with_capacity(8)}fn main()->i64{let n=make().iter().count();if n==0usize && unsafe{CALLS}==1{42}else{7}}",
         "fn iter(_a:Vec<i64>)->Vec<i64>{vec![9]}fn count(_a:Vec<i64>)->usize{99usize}fn main()->i64{let a:Vec<i64>=vec![1,2];40+a.iter().count() as i64}",
         "fn main()->i64{40+vec![1,2].iter::<>().count::<>() as i64}",
