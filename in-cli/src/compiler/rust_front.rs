@@ -7049,13 +7049,15 @@ fn main() {
         assert_eq!(
             arms[0].body[1],
             Stmt::Expr(Expr::Call {
-                callee: Box::new(Expr::Ident(format!(
-                    "{}parse",
-                    crate::core_ir::METHOD_PREFIX
-                ))),
+                callee: Box::new(Expr::Unary {
+                    op: crate::core_ir::rust_generics::arguments(&[Typ::Named(
+                        "#rust-integer-u64".into(),
+                    )]),
+                    expr: Box::new(Expr::Ident(format!("{}parse", crate::core_ir::METHOD_PREFIX))),
+                }),
                 args: vec![Expr::Ident("value".into())],
             }),
-            "the pattern binder must not inherit the outer String receiver hint"
+            "the inner receiver must keep its explicit type argument, not the outer String hint"
         );
     }
 
