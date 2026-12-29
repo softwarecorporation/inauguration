@@ -604,6 +604,55 @@ fn array-place() -> void {
   emit("add x0, x1, x0, lsl #3\n");
 }
 
+// For 2^k < d < 2^(k+1), ceil(2^(64+k) / d) has its top bit set.
+// Compute the remaining 63 bits by long division. Comparing r to d - r
+// avoids overflowing a signed word even when d is close to Int::MAX.
+fn reciprocal-low(d: Int, power: Int) -> Int {
+  let r = power - (d - power);
+  let m = 0;
+  let bits = 63;
+  while bits > 0 {
+    m = m + m;
+    if r >= d - r {
+      r = r - (d - r);
+      m = m + 1;
+    } else { r = r + r; }
+    bits = bits - 1;
+  }
+  return m + 1;
+}
+
+fn divide-constant(d: Int, remainder: Bool) -> void {
+  if d == 0 { failure-return(); return; }
+  if d == 1 {
+    if remainder { emit("mov x0, #0\n"); }
+    return;
+  }
+  let power = 1;
+  let shift = 0;
+  while power <= d - power {
+    power = power + power;
+    shift = shift + 1;
+  }
+  emit("mov x1, x0\n");
+  if power == d {
+    // Bias a negative dividend by d - 1 before rounding down.
+    emit("asr x2, x1, #63\n");
+    indexed("add x2, x1, x2, lsr #", 64 - shift, "\n");
+  } else {
+    constant(reciprocal-low(d, power));
+    // Signed multiply-high treats the reciprocal as negative. Adding x1
+    // restores its high bit's contribution before the final shift.
+    emit("orr x0, x0, #0x8000000000000000\nsmulh x2, x1, x0\nadd x2, x2, x1\n");
+  }
+  indexed("asr x2, x2, #", shift, "\n");
+  if power != d { emit("add x2, x2, x1, lsr #63\n"); }
+  if remainder {
+    constant(d);
+    emit("msub x0, x2, x0, x1\n");
+  } else { emit("mov x0, x2\n"); }
+}
+
 fn binary(op: Int) -> Int {
   if spelling(op, "+") { emit("add x0, x1, x0\n"); return 1; }
   if spelling(op, "-") { emit("sub x0, x1, x0\n"); return 1; }
@@ -664,15 +713,19 @@ fn expression(minimum: Int) -> Int {
     } else {
       if rank != 6 || typ != 2 { check(typ, 1); }
       let leaf = leaf-operand(rank);
-      if leaf && rank == 9 && kind() == 2 {
+      if leaf && kind() == 2 && (rank == 9 || spelling(op, "/") || spelling(op, "%")) {
         let value = integer();
-        if value <= 4095 {
-          if spelling(op, "+") { emit("add"); } else { emit("sub"); }
-          indexed(" x0, x0, #", value, "\n");
+        if rank == 10 {
+          divide-constant(value, spelling(op, "%"));
         } else {
-          emit("mov x1, x0\n");
-          constant(value);
-          typ = binary(op);
+          if value <= 4095 {
+            if spelling(op, "+") { emit("add"); } else { emit("sub"); }
+            indexed(" x0, x0, #", value, "\n");
+          } else {
+            emit("mov x1, x0\n");
+            constant(value);
+            typ = binary(op);
+          }
         }
       } else {
         if leaf { emit("mov x1, x0\n"); }

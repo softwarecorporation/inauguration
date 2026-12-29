@@ -138,6 +138,22 @@ fn main() -> Int {
 }
 IN
 
+program constant-divisors 42 '' <<'IN'
+fn check-divisions(x: Int, divisor: Int) -> Bool {
+  if x / 7 != x / divisor || x % 7 != x % divisor { return false; }
+  return x / 8 == x / (divisor + 1) && x % 8 == x % (divisor + 1);
+}
+fn main() -> Int {
+  let max = 9223372036854775807;
+  let min = -9223372036854775807 - 1;
+  if !check-divisions(min, 7) || !check-divisions(max, 7) { return 2; }
+  if !check-divisions(-56, 7) || !check-divisions(-55, 7) { return 3; }
+  if min / 1 != min || max % 1 != 0 || min % 9223372036854775807 != -1 { return 4; }
+  if min / 4611686018427387905 != -1 || max % 2147483647 != 1 { return 5; }
+  return 300 / 7;
+}
+IN
+
 program shadow 102 '' <<'IN'
 fn main() -> Int {
   let x = 9;
