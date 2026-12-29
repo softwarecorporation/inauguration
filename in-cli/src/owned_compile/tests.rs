@@ -9669,7 +9669,8 @@ interface Reader {
 interface Writer {
  fn write(value:Int)->void
 }
-fn main()->Int{return 42;}
+var counter:Int=40;
+fn main()->Int{counter+=1;return counter;}
 "#;
     let canonical = crate::in_canonical::canonicalize_in_source(original).unwrap();
     let plain = "fn main()->Int{return 42;}";
@@ -9710,8 +9711,39 @@ fn main()->Int{return 42;}
                 } else {
                     assert_eq!(&bytes[..4], b"\x7fELF");
                 }
-                let value: serde_json::Value =
+                let mut value: serde_json::Value =
                     serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+                if sci {
+                    let layout: crate::boundary_ir::SciLayout =
+                        serde_json::from_value(value["sci_layout"].clone()).unwrap();
+                    use sha2::Digest;
+                    assert_eq!(
+                        layout.artifact_sha256,
+                        sha2::Sha256::digest(&bytes)
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    );
+                    assert_eq!(layout.image_size, bytes.len() as u64);
+                    assert_eq!(layout.load_base, 0x100000);
+                    assert_eq!(
+                        value["code_sections"],
+                        serde_json::json!([
+                            {"name":".text","offset":layout.text_offset,"size":layout.text_size,"flags":"rx"}
+                        ])
+                    );
+                    assert_eq!(
+                        value["data_sections"],
+                        serde_json::json!([
+                            {"name":".data","offset":layout.data_offset,"size":layout.data_size,"flags":"rw"}
+                        ])
+                    );
+                    assert_eq!(layout.data_size, 8);
+                    assert_eq!((layout.load_base + layout.data_offset) % 4096, 0);
+                    assert_eq!(value["memory"]["static_data"], 8);
+                } else {
+                    assert!(value.get("sci_layout").is_none());
+                }
                 assert_eq!(value["target"], "x86_64-unknown-none");
                 assert_eq!(value["entry"], "main");
                 assert_eq!(
@@ -9729,6 +9761,11 @@ fn main()->Int{return 42;}
                         {"name":"memory","capability_type":"PhysicalMemory","args":["discover","map","protect"]}
                     ])
                 );
+                // Only the declaration metadata is shared between object and
+                // raw SCI artifacts; their lowered byte layouts differ.
+                for field in ["code_sections", "data_sections", "sci_layout", "memory"] {
+                    value.as_object_mut().unwrap().remove(field);
+                }
                 if let Some(expected) = &baseline {
                     assert_eq!(&value, expected);
                 } else {
@@ -10656,6 +10693,134 @@ fn lua_return_inference_refuses_unowned_operator_semantics_before_execution() {
     fs::remove_file(path).unwrap();
 }
 
+#[cfg(feature = "parse-extended")]
+#[test]
+fn objective_c_class_messages_execute_owned_bodies() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (file, source, expected) in [
+        (
+            "class.m",
+            r#"
+            @interface Scale
+            + (int)scale:(int)n by:(int)k;
+            @end
+            @implementation Offset
+            + (int)value { return 7; }
+            @end
+            @implementation Scale
+            + (int)scale:(int)n by:(int)k {
+                int result = n * k;
+                if (result > 10) return result - [self value];
+                return 0;
+            }
+            + (int)value { return 3; }
+            @end
+            int main(void) { return [Scale scale:[Offset value] by:5]; }
+        "#,
+            32,
+        ),
+        (
+            "mixed.mm",
+            r#"
+            constexpr int adjustment = 5;
+            extern "C" constexpr int twice(int x) { return x * 2; }
+            @implementation Score
+            + (int)adjust:(int)x { return twice(x) + adjustment; }
+            @end
+            int main() { return [Score adjust:19]; }
+        "#,
+            43,
+        ),
+    ] {
+        let path = temp_path(file);
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(
+            report.success && report.execution_started,
+            "{file}: {report:?}"
+        );
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{report:?}"
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn objective_c_rejects_unsupported_dispatch_before_execution() {
+    for file in ["reject.m", "reject.mm"] {
+        let path = temp_path(file);
+        for (source, diagnostic) in [
+            (
+                "int main(){return [receiver performAction];}",
+                "dynamic dispatch",
+            ),
+            (
+                "int main(){@autoreleasepool {return 2;}}",
+                "@autoreleasepool",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} @end int main(){int A=1;return [A value];}",
+                "shadowed",
+            ),
+            (
+                "@interface A + (int)value; @end int main(){return [A value];}",
+                "unresolved",
+            ),
+            (
+                "@interface A + (int)value; @end @implementation A + (double)value{return 2.5;} @end int main(){return 1;}",
+                "conflicting",
+            ),
+            (
+                "@implementation A - (int)value{return 2;} @end int main(){return 0;}",
+                "instance method",
+            ),
+            (
+                "@implementation A + (id)value{return 2;} @end int main(){return 0;}",
+                "method type",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} @end int main(){return [A value:3];}",
+                "objc.A.value:",
+            ),
+            (
+                "@implementation A + (int)value{return 2;} + (int)value{return 3;} @end int main(){return [A value];}",
+                "duplicate",
+            ),
+        ] {
+            fs::write(&path, source).unwrap();
+            let report = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            assert!(
+                !report.success && !report.execution_started && report.eval_result.is_none(),
+                "{report:?}"
+            );
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|s| s.contains(diagnostic)),
+                "{source}: {report:?}"
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn objective_c_free_functions_normalize_numeric_values_without_runtime_support() {
     if !super::jit::host_supports_jit() {
@@ -10688,9 +10853,12 @@ fn objective_c_free_functions_normalize_numeric_values_without_runtime_support()
             );
         }
     }
-    for source in [
-        "int main(){return objc_runtime_missing();}",
-        "int main(){return [receiver performAction];}",
+    for (source, reason) in [
+        ("int main(){return objc_runtime_missing();}", "verify-"),
+        (
+            "int main(){return [receiver performAction];}",
+            "frontend-parse-failed",
+        ),
     ] {
         fs::write(&path, source).unwrap();
         for profile in [
@@ -10709,7 +10877,7 @@ fn objective_c_free_functions_normalize_numeric_values_without_runtime_support()
                 report
                     .reason_code
                     .as_deref()
-                    .is_some_and(|code| code.starts_with("verify-")),
+                    .is_some_and(|code| code.starts_with(reason)),
                 "{report:?}"
             );
         }
@@ -14100,6 +14268,7 @@ fn nine_argument_c_externs_work_with_and_without_a_rust_dependency() {
                 report.success && report.rust_crate == rust,
                 "expected {expected}: {report:?}"
             );
+            assert_eq!(report.wide_externs, [("ninth".to_string(), 9)]);
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             {
                 let harness = folder.join("check.c");
@@ -14160,7 +14329,12 @@ fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
         assert!(!failed.success && failed.rust_crate, "{failed:?}");
     }
 
-    fs::write(&source, "fn main() -> Int { return 1; }").unwrap();
+    fs::write(&source, r#"
+extern c fn eight(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int
+extern c fn ten(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int
+fn local(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int { return i; }
+fn main() -> Int { return 1; }
+"#).unwrap();
     for contents in [
         "name: sample\nversion: 0.1.0\ndependencies:\n  serde:\n    kind: cargo\n    version: 1.0\n",
         PLAIN,
@@ -14195,18 +14369,17 @@ fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
             linked.success && linked.cache_hit && linked.rust_crate,
             "{linked:?}"
         );
-        assert!(
-            serde_json::to_value(&linked)
-                .unwrap()
-                .get("rust_crate")
-                .is_none()
-        );
+        assert_eq!(linked.wide_externs, [("ten".to_string(), 10)]);
+        let json = serde_json::to_value(&linked).unwrap();
+        assert!(json.get("rust_crate").is_none());
+        assert!(json.get("wide_externs").is_none());
         fs::write(&manifest, PLAIN).unwrap();
         let plain = compile_owned(&request);
         assert!(
             plain.success && plain.cache_hit && !plain.rust_crate,
             "{plain:?}"
         );
+        assert_eq!(plain.wide_externs, linked.wide_externs);
     }
     fs::remove_dir_all(workspace).unwrap();
 }

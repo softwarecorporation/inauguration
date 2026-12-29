@@ -42,12 +42,13 @@ pub struct NativeObjectArtifact {
 }
 
 pub fn emit_native_object(request: &NativeObjectRequest<'_>) -> Option<NativeObjectArtifact> {
-    try_emit_native_object(request).ok().flatten()
+    try_emit_native_object(request, false).ok().flatten()
 }
 
 /// Distinguish unsupported target selection from a selected backend's failure.
 pub(crate) fn try_emit_native_object(
     request: &NativeObjectRequest<'_>,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     struct WidthGuard(bool);
     impl Drop for WidthGuard {
@@ -58,7 +59,7 @@ pub(crate) fn try_emit_native_object(
     let _width = WidthGuard(crate::native_emit::x86_64::is_32bit());
     match (request.target_triple, request.linkage) {
         (ELF_LINUX_TRIPLE | ANDROID_X86_64, NativeLinkage::StaticLib) => {
-            emit_x86_64_elf_object(request)
+            emit_x86_64_elf_object(request, package_program)
         }
         (ELF_LINUX_TRIPLE, NativeLinkage::Executable) => {
             emit_x86_64_elf_executable(request).map(Some)
@@ -134,7 +135,7 @@ fn emit_thumbv8m_freestanding_object(
         runtime_level: "freestanding-none",
         reason_code: "native-thumbv8m-main-none-eabi-freestanding",
         reason: "inauguration owns ELF32 Thumb-2 freestanding object emission with real Core IR lowering for the owned scalar subset on thumbv8m.main-none-eabi",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     })
 }
 
@@ -152,7 +153,7 @@ fn emit_x86_64_pe_executable(request: &NativeObjectRequest<'_>) -> NativeObjectA
     }
 }
 
-fn x86_object_bytes(
+pub(crate) fn x86_object_bytes(
     result: &crate::native_emit::x86_64_lower::X86_64CompileResult,
     exports: &[(String, u32)],
     is_64: bool,
@@ -193,11 +194,16 @@ fn x86_object_bytes(
 
 fn emit_x86_64_elf_object(
     request: &NativeObjectRequest<'_>,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     crate::native_emit::x86_64::set_32bit(false);
     let mut result = lower_native_module(request.module, request.entry)?;
-    // The program supplies its own main. Adapt only symbols the library exports.
-    result.exports.retain(|(name, _)| name != "main");
+    // A library leaves main to its caller. The program object is that caller.
+    if package_program {
+        result.exports = vec![(request.entry.to_string(), result.entry_offset)];
+    } else {
+        result.exports.retain(|(name, _)| name != "main");
+    }
     if request.target_triple == ANDROID_X86_64 {
         if !result.absolute_refs.is_empty() {
             return Err("Android shared objects cannot contain absolute text relocations".into());
@@ -212,7 +218,10 @@ fn emit_x86_64_elf_object(
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration lowers x86_64 ELF objects with writable data, section-relative absolute references and external call relocations",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            result.exports.iter().map(|(name, _)| name.as_str()),
+        )),
     }))
 }
 
@@ -285,7 +294,7 @@ fn emit_aarch64_elf_object(
             NATIVE_OBJECT_SUBSET
         },
         reason: "inauguration emits ELF64 AArch64 relocatable objects with real Core IR function bodies and every function exported",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     }))
 }
 
@@ -332,7 +341,7 @@ fn emit_arm32_elf_object(request: &NativeObjectRequest<'_>) -> Option<NativeObje
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration owns ELF32 ARM relocatable object emission for const-evaluable scalar entry functions on this target",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     })
 }
 
@@ -443,7 +452,10 @@ fn emit_aarch64_macho_archive(
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration emits Mach-O static archives containing real AArch64 Core IR function bodies and external call relocations",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            image.exports.iter().map(|e| e.name.as_str()),
+        )),
     }))
 }
 
@@ -492,7 +504,10 @@ fn emit_x86_64_freestanding_object(
         } else {
             "inauguration owns ELF64 x86_64 relocatable function bodies, writable data and code/data relocations"
         },
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            result.exports.iter().map(|(name, _)| name.as_str()),
+        )),
     }))
 }
 
@@ -520,7 +535,15 @@ fn emit_wasm32_module(request: &NativeObjectRequest<'_>) -> Option<NativeObjectA
     })
 }
 
-fn object_abi_manifest(request: &NativeObjectRequest<'_>) -> String {
+fn elf_exports(object: &ElfObject) -> impl Iterator<Item = &str> {
+    std::iter::once(object.export_name.as_str())
+        .chain(object.exports.iter().map(|(name, _)| name.as_str()))
+}
+
+fn object_abi_manifest<'a>(
+    request: &NativeObjectRequest<'_>,
+    exports: impl IntoIterator<Item = &'a str>,
+) -> String {
     boundary_emit::emit_abi_manifest_with_package(
         &BoundaryModule {
             abi_version: IN_ABI_VERSION,
@@ -529,7 +552,7 @@ fn object_abi_manifest(request: &NativeObjectRequest<'_>) -> String {
                 .effective_module_id(request.module_id)
                 .to_string(),
             layouts: Vec::new(),
-            symbols: Vec::new(),
+            symbols: crate::native_emit::lower::boundary_symbols(request.module, exports),
             allocators: Vec::new(),
             layout_hash: String::new(),
         }
@@ -653,7 +676,10 @@ mod tests {
 
     #[test]
     fn dispatches_x86_64_staticlib_object() {
-        let module = scalar_answer_module();
+        let module = crate::in_lang_parse::parse_in_source(
+            "fn answer() -> Int { return 42; }\nfn main() -> Int { return answer(); }",
+        )
+        .unwrap();
         let request = NativeObjectRequest {
             target_triple: ELF_LINUX_TRIPLE,
             linkage: NativeLinkage::StaticLib,
@@ -674,7 +700,9 @@ mod tests {
                 .windows(8)
                 .any(|w| w == [0x48, 0xB8, 42, 0, 0, 0, 0, 0])
         );
-        assert!(artifact.abi_manifest.is_some());
+        let abi: BoundaryModule = serde_json::from_str(&artifact.abi_manifest.unwrap()).unwrap();
+        assert_eq!(abi.layout_hash, abi.compute_layout_hash());
+        assert!(matches!(abi.symbols.as_slice(), [symbol] if symbol.name == "answer"));
     }
 
     #[test]
@@ -704,15 +732,18 @@ mod tests {
             let mut module = parse_in_library_source(source).unwrap();
             let _guard = SignatureGuard::lend(lower_module(&mut module, false).unwrap());
             for target_triple in [ANDROID_X86_64, "x86_64-apple-darwin"] {
-                let error = try_emit_native_object(&NativeObjectRequest {
-                    target_triple,
-                    linkage: NativeLinkage::StaticLib,
-                    entry: "take",
-                    exit_code: 0,
-                    module: &module,
-                    module_id: "App",
-                    base: None,
-                })
+                let error = try_emit_native_object(
+                    &NativeObjectRequest {
+                        target_triple,
+                        linkage: NativeLinkage::StaticLib,
+                        entry: "take",
+                        exit_code: 0,
+                        module: &module,
+                        module_id: "App",
+                        base: None,
+                    },
+                    false,
+                )
                 .err()
                 .expect("unsafe record ABI");
                 assert!(error.contains(expected), "{source}: {error}");
@@ -766,7 +797,7 @@ mod tests {
                     assert!(emit_native_object(&request).is_some(), "{source}");
                     continue;
                 }
-                let error = try_emit_native_object(&request)
+                let error = try_emit_native_object(&request, false)
                     .err()
                     .expect("unrecorded float ABI");
                 assert!(
@@ -842,7 +873,7 @@ mod tests {
         assert!(matches!(try_emit_native_object(&NativeObjectRequest {
             target_triple: "x86_64-apple-ios",
             ..request
-        }), Err(reason) if reason.contains("absolute relocations")));
+        }, false), Err(reason) if reason.contains("absolute relocations")));
     }
 
     #[test]
@@ -851,15 +882,18 @@ mod tests {
             "var count: Int = 3;\nfn answer() -> Int { return count; }",
         )
         .unwrap();
-        let result = try_emit_native_object(&NativeObjectRequest {
-            target_triple: "x86_64-apple-darwin",
-            linkage: NativeLinkage::StaticLib,
-            entry: "answer",
-            exit_code: 0,
-            module: &module,
-            module_id: "App",
-            base: None,
-        });
+        let result = try_emit_native_object(
+            &NativeObjectRequest {
+                target_triple: "x86_64-apple-darwin",
+                linkage: NativeLinkage::StaticLib,
+                entry: "answer",
+                exit_code: 0,
+                module: &module,
+                module_id: "App",
+                base: None,
+            },
+            false,
+        );
         assert!(matches!(result, Err(reason) if reason.contains("writable data")));
     }
 
@@ -1045,15 +1079,18 @@ mod tests {
     fn assert_arm64_elf_refusal(source: &str, targets: &[&str], expected: &str) {
         let module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
         for &target_triple in targets {
-            let error = try_emit_native_object(&NativeObjectRequest {
-                target_triple,
-                linkage: NativeLinkage::StaticLib,
-                entry: "answer",
-                exit_code: 0,
-                module: &module,
-                module_id: "App",
-                base: None,
-            })
+            let error = try_emit_native_object(
+                &NativeObjectRequest {
+                    target_triple,
+                    linkage: NativeLinkage::StaticLib,
+                    entry: "answer",
+                    exit_code: 0,
+                    module: &module,
+                    module_id: "App",
+                    base: None,
+                },
+                false,
+            )
             .err();
             assert!(
                 error.as_deref().is_some_and(|e| e.contains(expected)),
@@ -1482,7 +1519,7 @@ mod detailed_object_failure_tests {
                 module_id: "diagnostics",
                 base: None,
             };
-            let error = match try_emit_native_object(&request) {
+            let error = match try_emit_native_object(&request, false) {
                 Err(error) => error,
                 _ => panic!("selected backend must retain its Float ABI failure"),
             };
@@ -1513,7 +1550,7 @@ mod detailed_object_failure_tests {
                 module_id: "diagnostics",
                 base: None,
             };
-            let artifact = try_emit_native_object(&request).unwrap();
+            let artifact = try_emit_native_object(&request, false).unwrap();
             assert_eq!(artifact.is_some(), supported, "{target}");
             if let Some(artifact) = artifact {
                 assert_eq!(&artifact.bytes[..4], b"\x7fELF");

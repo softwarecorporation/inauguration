@@ -356,11 +356,22 @@ fn parse_run_subcommand_defaults() {
 fn parse_bench_subcommand_defaults() {
     let cli = Cli::try_parse_from(["in", "bench"]).expect("cli parse");
     match cli.command {
-        Commands::Bench { metrics } => {
-            assert_eq!(metrics, ".brisk/hotreload/metrics/latest.ndjson");
+        Commands::Bench { metrics, compare } => {
+            assert!(!compare);
+            assert!(metrics.is_none());
         }
         _ => panic!("expected bench command"),
     }
+}
+
+#[test]
+fn bench_compare_excludes_metrics_file() {
+    let cli = Cli::try_parse_from(["in", "bench", "--compare", "--metrics", "x"]).unwrap();
+    let err = cli.command.execute(std::path::Path::new(".")).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("--compare conflicts with --metrics")
+    );
 }
 
 #[test]

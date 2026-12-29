@@ -1,0 +1,8 @@
+priv fn magnitude(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn main() -> u8 {
+    let total: i64 = magnitude(-20) + magnitude(22)
+    if total == 42 { 42 } else { 1 }
+}

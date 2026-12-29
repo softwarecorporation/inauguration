@@ -50,6 +50,8 @@ pub enum OwnedEmit {
     Sci { base: u64 },
     /// Emit a Linux executable that writes its typed result to descriptor 3.
     ResultChannel,
+    /// Emit the program object that supplies `main` to the package linker.
+    PackageProgram,
 }
 
 /// Value an executed entry point produced, in the shape the source declared.
@@ -110,6 +112,10 @@ pub struct OwnedCompileReport {
     /// compares this with the package it prepared, even on a cache hit.
     #[serde(skip)]
     pub rust_crate: bool,
+    /// Bodyless declarations over eight parameters, before link resolution.
+    /// Neither a reference nor a provider is implied by a declaration.
+    #[serde(skip)]
+    pub wide_externs: Vec<(String, usize)>,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -776,6 +782,18 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.call_edge_count = verify_report.call_edges.len();
     }
 
+    if request.target == CompileTarget::Native && request.linkage == NativeLinkage::StaticLib {
+        for decl in &module.decls {
+            if let Decl::Function {
+                name, params, body, ..
+            } = decl
+                && body.is_empty()
+                && params.len() > 8
+            {
+                report.wide_externs.push((name.clone(), params.len()));
+            }
+        }
+    }
     if reuse_cache
         && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
         && cached.success
@@ -802,6 +820,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             if artifact_present {
                 cached.cache_hit = true;
                 cached.rust_crate = report.rust_crate;
+                cached.wide_externs = report.wide_externs;
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
@@ -883,16 +902,21 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             }
         };
         crate::native_emit::x86_64::set_32bit(false);
-        match crate::native_emit::sci::emit_sci_binary(&module, entry_name, base) {
-            Ok(bytes) => {
-                if let Err(err) = std::fs::write(out_path, &bytes) {
+        match crate::native_emit::sci::emit_sci_image(&module, entry_name, base) {
+            Ok(image) => {
+                if let Err(err) = std::fs::write(out_path, &image.bytes) {
                     let err = format!("write SCI binary `{}`: {err}", out_path.display());
                     report.reason_code = Some("sci-write-failed".to_string());
                     report.reason = Some(err.clone());
                     report.error = Some(err);
                     return finalize_report(report, started, &cwd, &frontend_hash);
                 }
-                metadata::emit_component_metadata_sidecar(&module, entry_name, out_path);
+                metadata::emit_component_metadata_with_layout(
+                    &module,
+                    entry_name,
+                    out_path,
+                    Some(&image.layout),
+                );
                 report.success = true;
                 report.backend_level = "owned-native-subset-freestanding".to_string();
                 report.runtime_level = "sci-component".to_string();

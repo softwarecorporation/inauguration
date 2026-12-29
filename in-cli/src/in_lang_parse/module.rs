@@ -408,6 +408,7 @@ fn finalize_in_module(
     }
     desugar_method_calls(&mut module);
     inline_constants(&mut module, keep_int_tables);
+    super::record_view::lower(&mut module)?;
     validate_module(&module, require_main)?;
     Ok(module)
 }

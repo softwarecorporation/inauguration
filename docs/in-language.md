@@ -145,6 +145,189 @@ fn main() -> String { return demo_greet("Ada"); }
 
 Which JavaScript this runs is listed in [Language fronts](languages.md#npm-packages).
 
+### Rust crates in native packages
+
+A package in `.in` can depend on a crate of Rust. Cargo fetches the crates and
+compiles them into one static library, `in build` links that library with the
+program it compiles, and the program calls a function of a crate through
+`extern c fn`.
+
+Run `in build --path . --out ./demo` in a directory with this `inauguration.package`.
+If the directory also contains `Cargo.toml`, the directory build selects Cargo.
+Pass `--path main.in` to build the `.in` program instead.
+Selecting a file still honors its nearest valid package manifest. Cargo can
+run dependency build scripts even when that file calls no crate functions.
+To build a self-contained file without those dependencies, copy it outside
+the package tree first.
+Without Cargo or a foreign stage, a valid package entry takes precedence over
+`src/main.rs`, `src/lib.rs`, `main.rs` and `lib.rs`. If the manifest is malformed
+or its entry is missing, the directory build still checks those Rust files.
+An explicit `.in` file can build on its own under a malformed manifest. The
+compiler warns that package dependencies are unavailable. A valid manifest
+with an invalid Rust dependency still fails the build.
+
+If the manifest changes while the build waits for the package lock or links
+the program, retry the build. A failed link leaves the previous executable intact.
+
+```yaml
+name: demo
+version: 0.1.0
+entry: main.in
+dependencies:
+  adder:
+    kind: rust
+    version: =0.1.0
+    source: path:./adder
+```
+
+The key names the crate. `kind` names the language of the dependency, so that
+another language can take the same place later, and `version` is a requirement
+of Cargo. A crate comes from one of three places:
+
+* A local folder containing the crate's `Cargo.toml`: `source: path:<folder>`.
+  Relative paths start beside `inauguration.package`. Absolute paths, `..` and
+  symlinks can point outside the repository. Check that you trust the crate at
+  the resolved path before building.
+* crates.io: neither `source` nor `rev`. `=0.1.0` asks for that version and
+  `0.1.0` for a release that is compatible with it.
+* A repository at one commit: `source` is the URL of the repository and `rev`
+  is the hash of the commit, with all of its 40 digits. Cargo finds the crate in
+  the workspace of the repository.
+
+When a crate hides its C functions behind features, name them under the
+dependency with `build:` and, indented below it, `features:` and the names
+separated by commas. `in install` leaves a Rust dependency alone: nothing of it
+is installed before a build. Build only packages that you trust, because Cargo
+runs the build scripts and the procedural macros of a crate.
+
+A crate must be a library that Cargo can depend on. For one safe Rust function
+with the signature `fn(&[u8]) -> u32`, the build can generate a C wrapper:
+
+```yaml
+dependencies:
+  crc32fast:
+    kind: rust
+    version: =1.5.0
+    build:
+      bytes-u32: hash
+```
+
+Declare `extern c fn in_bytes_crc32fast_hash(word: Int, count: Int) -> Int;`.
+The wrapper passes the first `count` bytes of `word` in little-endian order.
+For example, `in_bytes_crc32fast_hash(16711745, 3)` hashes `[65, 0, 255]` and
+returns `2736509288`. Counts outside 0 through 8 return `-1` without calling
+Rust. Use a single ASCII function name at the crate root. In the wrapper name,
+replace hyphens in the crate name with underscores.
+
+For other functions, the crate must export a C interface: a symbol that keeps its
+name and takes and returns C-compatible values. In `adder/src/lib.rs` (Rust
+2021 edition; use `#[unsafe(no_mangle)]` in the 2024 edition):
+
+```rust
+#[no_mangle]
+pub extern "C" fn adder_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+```
+
+Inauguration reads neither a header nor the Rust source of the crate. Write the
+signature into the program, in `main.in` or in a file that it imports:
+
+```in
+extern c fn adder_add(a: Int, b: Int) -> Int;
+
+fn main() -> Int { return adder_add(19, 23); }
+```
+
+`./demo` exits with 42. Match the order and the width of the arguments to the
+Rust export. On every target a crate function takes at most eight arguments.
+On Linux x86-64, `in build` uses the linker's cross-reference table (`--cref`)
+to enforce this limit on calls resolved from the Cargo archive. Unused
+declarations and calls to separate C libraries do not count. Apple Silicon
+currently limits all external calls to eight arguments.
+Each argument and the result must be an `Int`, which carries an `i64` or an
+address on these 64-bit targets. This package calling convention does not pass
+floats in floating-point registers, so a crate function must neither take nor
+return a float. Keep pointers valid for the duration of the call and prevent
+Rust panics from crossing the C interface. A missing export fails at link time.
+
+The program is compiled to a native object, which `cc` links with the library.
+No JIT runs it and none of the runtime that `in execute` lends a program is
+linked into it, so it can call its own functions and the C functions that it
+declares, such as those of the C library, and nothing else.
+The [package test](../fixtures/rust-package/README.md) uses a field survey
+screen written for the test. `scripts/check-rust-package-inuit.sh` builds the
+program and compares its output with the picture that `inuit render` writes.
+
+`in build` builds these packages on Apple Silicon macOS and on x86-64 Linux, and
+needs Cargo and `cc`. Without `--out` the program is written to `.build/rust/app`.
+Choose a custom output outside `.build/rust`. The rest of that directory is
+reserved for the build lock, compiler output and Cargo files.
+Cargo keeps its lockfile and what it compiled in `.build/rust`, so a second build
+compiles no crate that did not change. `--release` builds the crates in the
+release profile of Cargo. For hosted programs use `in build`. `in execute`
+refuses a program with Rust dependencies, and `--result-channel` is not supported.
+
+### Freestanding Rust and C++ in x86-64 boot images
+
+`in compile --emit boot` reads the nearest `inauguration.package` above the
+`.in` file when you explicitly select `x86_64-unknown-none`. For example:
+
+```yaml
+name: kernel
+version: 0.1.0
+dependencies:
+  adder:
+    kind: rust
+    version: 0.1.0
+    source: path:./adder
+  adjust:
+    kind: cpp
+    version: 0.1.0
+    source: path:./adjust.cpp
+```
+
+Export unmangled C functions from both libraries. Match each `.in` `Int` to
+Rust `i64` or C++ `int64_t`. The linker checks names, not signatures. Keep
+the interface to scalar integers; C++ classes and Rust types stay inside
+their libraries.
+
+```in
+extern c fn rust_add(x: Int, y: Int) -> Int;
+extern c fn adjust(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return rust_add(adjust(x), 16); }
+```
+
+```sh
+in compile --path kernel.in --entry kernel-entry --emit boot \
+  --trampoline trampoline.bin --target native --target-triple x86_64-unknown-none \
+  --linkage static-lib --out kernel.bin
+```
+
+Use a 4096-byte trampoline that enters long mode and calls the SCI jump at
+0x101000 with a System V stack. Inauguration emits the kernel object. On
+x86-64 Linux, GNU `ld` links it statically and `objcopy` extracts the code
+and writable data. Only `.in` functions appear in the kernel export table.
+Reserve `.build/boot` for intermediate files. Build only trusted packages:
+Cargo build scripts run on the host.
+
+- Rust uses the same dependency sources and features as hosted builds. Install
+  `rustup target add x86_64-unknown-none`. Supply `#![no_std]` library crates
+  with an rlib target and compatible default features. The generated release
+  staticlib supplies one panic handler that spins forever. No unwinding,
+  allocator or hosted native libraries are supplied.
+- Each `kind: cpp` names one local `.cc`, `.cpp`, `.cxx` or `.a` file. `g++`
+  compiles sources as freestanding C++17 without exceptions, RTTI, vector
+  registers or the red zone. Supply archives built for the same ABI. There
+  is no C++ package fetch, startup code, TLS or global constructor support.
+- The link supplies no libc or C++ runtime. Provide any needed memory routines
+  or other symbols explicitly. A missing symbol in live code fails the link
+  before the previous image is replaced. Regular object emission and dynamic
+  SCI emission do not perform this package link.
+
+`scripts/check-boot-package.sh` boots Rust-only, mixed and archive-only
+examples with NASM and QEMU and checks missing runtime diagnostics.
+
 ### Types, constants, variables
 
 ```in
@@ -376,6 +559,38 @@ fn halt_loop() -> void {
 ```
 
 `load*` / `store*`, `inb` / `outb`, `hlt`, `sti`, `cli`, and friends target freestanding emit paths; availability depends on target and type support in `native-emit`.
+
+### Named fields over an existing buffer
+
+Use `view64` for a native 64-bit word layout such as this x86_64 syscall frame:
+
+```in
+struct Frame {
+  Int nr; Int a1; Int a2; Int a3; Int a4;
+  Int a5; Int a6; Int userRsp; Int flags;
+}
+
+fn sanitize(frame: Int) -> Int {
+  let saved = view64(Frame, frame, 72);
+  saved.flags = (saved.flags & 0x8d5) | 2;
+  return saved.nr;
+}
+```
+
+The compiler checks that the byte count is an integer literal or an inlined
+literal constant equal to the size of the whole record. Declare one `Int` per
+eight bytes in memory order, with unique names and no implicit padding. Here
+`nr` starts at byte 0 and `flags` at byte 64. Name any reserved words explicitly.
+
+The local evaluates the address once. Reads and assignments (including `|=`)
+use `load64` and `store64` on the original buffer. No record is allocated or
+copied. Use the fields directly; you cannot reassign or pass the view itself.
+Pass the address to another function if it needs its own view.
+
+**The caller guarantees the memory is valid.** Check dynamic lengths before
+binding. The compiler rejects null, misaligned or wrapping literal addresses,
+but does not check a runtime address, actual allocation size or lifetime. Keep
+the entire range eight-byte aligned, live and accessible for every access.
 
 ### Expressions and operators
 

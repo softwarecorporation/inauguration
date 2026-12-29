@@ -4,6 +4,173 @@
 ))]
 
 use std::process::Command;
+
+#[test]
+fn indexed_float_bits_emit_linkable_words_and_report_invalid_input() {
+    let root = std::env::temp_dir().join(format!("in-word-bits-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("probe.in"),
+        "fn probe(q: Int) -> f32 { return f32_from_bits(q[0]); }
+         fn second(q: Int) -> f32 { return f32_from_bits(q[1]); }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("invalid.in"),
+        "fn probe(q: Int) -> f32 { return f32_from_bits(q > 0); }",
+    )
+    .unwrap();
+    for (target, artifact, magic) in [
+        ("aarch64-apple-darwin", "probe.a", b"!<arch>\n".as_slice()),
+        ("x86_64-unknown-none", "probe.o", b"\x7fELF".as_slice()),
+    ] {
+        let compile = |source: &str, out: &str| {
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .current_dir(&root)
+                .args([
+                    "compile",
+                    "--path",
+                    source,
+                    "--target",
+                    "native",
+                    "--target-triple",
+                    target,
+                    "--linkage",
+                    "static-lib",
+                    "--profile",
+                    "lean",
+                    "--out",
+                    out,
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["success"], output.status.success(), "{output:?}");
+            report
+        };
+        let report = compile("probe.in", artifact);
+        assert_eq!(report["success"], true, "{report}");
+        assert!(
+            std::fs::read(root.join(artifact))
+                .unwrap()
+                .starts_with(magic)
+        );
+        let refused = compile("invalid.in", "invalid.out");
+        assert_eq!(refused["reason_code"], "verify-type-mismatch", "{refused}");
+        assert_eq!(refused["success"], false);
+        assert!(!root.join("invalid.out").exists());
+    }
+    // The guest returns software doubles in integer registers. Apple uses C floats.
+    std::fs::write(
+        root.join("caller.c"),
+        r#"
+        #ifdef __APPLE__
+        typedef float result;
+        #else
+        typedef unsigned long result;
+        #endif
+        extern result probe(long *), second(long *);
+        int main(void) {
+            long words[] = {0x404000003f800000L, 0x40800000c0200000L};
+            #ifdef __APPLE__
+            return probe(words) != 1.0f || second(words) != -2.5f;
+            #else
+            return probe(words) != 0x3ff0000000000000UL || second(words) != 0xc004000000000000UL;
+            #endif
+        }
+    "#,
+    )
+    .unwrap();
+    let input = if cfg!(target_os = "macos") {
+        "probe.a"
+    } else {
+        "probe.o"
+    };
+    assert!(
+        Command::new("cc")
+            .current_dir(&root)
+            .args(["caller.c", input, "-o", "caller"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(root.join("caller"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn selected_conformance_recovers_from_rejected_edits_without_stale_success() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-recovery-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for dir in ["in-cli", "scripts", "conformance"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("in-cli/Cargo.toml"), "").unwrap();
+    fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/run-conformance.sh"),
+        root.join("scripts/run-conformance.sh"),
+    )
+    .unwrap();
+    let fixture = "conformance/main.in";
+    let source = root.join(fixture);
+    let skipped = root.join("conformance/skipped.txt");
+    let program = root.join("program");
+    let run = |args: &[&str], success: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .env("IN_BIN", env!("CARGO_BIN_EXE_in"))
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    let test = ["test", fixture];
+    let build = ["build", "--path", fixture, "--out", "program"];
+    let check = |value| {
+        fs::write(
+            &source,
+            format!("// @expect result: {value}\nfn main() -> Int {{ return {value}; }}"),
+        )
+        .unwrap();
+        let report = run(&test, true);
+        assert!(
+            report.contains(&format!("PASS result: {value}")),
+            "{report}"
+        );
+        assert!(report.contains("TOTAL: 1"));
+        run(&build, true);
+        assert_eq!(Command::new(&program).status().unwrap().code(), Some(value));
+    };
+    check(37);
+    let accepted = fs::read(&program).unwrap();
+    fs::write(
+        &source,
+        "// @expect result: 37\nfn main() -> Int { return 19; }",
+    )
+    .unwrap();
+    let failure = run(&test, false);
+    assert!(failure.contains("expected 37, got Int(19)"), "{failure}");
+    fs::write(&skipped, fixture).unwrap();
+    let empty = run(&test, false);
+    assert!(empty.contains("TOTAL: 0") && empty.contains("No conformance fixtures selected"));
+    fs::remove_file(skipped).unwrap();
+    fs::write(&source, "fn main() -> Int { return 37;").unwrap();
+    assert!(run(&test, false).contains("FAIL parse"));
+    assert!(run(&build, false).contains("incomplete declaration"));
+    assert_eq!(fs::read(&program).unwrap(), accepted);
+    check(73);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn self_host_gate_rejects_ir_only_success() {
     let stamp = std::time::SystemTime::now()
@@ -78,6 +245,46 @@ fn self_host_gate_rejects_ir_only_success() {
         }
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_in_runs_without_an_external_toolchain() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-standalone-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance");
+    // Both programs must work independently of which operations --emit c supports.
+    for (fixture, expected) in [
+        ("types/float32-arithmetic.in", 7),
+        ("classes/class-array-repeat.in", 42),
+    ] {
+        fs::copy(fixtures.join(fixture), root.join("main.in")).unwrap();
+        let cli = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .current_dir(&root)
+                .env("PATH", &root)
+                .args(args)
+                .args(["--path", "main.in"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{fixture}: {output:?}");
+            output.stdout
+        };
+        let jit = cli(&["compile", "--target", "jit", "--out", "/dev/null", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&jit).unwrap();
+        assert_eq!(report["execution_started"], true, "{fixture}: {report}");
+        assert_eq!(
+            report["eval_result"]["Int"], expected,
+            "{fixture}: {report}"
+        );
+        cli(&["build", "--out", "program"]);
+        let native = root.join("program");
+        let status = Command::new(&native).env("PATH", &root).status().unwrap();
+        assert_eq!(status.code(), Some(expected), "{fixture}");
+        fs::remove_file(native).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

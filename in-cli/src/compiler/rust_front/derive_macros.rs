@@ -1589,7 +1589,8 @@ mod tests {
             .unwrap();
         assert!(parse.contains("clap-matches"), "{parse}");
         assert!(parse.contains("Commands::__in_clap_from"), "{parse}");
-        assert!(parse.contains("\\\"version\\\":\\\"0.9.322\\\""), "{parse}");
+        let version = format!("\\\"version\\\":\\\"{}\\\"", env!("CARGO_PKG_VERSION"));
+        assert!(parse.contains(&version), "{parse}");
     }
 
     #[test]

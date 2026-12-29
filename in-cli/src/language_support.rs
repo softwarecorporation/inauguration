@@ -116,11 +116,11 @@ pub const LANGUAGE_SUPPORT: &[LanguageSupport] = &[
         language: "Objective-C",
         parser_id: Some("objc"),
         extensions: &["m"],
-        capabilities: &["parse", "lower"],
+        capabilities: &["jit", "parse", "lower"],
         front: "compiler::tree_front",
-        runtime_boundary: "Core IR declarations only; Objective-C runtime is not bundled",
-        example: "docs/parser-surface.md",
-        next_step: "Add Objective-C method metadata, bounded bodies, and runtime boundary docs",
+        runtime_boundary: "Core IR and JIT for scalar class methods and direct class sends; no Objective-C runtime",
+        example: "docs/general-compiler.md",
+        next_step: "Add instance storage and runtime dispatch",
     },
     LanguageSupport {
         language: "Objective-C++",
@@ -128,9 +128,9 @@ pub const LANGUAGE_SUPPORT: &[LanguageSupport] = &[
         extensions: &["mm"],
         capabilities: &["jit", "parse", "lower", "typecheck"],
         front: "compiler::tree_front",
-        runtime_boundary: "in-memory JIT for the scalar subset; Core IR and textual SIL; Objective-C++ runtime/ABI is not bundled",
-        example: "docs/parser-surface.md",
-        next_step: "Add method metadata, C++ interop boundaries, and ABI docs",
+        runtime_boundary: "Core IR and JIT for scalar class sends and C++ helpers; no Objective-C++ runtime or ABI",
+        example: "docs/general-compiler.md",
+        next_step: "Extend mixed method bodies to C++ object types",
     },
     LanguageSupport {
         language: "Java",
@@ -251,6 +251,16 @@ pub const LANGUAGE_SUPPORT: &[LanguageSupport] = &[
         runtime_boundary: "in-memory JIT for the scalar subset; Core IR and textual SIL; Perl runtime is not bundled",
         example: "apps/polyglot-sample/sample.pl",
         next_step: "Add parameters, bounded bodies, and runtime strategy (tree-sitter grammar mismatch: variable_declaration, bless, ++= need new node types)",
+    },
+    LanguageSupport {
+        language: "Blood",
+        parser_id: Some("blood"),
+        extensions: &["blood"],
+        capabilities: &["jit", "parse", "lower"],
+        front: "compiler::tree_front",
+        runtime_boundary: "Scalar functions only; no Blood services, ownership checker or runtime",
+        example: "apps/polyglot-sample/sample.blood",
+        next_step: "Check effect clauses before accepting service calls",
     },
     LanguageSupport {
         language: "Zig",
@@ -495,6 +505,7 @@ mod tests {
             ParserId::V,
             ParserId::Rust,
             ParserId::Zig,
+            ParserId::Blood,
             ParserId::Dart,
             ParserId::Lua,
             ParserId::Groovy,
@@ -607,7 +618,7 @@ mod tests {
     fn test_all_language_support() {
         let all = all_language_support();
         assert!(!all.is_empty());
-        assert_eq!(all.len(), 42);
+        assert_eq!(all.len(), 43);
     }
 
     #[test]

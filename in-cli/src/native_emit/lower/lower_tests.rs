@@ -1086,6 +1086,37 @@ fn lowers_runtime_while_loop_conditions() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn jit_branches_on_signed_comparisons_in_loop() {
+    let module = crate::in_lang_parse::parse_in_source(
+        r#"
+fn identity(n: Int) -> Int { return n; }
+fn main() -> Int {
+  let i = 0 - 2;
+  let score = 0;
+  while i <= 2 {
+    if i < identity(0) { score = score + 10; } else { score = score + 1; }
+    if i == 0 { score = score + 100; }
+    i = i + 1;
+  }
+  return score;
+}
+"#,
+    )
+    .expect("parse");
+    let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    let function_offsets = lowered
+        .function_offsets
+        .iter()
+        .map(|(name, offset)| (name.clone(), *offset, 0))
+        .collect::<Vec<_>>();
+    let mut rt = crate::jit_runtime::JitRuntime::new();
+    rt.load(&lowered.code, &function_offsets, &lowered.relocations)
+        .expect("jit load");
+    assert_eq!(unsafe { rt.invoke("main", &[]).expect("invoke") }, 123);
+}
+
+#[test]
 fn lowers_vec_iterator_contract() {
     let module = UnifiedModule {
         identity: Default::default(),

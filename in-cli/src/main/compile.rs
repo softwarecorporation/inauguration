@@ -221,7 +221,7 @@ pub(crate) fn cmd_compile(
         }
     }
 
-    if !report.success && !json {
+    if !report.success {
         return Err(InError::Message(
             report
                 .reason
@@ -350,10 +350,6 @@ fn cmd_emit_boot(
         inauguration::target::integer_semantics(target_triple),
     );
 
-    let (_mir, mut code, kernel_exports, mut data) =
-        inauguration::compiler::mir_lower::lower_boot_image(&module, entry_name, target_triple)
-            .map_err(|e| InError::Message(format!("lower: {e}")))?;
-
     let tramp_size = trampoline_bytes.len();
     if tramp_size != 0x1000 {
         return Err(InError::Message(format!(
@@ -411,7 +407,31 @@ fn cmd_emit_boot(
     //   u64 count;
     //   count × { u64 name_off (table-relative), u64 fn_off (code-relative) };
     //   NUL-terminated names.
-    let mut table_bytes = build_boot_export_table(&kernel_exports);
+    let package = if target_triple == Some("x86_64-unknown-none") {
+        inauguration::package_rust::RustPackage::resolve_boot(source_path)
+            .map_err(InError::Message)?
+    } else {
+        None
+    };
+    let (mut code, mut table_bytes, mut data) = if let Some(package) = &package {
+        let kernel = inauguration::compiler::mir_lower::lower_x86_boot_module(
+            &module,
+            entry_name,
+            "x86_64-unknown-none",
+            DEFAULT_BOOT_DATA_BASE,
+        )
+        .map_err(|e| InError::Message(format!("lower: {e}")))?;
+        let table = build_boot_export_table(&kernel.exports);
+        let (code, data) = package
+            .link_boot(&kernel, table.len())
+            .map_err(InError::Message)?;
+        (code, table, data)
+    } else {
+        let (_, code, exports, data) =
+            inauguration::compiler::mir_lower::lower_boot_image(&module, entry_name, target_triple)
+                .map_err(|e| InError::Message(format!("lower: {e}")))?;
+        (code, build_boot_export_table(&exports), data)
+    };
     let mut data_base = DEFAULT_BOOT_DATA_BASE;
     if !data.is_empty() && !target_is_aarch64 {
         for _ in 0..2 {
@@ -425,6 +445,10 @@ fn cmd_emit_boot(
                 break;
             }
             data_base = needed;
+            // The package linker already relocated both sections for this layout.
+            if package.is_some() {
+                break;
+            }
             let (_mir, new_code, new_exports, new_data) =
                 inauguration::compiler::mir_lower::lower_boot_image_with_data_base(
                     &module,
@@ -669,6 +693,15 @@ pub(crate) fn cmd_execute(
         return Err(InError::Message(
             "unable to determine file type (no extension)".into(),
         ));
+    }
+
+    // The hosted JIT has no crate of Rust to call. An `extern c fn` that
+    // nothing provides would run as an empty function and return garbage.
+    if inauguration::package_rust::depends_on_rust(&source_path) {
+        return Err(InError::Message(format!(
+            "this program belongs to a package that depends on crates of Rust, which only `in build` fetches, compiles and links. Run `in build --path {}`.",
+            source_path.display()
+        )));
     }
 
     let (report, result) = compile_and_run_jit_report(

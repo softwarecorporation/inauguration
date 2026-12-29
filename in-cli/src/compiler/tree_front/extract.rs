@@ -3,8 +3,7 @@
 
 #[cfg(test)]
 use super::c_family::c_like_function_decl;
-#[cfg_attr(not(feature = "parse-extended"), allow(unused_imports))]
-use super::c_family::{extract_c, extract_cpp_with_classes, objc_like};
+use super::c_family::{extract_c, extract_cpp_with_classes};
 use super::crystal::extract_crystal;
 #[cfg(feature = "parse-extended")]
 use super::csharp::extract_csharp;
@@ -119,6 +118,7 @@ fn try_lang_for(id: ParserId) -> Option<Language> {
         ParserId::Python => tree_sitter_python::LANGUAGE.into(),
         ParserId::Rust => tree_sitter_rust::LANGUAGE.into(),
         ParserId::Zig => tree_sitter_zig::LANGUAGE.into(),
+        ParserId::Blood => fcg_tree_sitter_blood::LANGUAGE.into(),
         ParserId::Go => tree_sitter_go::LANGUAGE.into(),
         ParserId::Swift => tree_sitter_swift::LANGUAGE.into(),
         ParserId::TypeScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
@@ -233,7 +233,20 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
                 )
             })?,
             src,
-            extract_cpp_with_classes,
+            |bytes, root| {
+                // Keep valid C++ (including lambdas and array subscripts) on its own grammar.
+                // Never extract a partial main from C++ error recovery around a message send.
+                if id == ParserId::ObjCpp && root.has_error() {
+                    #[cfg(feature = "parse-extended")]
+                    return parse_lang(tree_sitter_objc::LANGUAGE.into(), src, |bytes, root| {
+                        super::c_family::extract_objc(bytes, root, true)
+                    })
+                    .map(|module| module.decls);
+                    #[cfg(not(feature = "parse-extended"))]
+                    return Err("Objective-C++ syntax requires parse-extended".into());
+                }
+                extract_cpp_with_classes(bytes, root)
+            },
         ),
         #[cfg(feature = "parse-extended")]
         ParserId::ObjC => parse_lang(
@@ -244,14 +257,7 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
                 )
             })?,
             src,
-            |b, r| {
-                extract_fn_nodes(
-                    b,
-                    r,
-                    &["function_definition", "method_definition"],
-                    |src, n| objc_like(src, n),
-                )
-            },
+            |bytes, root| super::c_family::extract_objc(bytes, root, false),
         ),
         ParserId::Java => parse_lang(
             try_lang_for(ParserId::Java).ok_or_else(|| {
@@ -421,6 +427,16 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
             src,
             extract_rust,
         ),
+        ParserId::Blood => {
+            let mut namespace = None;
+            let mut module = parse_lang(
+                try_lang_for(id).ok_or("Blood grammar unavailable")?,
+                src,
+                |bytes, root| super::blood::extract_blood(bytes, root, &mut namespace),
+            )?;
+            module.identity.module = namespace;
+            Ok(module)
+        }
         ParserId::Zig => parse_lang(
             try_lang_for(ParserId::Zig).ok_or_else(|| {
                 format!(

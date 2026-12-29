@@ -129,6 +129,11 @@ pub fn install_dependencies(
     let mut locked = BTreeMap::new();
 
     for (key, dependency) in &manifest.dependencies {
+        // Cargo fetches and compiles a crate of Rust when the package is
+        // built, so there is nothing to install for it here.
+        if dependency.is_rust() {
+            continue;
+        }
         let entry = install_one_dependency(&root.root, &packages_root, key, dependency, options)?;
         let mut locked_dep = dependency.clone();
         locked_dep.install_path = Some(
@@ -1243,6 +1248,32 @@ mod tests {
         assert!(report.lock_path.is_file());
         let lock = fs::read_to_string(report.lock_path).expect("lock");
         assert!(lock.contains("cargo:demo"));
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn a_crate_of_rust_is_left_to_cargo_at_build_time() {
+        let temp = tempfile_dir("package-install-rust");
+        fs::create_dir_all(temp.join("vendor/cargo/demo")).expect("vendor dir");
+        fs::write(
+            temp.join(PACKAGE_MANIFEST_FILE),
+            "name: demo\nversion: 0.1.0\ndependencies:\n  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:vendor/cargo/demo\n  cargo:demo:\n    version: path:vendor/cargo/demo\n    kind: cargo\n",
+        )
+        .expect("manifest");
+
+        let (_, _, before) = crate::package_lock::load_manifest_and_lock(&temp).expect("manifest");
+        assert!(!before.valid);
+        assert_eq!(before.missing, ["cargo:demo"]);
+
+        let report =
+            install_dependencies(&temp, InstallOptions { offline: true }).expect("install");
+        assert_eq!(report.installed.len(), 1);
+        assert_eq!(report.installed[0].key, "cargo:demo");
+        let lock = fs::read_to_string(report.lock_path).expect("lock");
+        assert!(lock.contains("cargo:demo"));
+        assert!(!lock.contains("adder"));
+        let (_, _, after) = crate::package_lock::load_manifest_and_lock(&temp).expect("reload");
+        assert!(after.valid, "{after:?}");
         let _ = fs::remove_dir_all(temp);
     }
 
