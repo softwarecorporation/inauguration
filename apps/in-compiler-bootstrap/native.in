@@ -541,6 +541,15 @@ fn binary(op: Int) -> Int {
   return 2;
 }
 
+// Constants and variable loads leave x1 intact. A call or a nested binary
+// operation can overwrite it, so only trust a single token at a delimiter.
+fn leaf-operand() -> Bool {
+  if kind() != 1 && kind() != 2 { return false; }
+  let p = following(token);
+  if load64(p - 8) != 4 { return false; }
+  return spelling(p, ";") || spelling(p, ",") || spelling(p, ")") || spelling(p, "{");
+}
+
 fn expression(minimum: Int) -> Int {
   depth = depth + 1;
   if depth > 96 { fail("nesting limit"); }
@@ -558,9 +567,11 @@ fn expression(minimum: Int) -> Int {
       indexed("Lbranch", done, ":\n");
     } else {
       if rank != 6 || typ != 2 { check(typ, 1); }
-      emit("str x0, [sp, #-16]!\n");
+      let leaf = leaf-operand();
+      if leaf { emit("mov x1, x0\n"); }
+      else { emit("str x0, [sp, #-16]!\n"); }
       check(expression(rank + 1), typ);
-      emit("ldr x1, [sp], #16\n");
+      if !leaf { emit("ldr x1, [sp], #16\n"); }
       typ = binary(op);
     }
     rank = precedence();

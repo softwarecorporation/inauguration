@@ -90,6 +90,16 @@ fn main() -> Int {
 }
 IN
 
+program operands 68 '' <<'IN'
+var offset: Int = 7;
+fn f(x: Int) -> Int { return x + offset; }
+fn main() -> Int {
+  let y = 3;
+  if y < offset { return 90 - 2 * f(y + 1); }
+  return 5;
+}
+IN
+
 program memory 86 '' <<'IN'
 extern c fn calloc(count: Int, size: Int) -> Int;
 fn main() -> Int {
