@@ -181,6 +181,23 @@ fn main() -> Int:\n  if yes(true):\n    return 42\n  return 0\n",
 }
 
 #[test]
+fn immutable_scalar_rust_local_lets_execute_in_jit_native_and_canonical_form() {
+    let fixture = Fixture::new();
+    let region = "rust {\n  fn step(x: i64) -> i64 {\n    let base: i64 = x + 1;\n    let doubled = base * 2;\n    let scoped = {\n      let base = doubled - 1;\n      base + 1\n    };\n    return scoped + (base - 21);\n  }\n  fn inc(x: i64) -> i64 { x + 1 }\n  fn check(seed: i64) -> bool {\n    let unused = 1;\n    let wide: i64 = 3000000000;\n    let total = step(seed) + (wide - 3000000000);\n    let ok: bool = total == 42;\n    let seed = ok && !(!ok);\n    seed\n  }\n  fn shadow_and_raw(r#x: i64) -> i64 {\n    let r#base: i64 = { let inc = x; inc };\n    let r#inc = inc(base);\n    let inc = r#inc * 2;\n    inc\n  }\n}";
+    let source =
+        format!("{region}\nmain:\n  if check(20):\n    return shadow_and_raw(20)\n  return 0\n");
+    let expected = assert_runs(&fixture, &source, 42);
+    let output = fixture.cli(&["canonicalize", "--path", "main.inx"]);
+    assert!(output.status.success(), "{output:?}");
+    let canonical = String::from_utf8(output.stdout).unwrap();
+    assert!(canonical.contains("fn main() -> Int"));
+    assert!(canonical.ends_with(&format!("{region}\n")));
+    assert_eq!(assert_runs(&fixture, &canonical, 42), expected);
+    let check = fixture.cli(&["canonicalize", "--path", "main.inx", "--check"]);
+    assert!(check.status.success(), "{check:?}");
+}
+
+#[test]
 fn malformed_unsupported_and_duplicate_source_refuses_execution_and_native_output() {
     let fixture = Fixture::new();
     for (source, reason) in [
@@ -221,7 +238,91 @@ fn malformed_unsupported_and_duplicate_source_refuses_execution_and_native_outpu
             "unsupported Rust body",
         ),
         (
-            "rust { fn value()->i64{let x=1; x} }\nfn main()->Int{return 0}",
+            "rust { fn value()->i64{let mut x=1; x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x:i64; 0} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x=1 else { return 0; }; x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let (x,y)=(1,2); x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let _=1; 42} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let ref x=1; 42} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x:i32=1; 0} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x:&i64=&1; 0} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{#[allow(unused)] let x=1; x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x=1;} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x=1; x=2; x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x=x; x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let r#x=x; x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let a=b; let b=1; a} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let a={let inner=20; inner}; inner} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn inc(x:i64)->i64{x+1} fn call()->i64{let inc=41; inc(1)} }\nfn main()->Int{return call()}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn inc(x:i64)->i64{x+1} fn call()->i64{let r#inc=41; inc(1)} }\nfn main()->Int{return call()}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn inc(x:i64)->i64{x+1} fn call()->i64{let f=inc; 42} }\nfn main()->Int{return call()}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x=return 42; 0} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x={return 42;}; x} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let unused=1u8 as i64; 42} }\nfn main()->Int{return 0}",
+            "unsupported Rust body",
+        ),
+        (
+            "rust { fn value()->i64{let x=missing; x} }\nfn main()->Int{return 0}",
             "unsupported Rust body",
         ),
         (
@@ -395,5 +496,51 @@ fn wrong_call_types_fail_before_execution_or_native_output() {
             );
         }
         assert!(!fixture.0.join("rejected").exists());
+    }
+}
+
+#[test]
+fn wrong_local_types_fail_before_execution_or_native_output() {
+    let fixture = Fixture::new();
+    for source in [
+        "rust { fn bad()->i64{let x:i64=true; x} }\nfn main()->Int{return bad()}",
+        "rust { fn bad()->i64{let x:i64=true; 42} }\nfn main()->Int{return 0}",
+        "rust { fn bad()->i64{let x:bool=1; 42} }\nfn main()->Int{return 0}",
+        "rust { fn bad(flag:bool)->i64{let x=flag*2; 42} }\nfn main()->Int{return 0}",
+        "rust { fn bad(flag:bool)->i64{let x=flag; x+1} }\nfn main()->Int{return bad(true)}",
+        "rust { fn bad()->i64{let x=1; let x=true; x+1} }\nfn main()->Int{return bad()}",
+        "rust { fn bad(x:i64)->i64{let x=x>0; x+1} }\nfn main()->Int{return bad(1)}",
+        "rust { fn bad()->i64{let x:i64={let y=true; y}; x} }\nfn main()->Int{return bad()}",
+        "rust { fn bad()->i64{let x={let y:i64=true; 42}; x} }\nfn main()->Int{return 0}",
+        "rust { fn twice(x:i64)->i64{x*2} fn bad()->i64{let x=twice(true); 42} }\nfn main()->Int{return 0}",
+        "rust { fn bad()->i64{let x=3000000000; 42} }\nfn main()->Int{return 0}",
+    ] {
+        fixture.write("main.inx", source);
+        let agent = fixture.cli(&["agent", "--path", "main.inx"]);
+        assert_eq!(agent.status.code(), Some(1), "{source}: {agent:?}");
+        let report: serde_json::Value = serde_json::from_slice(&agent.stdout).unwrap();
+        assert_eq!(report["parser_decision"]["parser_id"], "inx", "{source}");
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic["code"] == "AGENT_PARSE_FAILED" && diagnostic["parser_id"] == "inx"
+                }),
+            "{source}: {report}"
+        );
+        for output in [
+            fixture.cli(&["execute", "main.inx", "--verbose"]),
+            fixture.cli(&["build", "--path", "main.inx", "--out", "rejected"]),
+        ] {
+            assert_eq!(output.status.code(), Some(1), "{source}: {output:?}");
+            assert!(
+                !String::from_utf8_lossy(&output.stderr)
+                    .contains("Execution completed with result"),
+                "{source}: {output:?}"
+            );
+        }
+        assert!(!fixture.0.join("rejected").exists(), "{source}");
     }
 }

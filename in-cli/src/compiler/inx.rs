@@ -348,7 +348,8 @@ fn validate_rust(file: &syn::File) -> Result<(), String> {
         }
         let mut gate = ScalarBody {
             functions: &functions,
-            parameters,
+            locals: parameters,
+            allow_return: true,
             error: None,
         };
         gate.visit_block(&function.block);
@@ -364,36 +365,149 @@ fn validate_rust(file: &syn::File) -> Result<(), String> {
 
 struct ScalarBody<'a> {
     functions: &'a HashSet<String>,
-    parameters: HashSet<String>,
+    locals: HashSet<String>,
+    allow_return: bool,
     error: Option<&'static str>,
+}
+
+impl<'ast> ScalarBody<'_> {
+    fn fail(&mut self, message: &'static str) {
+        if self.error.is_none() {
+            self.error = Some(message);
+        }
+    }
+
+    fn check_value_expr(&mut self, expression: &'ast syn::Expr) {
+        let previous = self.allow_return;
+        self.allow_return = false;
+        self.visit_expr(expression);
+        self.allow_return = previous;
+    }
+
+    fn check_local(&mut self, local: &'ast syn::Local) {
+        if !local.attrs.is_empty() {
+            self.fail("attributes require metadata");
+            return;
+        }
+        let Some(init) = &local.init else {
+            self.fail("local bindings require an immutable i64/bool initializer");
+            return;
+        };
+        if init.diverge.is_some() {
+            self.fail("let-else bindings are unsupported");
+            return;
+        }
+        let (pattern, annotated) = match &local.pat {
+            syn::Pat::Ident(pattern) => (pattern, None),
+            syn::Pat::Type(typed) => {
+                if !typed.attrs.is_empty() {
+                    self.fail("attributes require metadata");
+                    return;
+                }
+                let syn::Pat::Ident(pattern) = typed.pat.as_ref() else {
+                    self.fail("local bindings require immutable i64/bool names");
+                    return;
+                };
+                (pattern, Some(typed.ty.as_ref()))
+            }
+            _ => {
+                self.fail("local bindings require immutable i64/bool names");
+                return;
+            }
+        };
+        if !pattern.attrs.is_empty() {
+            self.fail("attributes require metadata");
+            return;
+        }
+        if pattern.by_ref.is_some()
+            || pattern.mutability.is_some()
+            || pattern.subpat.is_some()
+            || annotated.is_some_and(|typ| !scalar_type(typ))
+        {
+            self.fail("local bindings require immutable i64/bool names");
+            return;
+        }
+        // The initializer sees the outer scope; the binding enters scope only afterward.
+        self.check_value_expr(&init.expr);
+        if self.error.is_none() {
+            self.locals.insert(pattern.ident.to_string());
+        }
+    }
+
+    fn check_stmt(&mut self, statement: &'ast syn::Stmt) {
+        if self.error.is_some() {
+            return;
+        }
+        match statement {
+            syn::Stmt::Local(local) => self.check_local(local),
+            syn::Stmt::Expr(syn::Expr::Return(value), _) => {
+                if !self.allow_return {
+                    self.fail("return is not allowed in scalar value expressions");
+                    return;
+                }
+                if !value.attrs.is_empty() {
+                    self.fail("attributes require metadata");
+                    return;
+                }
+                let Some(expr) = &value.expr else {
+                    self.fail("expected i64/bool expressions or direct calls to region functions");
+                    return;
+                };
+                self.check_value_expr(expr);
+            }
+            syn::Stmt::Expr(syn::Expr::Block(block), _) => {
+                if !block.attrs.is_empty() {
+                    self.fail("attributes require metadata");
+                    return;
+                }
+                if block.label.is_some() {
+                    self.fail("expected i64/bool expressions or direct calls to region functions");
+                    return;
+                }
+                self.visit_block(&block.block);
+            }
+            syn::Stmt::Expr(expression, _) => self.check_value_expr(expression),
+            _ => self.fail("only immutable scalar lets, expressions, and returns are supported"),
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for ScalarBody<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
-        self.error = Some("attributes require metadata");
+        self.fail("attributes require metadata");
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        if !matches!(block.stmts.last(), Some(syn::Stmt::Expr(_, None)))
-            && !matches!(
-                block.stmts.last(),
-                Some(syn::Stmt::Expr(syn::Expr::Return(_), _))
-            )
-        {
-            self.error = Some("scalar blocks require a tail value or explicit return");
+        if self.error.is_some() {
+            return;
         }
-        syn::visit::visit_block(self, block);
+        let valid_tail = match block.stmts.last() {
+            Some(syn::Stmt::Expr(syn::Expr::Return(_), _)) => self.allow_return,
+            Some(syn::Stmt::Expr(_, None)) => true,
+            _ => false,
+        };
+        if !valid_tail {
+            self.fail("scalar blocks require a tail value or explicit return");
+            return;
+        }
+        let outer = self.locals.clone();
+        for statement in &block.stmts {
+            self.check_stmt(statement);
+            if self.error.is_some() {
+                break;
+            }
+        }
+        self.locals = outer;
     }
 
     fn visit_stmt(&mut self, statement: &'ast syn::Stmt) {
-        if matches!(statement, syn::Stmt::Expr(..)) {
-            syn::visit::visit_stmt(self, statement);
-        } else {
-            self.error = Some("only scalar expressions and returns are supported");
-        }
+        self.check_stmt(statement);
     }
 
     fn visit_expr(&mut self, expression: &'ast syn::Expr) {
+        if self.error.is_some() {
+            return;
+        }
         let supported = match expression {
             syn::Expr::Lit(literal) => match &literal.lit {
                 syn::Lit::Bool(_) => true,
@@ -404,7 +518,7 @@ impl<'ast> Visit<'ast> for ScalarBody<'_> {
             },
             syn::Expr::Path(path) => {
                 path.qself.is_none()
-                    && plain_path(&path.path).is_some_and(|name| self.parameters.contains(&name))
+                    && plain_path(&path.path).is_some_and(|name| self.locals.contains(&name))
             }
             syn::Expr::Binary(binary) => matches!(
                 binary.op,
@@ -423,20 +537,19 @@ impl<'ast> Visit<'ast> for ScalarBody<'_> {
             syn::Expr::Unary(unary) => matches!(unary.op, syn::UnOp::Neg(_) | syn::UnOp::Not(_)),
             syn::Expr::Block(block) => block.label.is_none(),
             syn::Expr::Paren(_) | syn::Expr::Group(_) => true,
-            syn::Expr::Return(value) => value.expr.is_some(),
             syn::Expr::Call(call) => {
                 if let syn::Expr::Path(path) = call.func.as_ref()
                     && path.attrs.is_empty()
                     && path.qself.is_none()
                     && let Some(name) = plain_path(&path.path)
                     && self.functions.contains(&name)
-                    && !self.parameters.contains(&name)
+                    && !self.locals.contains(&name)
                 {
                     for attr in &call.attrs {
                         self.visit_attribute(attr);
                     }
                     for argument in &call.args {
-                        self.visit_expr(argument);
+                        self.check_value_expr(argument);
                     }
                     return;
                 }
@@ -447,7 +560,7 @@ impl<'ast> Visit<'ast> for ScalarBody<'_> {
         if supported {
             syn::visit::visit_expr(self, expression);
         } else {
-            self.error = Some("expected i64/bool expressions or direct calls to region functions");
+            self.fail("expected i64/bool expressions or direct calls to region functions");
         }
     }
 }
@@ -487,5 +600,188 @@ mod tests {
         let source =
             "rust { fn answer() }\nrust { -> i64 { 42 } }\nfn main()->Int{return answer()}";
         assert!(split_regions(source).unwrap_err().contains("Rust syntax"));
+    }
+
+    fn validate_source(rust_source: &str) -> Result<(), String> {
+        let mut file = syn::parse_file(rust_source).map_err(|error| error.to_string())?;
+        RustNames.visit_file_mut(&mut file);
+        validate_rust(&file)
+    }
+
+    #[test]
+    fn immutable_scalar_local_lets_pass_validation_with_lexical_scopes() {
+        for source in [
+            "fn value() -> i64 { let x = 1; x }",
+            "fn value(seed: i64) -> i64 { let a: i64 = seed + 1; let b = a * 2; return b; }",
+            "fn check(flag: bool) -> bool { let ok: bool = !(!flag); let copy = ok && true; copy }",
+            "fn shadow(x: i64) -> i64 { let x = x + 1; let b = { let x = x * 2; x + 3 }; x + b }",
+            "fn raw_names(r#x: i64) -> i64 { let r#y: i64 = x + 1; let y = r#y * 2; r#y }",
+            "fn inc(x: i64) -> i64 { x + 1 } fn use_shadow() -> i64 { let r#inc = r#inc(41); inc }",
+            "fn inc(x: i64) -> i64 { x + 1 } fn scoped_shadow() -> i64 { let a = { let inc = 41; inc }; inc(a) }",
+            "fn early_return(x: i64) -> i64 { let y = x * 2; { let z = y + 2; return z; } }",
+            "fn return_block(x: i64) -> i64 { return { let y: i64 = x * 2; y }; }",
+        ] {
+            validate_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        }
+    }
+
+    #[test]
+    fn invalid_local_let_forms_scopes_and_initializers_are_refused() {
+        for (source, expected) in [
+            (
+                "fn bad() -> i64 { let mut x = 1; x }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let x: i64; 0 }",
+                "local bindings require an immutable i64/bool initializer",
+            ),
+            (
+                "fn bad() -> i64 { let x; 0 }",
+                "local bindings require an immutable i64/bool initializer",
+            ),
+            (
+                "fn bad() -> i64 { let x = 1 else { return 0; }; x }",
+                "let-else bindings are unsupported",
+            ),
+            (
+                "fn bad() -> i64 { let (x, y) = (1, 2); x }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let (x) = 1; x }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let _ = 1; 42 }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let ref x = 1; 42 }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let x @ y = 1; x }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let x: i32 = 1; 0 }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let x: &i64 = &1; 0 }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let x: _ = 1; x }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { let x: std::primitive::i64 = 1; x }",
+                "local bindings require immutable i64/bool names",
+            ),
+            (
+                "fn bad() -> i64 { #[allow(unused)] let x = 1; x }",
+                "attributes require metadata",
+            ),
+            (
+                "fn bad() -> i64 { let x = #[allow(unused)] 1; x }",
+                "attributes require metadata",
+            ),
+            (
+                "fn bad() -> i64 { let x = 1; }",
+                "scalar blocks require a tail value or explicit return",
+            ),
+            (
+                "fn bad() -> i64 { let x = 1; x = 2; x }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let x = 1; x += 2; x }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let x = x; x }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let r#x = x; x }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let a = b; let b = 1; a }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let a = { let inner = 20; inner }; inner }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { { let inner = 20; inner }; inner }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let a = { let inner = 20; inner } + { inner }; a }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn a() -> i64 { let secret = 1; secret } fn b() -> i64 { secret }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn inc(x: i64) -> i64 { x + 1 } fn bad() -> i64 { let inc = 41; inc(1) }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn inc(x: i64) -> i64 { x + 1 } fn bad() -> i64 { let r#inc = 41; inc(1) }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn inc(x: i64) -> i64 { x + 1 } fn bad() -> i64 { let f = inc; 42 }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let x = return 42; 0 }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let x = (return 42); 0 }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let x = { return 42; }; x }",
+                "scalar blocks require a tail value or explicit return",
+            ),
+            (
+                "fn bad() -> i64 { let x = { return 42; 0 }; x }",
+                "return is not allowed in scalar value expressions",
+            ),
+            (
+                "fn bad() -> i64 { let unused = 1u8 as i64; 42 }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let unused = unimplemented!(); 42 }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let unused = \"hi\"; 42 }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let unused = &42; 42 }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+            (
+                "fn bad() -> i64 { let x = missing; x }",
+                "expected i64/bool expressions or direct calls to region functions",
+            ),
+        ] {
+            let error = validate_source(source).expect_err(source);
+            assert!(
+                error.contains(expected),
+                "expected `{expected}` for `{source}`, got `{error}`"
+            );
+        }
     }
 }
