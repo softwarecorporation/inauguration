@@ -42,6 +42,11 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                             "#rust-source-signature:ref" | "#rust-source-signature:ref-mut",
                             [_, value],
                         ) => {
+                            if constructor == "#rust-source-signature:ref"
+                                && matches!(value, Typ::Named(name) if name == crate::core_ir::source_types::STR)
+                            {
+                                return Some(references::shared_str());
+                            }
                             return references::value_type(
                                 if constructor == "#rust-source-signature:ref-mut" {
                                     references::MUTABLE_VALUE

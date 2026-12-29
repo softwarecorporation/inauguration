@@ -2393,6 +2393,61 @@ fn rust_ordered_map_aliases_construct_owned_empty_storage() {
 }
 
 #[test]
+fn rust_result_ok_catches_the_receiver_but_not_its_arguments() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn read(n: i64) -> Result<i64, i64> {
+                   if n > 0 { Ok(n) } else { Err(0) }
+               }
+               fn parse(n: Option<i64>) -> Option<i64> { Some(read(n?).ok()? + 4) }
+               fn score(n: Option<i64>) -> i64 {
+                   match parse(n) { Some(x) => x, None => 7 }
+               }
+               fn main() -> i64 { score(Some(24)) + score(Some(0)) + score(None) }"#,
+        ),
+        (
+            true,
+            r#"fn read(x: i64) -> Result<i64, i64> {
+                   if x > 0 { Ok(x) } else { Err(17) }
+               }
+               fn test() -> Result<i64, i64> { let v = read(read(0)?).ok(); Ok(9) }
+               fn main() -> i64 { let Ok(v) = test() else { return 42; }; v }"#,
+        ),
+        (
+            true,
+            r#"fn number(s: &str) -> Option<u64> { Some(u64::from_str_radix(s, 16).ok()? + 2) }
+               fn main() -> i64 {
+                   let overflow = "18446744073709551616".parse::<u64>().ok();
+                   let a = match overflow { Some(_) => 9, None => 3 };
+                   let b = match number("fg") { Some(_) => 1, None => 5 };
+                   match number("+20") { Some(n) => a + b + n as i64, None => 16 }
+               }"#,
+        ),
+        (
+            true,
+            "struct Row { n: i64 } impl Row { fn ok(self) -> i64 { self.n + 1 } }
+             fn get() -> Row { Row { n: 41 } } fn main() -> i64 { get().ok() }",
+        ),
+        (
+            false,
+            "fn get() -> Result<i64,i64> { Ok(7) }
+             fn main() -> i64 { let get = || 42i64; let ignored = get().ok(); 42 }",
+        ),
+        (
+            false,
+            "mod m { fn get() -> Result<i64,i64> { Ok(7) } }
+             fn main() -> i64 { let ignored = m::get().ok(); 42 }",
+        ),
+        (
+            false,
+            "fn get() -> Result<u64,i64> { Ok(7) }
+             fn main() -> i64 { let wrong: Option<i64> = get().ok(); 42 }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_owned_u64_parsing_preserves_values_errors_and_mapping_effects() {
     if !super::jit::host_supports_jit() {
         return;
@@ -2605,6 +2660,38 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
         );
     }
     check_borrowed_slices(&sources);
+}
+
+#[test]
+fn rust_strip_matches_once_and_preserves_the_optional_slice() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn unquote(t:&str) -> Option<&str> {
+                   let rest = t.strip_prefix('«')?;
+                   rest.strip_suffix("»")
+               }
+               fn main()->i64 {
+                   let a=match unquote("«π»"){Some(s)=>s.len() as i64,None=>7};
+                   let b=match unquote("«»"){Some(s)=>s.len() as i64,None=>6};
+                   let c=match unquote("π»"){Some(_)=>15,None=>10};
+                   match unquote("«"){Some(_)=>9,None=>a+b+c+30}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64 {
+                   let mut n=0i64;
+                   let x={n=n*10+1;"abcd"}.strip_suffix({n=n*10+2;"d"});
+                   match x {Some(s)=>n+s.len() as i64*10,None=>7}
+               }"#,
+        ),
+        (false, r#"fn main()->i64 {let x="abc".strip_suffix(3);42}"#),
+        (
+            false,
+            r#"fn bad(t:&str)->Option<String>{t.strip_prefix("!")}fn main()->i64{let s=bad("!abc");42}"#,
+        ),
+    ]);
 }
 
 #[cfg(any(
@@ -2943,6 +3030,58 @@ fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
 }
 
 #[test]
+fn rust_scalar_writes_reach_the_caller_across_reborrows_and_early_returns() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn digit(p: &mut i64, d: i64) { *p = *p * 10 + d; }
+               fn update(p: &mut i64, next: Option<i64>) -> Option<i64> {
+                   digit(&mut *p, 1);
+                   *p = next?;
+                   digit(p, 2);
+                   Some(*p)
+               }
+               fn main() -> i64 {
+                   let mut a: i64 = 3;
+                   let mut b: i64 = 7;
+                   let x = match update(&mut a, None) { Some(_) => 99, None => a };
+                   match update(&mut b, Some(1)) { Some(n) => x + b + n - 13, None => 9 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn pair(a: &mut i64, b: &mut i64) { *a = *a * 2; *b = *a + *b; }
+               fn main() -> i64 {
+                   let mut a: i64 = 8;
+                   let mut b: i64 = 10;
+                   pair(&mut a, &mut b);
+                   a + b
+               }"#,
+        ),
+        (
+            false,
+            r#"fn pair(a: &mut i64, b: &mut i64) { *a = 3; *b = *a + 1; }
+               fn main() -> i64 { let mut n = 5; pair(&mut n, &mut n); n }"#,
+        ),
+        (
+            false,
+            r#"fn bad(p: &mut i64) { if false { *p = 37u64; } }
+               fn main() -> i64 { let mut n = 42; bad(&mut n); n }"#,
+        ),
+        (
+            false,
+            r#"fn bad(p: &mut i64) { *p = &37i64; }
+               fn main() -> i64 { let mut n = 4; bad(&mut n); n }"#,
+        ),
+        (
+            false,
+            r#"fn bad<'a>() -> &'a mut i64 { let mut n: i64 = 42; &mut n }
+               fn main() -> i64 { *bad() }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_nested_option_try_returns_from_the_enclosing_function() {
     check_rust_execution_cases(&[
         (
@@ -2975,6 +3114,35 @@ fn rust_nested_option_try_returns_from_the_enclosing_function() {
                    let mut b = Reader { item: Some(30), trace: 0 };
                    let x = match a.read() { Some(_) => 99, None => a.trace };
                    match b.read() { Some(n) => x + n + b.trace, None => 7 }
+               }"#,
+        ),
+        (
+            true,
+            r#"struct Row { left: i64, right: i64 }
+               struct Reader { item: Option<Row> }
+               impl Reader {
+                   fn read(&self) -> Option<i64> {
+                       let row = self.item.as_ref()?;
+                       Some(row.right - row.left)
+                   }
+               }
+               fn main() -> i64 {
+                   let a = Reader { item: None };
+                   let b = Reader { item: Some(Row { left: 3, right: 40 }) };
+                   let v = match a.read() { Some(_) => 7, None => 5 };
+                   match b.read() { Some(n) => v + n, None => 9 }
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Row { value: i64 }
+               struct Reader { item: Option<Row> }
+               impl Reader {
+                   fn read(&self) -> Option<i64> { let row = self.item?; Some(row.value) }
+               }
+               fn main() -> i64 {
+                   let b = Reader { item: Some(Row { value: 42 }) };
+                   match b.read() { Some(n) => n, None => 9 }
                }"#,
         ),
         (

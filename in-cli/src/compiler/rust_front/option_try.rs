@@ -9,11 +9,15 @@ enum Carrier {
     // A constructor can be known to be Some/None before its payload is inferred.
     Owned(Option<Typ>),
     Borrowed(Typ),
+    Text,
     Other,
 }
 
 impl Carrier {
     fn from_type(typ: &Typ) -> Self {
+        if crate::core_ir::string_view(typ) {
+            return Self::Text;
+        }
         let Typ::Named(name) = typ else {
             return Self::Other;
         };
@@ -114,6 +118,7 @@ pub(super) fn lower(decls: &mut [Decl]) {
         Lowering {
             signatures: &signatures,
             receiver_fields: HashMap::new(),
+            shared_fields: HashMap::new(),
             returns_option: matches!(result, Carrier::Owned(_)),
         }
         .statements(body, &mut locals);
@@ -170,6 +175,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         }
     }
     let mut receiver_fields = HashMap::new();
+    let mut shared_fields = HashMap::new();
     if let Some(receiver) = method.sig.receiver()
         && let syn::Type::Path(path) = implementation.self_ty.as_ref()
         && let Some(owner) = path.path.get_ident()
@@ -183,6 +189,15 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
             _ => None,
         })
     {
+        // A by-value trait method is considered before the inherent method's
+        // autoref. Leave competing implementations to ordinary dot lookup.
+        let shared = receiver.reference.is_some()
+            && receiver.mutability.is_none()
+            && !file.items.iter().any(|item| {
+                matches!(item, syn::Item::Impl(i) if i.trait_.is_some()
+                    && i.items.iter().any(|member| matches!(member, syn::ImplItem::Fn(f)
+                        if f.sig.ident == "as_ref" && f.sig.receiver().is_some_and(|r| r.reference.is_none()))))
+            });
         for field in &record.fields {
             if let Some(ident) = &field.ident
                 && type_aliases::attrs_presence(&field.attrs) == type_aliases::Presence::Active
@@ -190,6 +205,9 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
                 && let Carrier::Owned(Some(payload)) =
                     Carrier::source(&source, &rust_struct_field_type(&field.ty))
             {
+                if shared {
+                    shared_fields.insert(ident.to_string(), payload.clone());
+                }
                 let copy = matches!(&payload, Typ::Int | Typ::Bool)
                     || matches!(&payload, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some());
                 if receiver.reference.is_none() || copy {
@@ -201,6 +219,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     Lowering {
         signatures: &HashMap::new(),
         receiver_fields,
+        shared_fields,
         returns_option: true,
     }
     .statements(body, &mut locals);
@@ -209,13 +228,39 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
 struct Lowering<'a> {
     signatures: &'a HashMap<String, (Carrier, Vec<Typ>)>,
     receiver_fields: HashMap<String, Typ>,
+    shared_fields: HashMap<String, Typ>,
     returns_option: bool,
 }
 
 impl Lowering<'_> {
     fn expression(&self, expr: &mut Expr, locals: &Locals) -> Carrier {
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_ref()
+            && let Some(method @ ("strip_prefix" | "strip_suffix" | "trim")) =
+                crate::core_ir::receiver_name(name)
+                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN))
+            && let [receiver, rest @ ..] = args.as_mut_slice()
+        {
+            let owner = self.expression(receiver, locals);
+            for arg in rest {
+                self.expression(arg, locals);
+            }
+            // Method spelling alone is not proof of an Option result.
+            // The typed method resolver checks the pattern and the arity.
+            return match (owner, method) {
+                (Carrier::Text, "trim") => Carrier::Text,
+                (Carrier::Text, _) => Carrier::Owned(Some(rust_references::shared_str())),
+                _ => Carrier::Other,
+            };
+        }
         match expr {
             Expr::Ident(name) => return locals.get(name).cloned().unwrap_or(Carrier::Other),
+            Expr::Unary { op, expr }
+                if op == rust_references::SHARED_VALUE
+                    && matches!(expr.as_ref(), Expr::StringLit(_)) =>
+            {
+                return Carrier::Text;
+            }
             Expr::Field { base, name } if matches!(base.as_ref(), Expr::Ident(id) if id == "self") =>
             {
                 return self
@@ -296,19 +341,48 @@ impl Lowering<'_> {
                         && (matches!(carrier, Carrier::Owned(_)) || self.returns_option)
                     {
                         statements.next();
+                        // Only a stable shared place can be projected twice.
+                        // Test its tag before taking the payload's address.
+                        let mut view = None;
+                        if let Expr::Call { callee, args } = value
+                            && matches!(callee.as_ref(), Expr::Ident(id) if crate::core_ir::receiver_name(id) == Some("as_ref"))
+                            && let [place @ Expr::Field { base, name }] = args.as_slice()
+                            && matches!(base.as_ref(), Expr::Ident(id) if id == "self")
+                            && let Some(payload) = self.shared_fields.get(name)
+                        {
+                            view = Some(place.clone());
+                            carrier = Carrier::Owned(rust_references::value_type(
+                                rust_references::SHARED_VALUE,
+                                payload.clone(),
+                            ));
+                        }
                         if let Carrier::Owned(payload) = carrier
                             && self.returns_option
                         {
                             let temp = format!("#option-try-{}", body.len());
                             let field = |name: &str| Expr::Field {
-                                base: Box::new(Expr::Ident(temp.clone())),
+                                base: Box::new(
+                                    view.clone().unwrap_or_else(|| Expr::Ident(temp.clone())),
+                                ),
                                 name: name.into(),
                             };
-                            body.push(Stmt::Let(
-                                temp.clone(),
-                                None,
-                                std::mem::replace(value, field("value")),
-                            ));
+                            if view.is_some() {
+                                *value = Expr::Unary {
+                                    op: rust_references::SHARED_VALUE.into(),
+                                    expr: Box::new(Expr::Call {
+                                        callee: Box::new(Expr::Ident(
+                                            crate::core_ir::BORROW.into(),
+                                        )),
+                                        args: vec![field("value")],
+                                    }),
+                                };
+                            } else {
+                                body.push(Stmt::Let(
+                                    temp.clone(),
+                                    None,
+                                    std::mem::replace(value, field("value")),
+                                ));
+                            }
                             body.push(Stmt::If {
                                 cond: Expr::Unary {
                                     op: "!".into(),
@@ -336,8 +410,15 @@ impl Lowering<'_> {
                         locals.insert(local.clone(), carrier);
                     }
                 }
-                Stmt::Declare(name, _) => {
-                    locals.insert(name.clone(), Carrier::Other);
+                Stmt::Declare(name, typ) => {
+                    // Only the checked Result conversion guarantees this is
+                    // an Option, rather than an erased Result<Option<T>, E>.
+                    let carrier = if name == OK_OPTION {
+                        Carrier::from_type(typ)
+                    } else {
+                        Carrier::Other
+                    };
+                    locals.insert(name.clone(), carrier);
                 }
                 Stmt::Assign(_, value) | Stmt::Return(Some(value)) | Stmt::Throw(value) => {
                     self.expression(value, locals);

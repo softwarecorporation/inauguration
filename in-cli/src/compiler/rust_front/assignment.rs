@@ -199,6 +199,18 @@ fn store(target: &syn::Expr, value: Expr, types: &mut HashMap<String, String>) -
     match ungroup(target) {
         syn::Expr::Path(path) => assign_lhs_name(&syn::Expr::Path(path.clone()))
             .map(|name| store_local(name, value, types)),
+        // Keep the RHS (including any `?`) until the binding and its storage
+        // are known. Unproved destinations retain the refusal marker.
+        syn::Expr::Unary(deref) if matches!(deref.op, syn::UnOp::Deref(_)) => {
+            let syn::Expr::Path(path) = ungroup(&deref.expr) else {
+                return None;
+            };
+            let name = path.path.get_ident().filter(|_| path.qself.is_none())?;
+            Some(Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(crate::core_ir::RUST_ASSIGNMENT_TARGET.into())),
+                args: vec![Expr::Ident(name.to_string()), value],
+            }))
+        }
         syn::Expr::Field(field) => Some(Stmt::FieldAssign {
             base: lower_expr_with_types(&field.base, types),
             name: field_name(&field.member),
@@ -376,26 +388,38 @@ pub(super) fn lower_compound(
                 out.push(unsupported(true));
                 return;
             };
-            let rhs = "#tuple-let-compound-rhs";
-            Stmt::Expr(Expr::Block {
-                body: vec![
-                    Stmt::Let(
-                        rhs.into(),
-                        None,
-                        lower_expr_with_types(&assign.right, types),
-                    ),
-                    store_local(
-                        name.clone(),
-                        Expr::Binary {
-                            op: op.into(),
-                            lhs: Box::new(Expr::Ident(name)),
-                            rhs: Box::new(Expr::Ident(rhs.into())),
-                        },
-                        types,
-                    ),
-                ],
-                result: Some(Box::new(Expr::UnitLit)),
-            })
+            let rhs = lower_expr_with_types(&assign.right, types);
+            let update = |value| {
+                store_local(
+                    name.clone(),
+                    Expr::Binary {
+                        op: op.into(),
+                        lhs: Box::new(Expr::Ident(name)),
+                        rhs: Box::new(value),
+                    },
+                    types,
+                )
+            };
+            // Integer literals need no staging. An expression like
+            // `x += { x = 35; 7 }` must still run before reading x.
+            if matches!(
+                ungroup(&assign.right),
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(_),
+                    ..
+                })
+            ) {
+                update(rhs)
+            } else {
+                let temp = "#tuple-let-compound-rhs";
+                Stmt::Expr(Expr::Block {
+                    body: vec![
+                        Stmt::Let(temp.into(), None, rhs),
+                        update(Expr::Ident(temp.into())),
+                    ],
+                    result: Some(Box::new(Expr::UnitLit)),
+                })
+            }
         }
         _ => unsupported(true),
     };

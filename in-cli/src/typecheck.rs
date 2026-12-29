@@ -2459,21 +2459,43 @@ impl TypeChecker {
                     )
                     .symbol();
                 }
-            } else if let Some(method @ ("starts_with" | "ends_with" | "contains")) =
-                core_ir::receiver_name(name)
-                    .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
+            } else if let Some(
+                method @ ("starts_with" | "ends_with" | "contains" | "strip_prefix"
+                | "strip_suffix"),
+            ) = core_ir::receiver_name(name)
+                .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
                 && core_ir::string_view(receiver)
             {
-                *name = if name.starts_with(core_ir::RUST_CHAR_PATTERN) || borrowed_string(patterns)
+                if args.len() != 2
+                    || !(name.starts_with(core_ir::RUST_CHAR_PATTERN) || borrowed_string(patterns))
                 {
-                    format!("str-{}", method.replace('_', "-"))
-                } else {
-                    ResolutionFailure::Unsupported(format!(
+                    *name = ResolutionFailure::Unsupported(format!(
                         "Rust str::{method} requires one borrowed string or character literal"
                     ))
-                    .symbol()
-                };
+                    .symbol();
+                } else if matches!(method, "strip_prefix" | "strip_suffix") {
+                    let (stripped, typ) = rust_options::strip_str(
+                        method == "strip_prefix",
+                        args.remove(0),
+                        args.remove(0),
+                    );
+                    *expr = if context.destination()
+                        && let Some(failure) =
+                            rust_generics::proven_operator_result_failure(&typ, expected)
+                    {
+                        Expr::Ident(failure.symbol())
+                    } else {
+                        stripped
+                    };
+                    return ResolvedValue {
+                        typ: Some(typ),
+                        c_kind,
+                        values: None,
+                    };
+                } else {
+                    *name = format!("str-{}", method.replace('_', "-"));
+                }
             } else if core_ir::receiver_name(name) == Some("to_vec")
                 && let Some([Some(receiver)]) = resolved_arguments.as_deref()
                 && let Some(result) = rust_arrays::slice_type(rust_arrays::TO_VEC, receiver.clone())
@@ -3183,7 +3205,13 @@ impl TypeChecker {
                 && !sequence_method
                 && !matches!(
                     method,
-                    "starts_with" | "ends_with" | "contains" | "join" | "trim"
+                    "starts_with"
+                        | "ends_with"
+                        | "contains"
+                        | "join"
+                        | "trim"
+                        | "strip_prefix"
+                        | "strip_suffix"
                 )
                 && facts.functions.get(method).is_some_and(|(params, _)| {
                     params.len() == args.len()
@@ -4096,7 +4124,7 @@ impl TypeChecker {
                             facts,
                             env,
                         );
-                        self.resolve_typed_value(
+                        let actual = self.resolve_typed_value(
                             value,
                             expected.as_ref(),
                             facts,
@@ -4104,6 +4132,20 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
+                        // Integer references use the same runtime word as their
+                        // referents, but assignment never dereferences implicitly.
+                        if matches!(expected, Some(Typ::Named(ref owner)) if crate::core_ir::rust_integer_type_name(owner).is_some())
+                            && actual
+                                .as_ref()
+                                .is_some_and(crate::core_ir::rust_references::has_reference_proof)
+                        {
+                            *value = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "cannot store an integer reference as its value".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
                     } else {
                         self.resolve_typed_expr(value, facts, env, policy, return_type);
                     }

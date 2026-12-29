@@ -24,6 +24,7 @@ mod imports;
 pub(crate) mod integer_parse;
 mod item_macros;
 mod option_try;
+mod scalar_borrows;
 mod type_aliases;
 mod unary_methods;
 mod vector_borrows;
@@ -341,7 +342,10 @@ fn lower_file_items_at(
                 result_patterns.insert(target.clone());
             }
             if let Expr::Ident(name) = expr {
-                if let Some(target) = name.strip_prefix(LET_OK) {
+                if let Some(target) = name
+                    .strip_prefix(LET_OK)
+                    .or_else(|| name.strip_prefix(RESULT_OK))
+                {
                     result_patterns.insert(target.to_owned());
                     return;
                 }
@@ -395,6 +399,7 @@ fn lower_file_items_at(
             })
             .collect();
         if !private_root_fns.is_empty() {
+            scalar_borrows::lower(&mut module.decls, &private_root_fns);
             let mut referenced = HashSet::new();
             crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| match expr {
                 Expr::Ident(name) => {
@@ -2438,7 +2443,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
             }
-            let mut body = lower_block_with_types(&f.block, &mut local_types);
+            let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
             if i.trait_.is_none()
                 && i.generics.params.is_empty()
                 && i.generics.where_clause.is_none()
@@ -2676,7 +2681,7 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
         };
         (ret, type_aliases::source_callable_signature(&f.sig))
     };
-    let mut body = lower_block_with_types(&f.block, local_types);
+    let mut body = lower_block_with_types(&f.block, local_types, Some(&ret));
     match signature {
         Ok(signature) => body.insert(
             0,
@@ -3811,10 +3816,22 @@ fn block_import_references(block: &syn::Block) -> HashMap<String, String> {
         .collect()
 }
 
+const MUTABLE_RESULT: &str = "#rust-mutable-result";
+
 fn lower_block_with_types(
     block: &syn::Block,
     local_types: &mut HashMap<String, String>,
+    result: Option<&Typ>,
 ) -> Vec<Stmt> {
+    // Closures and async blocks introduce a new return target. Ordinary
+    // blocks, match arms and early returns inherit the callable's target.
+    if let Some(Typ::Named(name)) = result
+        && crate::core_ir::rust_references::decode(name).is_some_and(|r| r.mutable)
+    {
+        local_types.insert(MUTABLE_RESULT.into(), String::new());
+    } else {
+        local_types.remove(MUTABLE_RESULT);
+    }
     lower_block_inner_with_types(block, true, local_types)
 }
 
@@ -4059,19 +4076,18 @@ fn lower_tuple_let_bindings(pattern: &syn::Pat, value: Expr, out: &mut Vec<Stmt>
 // A direct Result call returns T and signals Err through the error slot. Keep
 // the expected source path until module prefixes and access checks are final.
 const LET_OK: &str = "#rust-let-ok:";
+const RESULT_OK: &str = "#rust-result-ok:";
+const OK_OPTION: &str = "#rust-ok-option";
 
 fn result_pattern_call(
     pattern: &syn::Pat,
     value: &syn::Expr,
     locals: &HashMap<String, String>,
 ) -> Option<(String, String)> {
-    let (syn::Pat::TupleStruct(ok), syn::Expr::Call(call)) = (pattern, value) else {
+    let syn::Pat::TupleStruct(ok) = pattern else {
         return None;
     };
     let syn::Pat::Ident(binding) = ok.elems.first()? else {
-        return None;
-    };
-    let syn::Expr::Path(function) = call.func.as_ref() else {
         return None;
     };
     let name = syn::Path::from(binding.ident.clone());
@@ -4087,9 +4103,23 @@ fn result_pattern_call(
             .ok()?
             .is_some()
         || type_aliases::source_type_owned(&name).ok()?
-        || function.qself.is_some()
-        || function.path.leading_colon.is_some()
     {
+        return None;
+    }
+    Some((
+        binding.ident.to_string(),
+        result_call_target(value, locals)?,
+    ))
+}
+
+fn result_call_target(value: &syn::Expr, locals: &HashMap<String, String>) -> Option<String> {
+    let syn::Expr::Call(call) = unparenthesized(value) else {
+        return None;
+    };
+    let syn::Expr::Path(function) = call.func.as_ref() else {
+        return None;
+    };
+    if function.qself.is_some() || function.path.leading_colon.is_some() {
         return None;
     }
     let mut owner = function.path.clone();
@@ -4107,7 +4137,7 @@ fn result_pattern_call(
         type_aliases::source_module_path(&owner).ok()??
     };
     module.push(target.ident.to_string());
-    Some((binding.ident.to_string(), module.join("::")))
+    Some(module.join("::"))
 }
 
 fn matched_source_call(expr: &mut Expr) -> Option<(&mut String, &[MatchValueArm])> {
@@ -4190,41 +4220,24 @@ fn resolve_result_patterns(
         let Expr::Ident(marker) = callee.as_mut() else {
             return;
         };
-        let Some(target) = marker.strip_prefix(LET_OK) else {
+        let as_option = marker.starts_with(RESULT_OK);
+        let Some(target) = marker.strip_prefix(if as_option { RESULT_OK } else { LET_OK }) else {
             return;
         };
         if let Some(typ) = payloads.get(target)
-            && let [call, otherwise] = args.as_mut_slice()
-            && let Expr::Call {
-                callee,
-                args: inputs,
-            } = call
-            && matches!(callee.as_ref(), Expr::Ident(name) if name == target)
+            && let [call, otherwise @ ..] = args.as_mut_slice()
+            && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
         {
-            // Arguments run left to right outside the handler. In particular, an
-            // argument's `?` exits the caller, not the let-else initializer.
-            let mut body = Vec::new();
-            for (index, argument) in inputs.iter_mut().enumerate() {
-                let name = format!("#rust-let-ok-arg-{index}");
-                let value = std::mem::replace(argument, Expr::Ident(name.clone()));
-                body.push(Stmt::Let(name, None, value));
-            }
-            let value = "#rust-let-ok-value".to_string();
-            body.push(Stmt::Declare(value.clone(), typ.clone()));
-            body.push(Stmt::Try {
-                body: vec![Stmt::Assign(
-                    value.clone(),
-                    std::mem::replace(call, Expr::UnitLit),
-                )],
-                catches: vec![CatchArm {
-                    pattern: "_".into(),
-                    body: vec![Stmt::Expr(std::mem::replace(otherwise, Expr::UnitLit))],
-                }],
-            });
-            *expr = Expr::Block {
-                body,
-                result: Some(Box::new(Expr::Ident(value))),
-            };
+            *expr = catch_result_call(
+                std::mem::replace(call, Expr::UnitLit),
+                typ.clone(),
+                otherwise
+                    .first_mut()
+                    .map(|value| std::mem::replace(value, Expr::UnitLit)),
+            );
+        } else if as_option {
+            // A user-defined `ok` on a different receiver still uses dot lookup.
+            *marker = format!("{}ok", crate::core_ir::METHOD_PREFIX);
         } else {
             *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                 "let Ok requires an owned source Result call".into(),
@@ -4233,6 +4246,52 @@ fn resolve_result_patterns(
             args.truncate(1);
         }
     });
+}
+
+fn catch_result_call(mut call: Expr, payload: Typ, otherwise: Option<Expr>) -> Expr {
+    use crate::core_ir::rust_options;
+    let Expr::Call { args, .. } = &mut call else {
+        unreachable!("a proven Result call has a callee")
+    };
+    // An argument's `?` exits the caller. Evaluate arguments once, in source
+    // order, before installing the handler for just the receiving call.
+    let mut body = Vec::new();
+    for (index, argument) in args.iter_mut().enumerate() {
+        let name = format!("#rust-let-ok-arg-{index}");
+        let value = std::mem::replace(argument, Expr::Ident(name.clone()));
+        body.push(Stmt::Let(name, None, value));
+    }
+    let (value, typ, success, failure) = if let Some(otherwise) = otherwise {
+        ("#rust-let-ok-value", payload, call, Stmt::Expr(otherwise))
+    } else {
+        (
+            OK_OPTION,
+            rust_options::typ(payload),
+            Expr::Call {
+                callee: Box::new(Expr::Ident(rust_options::SOME.into())),
+                args: vec![call],
+            },
+            Stmt::Assign(
+                OK_OPTION.into(),
+                Expr::Call {
+                    callee: Box::new(Expr::Ident(rust_options::NONE.into())),
+                    args: vec![],
+                },
+            ),
+        )
+    };
+    body.push(Stmt::Declare(value.into(), typ));
+    body.push(Stmt::Try {
+        body: vec![Stmt::Assign(value.into(), success)],
+        catches: vec![CatchArm {
+            pattern: "_".into(),
+            body: vec![failure],
+        }],
+    });
+    Expr::Block {
+        body,
+        result: Some(Box::new(Expr::Ident(value.into()))),
+    }
 }
 
 /// Match-bound names are scoped to an arm in Core IR. Return them as a tuple
@@ -5003,6 +5062,23 @@ fn lower_return_expr(
         out.push(Stmt::Return(None));
         return;
     };
+    // `&mut local` borrows the binding itself, unlike `&mut *input`.
+    // Check before the scalar ABI erases that distinction.
+    if let syn::Expr::Reference(reference) = expr
+        && reference.mutability.is_some()
+        && local_types.contains_key(MUTABLE_RESULT)
+        && let syn::Expr::Path(path) = unparenthesized(&reference.expr)
+        && let Some(name) = path.path.get_ident()
+        && local_types.contains_key(&format!("{LENGTH_LOCAL}{name}"))
+    {
+        out.push(Stmt::Return(Some(Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                "cannot return a mutable reference to local binding `{name}`"
+            ))
+            .symbol(),
+        ))));
+        return;
+    }
     if matches!(
         expr,
         syn::Expr::If(_)
@@ -5525,7 +5601,9 @@ fn lower_expr_with_types_inner(
                 })
                 .collect();
             body.extend(match closure.body.as_ref() {
-                syn::Expr::Block(block) => lower_block_with_types(&block.block, &mut closure_types),
+                syn::Expr::Block(block) => {
+                    lower_block_with_types(&block.block, &mut closure_types, None)
+                }
                 body => vec![Stmt::Return(Some(lower_expr_with_types(
                     body,
                     &mut closure_types,
@@ -5598,6 +5676,32 @@ fn lower_expr_with_types_inner(
                     integer_parse::unmaterialized_result()
                 };
             }
+            if m.method == "ok" && m.args.is_empty() && m.turbofish.is_none() {
+                let receiver = unparenthesized(&m.receiver);
+                let candidate = match receiver {
+                    syn::Expr::Call(_) => Some(lower_fallible_expr(receiver, local_types)),
+                    syn::Expr::MethodCall(parse) => integer_parse::decimal_call(parse, local_types),
+                    _ => None,
+                };
+                if let Some(call) = candidate {
+                    if matches!(&call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == integer_parse::U64_PARSE))
+                    {
+                        return catch_result_call(
+                            call,
+                            Typ::Named("#rust-integer-u64".into()),
+                            None,
+                        );
+                    }
+                    let name = match result_call_target(receiver, local_types) {
+                        Some(target) => format!("{RESULT_OK}{target}"),
+                        None => format!("{}ok", crate::core_ir::METHOD_PREFIX),
+                    };
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(name)),
+                        args: vec![call],
+                    };
+                }
+            }
             if m.method == "iter" {
                 let receiver = match unparenthesized(&m.receiver) {
                     syn::Expr::Reference(r) if r.mutability.is_none() => unparenthesized(&r.expr),
@@ -5625,8 +5729,11 @@ fn lower_expr_with_types_inner(
                 }
             }
             let mut args = Vec::with_capacity(m.args.len() + 1);
-            let pattern =
-                m.method == "starts_with" || m.method == "ends_with" || m.method == "contains";
+            let pattern = m.method == "starts_with"
+                || m.method == "ends_with"
+                || m.method == "contains"
+                || m.method == "strip_prefix"
+                || m.method == "strip_suffix";
             let shared = m.method == "len"
                 || m.method == "is_empty"
                 || m.method == "join"
@@ -5864,7 +5971,7 @@ fn lower_expr_with_types_inner(
         syn::Expr::Async(a) => Expr::Closure {
             params: vec![],
             ret: Typ::Generic("_".into()),
-            body: lower_block_with_types(&a.block, local_types),
+            body: lower_block_with_types(&a.block, &mut local_types.clone(), None),
             captures: vec![],
         },
         syn::Expr::If(eif) if !matches!(eif.cond.as_ref(), syn::Expr::Let(_)) => {
@@ -7054,7 +7161,10 @@ fn main() {
                     op: crate::core_ir::rust_generics::arguments(&[Typ::Named(
                         "#rust-integer-u64".into(),
                     )]),
-                    expr: Box::new(Expr::Ident(format!("{}parse", crate::core_ir::METHOD_PREFIX))),
+                    expr: Box::new(Expr::Ident(format!(
+                        "{}parse",
+                        crate::core_ir::METHOD_PREFIX
+                    ))),
                 }),
                 args: vec![Expr::Ident("value".into())],
             }),

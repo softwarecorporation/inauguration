@@ -182,6 +182,59 @@ fn field(local: &str, name: &str) -> Expr {
     }
 }
 
+/// Stage both arguments in source order. Only a matching pattern proves the
+/// byte offset is in bounds and falls on a UTF-8 boundary.
+pub(crate) fn strip_str(prefix: bool, text: Expr, pattern: Expr) -> (Expr, Typ) {
+    use super::{Stmt, rust_arrays, rust_references};
+    let Typ::Named(name) = typ(rust_references::shared_str()) else {
+        unreachable!()
+    };
+    let input = Expr::Ident("#strip-text".into());
+    let needle = Expr::Ident("#strip-pattern".into());
+    let call = |target: &str, args| Expr::Call {
+        callee: Box::new(Expr::Ident(target.into())),
+        args,
+    };
+    let bytes = call("str-len", vec![needle.clone()]);
+    let remainder = if prefix {
+        call(rust_arrays::SLICE_FROM, vec![input.clone(), bytes])
+    } else {
+        let end = Expr::Binary {
+            op: "-".into(),
+            lhs: Box::new(call("str-len", vec![input.clone()])),
+            rhs: Box::new(bytes),
+        };
+        call(
+            rust_arrays::SLICE,
+            vec![input.clone(), Expr::IntLit(0), end],
+        )
+    };
+    let matches = call(
+        if prefix {
+            "str-starts-with"
+        } else {
+            "str-ends-with"
+        },
+        vec![input, needle],
+    );
+    let view = Expr::Unary {
+        op: rust_references::SHARED_VALUE.into(),
+        expr: Box::new(remainder),
+    };
+    let block = Expr::Block {
+        body: vec![
+            Stmt::Let("#strip-text".into(), None, text),
+            Stmt::Let("#strip-pattern".into(), None, pattern),
+        ],
+        result: Some(Box::new(Expr::Conditional {
+            cond: Box::new(matches),
+            then_expr: Box::new(value(name.clone(), true, view)),
+            else_expr: Box::new(value(name.clone(), false, Expr::StringLit(String::new()))),
+        })),
+    };
+    (block, Typ::Named(name))
+}
+
 /// The caller proves the owner is live for the consuming call. Check both
 /// signatures as well as storage: &String and &str have the same carrier.
 pub(crate) fn as_deref_str(
