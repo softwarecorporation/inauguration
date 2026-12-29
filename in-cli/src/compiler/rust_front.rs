@@ -1468,20 +1468,8 @@ fn prefix_module_decls(mut decls: Vec<Decl>, module: &str, file: &syn::File) -> 
         };
         let mut scope = name.rsplit_once("::").map(|(scope, _)| scope).unwrap_or("");
         if associated {
-            let mut owner = scope;
-            loop {
-                if nominal_names.contains_key(owner) {
-                    scope = owner
-                        .rsplit_once("::")
-                        .map(|(scope, _)| scope)
-                        .unwrap_or("");
-                    break;
-                }
-                let Some((parent, _)) = owner.rsplit_once("::") else {
-                    break;
-                };
-                owner = parent;
-            }
+            scope =
+                crate::core_bindings::impl_module(scope, |owner| nominal_names.contains_key(owner));
         }
         let scope = scope.to_string();
         let resolve = |name: &str, mapping: &HashMap<String, String>| {

@@ -67,6 +67,23 @@ pub(crate) fn normalize_decls(decls: &mut [Decl]) {
     normalize_members(decls, &names, &references);
 }
 
+/// Flattened methods live in their owner's lexical module. Type arguments
+/// distinguish impls, but neither they nor the trait introduce a value scope.
+pub(crate) fn impl_module(scope: &str, is_type: impl Fn(&str) -> bool) -> &str {
+    let mut owner = scope
+        .split_once('<')
+        .map_or(scope, |(base, _)| base.trim_end_matches("::"));
+    loop {
+        if is_type(owner) {
+            return owner.rsplit_once("::").map_or("", |(module, _)| module);
+        }
+        let Some((parent, _)) = owner.rsplit_once("::") else {
+            return scope;
+        };
+        owner = parent;
+    }
+}
+
 fn normalize_members(
     decls: &mut [Decl],
     names: &HashSet<String>,
