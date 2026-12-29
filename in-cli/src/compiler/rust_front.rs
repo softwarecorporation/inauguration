@@ -1126,6 +1126,7 @@ fn lower_file_items_at_visited(
             syn::Item::Impl(i) => {
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
+                    option_try::lower_method(file, i, &mut method);
                     if let Some((target, proof)) = &proof
                         && let Decl::Function { name, body, .. } = &mut method
                         && name == target

@@ -1,39 +1,67 @@
-//! Resolve statement-level `?` before private source signatures are discarded.
+//! Resolve `?` at its evaluation point before private source signatures are discarded.
 use super::*;
-use crate::core_ir::{rust_callables, rust_options, type_proofs::ResolutionFailure};
+use crate::core_ir::{
+    rust_callables, rust_options, rust_references, type_proofs::ResolutionFailure,
+};
 
-// Result<Option<T>, E> has the same runtime carrier as Option<T>.
-fn source_option(source: &Typ, runtime: &Typ) -> bool {
-    matches!(runtime, Typ::Named(name) if rust_options::payload(name).is_some())
-        && collections::storage(source).as_ref() == Some(runtime)
+#[derive(Clone, PartialEq)]
+enum Carrier {
+    // A constructor can be known to be Some/None before its payload is inferred.
+    Owned(Option<Typ>),
+    Borrowed(Typ),
+    Other,
 }
 
-fn option_value(expr: &Expr, locals: &HashMap<String, bool>, functions: &HashSet<String>) -> bool {
-    match expr {
-        Expr::Ident(name) => locals.get(name) == Some(&true),
-        Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Ident(name)
-            if matches!(name.as_str(), rust_options::SOME | rust_options::NONE)
-                || (!locals.contains_key(name) && functions.contains(name))),
-        Expr::Block {
-            body,
-            result: Some(value),
-        } if body.is_empty() => option_value(value, locals, functions),
-        Expr::Conditional {
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            option_value(then_expr, locals, functions) && option_value(else_expr, locals, functions)
+impl Carrier {
+    fn from_type(typ: &Typ) -> Self {
+        let Typ::Named(name) = typ else {
+            return Self::Other;
+        };
+        if let Some(payload) = rust_options::payload(name) {
+            Self::Owned(Some(payload))
+        } else if let Some(reference) = rust_references::decode(name)
+            && let Typ::Named(owner) = reference.referent
+            && let Some(payload) = rust_options::payload(&owner)
+        {
+            Self::Borrowed(payload)
+        } else {
+            Self::Other
         }
-        _ => false,
+    }
+
+    // Result<Option<T>, E> can have the same runtime carrier as Option<T>.
+    fn source(source: &Typ, runtime: &Typ) -> Self {
+        let carrier = Self::from_type(runtime);
+        if carrier != Self::Other && collections::storage(source).as_ref() == Some(runtime) {
+            carrier
+        } else {
+            Self::Other
+        }
     }
 }
 
+type Locals = HashMap<String, Carrier>;
+
+fn pattern_scope(locals: &Locals, pattern: &str) -> Locals {
+    let mut names = HashSet::new();
+    crate::core_bindings::reserve_pattern(pattern, &mut names);
+    let mut scope = locals.clone();
+    scope.extend(names.into_iter().map(|name| (name, Carrier::Other)));
+    scope
+}
+
 pub(super) fn lower(decls: &mut [Decl]) {
-    if !decls.iter().any(|decl| {
-        matches!(decl, Decl::Function { body, .. }
-        if body.iter().any(|stmt| matches!(stmt, Stmt::Propagate)))
-    }) {
+    let fallible: Vec<_> = decls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, decl)| {
+            let Decl::Function { body, .. } = decl else {
+                return None;
+            };
+            crate::core_effects::scan_body(body, &mut HashSet::new(), false).then_some(index)
+        })
+        .collect();
+    if fallible.is_empty() {
         return;
     }
     let signatures: HashMap<_, _> = decls
@@ -61,84 +89,305 @@ pub(super) fn lower(decls: &mut [Decl]) {
             }
             Some((
                 name.clone(),
-                (source_option(&signature.result, ret), signature.parameters),
+                (
+                    Carrier::source(&signature.result, ret),
+                    signature.parameters,
+                ),
             ))
         })
         .collect();
-    let functions = signatures
-        .iter()
-        .filter(|(_, (option, _))| *option)
-        .map(|(name, _)| name.clone())
-        .collect::<HashSet<_>>();
-    for decl in decls {
+    for index in fallible {
         let Decl::Function {
             name, params, body, ..
-        } = decl
+        } = &mut decls[index]
         else {
             continue;
         };
-        if !body.iter().any(|stmt| matches!(stmt, Stmt::Propagate)) {
-            continue;
-        }
-        let Some(&(returns_option, ref sources)) = signatures.get(name) else {
+        let Some((result, sources)) = signatures.get(name) else {
             continue;
         };
         let mut locals: HashMap<_, _> = params
             .iter()
             .zip(sources)
-            .map(|((name, runtime), typ)| (name.clone(), source_option(typ, runtime)))
+            .map(|((name, runtime), typ)| (name.clone(), Carrier::source(typ, runtime)))
             .collect();
-        let mut statements = std::mem::take(body).into_iter().peekable();
-        while let Some(mut stmt) = statements.next() {
-            let value = match &mut stmt {
-                Stmt::Let(_, _, value) | Stmt::Expr(value) => value,
-                Stmt::Declare(name, _) => {
-                    locals.insert(name.clone(), false);
-                    body.push(stmt);
-                    continue;
-                }
-                _ => {
-                    body.push(stmt);
-                    continue;
-                }
-            };
-            let option = option_value(value, &locals, &functions);
-            let propagate = matches!(statements.peek(), Some(Stmt::Propagate));
-            if propagate && (option || returns_option) {
-                statements.next();
-                if !option || !returns_option {
-                    body.push(Stmt::Expr(Expr::Ident(
-                        ResolutionFailure::Unsupported(
-                            "Option ? requires an owned Option operand and Option return".into(),
-                        )
-                        .symbol(),
-                    )));
-                } else {
-                    let temp = format!("#option-try-{}", body.len());
-                    let field = |name: &str| Expr::Field {
-                        base: Box::new(Expr::Ident(temp.clone())),
-                        name: name.into(),
-                    };
-                    body.push(Stmt::Let(
-                        temp.clone(),
-                        None,
-                        std::mem::replace(value, field("value")),
-                    ));
-                    body.push(Stmt::If {
-                        cond: Expr::Unary {
-                            op: "!".into(),
-                            expr: Box::new(field("tag")),
-                        },
-                        then_body: vec![Stmt::Return(Some(Expr::Call {
-                            callee: Box::new(Expr::Ident(rust_options::NONE.into())),
-                            args: vec![],
-                        }))],
-                        else_body: vec![],
-                    });
+        Lowering {
+            signatures: &signatures,
+            receiver_fields: HashMap::new(),
+            returns_option: matches!(result, Carrier::Owned(_)),
+        }
+        .statements(body, &mut locals);
+    }
+}
+
+// Methods have no function-item signature. Resolve their receiver fields in
+// the declaring module, while aliases and standard type owners are in scope.
+pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, decl: &mut Decl) {
+    let Decl::Function {
+        name,
+        params,
+        ret,
+        body,
+        type_params,
+    } = decl
+    else {
+        return;
+    };
+    if !type_params.is_empty()
+        || implementation.trait_.is_some()
+        || !matches!(Carrier::from_type(ret), Carrier::Owned(_))
+        || !crate::core_effects::scan_body(body, &mut HashSet::new(), false)
+    {
+        return;
+    }
+    let Some(method) = implementation.items.iter().find_map(|item| match item {
+        syn::ImplItem::Fn(method)
+            if impl_method_symbol(implementation, &method.sig.ident) == *name
+                && type_aliases::attrs_presence(&method.attrs)
+                    == type_aliases::Presence::Active =>
+        {
+            Some(method)
+        }
+        _ => None,
+    }) else {
+        return;
+    };
+    let syn::ReturnType::Type(_, output) = &method.sig.output else {
+        return;
+    };
+    if method.sig.asyncness.is_some()
+        || !type_aliases::source_signature_type(output)
+            .is_ok_and(|source| matches!(Carrier::source(&source, ret), Carrier::Owned(_)))
+    {
+        return;
+    }
+    let mut locals = Locals::new();
+    for ((name, runtime), input) in params.iter().zip(&method.sig.inputs) {
+        if let syn::FnArg::Typed(arg) = input
+            && let Ok(source) = type_aliases::source_signature_type(&arg.ty)
+        {
+            locals.insert(name.clone(), Carrier::source(&source, runtime));
+        }
+    }
+    let mut receiver_fields = HashMap::new();
+    if let Some(receiver) = method.sig.receiver()
+        && let syn::Type::Path(path) = implementation.self_ty.as_ref()
+        && let Some(owner) = path.path.get_ident()
+        && let Some(record) = file.items.iter().find_map(|item| match item {
+            syn::Item::Struct(record)
+                if record.ident == *owner
+                    && type_aliases::item_presence(item) == type_aliases::Presence::Active =>
+            {
+                Some(record)
+            }
+            _ => None,
+        })
+    {
+        for field in &record.fields {
+            if let Some(ident) = &field.ident
+                && type_aliases::attrs_presence(&field.attrs) == type_aliases::Presence::Active
+                && let Ok(source) = type_aliases::source_signature_type(&field.ty)
+                && let Carrier::Owned(Some(payload)) =
+                    Carrier::source(&source, &rust_struct_field_type(&field.ty))
+            {
+                let copy = matches!(&payload, Typ::Int | Typ::Bool)
+                    || matches!(&payload, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some());
+                if receiver.reference.is_none() || copy {
+                    receiver_fields.insert(ident.to_string(), payload);
                 }
             }
-            if let Stmt::Let(local, _, _) = &stmt {
-                locals.insert(local.clone(), option && !propagate);
+        }
+    }
+    Lowering {
+        signatures: &HashMap::new(),
+        receiver_fields,
+        returns_option: true,
+    }
+    .statements(body, &mut locals);
+}
+
+struct Lowering<'a> {
+    signatures: &'a HashMap<String, (Carrier, Vec<Typ>)>,
+    receiver_fields: HashMap<String, Typ>,
+    returns_option: bool,
+}
+
+impl Lowering<'_> {
+    fn expression(&self, expr: &mut Expr, locals: &Locals) -> Carrier {
+        match expr {
+            Expr::Ident(name) => return locals.get(name).cloned().unwrap_or(Carrier::Other),
+            Expr::Field { base, name } if matches!(base.as_ref(), Expr::Ident(id) if id == "self") =>
+            {
+                return self
+                    .receiver_fields
+                    .get(name)
+                    .map_or(Carrier::Other, |payload| {
+                        Carrier::Owned(Some(payload.clone()))
+                    });
+            }
+            Expr::Block { body, result } => {
+                let mut scope = locals.clone();
+                self.statements(body, &mut scope);
+                return result
+                    .as_mut()
+                    .map_or(Carrier::Other, |tail| self.expression(tail, &scope));
+            }
+            Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.expression(cond, locals);
+                let left = self.expression(then_expr, locals);
+                let right = self.expression(else_expr, locals);
+                return match (left, right) {
+                    (a, b) if a == b => a,
+                    (Carrier::Owned(_), Carrier::Owned(_)) => Carrier::Owned(None),
+                    _ => Carrier::Other,
+                };
+            }
+            Expr::MatchValue { scrutinee, arms } => {
+                self.expression(scrutinee, locals);
+                for arm in arms {
+                    let scope = pattern_scope(locals, &arm.pattern);
+                    if let Some(guard) = &mut arm.guard {
+                        self.expression(guard, &scope);
+                    }
+                    self.expression(&mut arm.value, &scope);
+                }
+                return Carrier::Other;
+            }
+            Expr::Unary { op, expr } if op == "*" => {
+                // The typed resolver still has to prove that the payload is Copy.
+                return match self.expression(expr, locals) {
+                    Carrier::Borrowed(payload) => Carrier::Owned(Some(payload)),
+                    _ => Carrier::Other,
+                };
+            }
+            // A closure's return target is independent of the enclosing function.
+            Expr::Closure { .. } => return Carrier::Other,
+            _ => {}
+        }
+        crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
+            self.expression(child, locals);
+        });
+        if let Expr::Call { callee, .. } = expr
+            && let Expr::Ident(name) = callee.as_ref()
+        {
+            if matches!(name.as_str(), rust_options::SOME | rust_options::NONE) {
+                return Carrier::Owned(None);
+            }
+            if !locals.contains_key(name)
+                && let Some((carrier, _)) = self.signatures.get(name)
+            {
+                return carrier.clone();
+            }
+        }
+        Carrier::Other
+    }
+
+    fn statements(&self, body: &mut Vec<Stmt>, locals: &mut Locals) {
+        let mut statements = std::mem::take(body).into_iter().peekable();
+        while let Some(mut stmt) = statements.next() {
+            match &mut stmt {
+                Stmt::Let(_, _, value) | Stmt::Expr(value) => {
+                    let mut carrier = self.expression(value, locals);
+                    if matches!(statements.peek(), Some(Stmt::Propagate))
+                        && (matches!(carrier, Carrier::Owned(_)) || self.returns_option)
+                    {
+                        statements.next();
+                        if let Carrier::Owned(payload) = carrier
+                            && self.returns_option
+                        {
+                            let temp = format!("#option-try-{}", body.len());
+                            let field = |name: &str| Expr::Field {
+                                base: Box::new(Expr::Ident(temp.clone())),
+                                name: name.into(),
+                            };
+                            body.push(Stmt::Let(
+                                temp.clone(),
+                                None,
+                                std::mem::replace(value, field("value")),
+                            ));
+                            body.push(Stmt::If {
+                                cond: Expr::Unary {
+                                    op: "!".into(),
+                                    expr: Box::new(field("tag")),
+                                },
+                                then_body: vec![Stmt::Return(Some(Expr::Call {
+                                    callee: Box::new(Expr::Ident(rust_options::NONE.into())),
+                                    args: vec![],
+                                }))],
+                                else_body: vec![],
+                            });
+                            carrier = payload.as_ref().map_or(Carrier::Other, Carrier::from_type);
+                        } else {
+                            body.push(Stmt::Expr(Expr::Ident(
+                                ResolutionFailure::Unsupported(
+                                    "Option ? requires an owned Option operand and Option return"
+                                        .into(),
+                                )
+                                .symbol(),
+                            )));
+                            carrier = Carrier::Other;
+                        }
+                    }
+                    if let Stmt::Let(local, _, _) = &stmt {
+                        locals.insert(local.clone(), carrier);
+                    }
+                }
+                Stmt::Declare(name, _) => {
+                    locals.insert(name.clone(), Carrier::Other);
+                }
+                Stmt::Assign(_, value) | Stmt::Return(Some(value)) | Stmt::Throw(value) => {
+                    self.expression(value, locals);
+                }
+                Stmt::FieldAssign { base, value, .. } | Stmt::IndexAssign { base, value, .. } => {
+                    self.expression(value, locals);
+                    self.expression(base, locals);
+                    if let Stmt::IndexAssign { index, .. } = &mut stmt {
+                        self.expression(index, locals);
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.expression(cond, locals);
+                    self.statements(then_body, &mut locals.clone());
+                    self.statements(else_body, &mut locals.clone());
+                }
+                Stmt::Loop { kind, cond, body } => {
+                    if let Some(cond) = cond {
+                        self.expression(cond, locals);
+                    }
+                    let mut scope = locals.clone();
+                    if let LoopKind::For { binding } = kind {
+                        scope.insert(binding.clone(), Carrier::Other);
+                    }
+                    self.statements(body, &mut scope);
+                }
+                Stmt::Match { scrutinee, arms } => {
+                    self.expression(scrutinee, locals);
+                    for arm in arms {
+                        let mut scope = pattern_scope(locals, &arm.pattern);
+                        if let Some(guard) = &mut arm.guard {
+                            self.expression(guard, &scope);
+                        }
+                        self.statements(&mut arm.body, &mut scope);
+                    }
+                }
+                Stmt::Try { body, catches } => {
+                    self.statements(body, &mut locals.clone());
+                    for catch in catches {
+                        self.statements(
+                            &mut catch.body,
+                            &mut pattern_scope(locals, &catch.pattern),
+                        );
+                    }
+                }
+                Stmt::Propagate | Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
             }
             body.push(stmt);
         }

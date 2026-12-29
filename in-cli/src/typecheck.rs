@@ -3777,6 +3777,22 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
+                        // A local annotation cannot borrow an owned record.
+                        // Dot-call receivers, in contrast, can borrow implicitly.
+                        if typ
+                            .as_ref()
+                            .is_some_and(crate::core_ir::rust_references::has_reference_proof)
+                            && inferred
+                                .as_ref()
+                                .is_some_and(|actual| facts.is_record(actual))
+                        {
+                            *expr = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "an owned record does not supply a reference".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
                         // A local annotation cannot repair contradictory source
                         // elements. Keep that proof until the aggregate consumes it.
                         let selected = if matches!(typ, Some(Typ::Vector(item)) if matches!(item.as_ref(), Typ::Generic(name) if name == "_"))

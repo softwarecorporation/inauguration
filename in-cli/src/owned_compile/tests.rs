@@ -2920,6 +2920,55 @@ fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
 }
 
 #[test]
+fn rust_nested_option_try_returns_from_the_enclosing_function() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"type Maybe = Option<Option<i64>>;
+               fn read(x: Maybe, take: Option<bool>) -> Option<i64> {
+                   if take? { Some(x?? + 3) } else { Some(7) }
+               }
+               fn score(x: Maybe, b: Option<bool>) -> i64 {
+                   match read(x, b) { Some(n) => n, None => 5 }
+               }
+               fn main() -> i64 {
+                   score(Some(Some(17)), Some(true)) + score(Some(None), Some(true))
+                       + score(None, Some(true)) + score(None, Some(false)) + score(None, None)
+               }"#,
+        ),
+        (
+            true,
+            r#"struct Reader { item: Option<i64>, trace: i64 }
+               impl Reader {
+                   fn read(&mut self) -> Option<i64> {
+                       self.trace = self.trace + 1;
+                       let item = self.item?;
+                       self.trace = self.trace + 10;
+                       Some(item)
+                   }
+               }
+               fn main() -> i64 {
+                   let mut a = Reader { item: None, trace: 0 };
+                   let mut b = Reader { item: Some(30), trace: 0 };
+                   let x = match a.read() { Some(_) => 99, None => a.trace };
+                   match b.read() { Some(n) => x + n + b.trace, None => 7 }
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Row { value: i64 }
+               fn read(x: Option<Row>) -> Option<i64> { let r: &Row = x?; Some(r.value) }
+               fn main() -> i64 { match read(Some(Row { value: 42 })) { Some(n) => n, None => 7 } }"#,
+        ),
+        (
+            false,
+            r#"fn read(x: Result<Option<i64>, i64>) -> Option<i64> { Some(x??) }
+               fn main() -> i64 { let n = read(Ok(Some(42))); 42 }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
     if !super::jit::host_supports_jit() {
         return;
