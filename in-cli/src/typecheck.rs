@@ -1328,6 +1328,12 @@ impl TypeChecker {
         let mut resolved_callee = None;
         let mut resolved_operands = None;
         let mut resolved_values = None;
+        // Adapter shortcuts can erase a call while resolving the receiver. Only
+        // a direct iter().count() may use the original sequence's length.
+        let direct_iter_count = matches!(expr, Expr::Call { callee, args }
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:count")
+                && matches!(args.as_slice(), [Expr::Call { callee, args }]
+                    if args.len() == 1 && matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:iter")));
         let argument_contexts = if policy.floats() {
             rust_floats::argument_contexts(self, expr, expected, facts, env, policy)
         } else {
@@ -2582,7 +2588,7 @@ impl TypeChecker {
         if let Expr::Call { callee, args } = expr
             && facts.unary_methods.is_none()
             && let Expr::Ident(name) = callee.as_ref()
-            && let Some(method) = name.strip_prefix(crate::core_ir::METHOD_PREFIX)
+            && let Some((method, has_generic_args)) = crate::core_ir::receiver_method(name)
             && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
         {
             let target = if let Typ::Named(owner) = &receiver {
@@ -2599,6 +2605,8 @@ impl TypeChecker {
                 None
             };
             let receiver = receiver.canonical();
+            let sequence_method = matches!(method, "iter" | "count")
+                && matches!(receiver, Typ::Array(_) | Typ::Vector(_));
             if method == "to_string"
                 && let [Expr::Call { callee: slice, .. }] = args.as_slice()
                 && matches!(slice.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some())
@@ -2616,7 +2624,26 @@ impl TypeChecker {
                 }
             } else if let Some(target) = target {
                 **callee = Expr::Ident(target);
+            } else if sequence_method && has_generic_args {
+                **callee = Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                        "Rust sequence method `{method}` takes no generic arguments"
+                    ))
+                    .symbol(),
+                );
+            } else if direct_iter_count
+                && let [Expr::Unary { op, expr: source }] = args.as_slice()
+                && op == crate::core_ir::rust_references::ITER_SHARED
+            {
+                *expr = Expr::Unary {
+                    op: "rust-integer-value-usize".into(),
+                    expr: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("array-len".into())),
+                        args: vec![(**source).clone()],
+                    }),
+                };
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
+                && !sequence_method
                 && !matches!(method, "starts_with" | "ends_with" | "contains" | "join")
                 && facts.functions.get(method).is_some_and(|(params, _)| {
                     params.len() == args.len()
@@ -2754,7 +2781,7 @@ impl TypeChecker {
         if let Expr::Call { callee, args } = expr
             && facts.unary_methods.is_none()
             && let Expr::Ident(name) = callee.as_mut()
-            && let Some(method) = name.strip_prefix(crate::core_ir::METHOD_PREFIX)
+            && let Some((method, _)) = crate::core_ir::receiver_method(name)
             && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
             && let Some(owner) = crate::core_ir::rust_references::receiver_identity(&receiver)
             && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)

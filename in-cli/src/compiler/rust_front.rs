@@ -5490,7 +5490,19 @@ fn lower_expr_with_types_inner(
                 ))
                 .symbol()
             } else {
-                format!("{prefix}{}", m.method)
+                let mut name = format!("{prefix}{}", m.method);
+                // Only the resolved sequence built-ins require zero generic arguments.
+                // Rust permits a late-bound lifetime on slice::iter with a warning.
+                if let Some(generics) = &m.turbofish
+                    && generics.args.iter().any(|arg| {
+                        m.method == "count"
+                            || (m.method == "iter"
+                                && !matches!(arg, syn::GenericArgument::Lifetime(_)))
+                    })
+                {
+                    name.push_str(crate::core_ir::METHOD_GENERIC_ARGS);
+                }
+                name
             };
             Expr::Call {
                 callee: Box::new(Expr::Ident(method_name)),

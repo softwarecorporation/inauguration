@@ -14415,6 +14415,86 @@ fn rust_captured_match_guards_preserve_scope_and_execute() {
 }
 
 #[test]
+fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    for source in [
+        "fn main()->i64{let rows=vec![1,2];let n=rows.iter().count();if n as f64==2.0f64{42}else{7}}",
+        "fn size(a:&[i64])->f32{a.iter().count() as f32}fn main()->i64{if size(&[5,3,9])==3.0f32{42}else{7}}",
+        "static mut CALLS:i64=0;fn make()->Vec<i64>{unsafe{CALLS+=1;}Vec::with_capacity(8)}fn main()->i64{let n=make().iter().count();if n==0usize && unsafe{CALLS}==1{42}else{7}}",
+        "fn iter(_a:Vec<i64>)->Vec<i64>{vec![9]}fn count(_a:Vec<i64>)->usize{99usize}fn main()->i64{let a:Vec<i64>=vec![1,2];40+a.iter().count() as i64}",
+        "fn main()->i64{40+vec![1,2].iter::<>().count::<>() as i64}",
+        "struct Rows{n:i64}impl Rows{fn iter(&self)->Rows{Rows{n:self.n+2}}fn count(&self)->i64{self.n}}fn main()->i64{let rows=Rows{n:40};rows.iter().count()}",
+        "struct Rows{n:i64}impl Rows{fn iter<T>(self)->Rows{Rows{n:self.n+2}}fn count<U>(self)->i64{self.n}}fn main()->i64{let rows=Rows{n:40};rows.iter::<u8>().count::<u8>()}",
+    ] {
+        let path = temp_path("iter-count.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("iter-count-out");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                report.success && report.degradations.is_empty(),
+                "{source}: {report:?}"
+            );
+            if target == CompileTarget::Jit {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_shared_iter_count_refuses_unproven_adapters() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    for call in [
+        "iter().filter(|m| **m > 1).count()",
+        "iter_mut().count()",
+        "iter().copied().count()",
+        "iter::<u8>().count()",
+        "iter().count::<u8>()",
+        "iter().count(9)",
+        "count()",
+    ] {
+        let path = temp_path("unsupported-count.rs");
+        fs::write(
+            &path,
+            format!("fn count(_a:Vec<i64>)->usize{{99usize}}fn main()->i64{{let mut a=vec![1,2];a.{call} as i64}}"),
+        )
+        .unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("unsupported-count-out");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                !report.success && !report.execution_started && !out.exists(),
+                "{call}: {report:?}"
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn rust_integer_float_casts_preserve_precision_and_sign() {
     if !native_backend::native_subset_host_available() {
         return;

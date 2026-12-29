@@ -47,6 +47,15 @@ pub(crate) fn compiler_print_callee(name: &str) -> Option<&'static str> {
 pub(crate) const BORROW: &str = "#rust-borrow";
 pub(crate) const METHOD_PREFIX: &str = "#receiver-method:";
 pub(crate) const RUST_CHAR_PATTERN: &str = "#rust-char-pattern:";
+pub(crate) const METHOD_GENERIC_ARGS: &str = "#generic-args";
+/// Keep the source name available for nominal lookup until the receiver is known.
+pub(crate) fn receiver_method(name: &str) -> Option<(&str, bool)> {
+    let method = name.strip_prefix(METHOD_PREFIX)?;
+    Some(match method.strip_suffix(METHOD_GENERIC_ARGS) {
+        Some(method) => (method, true),
+        None => (method, false),
+    })
+}
 /// Legacy source helpers become private operations only after lexical resolution.
 pub(crate) fn legacy_compiler_callee(name: &str) -> Option<&'static str> {
     Some(match name {
