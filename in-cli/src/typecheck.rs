@@ -2108,7 +2108,9 @@ impl TypeChecker {
                 },
             );
             resolved_callee = Some(callee_value.typ);
-            let mut argument_types = Vec::with_capacity(args.len());
+            let arity = args.len();
+            let mut destinations = params.as_deref();
+            let mut argument_types = Vec::with_capacity(arity);
             for (index, arg) in args.iter_mut().enumerate() {
                 let destination = if let Some(planned) = argument_contexts
                     .as_ref()
@@ -2118,8 +2120,7 @@ impl TypeChecker {
                     // generic slot; do not replace it with a Generic<T> context.
                     planned.clone()
                 } else {
-                    params
-                        .as_ref()
+                    destinations
                         .and_then(|params| params.get(index))
                         .map(|(_, typ)| typ.clone())
                 };
@@ -2173,6 +2174,27 @@ impl TypeChecker {
                         context,
                     },
                 );
+                // A dot call's receiver determines the remaining destinations.
+                // In particular, Some(&mut row) can coerce at construction, but
+                // an already constructed Option<&mut Row> cannot be forwarded.
+                if index == 0
+                    && arity > 1
+                    && policy.destinations()
+                    && destinations.is_none()
+                    && let Expr::Ident(name) = callee.as_ref()
+                    && let Some(method) = crate::core_ir::receiver_name(name)
+                    && let Some(receiver) = resolved.typ.as_ref()
+                    && let Some(owner) =
+                        crate::core_ir::rust_references::receiver_identity(receiver)
+                    && let Some(owner) =
+                        crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+                    && let [target] = facts.implementations_of(owner, method)
+                    && facts.generic_parameters[target].is_empty()
+                    && let Some((parameters, _)) = facts.function_signature(target)
+                    && parameters.len() == arity
+                {
+                    destinations = Some(parameters);
+                }
                 argument_types.push(resolved.typ);
             }
             resolved_arguments = Some(argument_types);

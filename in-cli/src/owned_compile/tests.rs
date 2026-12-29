@@ -1456,6 +1456,28 @@ fn rust_option_reborrows_keep_record_addresses_without_moving_the_record() {
                }"#,
         ),
         (
+            true,
+            r#"struct Row { value: i64 }
+               impl Row {
+                   fn sum(&self, x: Option<&Row>, extra: &i64) -> i64 {
+                       match x { Some(r) => r.value + self.value + *extra, None => 9 }
+                   }
+               }
+               fn add(a: &Row, b: &mut Row) -> i64 { a.sum(Some(b), &(1 + 2)) }
+               fn main() -> i64 { add(&Row { value: 1 }, &mut Row { value: 38 }) }"#,
+        ),
+        (
+            false,
+            r#"struct Row { value: i64 }
+               impl Row {
+                   fn sum(&self, x: Option<&Row>) -> i64 {
+                       match x { Some(r) => r.value + self.value, None => 9 }
+                   }
+               }
+               fn add(a: &Row, b: &mut Row) -> i64 { let v = Some(b); a.sum(v) }
+               fn main() -> i64 { add(&Row { value: 1 }, &mut Row { value: 41 }) }"#,
+        ),
+        (
             false,
             r#"struct Row { value: i64 }
                fn main() -> i64 {
