@@ -1115,6 +1115,38 @@ pub(crate) fn lower_array_copy(
     result
 }
 
+/// Clone the word slots of the (ptr, len, cap) in x0..x2. A caller with
+/// owned elements must also clone their payloads before exposing the result.
+pub(super) fn emit_vector_clone(emitter: &mut CodeEmitter, ctx: &mut LowerCtx<'_>, rd: u8) {
+    if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        let site = emitter.len();
+        emitter.emit_u32(aarch64::bl(0));
+        ctx.pending_inrt_calls.push(super::PendingInrtCall {
+            site,
+            target: crate::inrt::INRT_VECTOR_CLONE.into(),
+        });
+        if rd != 0 {
+            for index in (0u8..3).rev() {
+                emitter.emit_u32(aarch64::mov_reg64(rd + index, index));
+            }
+        }
+        return;
+    }
+    emitter.emit_u32(aarch64::mov_reg64(2, 1));
+    emitter.emit_u32(aarch64::mov_reg64(1, 0));
+    emitter.emit_u32(aarch64::mov_reg64(0, 27));
+    emitter.emit_insns(&aarch64::load_i64(
+        15,
+        crate::jit_runtime::clone_array as *const () as i64,
+    ));
+    emitter.emit_u32(0xD63F_0000 | (15 << 5));
+    let header = pick_scratch(&[rd, rd + 1, rd + 2]);
+    emitter.emit_u32(aarch64::mov_reg64(header, 0));
+    emitter.emit_u32(aarch64::ldr64(rd + 1, header, 0));
+    emitter.emit_u32(aarch64::ldr64(rd + 2, header, 8));
+    emitter.emit_u32(aarch64::add_imm64(rd, header, 16));
+}
+
 pub(crate) fn lower_unary(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -1214,33 +1246,7 @@ pub(crate) fn lower_unary(
             pending_calls,
             fn_name,
         )?;
-        if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
-            let site = emitter.len();
-            emitter.emit_u32(aarch64::bl(0));
-            ctx.pending_inrt_calls.push(super::PendingInrtCall {
-                site,
-                target: crate::inrt::INRT_VECTOR_CLONE.into(),
-            });
-            if rd != 0 {
-                for index in (0u8..3).rev() {
-                    emitter.emit_u32(aarch64::mov_reg64(rd + index, index));
-                }
-            }
-            return Ok(());
-        }
-        emitter.emit_u32(aarch64::mov_reg64(2, 1));
-        emitter.emit_u32(aarch64::mov_reg64(1, 0));
-        emitter.emit_u32(aarch64::mov_reg64(0, 27));
-        emitter.emit_insns(&aarch64::load_i64(
-            15,
-            crate::jit_runtime::clone_array as *const () as i64,
-        ));
-        emitter.emit_u32(0xD63F_0000 | (15 << 5));
-        let header = pick_scratch(&[rd, rd + 1, rd + 2]);
-        emitter.emit_u32(aarch64::mov_reg64(header, 0));
-        emitter.emit_u32(aarch64::ldr64(rd + 1, header, 0));
-        emitter.emit_u32(aarch64::ldr64(rd + 2, header, 8));
-        emitter.emit_u32(aarch64::add_imm64(rd, header, 16));
+        emit_vector_clone(emitter, ctx, rd);
         return Ok(());
     }
     if crate::core_ir::integer_cast_spec(op).is_some() {
@@ -1922,12 +1928,10 @@ fn native_expr_type_with_bindings(
                 Some(Typ::String)
             }
             Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some() => {
-                crate::core_ir::rust_arrays::slice_type(native_expr_type_with_bindings(
-                    args.first()?,
-                    ctx,
-                    functions,
-                    bindings,
-                )?)
+                crate::core_ir::rust_arrays::slice_type(
+                    name,
+                    native_expr_type_with_bindings(args.first()?, ctx, functions, bindings)?,
+                )
             }
             Expr::Ident(name) => functions
                 .get(name)

@@ -2934,11 +2934,10 @@ fn scalar_expr_type_with_bindings(
                 Some(Typ::String)
             }
             Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some() => {
-                crate::core_ir::rust_arrays::slice_type(scalar_expr_type_with_bindings(
-                    args.first()?,
-                    ctx,
-                    bindings,
-                )?)
+                crate::core_ir::rust_arrays::slice_type(
+                    name,
+                    scalar_expr_type_with_bindings(args.first()?, ctx, bindings)?,
+                )
             }
             Expr::Ident(name) => ctx
                 .functions
@@ -4631,14 +4630,7 @@ fn lower_call_expr(
         {
             return Err("x86_64-lower: invalid Rust slice operation".into());
         }
-        return lower_shared_slice(
-            emitter,
-            ctx,
-            target_reg,
-            args,
-            target_name == crate::core_ir::rust_arrays::SLICE_INCLUSIVE,
-            pending_calls,
-        );
+        return lower_shared_slice(emitter, ctx, target_reg, args, &target_name, pending_calls);
     }
     if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(&target_name) {
         let [value] = args else {
@@ -6092,13 +6084,17 @@ fn lower_shared_slice(
     ctx: &mut LowerCtx<'_>,
     target: u8,
     args: &[Expr],
-    inclusive: bool,
+    op: &str,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
     use x86_64 as x;
     let view = scalar_expr_type(&args[0], ctx)
-        .and_then(crate::core_ir::rust_arrays::slice_type)
+        .and_then(|base| crate::core_ir::rust_arrays::slice_type(op, base))
         .ok_or("x86_64-lower: unsupported Rust slice receiver")?;
+    if matches!(&view, Typ::Vector(item) if **item == Typ::String) {
+        return Err("x86_64-lower: slice to_vec needs owned String copies".into());
+    }
+    let inclusive = op == crate::core_ir::rust_arrays::SLICE_INCLUSIVE;
     let string = view == Typ::String;
     if x::is_32bit()
         || ctx.is_interrupt
@@ -6117,7 +6113,12 @@ fn lower_shared_slice(
     let length = slot(ctx)?;
     lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
     emitter.emit_insns(&x::str64(RAX, source));
-    lower_expr_into(emitter, ctx, &args[1], RAX, pending_calls)?;
+    // A scalar to_vec copies the entire inline payload into a fresh header.
+    if let Some(start) = args.get(1) {
+        lower_expr_into(emitter, ctx, start, RAX, pending_calls)?;
+    } else {
+        emitter.emit_insns(&x::load_i64(RAX, 0));
+    }
     emitter.emit_insns(&x::str64(RAX, length));
     if let Some(end) = args.get(2) {
         lower_expr_into(emitter, ctx, end, RAX, pending_calls)?;
@@ -6137,7 +6138,7 @@ fn lower_shared_slice(
         e.emit_insns(&x::jcc(condition, 2));
         e.emit_insns(&[0x0f, 0x0b]); // ud2
     };
-    if args.len() == 2 {
+    if args.len() < 3 {
         emitter.emit_insns(&x::mov_rr(RAX, RDX));
     } else {
         emitter.emit_insns(&x::cmp_rr(RAX, RDX));

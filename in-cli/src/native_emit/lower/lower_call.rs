@@ -14,6 +14,40 @@ use crate::inrt::{inrt_builtin_param_slots, is_inrt_builtin};
 use crate::native_emit::aarch64::{self, CodeEmitter};
 use std::collections::HashMap;
 
+/// Copy the bytes in (x0, x1) into a fresh length-prefixed String in x0.
+fn emit_string_copy(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    slots: usize,
+) -> Result<(), String> {
+    use aarch64::{REG_SP, REG_XZR};
+    let ptr = ctx.call_arg_temps[slots];
+    let len = ctx.call_arg_temps[slots + 1];
+    emitter.emit_u32(aarch64::str64(0, REG_SP, ptr));
+    emitter.emit_u32(aarch64::str64(1, REG_SP, len));
+    emitter.emit_u32(aarch64::add_imm64(0, 1, 15));
+    emitter.emit_u32(aarch64::movz64(2, 3, 0));
+    emitter.emit_u32(aarch64::lsr_reg64(0, 0, 2));
+    lower_stdlib::emit_stdlib_wrapper_register_call(emitter, ctx, "in_vec_alloc", 0)?;
+    emitter.emit_u32(aarch64::cmp_reg64(0, REG_XZR));
+    emitter.emit_u32(aarch64::b_cond(1, 8));
+    emitter.emit_u32(aarch64::brk(0));
+    emitter.emit_u32(aarch64::ldr64(1, REG_SP, len));
+    emitter.emit_u32(aarch64::ldr64(2, REG_SP, ptr));
+    emitter.emit_u32(aarch64::str64(1, 0, 0));
+    let head = emitter.len();
+    emitter.emit_u32(aarch64::cmp_reg64(1, REG_XZR));
+    let done = emitter.emit_insn(aarch64::b_cond(0, 0));
+    emitter.emit_u32(aarch64::sub_imm64(1, 1, 1));
+    emitter.emit_u32(aarch64::add_reg64(3, 2, 1));
+    emitter.emit_u32(aarch64::ldrb(4, 3, 0));
+    emitter.emit_u32(aarch64::add_reg64(3, 0, 1));
+    emitter.emit_u32(aarch64::strb(4, 3, 8));
+    emitter.emit_u32(aarch64::b(head as i32 - emitter.len() as i32));
+    emitter.patch_u32(done, aarch64::b_cond(0, emitter.len() as i32 - done as i32));
+    Ok(())
+}
+
 pub(crate) fn lower_call(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -112,14 +146,15 @@ pub(crate) fn lower_call(
         let base = native_expr_type(&args[0], ctx, functions)
             .map(|t| t.canonical())
             .ok_or("native-lower: unknown slice receiver")?;
-        let view = crate::core_ir::rust_arrays::slice_type(base.clone())
+        let view = crate::core_ir::rust_arrays::slice_type(target, base.clone())
             .ok_or("native-lower: unsupported slice receiver")?;
-        let slots = ctx.acquire_call_arg_slots(fn_name, 3)?;
+        let strings = matches!(&view, Typ::Vector(elem) if **elem == Typ::String);
+        let slots = ctx.acquire_call_arg_slots(fn_name, if strings { 5 } else { 3 })?;
         let ptr = ctx.call_arg_temps[slots];
         let len = ctx.call_arg_temps[slots + 1];
         let start = ctx.call_arg_temps[slots + 2];
         // Preserve the receiver and each bound across subsequent calls.
-        match base {
+        match &base {
             Typ::String => {
                 lower_expr_into(emitter, ctx, &args[0], 0, functions, pending_calls, fn_name)?;
                 emitter.emit_u32(aarch64::ldr64(1, 0, 0));
@@ -130,7 +165,7 @@ pub(crate) fn lower_call(
                     emitter,
                     ctx,
                     &args[0],
-                    &elem,
+                    elem,
                     functions,
                     pending_calls,
                     fn_name,
@@ -141,7 +176,7 @@ pub(crate) fn lower_call(
                     emitter,
                     ctx,
                     &args[0],
-                    &elem,
+                    elem,
                     0,
                     functions,
                     pending_calls,
@@ -149,6 +184,41 @@ pub(crate) fn lower_call(
                 )?;
             }
             _ => unreachable!(),
+        }
+        if matches!(view, Typ::Vector(_)) {
+            if matches!(base, Typ::Array(_)) {
+                // A borrowed slice has no capacity word. Only its length is readable.
+                emitter.emit_u32(aarch64::mov_reg64(2, 1));
+            }
+            super::lower_expr::emit_vector_clone(emitter, ctx, rd);
+            if strings {
+                // Replace each pointer in the new vector with an owned payload.
+                // The allocator clobbers all three vector registers and the index.
+                emitter.emit_u32(aarch64::str64(rd, REG_SP, ptr));
+                emitter.emit_u32(aarch64::str64(rd + 1, REG_SP, len));
+                emitter.emit_u32(aarch64::str64(rd + 1, REG_SP, start));
+                let head = emitter.len();
+                emitter.emit_u32(aarch64::ldr64(2, REG_SP, start));
+                emitter.emit_u32(aarch64::cmp_reg64(2, REG_XZR));
+                let done = emitter.emit_insn(aarch64::b_cond(0, 0));
+                emitter.emit_u32(aarch64::sub_imm64(2, 2, 1));
+                emitter.emit_u32(aarch64::str64(2, REG_SP, start));
+                emitter.emit_u32(aarch64::ldr64(0, REG_SP, ptr));
+                emitter.emit_u32(aarch64::ldr64_reg_offset(0, 0, 2));
+                emitter.emit_u32(aarch64::ldr64(1, 0, 0));
+                emitter.emit_u32(aarch64::add_imm64(0, 0, 8));
+                emit_string_copy(emitter, ctx, slots + 3)?;
+                emitter.emit_u32(aarch64::ldr64(1, REG_SP, ptr));
+                emitter.emit_u32(aarch64::ldr64(2, REG_SP, start));
+                emitter.emit_u32(aarch64::str64_reg_offset(0, 1, 2));
+                emitter.emit_u32(aarch64::b(head as i32 - emitter.len() as i32));
+                emitter.patch_u32(done, aarch64::b_cond(0, emitter.len() as i32 - done as i32));
+                emitter.emit_u32(aarch64::ldr64(rd, REG_SP, ptr));
+                emitter.emit_u32(aarch64::ldr64(rd + 1, REG_SP, len));
+                emitter.emit_u32(aarch64::mov_reg64(rd + 2, rd + 1));
+            }
+            ctx.release_call_arg_temps();
+            return Ok(());
         }
         emitter.emit_u32(aarch64::str64(0, REG_SP, ptr));
         emitter.emit_u32(aarch64::str64(1, REG_SP, len));
@@ -196,28 +266,7 @@ pub(crate) fn lower_call(
             // fresh header and payload, unlike a two-register sequence view.
             emitter.emit_u32(aarch64::add_reg64(0, 0, 2));
             emitter.emit_u32(aarch64::sub_reg64(1, 3, 2));
-            emitter.emit_u32(aarch64::str64(0, REG_SP, ptr));
-            emitter.emit_u32(aarch64::str64(1, REG_SP, len));
-            emitter.emit_u32(aarch64::add_imm64(0, 1, 15));
-            emitter.emit_u32(aarch64::movz64(2, 3, 0));
-            emitter.emit_u32(aarch64::lsr_reg64(0, 0, 2));
-            lower_stdlib::emit_stdlib_wrapper_register_call(emitter, ctx, "in_vec_alloc", 0)?;
-            emitter.emit_u32(aarch64::cmp_reg64(0, REG_XZR));
-            emitter.emit_u32(aarch64::b_cond(1, 8));
-            emitter.emit_u32(aarch64::brk(0));
-            emitter.emit_u32(aarch64::ldr64(1, REG_SP, len));
-            emitter.emit_u32(aarch64::ldr64(2, REG_SP, ptr));
-            emitter.emit_u32(aarch64::str64(1, 0, 0));
-            let head = emitter.len();
-            emitter.emit_u32(aarch64::cmp_reg64(1, REG_XZR));
-            let done = emitter.emit_insn(aarch64::b_cond(0, 0));
-            emitter.emit_u32(aarch64::sub_imm64(1, 1, 1));
-            emitter.emit_u32(aarch64::add_reg64(3, 2, 1));
-            emitter.emit_u32(aarch64::ldrb(4, 3, 0));
-            emitter.emit_u32(aarch64::add_reg64(3, 0, 1));
-            emitter.emit_u32(aarch64::strb(4, 3, 8));
-            emitter.emit_u32(aarch64::b(head as i32 - emitter.len() as i32));
-            emitter.patch_u32(done, aarch64::b_cond(0, emitter.len() as i32 - done as i32));
+            emit_string_copy(emitter, ctx, slots)?;
         } else {
             emitter.emit_u32(aarch64::sub_reg64(1, 3, 2));
             emitter.emit_u32(aarch64::movz64(4, 8, 0));

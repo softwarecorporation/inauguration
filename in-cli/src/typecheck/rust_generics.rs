@@ -159,7 +159,7 @@ fn shared_array_argument(
     {
         return None;
     }
-    let view = rust_arrays::slice_type(source.referent)?;
+    let view = rust_arrays::slice_type(rust_arrays::SLICE_FROM, source.referent)?;
     if source.runtime.canonical() != view.canonical() {
         return None;
     }

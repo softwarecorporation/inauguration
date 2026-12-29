@@ -2142,6 +2142,23 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
         sources.extend([
             "fn sum(a:&[i64])->i64{a[0]+a[1]}fn main()->i64{let a=[9,20,22,4];sum(&a[1..3])}",
             "fn main()->i64{let a=vec![9,20,22,4];let b=&a[1..];let c=&b[..=1];c[0]+c[1]}",
+            "fn main()->i64{let a=[9i64,3,8];let mut b=(&a[1..]).to_vec();b[0]=12;a[1]*10+b[0]}",
+            r#"fn main()->i64 {
+                   let mut a:Vec<i64>=vec![9,12,8];
+                   let b=a[1..=1].to_vec(); let c=(&a).to_vec();
+                   a[1]=3;
+                   if c[1]==b[0] { a[1]*10+b[0] } else { 0 }
+               }"#,
+            "fn main()->i64{let a=[9u8,32,8];let mut n=0i64;let b:Vec<u8>=a[{n+=1;1}..2].to_vec();n*10+b[0] as i64}",
+            r#"fn to_vec(_: &[i64]) -> Vec<i64> { vec![99] }
+               struct Score { value:i64 }
+               impl Score { fn to_vec(&self, n:i64) -> i64 { self.value+n } }
+               fn copy(s:&[i64]) -> Vec<i64> { s.to_vec() }
+               fn main() -> i64 {
+                   let a=[1,20,30]; let score=Score{value:18};
+                   let mut b=copy(&a[1..]); b[0]=2;
+                   if a[3..].to_vec().is_empty() { a[1]+score.to_vec(b[0])+a.to_vec()[0]*2 } else { 0 }
+               }"#,
             "fn sum(s:&[i64])->i64{let mut n=0;for x in s[1..].iter(){n+=*x;}n}fn main()->i64{sum(&[9,17,25])}",
             "fn sum(s:&[i64])->i64{let mut n=0;for x in (&s[1..]).iter(){n+=*x;}n}fn main()->i64{sum(&[9,17,25])}",
             r#"fn iter(s:&[i64])->i64{s[0]}
@@ -2185,6 +2202,17 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
                    if n == 2 && joined == "abλz" && xs.join("-") == "skip-ab-z" { 42 } else { 7 }
                }"#,
         ]);
+    }
+    if cfg!(target_arch = "aarch64") {
+        sources.push(
+            r#"fn main() -> i64 {
+                   let parts:Vec<String>=vec!["crate".to_string(),"πx".to_string(),"".to_string()];
+                   let mut b=parts[1..].to_vec();
+                   if b[0]!="πx" || !b[1].is_empty() { return 1; }
+                   b[0]="_abcdefghijkl"[1..].to_string();
+                   (parts[1].len()*10+b[0].len()) as i64
+               }"#,
+        );
     }
     check_borrowed_slices(&sources);
 }
@@ -2238,6 +2266,7 @@ fn rust_slice_bounds_trap_before_access() {
         "\"π\"[1..].len() as i64",
         "\"π\"[..1].len() as i64",
         "let mut n=0;for x in a[3..].iter(){n+=*x;}n",
+        "a[3..].to_vec().len() as i64",
     ] {
         let path = temp_path("slice-bound.rs");
         let out = temp_path("slice-bound-native");
@@ -2350,6 +2379,23 @@ fn rust_slice_unsupported_sources_do_not_execute() {
         "fn main()->i64{let a=[1,2];let b=(&a[1..]).iter::<i64>();42}",
         "fn main()->i64{let mut a=[1,2];let b=a[1..].iter_mut();42}",
         "fn main()->i64{let b=\"abc\"[1..].iter();42}",
+        "fn main()->i64{let a=[1,2];let b=(&a[1..]).to_vec(7);42}",
+        "fn main()->i64{let a=[1,2];let b=a.to_vec::<i64>();42}",
+        "fn main()->i64{let b=\"abc\".to_vec();42}",
+        "fn main()->i64{let a:Vec<u8>=vec![1,2];let b:Vec<u16>=a.to_vec();42}",
+        "fn main()->i64{let a=[1u8,2];let b:Vec<u16>=a[1..].to_vec();42}",
+        "fn main()->i64{let s=&[1,2u8][..];let b:Vec<u16>=s.to_vec();42}",
+        "fn main()->i64{let b:Vec<f32>=(&[1.0,2.0f64][1..]).to_vec();42}",
+        "fn main()->i64{let b:Vec<u8>=(&[1,256][..]).to_vec();42}",
+        "fn main()->i64{let a=[1,256];let s=&a[..1];let b:Vec<u8>=s.to_vec();42}",
+        "fn main()->i64{let a=[1,2];let b:Vec<u8>=a.to_vec();let c:Vec<u16>=a.to_vec();42}",
+        "fn main()->i64{let a=[1,2];let s=&a[1..];let b:Vec<u8>=a.to_vec();let c:Vec<u16>=s.to_vec();42}",
+        "fn main()->i64{let a=[1,2];let b=a.to_vec();let d:u16=b[0];let c:Vec<u8>=a.to_vec();42}",
+        "fn main()->i64{let a=[1,256];let b=a;let c:Vec<u8>=b.to_vec();42}",
+        "fn main()->i64{let a=[1,2];let mut b=a[..].to_vec();let c:Vec<u8>=a.to_vec();b[0]=300;42}",
+        "fn main()->i64{let a=[256];let b=a.to_vec();let n:u8=b[0];42}",
+        "fn main()->i64{let a=[\"abc\"];let b:Vec<String>=a.to_vec();42}",
+        "struct Row{x:i64}fn main()->i64{let a=[Row{x:42}];let b=a.to_vec();42}",
         "fn main()->i64{let a=[1,2];let b=a[1..];42}",
         "fn main()->i64{let mut a=[1,2];let b=&mut a[1..];b[0]=42;a[1]}",
         "fn main()->i64{let mut a=[1,2];let b=&a[1..];b[0]=42;a[1]}",

@@ -444,6 +444,13 @@ fn source_place(expr: &Expr) -> Option<SourcePlace> {
             place.path.push(Projection::Field(name.clone()));
             Some(place)
         }
+        // Copying changes the storage, not the source type of its elements.
+        Expr::Unary { op, expr } if core_ir::array_copy::count(op).is_some() => {
+            sequence_place(expr)
+        }
+        Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if core_ir::rust_arrays::slice_arity(name).is_some()) => {
+            sequence_place(args.first()?)
+        }
         Expr::Call { callee, args } if matches!(callee.as_ref(),Expr::Ident(name)if name==core_ir::tuples::LET_FIELD) =>
         {
             let [base, Expr::IntLit(index), Expr::BoolLit(from_end)] = args.as_slice() else {
@@ -465,9 +472,19 @@ fn source_place(expr: &Expr) -> Option<SourcePlace> {
         _ => None,
     }
 }
+fn sequence_place(mut value: &Expr) -> Option<SourcePlace> {
+    while let Expr::Unary { op, expr } = value
+        && op == core_ir::rust_references::SHARED_VALUE
+    {
+        value = expr;
+    }
+    source_place(value)
+}
 fn aggregate_value(expr: &Expr) -> bool {
     matches!(expr, Expr::ArrayLit(_) | Expr::StructInit { .. })
-        || matches!(expr,Expr::Call{callee,..}if matches!(callee.as_ref(),Expr::Ident(name)if name==core_ir::tuples::VALUE))
+        || matches!(expr, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name)
+            if name == core_ir::tuples::VALUE || core_ir::rust_arrays::slice_arity(name).is_some()))
+        || matches!(expr, Expr::Unary { op, expr } if (op == core_ir::rust_references::SHARED_VALUE || core_ir::array_copy::count(op).is_some()) && aggregate_value(expr))
 }
 
 // Raw private Rust literals establish source origin; canonical literals and
@@ -909,8 +926,42 @@ impl Pass<'_> {
         }
         if let Some(typ @ (Typ::Array(item) | Typ::Vector(item))) = expected {
             match expr {
-                Expr::Unary { op, expr } if crate::core_ir::array_copy::count(op).is_some() => {
+                Expr::Unary { op, expr }
+                    if crate::core_ir::array_copy::count(op).is_some()
+                        || op == core_ir::rust_references::SHARED_VALUE =>
+                {
                     self.value(expr, Some(typ), env, ret);
+                    return None;
+                }
+                // A copy constrains the whole source element column, even if a
+                // preceding range excludes some of its literals. Bounds are usize.
+                Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if core_ir::rust_arrays::slice_arity(name).is_some()) =>
+                {
+                    let (source, bounds) = args.split_first_mut()?;
+                    if let Some(kind) = self.expected(Some(item))
+                        && let Some(mut place) =
+                            sequence_place(source).and_then(|p| self.resolve_place(p))
+                        && self.aggregate_sources.contains(&place.root)
+                    {
+                        place.path.push(Projection::Element);
+                        if self.rewrite
+                            && let Some(actual) = self.projection_kind(place.clone())
+                            && !kind.source_compatible(actual)
+                        {
+                            *source = Expr::Ident(kind_mismatch(actual, kind).symbol());
+                        } else {
+                            self.bind_projection_kind(place, kind);
+                        }
+                    }
+                    self.value(source, expected, env, ret);
+                    for bound in bounds {
+                        self.value(
+                            bound,
+                            Some(&Typ::Named("#rust-integer-usize".into())),
+                            env,
+                            ret,
+                        );
+                    }
                     return None;
                 }
                 Expr::Call { callee, args } if matches!(callee.as_ref(),Expr::Ident(name) if name == core_ir::INLINE_CONST) =>
@@ -1048,15 +1099,14 @@ impl Pass<'_> {
         // Column ownership belongs to the result, not arbitrary operands.
         // Only aggregate/result edges retain it; scalar operators pass their
         // selected width through the ordinary explicit expected-kind API.
-        if matches!(
-            expr,
-            Expr::Ident(_)
-                | Expr::ArrayLit(_)
-                | Expr::StructInit { .. }
-                | Expr::Block { .. }
-                | Expr::Conditional { .. }
-                | Expr::MatchValue { .. }
-        ) || matches!(expr,Expr::Call{callee,..}if matches!(callee.as_ref(),Expr::Ident(name)if name==core_ir::tuples::VALUE))
+        if aggregate_value(expr)
+            || matches!(
+                expr,
+                Expr::Ident(_)
+                    | Expr::Block { .. }
+                    | Expr::Conditional { .. }
+                    | Expr::MatchValue { .. }
+            )
         {
             self.active_place = owner.clone();
         }
@@ -2183,7 +2233,19 @@ impl Pass<'_> {
                         root: name.clone(),
                         path: vec![],
                     });
-                    if let Some(place) = source_place(value) {
+                    let place = if let Expr::Unary { op, expr } = value
+                        && op == core_ir::rust_references::SHARED_VALUE
+                        && self
+                            .checker
+                            .expr_type(expr, self.facts, env)
+                            .is_some_and(|typ| {
+                                matches!(typ.canonical(), Typ::Array(_) | Typ::Vector(_))
+                            }) {
+                        sequence_place(expr)
+                    } else {
+                        source_place(value)
+                    };
+                    if let Some(place) = place {
                         self.source_places.insert(name.clone(), place);
                     }
                     if aggregate_value(value) {
@@ -2267,10 +2329,21 @@ impl Pass<'_> {
                         }
                         self.inferred.insert(name.clone(), kind);
                         env.insert(name.clone(), kind.typ());
-                    } else if let Some(typ) = annotation
+                    } else if let Some(mut typ) = annotation
                         .clone()
                         .or_else(|| self.checker.expr_type(value, self.facts, env))
                     {
+                        // Index stores and push read their item type from this
+                        // environment, including for spilled sequence aliases.
+                        if let Typ::Array(item) | Typ::Vector(item) = &mut typ
+                            && **item == Typ::Int
+                            && let Some(kind) = self.projection_kind(SourcePlace {
+                                root: name.clone(),
+                                path: vec![Projection::Element],
+                            })
+                        {
+                            **item = kind.typ();
+                        }
                         env.insert(name.clone(), typ);
                     }
                     self.unresolved_width = outer_unresolved;

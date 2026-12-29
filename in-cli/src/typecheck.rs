@@ -2143,7 +2143,7 @@ impl TypeChecker {
             && args
                 .first()
                 .and_then(|base| self.expr_type(base, facts, env))
-                .and_then(crate::core_ir::rust_arrays::slice_type)
+                .and_then(|base| crate::core_ir::rust_arrays::slice_type(name, base))
                 .is_none()
         {
             *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
@@ -2165,12 +2165,14 @@ impl TypeChecker {
             };
             if name.strip_prefix(core_ir::METHOD_PREFIX) == Some("join")
                 && let Some([Some(receiver), rest @ ..]) = resolved_arguments.as_deref()
-                && let Some(Typ::Array(element)) = rust_arrays::slice_type(receiver.clone())
+                && let Some(Typ::Array(element)) =
+                    rust_arrays::slice_type(rust_arrays::SLICE_FROM, receiver.clone())
             {
                 if core_ir::string_view(&element) && borrowed_string(rest) {
                     // A whole array or vector uses the same checked view as `items[..]`.
                     if !matches!(&args[0], Expr::Call { callee, .. }
-                        if matches!(callee.as_ref(), Expr::Ident(slice) if rust_arrays::slice_arity(slice).is_some()))
+                        if matches!(callee.as_ref(), Expr::Ident(slice)
+                            if slice != rust_arrays::TO_VEC && rust_arrays::slice_arity(slice).is_some()))
                     {
                         let base = std::mem::replace(&mut args[0], Expr::UnitLit);
                         args[0] = Expr::Call {
@@ -2200,6 +2202,42 @@ impl TypeChecker {
                         "Rust str::{method} requires one borrowed string or character literal"
                     ))
                     .symbol()
+                };
+            } else if name.strip_prefix(core_ir::METHOD_PREFIX) == Some("to_vec")
+                && let Some([Some(receiver)]) = resolved_arguments.as_deref()
+                && let Some(result) = rust_arrays::slice_type(rust_arrays::TO_VEC, receiver.clone())
+            {
+                // A slice copy cannot change element widths or turn borrows into
+                // owned values. Both can look identical after normalization.
+                *name = if context.destination()
+                    && rust_generics::proven_operator_result_failure(&result, expected).is_some()
+                {
+                    ResolutionFailure::Invalid(
+                        "slice to_vec element type disagrees with its destination".into(),
+                    )
+                    .symbol()
+                } else if rust_floats::has_weak_float(&result) {
+                    // The float pass cannot infer a borrowed source's rounding
+                    // from the owned vector after the receiver was spilled.
+                    ResolutionFailure::Unsupported(
+                        "slice to_vec requires a proven float width".into(),
+                    )
+                    .symbol()
+                } else {
+                    // The copy itself borrows this place. Consume only an
+                    // immediate shared receiver, never a stored Vec reference.
+                    while let Expr::Unary { op, expr } = &mut args[0]
+                        && op == rust_references::SHARED_VALUE
+                        && let Expr::Call {
+                            callee,
+                            args: inner,
+                        } = expr.as_mut()
+                        && matches!(callee.as_ref(), Expr::Ident(name) if name == core_ir::BORROW)
+                        && inner.len() == 1
+                    {
+                        args[0] = inner.remove(0);
+                    }
+                    rust_arrays::TO_VEC.into()
                 };
             } else if matches!(
                 name.as_str(),
@@ -2743,7 +2781,7 @@ impl TypeChecker {
                 None
             };
             let receiver = receiver.canonical();
-            let sequence_method = matches!(method, "iter" | "count")
+            let sequence_method = matches!(method, "iter" | "count" | "to_vec")
                 && matches!(receiver, Typ::Array(_) | Typ::Vector(_));
             if method == "to_string"
                 && let [Expr::Call { callee: slice, .. }] = args.as_slice()
@@ -2780,6 +2818,20 @@ impl TypeChecker {
                         args: vec![(**source).clone()],
                     }),
                 };
+            } else if method == "to_vec"
+                && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
+            {
+                use crate::core_ir::type_proofs::ResolutionFailure;
+                // Only the source proof above can select a slice copy. A free
+                // function named to_vec is never a slice method provider.
+                **callee = Expr::Ident(if args.len() != 1 {
+                    ResolutionFailure::Invalid("slice to_vec takes no arguments".into()).symbol()
+                } else {
+                    ResolutionFailure::Unsupported(
+                        "slice to_vec requires proven scalar or String elements".into(),
+                    )
+                    .symbol()
+                });
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
                 && !sequence_method
                 && !matches!(method, "starts_with" | "ends_with" | "contains" | "join")
@@ -2878,7 +2930,7 @@ impl TypeChecker {
                 };
             } else if matches!(
                 method,
-                "iter" | "into_iter" | "cloned" | "copied" | "collect" | "to_vec" | "to_string"
+                "iter" | "into_iter" | "cloned" | "copied" | "collect" | "to_string"
             ) && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
             {
                 // shortcut: owned iterator adapters keep their receiver until iterator values are modeled.
@@ -5208,10 +5260,19 @@ impl TypeChecker {
                     Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::ARRAY_REPEAT) => {
                         rust_arrays::source_element_type(self, args.first()?, facts, env)?
                     }
-                    Expr::ArrayLit(items) => items
-                        .first()
-                        .and_then(|item| rust_arrays::source_element_type(self, item, facts, env))
-                        .unwrap_or(Typ::Void),
+                    Expr::ArrayLit(items) => {
+                        // Borrowed literals bypass the array value-transfer check.
+                        // A later suffix still fixes the width of the whole slice.
+                        let mut elements = items.iter().filter_map(|item| {
+                            rust_arrays::source_element_type(self, item, facts, env)
+                        });
+                        let first = elements.next().unwrap_or(Typ::Void);
+                        elements
+                            .try_fold(first, |left, right| {
+                                rust_arrays::merge_element(&left, &right, length)
+                            })
+                            .unwrap_or_else(|proof| proof.typ())
+                    }
                     _ => {
                         let Typ::Array(element) = self.expr_type(expr, facts, env)? else {
                             return None;
@@ -5421,11 +5482,10 @@ impl TypeChecker {
                         return Some(Typ::String);
                     }
                     if crate::core_ir::rust_arrays::slice_arity(name).is_some() {
-                        return crate::core_ir::rust_arrays::slice_type(self.expr_type(
-                            args.first()?,
-                            facts,
-                            env,
-                        )?);
+                        return crate::core_ir::rust_arrays::slice_type(
+                            name,
+                            self.expr_type(args.first()?, facts, env)?,
+                        );
                     }
                     if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("to_string")
                         && let [receiver] = args.as_slice()

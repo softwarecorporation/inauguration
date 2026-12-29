@@ -5459,6 +5459,7 @@ fn lower_expr_with_types_inner(
             let shared = m.method == "len"
                 || m.method == "is_empty"
                 || m.method == "join"
+                || m.method == "to_vec"
                 || pattern
                 || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
             args.push(if shared {
@@ -5498,6 +5499,7 @@ fn lower_expr_with_types_inner(
                 if let Some(generics) = &m.turbofish
                     && generics.args.iter().any(|arg| {
                         m.method == "count"
+                            || m.method == "to_vec"
                             || m.method == "as_deref"
                             || (m.method == "iter"
                                 && !matches!(arg, syn::GenericArgument::Lifetime(_)))

@@ -2499,7 +2499,7 @@ fn check_expr_with_array_borrow(
                         fn_name, &args[0], facts, env, call_edges, true, loop_depth,
                     )?;
                     if expr_type(&args[0], facts, env)
-                        .and_then(crate::core_ir::rust_arrays::slice_type)
+                        .and_then(|base| crate::core_ir::rust_arrays::slice_type(name, base))
                         .is_none()
                     {
                         return Err((
@@ -2956,11 +2956,10 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             if let Expr::Ident(name) = callee.as_ref()
                 && crate::core_ir::rust_arrays::slice_arity(name).is_some()
             {
-                return crate::core_ir::rust_arrays::slice_type(expr_type(
-                    args.first()?,
-                    facts,
-                    env,
-                )?);
+                return crate::core_ir::rust_arrays::slice_type(
+                    name,
+                    expr_type(args.first()?, facts, env)?,
+                );
             }
             if let Expr::Ident(name) = callee.as_ref()
                 && let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name)

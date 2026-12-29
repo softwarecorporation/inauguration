@@ -1,7 +1,9 @@
 //! Resolve fixed-array value transfers while source lengths and element kinds remain owned.
 use super::{Facts, ResolvePolicy, TypeChecker};
 use crate::core_ir::{
-    Expr, Typ, UnifiedModule, array_copy, rust_arrays, type_proofs::ResolutionFailure,
+    Expr, Typ, UnifiedModule, array_copy,
+    rust_arrays::{self, scalar},
+    type_proofs::ResolutionFailure,
 };
 use std::collections::HashMap;
 
@@ -62,10 +64,6 @@ pub(super) fn byte_copy(args: &mut [Expr], types: &[Option<Typ>]) -> Option<Expr
     })
 }
 
-fn scalar(typ: &Typ) -> bool {
-    matches!(typ, Typ::Int | Typ::Float | Typ::Bool)
-        || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() || crate::core_ir::rust_floats::is_proof(name))
-}
 fn fresh(expr: &Expr) -> bool {
     matches!(expr, Expr::Unary { op, .. } if rust_arrays::value_length(op).is_some())
 }

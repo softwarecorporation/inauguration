@@ -9,28 +9,43 @@ pub(crate) const SLICE: &str = "#rust-slice";
 pub(crate) const SLICE_INCLUSIVE: &str = "#rust-slice-inclusive";
 pub(crate) const SLICE_FROM: &str = "#rust-slice-from";
 pub(crate) const JOIN_STRINGS: &str = "#rust-slice-join";
+pub(crate) const TO_VEC: &str = "#rust-slice-to-vec";
 pub(crate) const COPY_LE_BYTES: &str = "#rust-copy-le-bytes";
 
 pub(crate) fn slice_arity(name: &str) -> Option<usize> {
     match name {
         SLICE | SLICE_INCLUSIVE => Some(3),
         SLICE_FROM => Some(2),
+        TO_VEC => Some(1),
         _ => None,
     }
 }
 
+pub(crate) fn scalar(typ: &Typ) -> bool {
+    matches!(typ, Typ::Int | Typ::Float | Typ::Bool)
+        || matches!(typ, Typ::Named(name) if super::rust_integer_type_name(name).is_some() || super::rust_floats::is_proof(name))
+}
+
 /// The owned sequence ABI addresses scalar elements in word slots. Keep
 /// their source identities until reference and integer proofs have run.
-pub(crate) fn slice_type(mut base: Typ) -> Option<Typ> {
+pub(crate) fn slice_type(op: &str, mut base: Typ) -> Option<Typ> {
     while let Typ::Named(name) = &base {
         if name == super::source_types::STR {
-            return Some(Typ::String);
+            return (op != TO_VEC).then_some(Typ::String);
         }
         if let Some(reference) = super::rust_references::decode(name) {
             base = reference.referent;
         } else {
             base = Typ::Array(Box::new(decode(name)?.element));
         }
+    }
+    if op == TO_VEC {
+        let (Typ::Array(elem) | Typ::Vector(elem)) = base else {
+            return None;
+        };
+        // A reference or nominal value may share a scalar ABI without sharing
+        // its Clone implementation. Check the source type before erasure.
+        return (scalar(&elem) || *elem == Typ::String).then_some(Typ::Vector(elem));
     }
     match base {
         Typ::String => Some(Typ::String),
