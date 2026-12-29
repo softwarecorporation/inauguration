@@ -74,6 +74,7 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
     let name = item.ident.to_string();
     let mut fields = vec![("__discriminant".into(), Typ::Int)];
     let mut variants = Vec::new();
+    let mut tags = HashSet::new();
     for variant in &item.variants {
         match type_aliases::attrs_presence(&variant.attrs) {
             type_aliases::Presence::Inactive => continue,
@@ -84,6 +85,9 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
         let member = &variant.ident;
         let path = syn::parse_quote!(#enum_name::#member);
         let (_, _, tag) = type_aliases::enum_variant(&path)?;
+        if !tags.insert(tag) {
+            return None;
+        }
         let payload = variant_fields(variant)
             .map(|(field, typ)| (format!("{member}_{field}"), typ))
             .collect::<Vec<_>>();
@@ -137,21 +141,43 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
 }
 
 pub(super) fn pattern(pattern: &syn::Pat) -> String {
-    lower_pattern(pattern)
+    lower_pattern(pattern, None)
         .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()))
+}
+
+pub(super) fn match_arms(arms: &[syn::Arm]) -> impl Iterator<Item = (&syn::Arm, String)> {
+    let mut covered = HashMap::new();
+    arms.iter().filter_map(move |arm| {
+        let pattern = match type_aliases::attrs_presence(&arm.attrs) {
+            type_aliases::Presence::Inactive => return None,
+            type_aliases::Presence::Conditional => {
+                Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "conditional match arm".into(),
+                ))
+            }
+            type_aliases::Presence::Active => {
+                lower_pattern(&arm.pat, arm.guard.is_none().then_some(&mut covered))
+            }
+        };
+        Some((
+            arm,
+            pattern.unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol())),
+        ))
+    })
 }
 
 fn lower_pattern(
     pattern: &syn::Pat,
+    covered: Option<&mut HashMap<String, HashSet<String>>>,
 ) -> Result<String, crate::core_ir::type_proofs::ResolutionFailure> {
     let identifier_path;
     let (path, payload) = match pattern {
-        syn::Pat::Paren(value) => return lower_pattern(&value.pat),
+        syn::Pat::Paren(value) => return lower_pattern(&value.pat, covered),
         syn::Pat::Tuple(value) => {
             let items = value
                 .elems
                 .iter()
-                .map(lower_pattern)
+                .map(|child| lower_pattern(child, None))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(format!("({})", items.join(", ")));
         }
@@ -162,7 +188,7 @@ fn lower_pattern(
                 .iter()
                 .enumerate()
                 .map(|(index, pattern)| {
-                    lower_pattern(pattern).map(|value| (index.to_string(), value))
+                    lower_pattern(pattern, None).map(|value| (index.to_string(), value))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         ),
@@ -172,7 +198,7 @@ fn lower_pattern(
                 .fields
                 .iter()
                 .map(|field| {
-                    lower_pattern(&field.pat)
+                    lower_pattern(&field.pat, None)
                         .map(|value| (compact_rust_tokens(&field.member), value))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
@@ -245,6 +271,29 @@ fn lower_pattern(
                 .collect::<Vec<_>>()
                 .join(",")
         ));
+    }
+    // Only the source catalog knows the closed set of variants. Once every
+    // active unit variant is covered, keep the owner check but drop the last
+    // tag test. The verifier must never infer coverage from arbitrary integers.
+    if let Some(covered) = covered
+        && matches!(variant.fields, syn::Fields::Unit)
+        && let Some((_, declared)) = type_aliases::enum_declaration(&owner)
+        && type_aliases::attrs_presence(&declared.item.attrs) == type_aliases::Presence::Active
+    {
+        let seen = covered.entry(owner.clone()).or_default();
+        if seen.insert(variant.ident.to_string())
+            && declared
+                .item
+                .variants
+                .iter()
+                .all(|v| match type_aliases::attrs_presence(&v.attrs) {
+                    type_aliases::Presence::Inactive => true,
+                    type_aliases::Presence::Conditional => false,
+                    type_aliases::Presence::Active => seen.contains(&v.ident.to_string()),
+                })
+        {
+            return Ok(format!("{owner}{{__discriminant:_}}"));
+        }
     }
     let mut fields = vec![format!("__discriminant:{tag}")];
     fields.extend(

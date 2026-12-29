@@ -229,6 +229,36 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
 }
 
 #[test]
+fn rust_fieldless_matches_cover_only_active_unguarded_variants_of_one_enum() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum K{A=-7,B=9}use K::B as Last;fn score(k:K)->i64{match k{Last=>40,K::A=>2}}fn main()->i64{score(K::A)+score(Last)}",
+        ),
+        (
+            true,
+            "enum K{A,B,#[cfg(any())] C}fn main()->i64{let n=K::B;(match &n{#[cfg(any())] K::B=>3,K::A=>9,K::B if false=>5,K::B=>40})+2}",
+        ),
+        (
+            false,
+            "enum K{A,B}fn main()->i64{(match K::A{K::A=>40,K::B if true=>9})+2}",
+        ),
+        (
+            false,
+            "enum K{A,B}fn main()->i64{match K::A{K::A=>42,K::A=>7}}",
+        ),
+        (
+            false,
+            "enum K{A,B}enum Other{A,B}fn main()->i64{match K::A{K::A=>42,Other::B=>7}}",
+        ),
+        (
+            false,
+            "enum K{A=1,B=1}fn main()->i64{match K::B{K::A=>42,_=>7}}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proof() {
     if !super::jit::host_supports_jit() {
         return;

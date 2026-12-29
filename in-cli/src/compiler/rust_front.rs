@@ -4639,10 +4639,8 @@ fn lower_match_with_types(
     local_types: &mut HashMap<String, String>,
 ) {
     let scrutinee = lower_expr_with_types(&value.expr, local_types);
-    let arms = value
-        .arms
-        .iter()
-        .map(|arm| {
+    let arms = enums::match_arms(&value.arms)
+        .map(|(arm, pattern)| {
             let mut body = Vec::new();
             let mut inner = match_locals(&arm.pat, &value.expr, local_types);
             let guard = arm
@@ -4656,7 +4654,7 @@ fn lower_match_with_types(
             }
             MatchArm {
                 guard,
-                pattern: enums::pattern(&arm.pat),
+                pattern,
                 body,
             }
         })
@@ -5826,13 +5824,11 @@ fn lower_expr_with_types_inner(
         },
         syn::Expr::Match(value) => Expr::MatchValue {
             scrutinee: Box::new(lower_expr_with_types(&value.expr, local_types)),
-            arms: value
-                .arms
-                .iter()
-                .map(|arm| {
+            arms: enums::match_arms(&value.arms)
+                .map(|(arm, pattern)| {
                     let mut inner = match_locals(&arm.pat, &value.expr, local_types);
                     MatchValueArm {
-                        pattern: enums::pattern(&arm.pat),
+                        pattern,
                         guard: arm
                             .guard
                             .as_ref()
