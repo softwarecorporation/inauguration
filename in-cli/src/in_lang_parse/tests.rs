@@ -460,8 +460,80 @@ fn human_method_types_follow_receivers_and_canonical_calls_remain_source() {
 }
 
 #[test]
+fn typed_indented_closures_and_catches_preserve_brace_bindings() {
+    let body = "  let err = 41\n  let inc = fn(x: Int) -> Int { return x + 1; }\n  try { throw true; } catch err { let seen = err; }\n  return inc(err)";
+    let indented = format!("fn main() -> Int:\n{body}");
+    let braced = format!("fn main() -> Int {{\n{body}\n}}");
+    assert_eq!(
+        parse_in_source(&indented).unwrap(),
+        parse_in_source(&braced).unwrap()
+    );
+}
+
+#[test]
+fn human_closure_calls_use_their_own_signatures_and_return_scopes() {
+    for (source, expected) in [
+        (
+            "apply(x):\n  let f = fn(n: Int) -> Bool { return n == 42; }\n  let alias = f\n  return alias(x)\nmain:\n  done",
+            "fn apply(x: Int) -> Bool",
+        ),
+        (
+            "main:\n  let answer = (fn(n: Int) -> Int { return n; })(42)\n  return answer",
+            "let answer: Int",
+        ),
+        (
+            "capture(x):\n  let f = fn() -> Int { return x; }\n  f()\nmain:\n  done",
+            "fn capture(x: Int) -> void",
+        ),
+        (
+            "main:\n  let f = fn() -> Bool { let g = fn() -> Int { return 42; }; return g() == 42; }\n  let ok = f()\n  return 0",
+            "let ok: Bool",
+        ),
+    ] {
+        let canonical = crate::in_canonical::canonicalize_in_source(source).unwrap();
+        assert!(canonical.contains(expected), "{canonical}");
+        assert_eq!(
+            parse_in_source(source).unwrap(),
+            parse_in_source(&canonical).unwrap()
+        );
+    }
+}
+
+#[test]
+fn human_catch_bindings_shadow_only_inside_their_arm() {
+    let source = "main:\n  let err = 42\n  try { throw true; } catch err { let seen: Bool = err; }\n  return err";
+    let canonical = crate::in_canonical::canonicalize_in_source(source).unwrap();
+    assert!(canonical.contains("fn main() -> Int"), "{canonical}");
+    for source in [
+        "main:\n  let err = 42\n  try { throw true; } catch err { let seen = err; }\n  return err",
+        "main:\n  let err = fn() -> Int { return 42; }\n  try { throw true; } catch err { let seen = err(); }\n  return err()",
+        "unused(err):\n  try { throw true; } catch err { let seen: Bool = err; }\n  done\nmain:\n  done",
+    ] {
+        let error = parse_in_source(source).expect_err(source);
+        assert!(error.contains("cannot infer"), "{source}: {error}");
+    }
+}
+
+#[test]
 fn human_inference_does_not_guess_or_relax_strict_declarations() {
     for (source, reason) in [
+        (
+            "main:\n  let f = fn(x: Int) -> Int { return x; }\n  return f(true)",
+            "conflict",
+        ),
+        (
+            "main:\n  let f = fn() -> Int { return false; }\n  return f()",
+            "conflict",
+        ),
+        (
+            "main:\n  return (fn(x: Int) -> Int { return x; })()",
+            "expects 1",
+        ),
+        (
+            "main:\n  let f = fn() -> Int { return 42; }\n  let g = if true { f } else { missing }\n  return g()",
+            "conflict",
+        ),
+        ("main:\n  let f = missing()\n  return f()", "cannot infer"),
         (
             "main:\n  if true:\n    let x = 0\n   return 42",
             "line 4: inconsistent indentation",

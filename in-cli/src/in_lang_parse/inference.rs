@@ -15,7 +15,7 @@ type Fields = HashMap<String, HashMap<String, Typ>>;
 struct Signature {
     params: Vec<Slot>,
     result: Slot,
-    human: bool,
+    inferred: bool,
     has_return: bool,
 }
 
@@ -62,6 +62,9 @@ enum Rule {
 #[derive(Default)]
 struct Inference<'a> {
     signatures: HashMap<String, Signature>,
+    // Core IR stores a closure's signature on the expression, not in Typ.
+    closures: HashMap<Slot, (Vec<Slot>, Slot)>,
+    closure_result: Option<Slot>,
     references: HashMap<String, String>,
     types: Vec<Option<Typ>>,
     rules: Vec<(String, Rule)>,
@@ -208,16 +211,31 @@ impl<'a> Inference<'a> {
                     .iter_mut()
                     .map(|arg| self.expression(arg, env, owner))
                     .collect::<Result<Vec<_>, _>>()?;
-                let Expr::Ident(name) = callee.as_ref() else {
-                    return Ok(self.slot(None));
+                let name = match callee.as_mut() {
+                    Expr::Ident(name) if !env.contains_key(name.as_str()) => name.as_str(),
+                    local => {
+                        let target = self.expression(local, env, owner)?;
+                        let Some((params, result)) = self.closures.get(&target) else {
+                            return Ok(self.slot(None));
+                        };
+                        if params.len() != actual.len() {
+                            return Err(format!(
+                                ".in: in `{owner}`, closure expects {} arguments, got {}",
+                                params.len(),
+                                actual.len()
+                            ));
+                        }
+                        for (&param, arg) in params.iter().zip(actual) {
+                            self.rules
+                                .push((owner.to_owned(), self.assignment(param, arg)));
+                        }
+                        return Ok(*result);
+                    }
                 };
-                if env.contains_key(name) {
-                    return Ok(self.slot(None));
-                }
                 if let Some(result) = self.call(name, &actual, owner)? {
                     return Ok(result);
                 }
-                if matches!(name.as_str(), "f32_from_bits" | "f64_from_bits") && actual.len() == 1 {
+                if matches!(name, "f32_from_bits" | "f64_from_bits") && actual.len() == 1 {
                     self.expect(actual[0], Typ::Int, name);
                     return Ok(self.slot(Some(if name == "f32_from_bits" {
                         float32::typ()
@@ -409,7 +427,26 @@ impl<'a> Inference<'a> {
                 }
                 return Ok(self.branches(values, returned, owner));
             }
-            Expr::Closure { .. } => return Ok(self.slot(None)),
+            Expr::Closure {
+                params, ret, body, ..
+            } => {
+                let mut inner = env.clone();
+                let inputs = params
+                    .iter()
+                    .map(|(name, ty)| {
+                        let slot = self.slot(Some(ty.clone()));
+                        inner.insert(name.clone(), slot);
+                        slot
+                    })
+                    .collect();
+                let result = self.slot(Some(ret.clone()));
+                let outer = self.closure_result.replace(result);
+                self.body(body, inner, owner)?;
+                self.closure_result = outer;
+                let slot = self.slot(None);
+                self.closures.insert(slot, (inputs, result));
+                return Ok(slot);
+            }
         };
         Ok(self.slot(Some(typ)))
     }
@@ -432,7 +469,7 @@ impl<'a> Inference<'a> {
     }
 
     fn body(&mut self, body: &'a mut [Stmt], mut env: Scope, owner: &str) -> Result<Scope, String> {
-        let human = self.signatures.get(owner).is_some_and(|sig| sig.human);
+        let inferred = self.signatures.get(owner).is_some_and(|sig| sig.inferred);
         for stmt in body {
             match stmt {
                 Stmt::Declare(name, ty) => {
@@ -446,7 +483,7 @@ impl<'a> Inference<'a> {
                             .push((name.clone(), self.assignment(binding, value)));
                         env.insert(name.clone(), binding);
                     } else {
-                        if human {
+                        if inferred && !self.closures.contains_key(&value) {
                             self.locals
                                 .push((value, ty, format!("local `{name}` in `{owner}`")));
                         }
@@ -461,11 +498,14 @@ impl<'a> Inference<'a> {
                     }
                 }
                 Stmt::Return(expr) => {
-                    let Some(signature) = self.signatures.get_mut(owner) else {
+                    let result = if let Some(result) = self.closure_result {
+                        result
+                    } else if let Some(signature) = self.signatures.get_mut(owner) {
+                        signature.has_return = true;
+                        signature.result
+                    } else {
                         return Err(format!(".in: return in global initializer `{owner}`"));
                     };
-                    signature.has_return = true;
-                    let result = signature.result;
                     let returned = self.types[result].is_none().then_some(result);
                     let value = match expr {
                         Some(expr) => self.expression_into(expr, &env, owner, returned)?,
@@ -505,7 +545,14 @@ impl<'a> Inference<'a> {
                 Stmt::Try { body, catches } => {
                     self.body(body, env.clone(), owner)?;
                     for arm in catches {
-                        self.body(&mut arm.body, env.clone(), owner)?;
+                        // A catch pattern binds names, but declares no payload type.
+                        let mut inner = env.clone();
+                        let mut names = HashSet::new();
+                        crate::core_bindings::reserve_pattern(&arm.pattern, &mut names);
+                        for name in names {
+                            inner.insert(name, self.slot(None));
+                        }
+                        self.body(&mut arm.body, inner, owner)?;
                     }
                 }
                 Stmt::FieldAssign { base, name, value } => {
@@ -555,6 +602,22 @@ impl<'a> Inference<'a> {
                 }
             }
             for (context, rule) in &mut self.rules {
+                // A scalar constraint must never turn a callable into a concrete local type.
+                let callable = |slot: &Slot| self.closures.contains_key(slot);
+                let conflicts = match &*rule {
+                    Rule::Same(a, b) | Rule::Compare(a, b) => callable(a) || callable(b),
+                    Rule::ToFloat32(value) => callable(value),
+                    Rule::Branches { arms, .. } => arms.iter().any(|(slot, _)| callable(slot)),
+                    Rule::Arithmetic { operands, .. } => operands.iter().any(callable),
+                    Rule::Element { item, .. } | Rule::Index { item, .. } => callable(item),
+                    Rule::Field { value, .. } => callable(value),
+                    Rule::Destructure { .. } => false,
+                };
+                if conflicts {
+                    return Err(format!(
+                        ".in: type conflict in {context}: unexpected closure"
+                    ));
+                }
                 let types = &mut self.types;
                 let mut bind = |slot: &mut Option<Typ>, ty: &Typ| -> Result<(), String> {
                     match slot {
@@ -753,7 +816,8 @@ pub(super) fn infer(
                     Signature {
                         params,
                         result,
-                        human: header.is_some(),
+                        inferred: header
+                            .is_some_and(|h| h.omitted_return || !h.omitted_params.is_empty()),
                         has_return: false,
                     },
                 );
