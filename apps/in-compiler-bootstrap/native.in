@@ -516,8 +516,16 @@ fn binary(op: Int) -> Int {
   if spelling(op, "+") { emit("add x0, x1, x0\n"); return 1; }
   if spelling(op, "-") { emit("sub x0, x1, x0\n"); return 1; }
   if spelling(op, "*") { emit("mul x0, x1, x0\n"); return 1; }
-  if spelling(op, "/") { emit("sdiv x0, x1, x0\n"); return 1; }
-  if spelling(op, "%") { emit("sdiv x2, x1, x0\nmsub x0, x2, x0, x1\n"); return 1; }
+  if spelling(op, "/") || spelling(op, "%") {
+    // ARM64 divides by zero without trapping. Match the seed's failure
+    // return, unwinding any pending expression temporaries with the frame.
+    emit("cbnz x0, 1f\nmov x0, #1\n");
+    if result-type == 3 { emit("bl _exit\n"); } else { epilogue(); }
+    emit("1:\n");
+    if spelling(op, "/") { emit("sdiv x0, x1, x0\n"); }
+    else { emit("sdiv x2, x1, x0\nmsub x0, x2, x0, x1\n"); }
+    return 1;
+  }
   if spelling(op, "|") { emit("orr x0, x1, x0\n"); return 1; }
   if spelling(op, "^") { emit("eor x0, x1, x0\n"); return 1; }
   if spelling(op, "&") { emit("and x0, x1, x0\n"); return 1; }

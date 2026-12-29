@@ -38,7 +38,7 @@ done
 env -i PATH=/no-toolchain "$work/3/compiler" <"$source_file" | cmp - "$work/2/compiler.s"
 shasum -a 256 "$work"/{1,2,3}/compiler "$work/3/compiler.s"
 otool -L "$work/3/compiler"
-nm -u "$work/3/compiler" | LC_ALL=C sort >"$work/imports"
+nm -uj "$work/3/compiler" | LC_ALL=C sort >"$work/imports"
 printf '%s\n' _bcmp _calloc _exit _memcmp _memcpy _memmove _read _write | diff -u - "$work/imports"
 
 run() {
@@ -98,6 +98,16 @@ fn main() -> Int {
   store64(p, 4294967351);
   store8(p + 8, 27);
   return load64(p) % 65536 + load8(p + 8) + str-len("a\nb!");
+}
+IN
+
+program division 47 '' <<'IN'
+fn divide(n: Int, d: Int) -> Int { return 7 + n / d; }
+fn remainder(n: Int, d: Int) -> Int { return 11 + n % d; }
+fn main() -> Int {
+  if divide(7, 0) != 1 || remainder(7, 0) != 1 { return 3; }
+  if divide(-17, 5) != 4 || remainder(-17, 5) != 9 { return 5; }
+  return divide(81, 3) + remainder(17, 5);
 }
 IN
 
