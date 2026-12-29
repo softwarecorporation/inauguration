@@ -243,6 +243,87 @@ impl Facts {
         self.structs.get(name).map(Vec::as_slice)
     }
 
+    /// A final call can borrow a by-value parameter that no earlier statement
+    /// or sibling argument touches. Do not generalize this to stored views:
+    /// reference carriers do not track lifetimes after the call.
+    fn borrow_option_arguments(&self, caller: &str, body: &mut [Stmt]) {
+        let Some((Stmt::Return(Some(Expr::Call { callee, args })), prior)) = body.split_last_mut()
+        else {
+            return;
+        };
+        let Expr::Ident(target) = callee.as_ref() else {
+            return;
+        };
+        let ordinary = |name: &str| {
+            let signature = self.callable_signatures.get(name)?;
+            let (params, _) = self.function_signature(name)?;
+            (signature.ordinary_rust_form()
+                && self.generic_parameters.get(name)?.is_empty()
+                && params.len() == signature.parameters.len())
+            .then_some((params, signature))
+        };
+        for index in 0..args.len() {
+            let Expr::Call {
+                callee,
+                args: operands,
+            } = &args[index]
+            else {
+                continue;
+            };
+            let [Expr::Ident(owner)] = operands.as_slice() else {
+                continue;
+            };
+            if !matches!(callee.as_ref(), Expr::Ident(name) if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("as_deref"))
+            {
+                continue;
+            }
+            let (Some((inputs, source)), Some((params, sink))) =
+                (ordinary(caller), ordinary(target))
+            else {
+                return;
+            };
+            // A by-value trait method could win before Option's shared borrow.
+            if params.len() != args.len()
+                || source.result != sink.result
+                || self.functions.iter().any(|(name, (parameters, _))| {
+                    name.ends_with("::as_deref")
+                        && parameters.first().is_some_and(|(name, _)| name == "self")
+                })
+            {
+                return;
+            }
+            // An elided borrow can flow back through the result. Inspect the
+            // source type, including both Result arms, before ABI projection.
+            match &sink.result {
+                Typ::Void | Typ::Bool => {}
+                Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() => {}
+                Typ::Named(name)
+                    if matches!(crate::core_ir::tuples::fields(name).as_deref(),
+                    Some([(_, Typ::Named(result)), (_, Typ::Void), (_, Typ::Named(error))])
+                    if result == "#rust-source-signature:std:result:Result"
+                        && crate::core_ir::source_types::nominal_identity(error).is_some()) => {}
+                _ => return,
+            }
+            let Some(input) = inputs.iter().position(|(name, _)| name == owner) else {
+                continue;
+            };
+            let mut used = HashSet::new();
+            crate::core_bindings::reserve_body(prior, &mut used);
+            for arg in args[..index].iter().chain(&args[index + 1..]) {
+                crate::core_bindings::reserve_expr(arg, &mut used);
+            }
+            if !used.contains(owner)
+                && let Some(view) = rust_options::as_deref_str(
+                    owner,
+                    (&source.parameters[input], &inputs[input].1),
+                    (&sink.parameters[index], &params[index].1),
+                )
+            {
+                args[index] = view;
+            }
+        }
+    }
+
     // Audit-only bounds permit invocation without making the opaque receiver
     // a Copy function pointer or equating it with a particular function item.
     fn rigid_callable(&self, typ: &Typ) -> Option<crate::core_ir::rust_callables::Signature> {
@@ -595,6 +676,9 @@ impl TypeChecker {
                             && !type_params.is_empty()
                         {
                             continue;
+                        }
+                        if policy == ResolvePolicy::RustGenericArguments {
+                            facts.borrow_option_arguments(name, body);
                         }
                         let mut env = globals.clone();
                         env.extend(params.iter().cloned());
@@ -5141,7 +5225,7 @@ impl TypeChecker {
                 if op == crate::core_ir::rust_references::SHARED_VALUE
                     && matches!(expr.as_ref(), Expr::StringLit(_)) =>
             {
-                Some(crate::core_ir::rust_references::str_literal())
+                Some(crate::core_ir::rust_references::shared_str())
             }
             Expr::Unary { op, expr, .. }
                 if crate::core_ir::rust_references::value_kind(op).is_some() =>

@@ -1526,10 +1526,7 @@ fn rust_option_coerces_function_items_only_at_construction() {
 
 #[test]
 fn rust_option_and_then_checks_function_items_and_short_circuits() {
-    if !super::jit::host_supports_jit() {
-        return;
-    }
-    for (valid, source) in [
+    check_rust_option_cases(&[
         (
             true,
             "static mut CALLS:i64=0;fn read()->Option<i64>{unsafe{CALLS+=10;}Some(0)}fn next(x:i64)->Option<i64>{unsafe{CALLS+=1;}Some(x+31)}fn main()->i64{let Some(v)=read().and_then(next)else{return 9;};v+unsafe{CALLS}}",
@@ -1558,11 +1555,79 @@ fn rust_option_and_then_checks_function_items_and_short_circuits() {
             false,
             "struct Row{tag:bool,value:i64}fn next(x:i64)->Option<i64>{Some(x)}fn main()->i64{let x=Row{tag:true,value:42};let _=x.and_then(next);42}",
         ),
-    ] {
-        let path = temp_path("option-and-then.rs");
+    ]);
+}
+
+#[test]
+fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
+    check_rust_option_cases(&[
+        (
+            true,
+            "struct Key { n:i64 } impl Key { fn as_deref<T>(self)->i64 { self.n+2 } } fn main()->i64 { let key=Key{n:40}; key.as_deref::<u8>() }",
+        ),
+        (
+            true,
+            r#"fn read(left:i64,s:Option<&str>,right:i64)->i64{let Some(text)=s else{return 3;};left+text.len()as i64+right}fn pass(value:Option<String>)->i64{let bias=30;read(bias,value.as_deref(),5)}fn main()->i64{pass(Some("rust".to_string()))+pass(None)}"#,
+        ),
+        (
+            true,
+            r#"type Text=std::string::String;type Maybe=std::option::Option<Text>;type Slice=str;fn read(s:Option<&Slice>)->i64{let Some(v)=s else{return 2;};if v.is_empty(){40}else{1}}fn pass(value:Maybe)->i64{read(value.as_deref())}fn main()->i64{pass(Some("".to_string()))+pass(None)}"#,
+        ),
+        (
+            true,
+            r#"struct Error;type R<T>=Result<T,Error>;static mut SCORE:i64=0;
+            fn read(s:Option<&str>)->R<()>{if let Some(v)=s{unsafe{SCORE+=v.len()as i64;}}else{unsafe{SCORE+=40;}}Ok(())}
+            fn pass(v:Option<String>)->R<()>{read(v.as_deref())}
+            fn main()->i64{let _=pass(Some("ok".to_string()));let _=pass(None);unsafe{SCORE}}"#,
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>)->i64{42}fn pass(v:Option<i64>)->i64{read(v.as_deref())}fn main()->i64{pass(None)}",
+        ),
+        (
+            false,
+            "type Text=String;fn read(s:Option<&Text>)->i64{42}fn pass(v:Option<String>)->i64{read(v.as_deref())}fn main()->i64{pass(None)}",
+        ),
+        (
+            false,
+            "type Wrong=Option<Result<String,i64>>;fn read(s:Option<&str>)->i64{42}fn pass(v:Wrong)->i64{read(v.as_deref())}fn main()->i64{pass(None)}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&'static str>)->i64{42}fn pass(v:Option<String>)->i64{read(v.as_deref())}fn main()->i64{pass(None)}",
+        ),
+        (
+            false,
+            r#"fn echo(s:Option<&str>)->Option<&str>{s}fn pass(v:Option<String>,other:&str)->Option<&str>{echo(v.as_deref())}fn main()->i64{let _=pass(None,"");42}"#,
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>)->i64{42}fn make()->Option<String>{None}fn main()->i64{let view=make().as_deref();read(view)}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>)->i64{42}fn pass(v:Option<String>)->i64{let moved=v;read(v.as_deref())}fn main()->i64{pass(None)}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>,other:Option<String>)->i64{42}fn pass(v:Option<String>)->i64{read(v.as_deref(),v)}fn main()->i64{pass(None)}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>)->i64{42}fn pass(v:Option<String>)->i64{read(v.as_deref::<u8>())}fn main()->i64{pass(None)}",
+        ),
+    ]);
+}
+
+fn check_rust_option_cases(cases: &[(bool, &str)]) {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for &(valid, source) in cases {
+        let path = temp_path("option.rs");
         fs::write(&path, source).unwrap();
         for target in [CompileTarget::Jit, CompileTarget::Native] {
-            let out = temp_path("option-and-then-native");
+            let out = temp_path("option-native");
             let report = compile_owned(&default_request(
                 path.clone(),
                 target,

@@ -70,7 +70,7 @@ pub(crate) fn dereferenced(value: &Typ) -> Typ {
     aggregate_referent(value).unwrap_or_else(|| value.canonical())
 }
 
-pub(crate) fn str_literal() -> Typ {
+pub(crate) fn shared_str() -> Typ {
     typ(ReferenceType {
         mutable: false,
         referent: Typ::Named(super::source_types::STR.into()),

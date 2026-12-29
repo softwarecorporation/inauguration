@@ -270,7 +270,7 @@ pub(super) fn source_element_type(
     env: &HashMap<String, Typ>,
 ) -> Option<Typ> {
     if matches!(expr, Expr::StringLit(_)) {
-        Some(crate::core_ir::rust_references::str_literal())
+        Some(crate::core_ir::rust_references::shared_str())
     } else {
         checker.expr_type(expr, facts, env)
     }

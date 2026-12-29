@@ -5491,11 +5491,12 @@ fn lower_expr_with_types_inner(
                 .symbol()
             } else {
                 let mut name = format!("{prefix}{}", m.method);
-                // Only the resolved sequence built-ins require zero generic arguments.
+                // Keep nominal methods distinct from the non-generic built-ins.
                 // Rust permits a late-bound lifetime on slice::iter with a warning.
                 if let Some(generics) = &m.turbofish
                     && generics.args.iter().any(|arg| {
                         m.method == "count"
+                            || m.method == "as_deref"
                             || (m.method == "iter"
                                 && !matches!(arg, syn::GenericArgument::Lifetime(_)))
                     })

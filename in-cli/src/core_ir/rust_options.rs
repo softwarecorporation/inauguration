@@ -168,6 +168,56 @@ fn value(name: String, tag: bool, payload: Expr) -> Expr {
     }
 }
 
+fn source_option(payload: Typ) -> Typ {
+    tuples::typ(&[
+        Typ::Named("#rust-source-signature:std:option:Option".into()),
+        payload,
+    ])
+}
+
+fn field(local: &str, name: &str) -> Expr {
+    Expr::Field {
+        base: Box::new(Expr::Ident(local.into())),
+        name: name.into(),
+    }
+}
+
+/// The caller proves the owner is live for the consuming call. Check both
+/// signatures as well as storage: &String and &str have the same carrier.
+pub(crate) fn as_deref_str(
+    owner: &str,
+    (source, receiver): (&Typ, &Typ),
+    (destination, result): (&Typ, &Typ),
+) -> Option<Expr> {
+    use super::rust_references::{SHARED_VALUE, shared_str};
+    let string = Typ::Named("#rust-source-signature:std:string:String".into());
+    let slice = tuples::typ(&[
+        Typ::Named("#rust-source-signature:ref".into()),
+        Typ::Named(super::source_types::STR.into()),
+    ]);
+    let view = shared_str();
+    let Typ::Named(name) = result else {
+        return None;
+    };
+    if *receiver != typ(Typ::String)
+        || *result != typ(view.clone())
+        || *source != source_option(string)
+        || *destination != source_option(slice)
+    {
+        return None;
+    }
+    let borrowed = Expr::Unary {
+        op: SHARED_VALUE.into(),
+        expr: Box::new(field(owner, "value")),
+    };
+    let inactive = zero(&view, &|_| None, &mut Default::default())?;
+    Some(Expr::Conditional {
+        cond: Box::new(field(owner, "tag")),
+        then_expr: Box::new(value(name.clone(), true, borrowed)),
+        else_expr: Box::new(value(name.clone(), false, inactive)),
+    })
+}
+
 /// Stage the receiver once and keep the callback inside the live branch.
 pub(crate) fn and_then(
     receiver: &str,
@@ -179,10 +229,9 @@ pub(crate) fn and_then(
     let input = payload(receiver)?;
     let output = payload(result)?;
     // The callable records the source constructor separately from its tagged layout.
-    let option = Typ::Named("#rust-source-signature:std:option:Option".into());
     if !signature.ordinary_rust_form()
         || signature.parameters != std::slice::from_ref(&input)
-        || signature.result != tuples::typ(&[option, output.clone()])
+        || signature.result != source_option(output.clone())
         || !matches!(input, Typ::Named(ref name) if super::rust_integer_type_name(name).is_some())
         || !matches!(output, Typ::Named(ref name) if super::rust_integer_type_name(name).is_some())
     {
@@ -190,10 +239,6 @@ pub(crate) fn and_then(
     }
     let inactive = zero(&output, &|_| None, &mut Default::default())?;
     let local = "#option-and-then";
-    let field = |name: &str| Expr::Field {
-        base: Box::new(Expr::Ident(local.into())),
-        name: name.into(),
-    };
     Some(Expr::Block {
         body: vec![super::Stmt::Let(
             local.into(),
@@ -201,10 +246,10 @@ pub(crate) fn and_then(
             args.remove(0),
         )],
         result: Some(Box::new(Expr::Conditional {
-            cond: Box::new(field("tag")),
+            cond: Box::new(field(local, "tag")),
             then_expr: Box::new(Expr::Call {
                 callee: Box::new(Expr::Ident(item.identity.clone())),
-                args: vec![field("value")],
+                args: vec![field(local, "value")],
             }),
             else_expr: Box::new(value(result.into(), false, inactive)),
         })),
