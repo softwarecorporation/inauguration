@@ -10,14 +10,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(super) fn infer_call(
     expr: &Expr,
     arguments: &[Option<Typ>],
-    expected: Option<&Typ>,
+    context: super::ValueContext<'_>,
     facts: &super::Facts,
     env: &HashMap<String, Typ>,
 ) -> Option<Result<(Vec<Typ>, Typ), ResolutionFailure>> {
-    let Expr::Call { callee, .. } = expr else {
+    let Expr::Call { callee, args } = expr else {
         return None;
     };
-    if let Some(failure) = explicit_call_failure(callee, arguments, expected, facts, env) {
+    let expected = context.expected();
+    if let Some(failure) = explicit_call_failure(callee, args, arguments, context, facts, env) {
         return Some(Err(failure));
     }
     let Expr::Ident(target) = callee.as_ref() else {
@@ -45,8 +46,10 @@ pub(super) fn infer_call(
             unify_source(result, expected, &names, &mut bindings, 0).err(),
         );
     }
-    for ((_, declared), actual) in signature.iter().zip(arguments) {
+    for (((_, declared), actual), arg) in signature.iter().zip(arguments).zip(args) {
         if let Some(actual) = actual {
+            let view = shared_array_argument(declared, actual, arg, result, context);
+            let actual = view.as_ref().unwrap_or(actual);
             failures = crate::core_ir::type_proofs::prefer_failure(
                 failures,
                 crate::core_ir::type_proofs::failure_in_type(actual),
@@ -84,12 +87,13 @@ pub(super) fn infer_call(
     let Decl::Function { params, ret, .. } = projected else {
         unreachable!()
     };
-    for ((_, declared), actual) in params.iter().zip(arguments) {
+    for (((_, declared), actual), arg) in params.iter().zip(arguments).zip(args) {
         if !owned_type(declared, 0) {
             return None;
         }
         if let Some(actual) = actual {
-            if !source_argument_agrees(declared, actual) {
+            let view = shared_array_argument(declared, actual, arg, &ret, context);
+            if !source_argument_agrees(declared, view.as_ref().unwrap_or(actual)) {
                 return Some(Err(source_conflict(
                     declared,
                     actual,
@@ -101,12 +105,74 @@ pub(super) fn infer_call(
     Some(Ok((types, ret)))
 }
 
+// Only project a direct call argument. The array stays live in the caller,
+// and lower_array_call_arg passes its data and length as the slice descriptor.
+// Nested unification and result destinations are not coercion sites.
+fn shared_array_argument(
+    declared: &Typ,
+    actual: &Typ,
+    arg: &Expr,
+    result: &Typ,
+    context: super::ValueContext<'_>,
+) -> Option<Typ> {
+    use crate::core_ir::{rust_arrays, rust_references};
+    let (Typ::Named(param), Typ::Named(source), Expr::Unary { op, expr }) = (declared, actual, arg)
+    else {
+        return None;
+    };
+    let Expr::Call { callee, args } = expr.as_ref() else {
+        return None;
+    };
+    if op != rust_references::SHARED_VALUE
+        || !matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+        || !matches!(args.as_slice(), [Expr::Ident(_)])
+    {
+        return None;
+    }
+    let param = rust_references::decode(param)?;
+    let Typ::Array(element) = &param.referent else {
+        return None;
+    };
+    let scalar = |ty: &Typ| {
+        matches!(ty, Typ::Bool)
+            || matches!(ty, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() || crate::core_ir::rust_floats::is_proof(name))
+    };
+    if !scalar(result) && result != &Typ::Void {
+        let (super::ValueContext::ReadReference, Typ::Named(name)) = (context, result) else {
+            return None;
+        };
+        let returned = rust_references::decode(name)?;
+        if returned.mutable || returned.referent != **element {
+            return None;
+        }
+    }
+    let source = rust_references::decode(source)?;
+    let Typ::Named(array) = &source.referent else {
+        return None;
+    };
+    let fixed = rust_arrays::decode(array)?;
+    if param.mutable
+        || source.mutable
+        || fixed.length == 0
+        || !owned_type(&fixed.element, 0)
+        || !scalar(&fixed.element)
+    {
+        return None;
+    }
+    let view = rust_arrays::slice_type(source.referent)?;
+    if source.runtime.canonical() != view.canonical() {
+        return None;
+    }
+    rust_references::value_type(op, view)
+}
+
 // Explicit arguments remain authoritative. Check source arguments and the
 // result destination before erasure, without replacing explicit substitutions.
 fn explicit_call_failure(
     callee: &Expr,
+    args: &[Expr],
     actuals: &[Option<Typ>],
-    expected: Option<&Typ>,
+    context: super::ValueContext<'_>,
     facts: &super::Facts,
     env: &HashMap<String, Typ>,
 ) -> Option<ResolutionFailure> {
@@ -141,15 +207,17 @@ fn explicit_call_failure(
     let mut failure = None;
     let names = HashSet::new();
     let mut bindings = HashMap::new();
-    for ((_, declared), actual) in params.iter().zip(actuals) {
+    for (((_, declared), actual), arg) in params.iter().zip(actuals).zip(args) {
         if let Some(actual) = actual {
+            let view = shared_array_argument(declared, actual, arg, &ret, context);
+            let actual = view.as_ref().unwrap_or(actual);
             failure = crate::core_ir::type_proofs::prefer_failure(
                 failure,
                 unify_source(declared, actual, &names, &mut bindings, 0).err(),
             );
         }
     }
-    if let Some(expected) = expected.filter(|typ| owned_type(typ, 0))
+    if let Some(expected) = context.expected().filter(|typ| owned_type(typ, 0))
         && owned_type(&ret, 0)
         && !source_argument_agrees(expected, &ret)
     {
@@ -1552,7 +1620,7 @@ mod implicit_argument_tests {
                 args: arguments.iter().map(|_| Expr::UnitLit).collect(),
             },
             &arguments.iter().cloned().map(Some).collect::<Vec<_>>(),
-            None,
+            super::super::ValueContext::Expression(None),
             &facts,
             &HashMap::new(),
         )
@@ -2117,7 +2185,7 @@ mod implicit_argument_tests {
             infer_call(
                 &expr,
                 &[Some(Typ::Bool)],
-                None,
+                super::super::ValueContext::Expression(None),
                 &facts,
                 &HashMap::from([("choose".into(), Typ::Int)])
             )

@@ -277,12 +277,14 @@ enum ValueContext<'a> {
     DiscardedCall,
     // A receiver projection or explicit borrow uses storage without moving it.
     Place,
+    // A direct call whose returned reference is read before the caller resumes.
+    ReadReference,
 }
 impl<'a> ValueContext<'a> {
     fn expected(self) -> Option<&'a Typ> {
         match self {
             Self::Expression(value) | Self::Destination(value) => value,
-            Self::Place | Self::DiscardedCall => None,
+            Self::Place | Self::DiscardedCall | Self::ReadReference => None,
         }
     }
     fn destination(self) -> bool {
@@ -1565,7 +1567,16 @@ impl TypeChecker {
                 }
             }
         } else if let Expr::Unary { op, expr } = expr {
-            let operand = if crate::core_ir::rust_references::value_kind(op).is_some()
+            let operand = if policy == ResolvePolicy::RustGenericArguments
+                && matches!(
+                    op.as_str(),
+                    "*" | crate::core_ir::rust_references::VIEW_READ
+                )
+                && !matches!(context, ValueContext::Place)
+                && matches!(expr.as_ref(), Expr::Call { .. })
+            {
+                ValueContext::ReadReference
+            } else if crate::core_ir::rust_references::value_kind(op).is_some()
                 || matches!(
                     op.as_str(),
                     "*" | crate::core_ir::rust_boxes::DEREF
@@ -2243,8 +2254,20 @@ impl TypeChecker {
                     };
                 }
             }
+            // The rigid template audit runs before ordinary method resolution.
+            // A slice owns its length even when its element is still symbolic.
+            if let Expr::Call { callee, .. } = expr
+                && matches!(callee.as_ref(), Expr::Ident(name) if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("len"))
+                && let Some([Some(Typ::Named(name))]) = resolved_arguments.as_deref()
+                && let Some(reference) = crate::core_ir::rust_references::decode(name)
+                && !reference.mutable
+                && let Typ::Array(element) = reference.referent
+                && crate::core_ir::rust_generics::is_rigid_type(&element)
+            {
+                **callee = Expr::Ident("array-len".into());
+            }
             let inferred = resolved_arguments.as_deref().and_then(|arguments| {
-                rust_generics::infer_call(expr, arguments, expected, facts, env)
+                rust_generics::infer_call(expr, arguments, context, facts, env)
             });
             let mut typ = match inferred {
                 Some(Ok((arguments, result))) => {

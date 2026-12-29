@@ -2051,10 +2051,20 @@ fn rust_owned_u64_parsing_preserves_values_errors_and_mapping_effects() {
 }
 
 #[test]
+fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
+    check_borrowed_slices(&[r#"fn size<T>(xs: &[T]) -> usize { xs.len() }
+           fn second<T>(xs: &[T]) -> &T { &xs[1] }
+           fn main() -> i64 {
+               let a: [i64; 3] = [7i64, 39i64, 15i64];
+               let b: [i64; 2] = [5i64, 23i64];
+               if size(&a) == 3 && size::<i64>(&b) == 2 && *second(&b) == 23 {
+                   *second::<i64>(&a) + size(&a) as i64
+               } else { 0 }
+           }"#]);
+}
+
+#[test]
 fn rust_borrowed_slices_preserve_lengths_and_element_values() {
-    if !super::jit::host_supports_jit() {
-        return;
-    }
     let mut sources = vec![
         "const NAMES:&[&str]=&[\"four\",\"π\"];fn main()->i64{(NAMES[0].len()*10+NAMES[1].len())as i64}",
         "fn sum(items:&[i64])->i64{items[0]+items[1]}fn main()->i64{sum(&[20,22])}",
@@ -2111,7 +2121,14 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
                }"#,
         ]);
     }
-    for source in sources {
+    check_borrowed_slices(&sources);
+}
+
+fn check_borrowed_slices(sources: &[&str]) {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for &source in sources {
         let path = temp_path("borrowed-slice.rs");
         fs::write(&path, source).unwrap();
         for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
@@ -2234,6 +2251,12 @@ fn rust_slice_unsupported_sources_do_not_execute() {
         return;
     }
     for source in [
+        "fn f<T>(a:&[T])->i64{42}fn main()->i64{let a=[1i64,2i64];f::<u64>(&a)}",
+        "fn f<T>(a:&[T],b:T)->i64{42}fn main()->i64{let a=[1i64,2i64];f(&a,7u64)}",
+        "fn f<T>(a:&[T;3])->i64{42}fn main()->i64{let a=[1i64,2i64];f(&a)}",
+        "fn f<T>(a:&mut[T])->i64{42}fn main()->i64{let a=[1i64,2i64];f(&a)}",
+        "fn f<T>(a:&[T],v:T)->i64{a[0]=v;42}fn main()->i64{let a=[1i64,2i64];f(&a,7i64)}",
+        "fn f<T>(a:&[T])->&T{&a[0]}fn main()->i64{let a=[1i64,2i64];let r=f(&a);*r}",
         "fn main()->i64{let a=[1,2];a[1u32..].len() as i64}",
         "fn main()->i64{let a=[1,2];let b=a[1..].to_string();42}",
         "fn main()->i64{let b=\"abc\"[1..].to_string(7);42}",
