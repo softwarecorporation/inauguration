@@ -1650,6 +1650,18 @@ fn rust_mutable_methods_use_the_callers_current_binding_and_reference() {
             "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}struct Parent<'a>{row:&'a mut Row}fn main()->i64{let mut row=Row{n:37};let p=Parent{row:&mut row};p.row.bump();row.n}",
         ),
         (
+            true,
+            "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}fn make()->Option<Row>{Some(Row{n:37})}fn main()->i64{let Some(mut row)=make()else{return 11;};row.bump();row.n}",
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}fn make()->Result<Row,i64>{Ok(Row{n:37})}fn main()->i64{let Ok(mut row)=make()else{return 11;};(&mut row).bump();row.n}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}fn main()->i64{let mut row=Row{n:37};let Some(row)=Some(row)else{return 11;};row.bump();row.n}",
+        ),
+        (
             false,
             "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}struct Parent<'a>{row:&'a mut Row}fn main()->i64{let mut row=Row{n:37};let p=&Parent{row:&mut row};p.row.bump();row.n}",
         ),

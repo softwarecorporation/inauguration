@@ -216,6 +216,10 @@ fn lower_pattern(
         VariantUse::ValuePattern
     };
     let Some((owner, variant, tag)) = type_aliases::resolve_enum_variant(path, usage)? else {
+        if let syn::Pat::Ident(binding) = pattern {
+            // `mut` belongs to the lexical binding, not its match name.
+            return Ok(binding.ident.to_string());
+        }
         if let syn::Pat::Struct(value) = pattern {
             let mut fields = payload
                 .into_iter()

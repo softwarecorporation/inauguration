@@ -3931,9 +3931,9 @@ fn unsupported_pattern_shadows(
         .filter_map(|name| name.strip_prefix(LENGTH_LOCAL).map(str::to_string))
         .collect();
     names.sort();
+    local_types.extend(bindings);
     for name in names {
         local_types.remove(&name);
-        local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
         // The source binder is initialized by matching, but its projection is
         // unsupported. A failure call is no invented runtime value; execution
         // contracts reject it while definite initialization can track the bind.
@@ -4338,8 +4338,7 @@ fn lower_let_else(
                 otherwise_value,
             ],
         };
-        local_types.remove(&name);
-        local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+        *local_types = length_pattern_locals(pattern, local_types);
         return Some(vec![Stmt::Let(name, None, value)]);
     }
     let names = &bindings.names;
@@ -4350,10 +4349,10 @@ fn lower_let_else(
             _ => #otherwise,
         };
     });
-    Some(lower_block_no_implicit_return_with_types(
-        &block,
-        local_types,
-    ))
+    let body = lower_block_no_implicit_return_with_types(&block, local_types);
+    // The tuple transports values, not the source pattern's binding modes.
+    *local_types = length_pattern_locals(&local.pat, local_types);
+    Some(body)
 }
 
 fn lower_block_inner_with_types_go(
