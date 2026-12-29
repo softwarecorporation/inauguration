@@ -32,6 +32,8 @@ mod type_aliases;
 mod unary_methods;
 mod vector_borrows;
 
+pub(crate) const STRING_FROM: &str = "#rust-string-from";
+
 type RustLayoutSpecs = HashMap<String, (BoundaryRepr, Vec<(String, syn::Type)>)>;
 
 pub fn parse_rust_file(path: &Path) -> Result<UnifiedModule, String> {
@@ -264,6 +266,14 @@ fn lower_file_items_at(
         })
         .collect();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        // Keep a proven crate-relative target out of module-local name rewrites.
+        if let Expr::Ident(name) = expr
+            && let Some(target) = name.strip_prefix(option_try::STR_CALLBACK)
+            && declared.contains(target)
+        {
+            *name = target.to_owned();
+            return;
+        }
         let Expr::Call { callee, .. } = expr else {
             return;
         };
@@ -409,7 +419,7 @@ fn lower_file_items_at(
     if !result_patterns.is_empty() {
         resolve_result_patterns(module, &access, &result_patterns);
     }
-    option_try::lower(&mut module.decls, &mut checked_callers, &captured);
+    option_try::lower(file, &mut module.decls, &mut checked_callers, &captured);
     if !checked_callers.is_empty() {
         integer_try::resolve(
             file,
@@ -2450,7 +2460,12 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     syn::FnArg::Receiver(recv) => {
                         let proof = map_type(&i.self_ty);
                         let runtime = Typ::Named(self_type.clone());
-                        let typ = if recv.reference.is_some() {
+                        let typ = if recv.reference.is_some()
+                            && recv.mutability.is_none()
+                            && matches!(&proof, Typ::Named(name) if name == crate::core_ir::source_types::STR)
+                        {
+                            crate::core_ir::rust_references::shared_str()
+                        } else if recv.reference.is_some() {
                             crate::core_ir::rust_references::typ(
                                 crate::core_ir::rust_references::ReferenceType {
                                     mutable: recv.mutability.is_some(),
@@ -2570,8 +2585,9 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     format!("{owner}::{member}")
                 }
                 Ok(owner)
-                    if crate::core_ir::rust_floats::kind(&owner).is_some()
-                        && matches!(member, "from_bits" | "to_bits") =>
+                    if crate::core_ir::rust_floats::kind(&owner)
+                        .and_then(|kind| kind.method(member))
+                        .is_some() =>
                 {
                     let Typ::Named(owner) = owner else {
                         return None;
@@ -3153,6 +3169,15 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
             || crate::typecheck::rust_integers::wrapping_operator(&member.ident.to_string())
                 .is_some());
     let owner_type = type_aliases::resolve_value_owner(&owner);
+    if known_method
+        && member.ident == "from"
+        && matches!(owner_type, Ok(Some(Typ::String)))
+        && !ambiguous_primitive_root(&owner)
+        && !(owner.leading_colon.is_some() && owner.segments.len() == 1)
+        && type_aliases::current()?.standard_conversion("from")
+    {
+        return Some(STRING_FROM.into());
+    }
     if call_target
         && matches!(member.arguments, syn::PathArguments::None)
         && let Ok(Some(typ)) = &owner_type
@@ -3241,7 +3266,7 @@ fn rust_float_member(path: &syn::Path, call_target: bool) -> Option<String> {
     }
     if call_target
         && matches!(member.arguments, syn::PathArguments::None)
-        && matches!(member.ident.to_string().as_str(), "to_bits" | "from_bits")
+        && kind.method(&member.ident.to_string()).is_some()
     {
         Some(format!("#rust-float-{}::{}", kind.name(), member.ident))
     } else {
@@ -3541,7 +3566,19 @@ fn signature_length_locals(signature: &syn::Signature) -> HashMap<String, String
         .inputs
         .iter()
         .fold(HashMap::new(), |mut locals, argument| match argument {
-            syn::FnArg::Typed(argument) => length_pattern_locals(&argument.pat, &locals),
+            syn::FnArg::Typed(argument) => {
+                let mut locals = length_pattern_locals(&argument.pat, &locals);
+                if let syn::Pat::Ident(p) = argument.pat.as_ref()
+                    && p.by_ref.is_none()
+                    && p.subpat.is_none()
+                    && let syn::Type::Reference(r) = argument.ty.as_ref()
+                    && r.mutability.is_some()
+                    && matches!(r.elem.as_ref(), syn::Type::Array(_))
+                {
+                    locals.insert(format!("#rust-array:1:{}", p.ident), String::new());
+                }
+                locals
+            }
             syn::FnArg::Receiver(receiver) => {
                 let mutable = receiver.reference.is_none() && receiver.mutability.is_some();
                 locals.insert(
@@ -4784,6 +4821,11 @@ fn lower_block_inner_with_types_go(
                     out.push(Stmt::Expr(copy));
                 } else if wrap_implicit_return && semi.is_none() && index + 1 == block.stmts.len() {
                     lower_tail_expr_with_types(expr, &mut out, local_types);
+                } else if let syn::Expr::If(branch) = expr
+                    && let Some(mut inner) =
+                        assignment::branch_places(branch, &block.stmts[..index], local_types)
+                {
+                    lower_if_with_types(branch, false, &mut out, &mut inner);
                 } else {
                     lower_expr_stmt(expr, &mut out, local_types);
                 }
@@ -5797,6 +5839,25 @@ fn lower_expr_with_types_inner(
         }
         syn::Expr::Macro(mac) => opaque_macro_dependencies(&mac.mac, local_types),
         syn::Expr::Closure(closure) => {
+            // A callback can be folded even when its receiver is None. Resolve
+            // reference annotations before map_type erases their lifetimes.
+            if type_aliases::current().is_some() {
+                let input_types = closure.inputs.iter().filter_map(|input| match input {
+                    syn::Pat::Type(arg) => Some(arg.ty.as_ref()),
+                    _ => None,
+                });
+                let output = match &closure.output {
+                    syn::ReturnType::Type(_, ty) => Some(ty.as_ref()),
+                    syn::ReturnType::Default => None,
+                };
+                for ty in input_types.chain(output) {
+                    if let syn::Type::Reference(_) = ty
+                        && let Err(failure) = type_aliases::source_signature_type(ty)
+                    {
+                        return Expr::Ident(failure.symbol());
+                    }
+                }
+            }
             let mut closure_types = local_types.clone();
             let mut body = Vec::new();
             let params = closure
@@ -5904,6 +5965,59 @@ fn lower_expr_with_types_inner(
             if let Some(value) = integer_try::consumer(m, local_types) {
                 return value;
             }
+            // Resolve the item in its lexical scope before lowering the
+            // receiver. A nominal type named String can provide its own from.
+            let map_item = if m.method == "map"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
+            {
+                Some(item)
+            } else {
+                None
+            };
+            if let Some(item) = map_item
+                && item.qself.is_some()
+                && let Some(symbol) = type_aliases::resolve_str_callback(item)
+            {
+                return Expr::Call {
+                    callee: Box::new(Expr::Ident(option_try::MAP_TRAIT.into())),
+                    args: vec![
+                        lower_expr_with_types(&m.receiver, local_types),
+                        Expr::Ident(format!("{}{symbol}", option_try::STR_CALLBACK)),
+                    ],
+                };
+            }
+            if let Some(item) = map_item
+                && item.qself.is_none()
+                && item.path.segments.len() > 1
+                && let mut owner = item.path.clone()
+                && let Some(member) = owner.segments.pop()
+                && matches!(member.value().arguments, syn::PathArguments::None)
+                && !ambiguous_primitive_root(&owner)
+                && !(owner.leading_colon.is_some() && owner.segments.len() == 1)
+                && let Ok(Some(typ)) = type_aliases::resolve_value_owner(&owner)
+            {
+                let method = member.value().ident.to_string();
+                let str_owner =
+                    matches!(&typ, Typ::Named(name) if name == crate::core_ir::source_types::STR);
+                let target = match method.as_str() {
+                    "trim" if str_owner => Some(option_try::MAP_TRIM),
+                    "from" if typ == Typ::String => Some(option_try::MAP_OWNED),
+                    "to_owned" | "to_string" if str_owner => Some(option_try::MAP_OWNED),
+                    _ => None,
+                };
+                if let Some(target) = target
+                    && (target == option_try::MAP_TRIM
+                        || type_aliases::current()
+                            .is_some_and(|frame| frame.standard_conversion(&method)))
+                {
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(target.into())),
+                        args: vec![lower_expr_with_types(&m.receiver, local_types)],
+                    };
+                }
+            }
             if let Some(call) = integer_parse::decimal_call(m, local_types)
                 .or_else(|| integer_parse::map_error(m, local_types))
             {
@@ -5978,6 +6092,7 @@ fn lower_expr_with_types_inner(
                 || m.method == "join"
                 || m.method == "to_vec"
                 || m.method == "trim"
+                || m.method == "replace"
                 || pattern
                 || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
             args.push(if shared {
@@ -9739,7 +9854,7 @@ mod ieee_primitive_path_tests {
         crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |value| {
             if let Expr::Call { callee, .. } = value
                 && let Expr::Ident(name) = callee.as_ref()
-                && crate::core_ir::rust_floats::bit_method(name).is_some()
+                && crate::core_ir::rust_floats::associated_method(name).is_some()
             {
                 names.push(name.clone());
             }
@@ -9756,7 +9871,7 @@ mod ieee_primitive_path_tests {
         let mut private = 0;
         crate::core_opt::map_decl_exprs_mut(&mut nominal.decls, &mut |value| {
             if let Expr::Ident(name) = value
-                && crate::core_ir::rust_floats::bit_method(name).is_some()
+                && crate::core_ir::rust_floats::associated_method(name).is_some()
             {
                 private += 1;
             }
@@ -9772,7 +9887,7 @@ mod ieee_primitive_path_tests {
         crate::core_opt::map_decl_exprs_mut(&mut shadowed.decls, &mut |value| {
             if let Expr::Ident(name) = value {
                 assert!(
-                    crate::core_ir::rust_floats::bit_method(name).is_none(),
+                    crate::core_ir::rust_floats::associated_method(name).is_none(),
                     "{name}"
                 );
                 original |= name == "core::primitive::f32::from_bits";

@@ -541,6 +541,12 @@ pub(crate) fn conditional_type(
     {
         return rust_references::same_source_type(&then_type, &else_type).then_some(then_type);
     }
+    // A subsequent Rust operation such as to_le_bytes needs the source width.
+    if then_type == else_type
+        && matches!(&then_type, Typ::Named(name) if rust_integer_type_name(name).is_some())
+    {
+        return Some(then_type);
+    }
     if then_type.canonical() == else_type.canonical() {
         return Some(then_type.canonical());
     }
@@ -577,7 +583,9 @@ pub(crate) fn match_value_type(
     Some(
         result
             .map(|(_, typ)| {
-                if rust_references::preserves_view_identity(&typ) {
+                if rust_references::preserves_view_identity(&typ)
+                    || matches!(&typ, Typ::Named(name) if rust_integer_type_name(name).is_some())
+                {
                     typ
                 } else {
                     typ.canonical()

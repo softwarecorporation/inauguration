@@ -284,7 +284,8 @@ struct Scope {
     conditional: bool,
     no_implicit_prelude: bool,
     may_shadow_assert: bool,
-    may_shadow_try_from: bool,
+    unknown_trait_items: bool,
+    conversion_members: HashSet<String>,
     imports_try_from: bool,
 }
 impl Scope {
@@ -377,18 +378,27 @@ impl Scope {
                     Binding::Nominal(item.generics.clone()),
                 )),
                 syn::Item::Trait(item) => {
-                    scope.may_shadow_try_from |= item.items.iter().any(|member| {
+                    for member in &item.items {
                         use syn::ext::IdentExt;
                         let (name, attrs) = match member {
                             syn::TraitItem::Fn(item) => (&item.sig.ident, &item.attrs),
                             syn::TraitItem::Const(item) => (&item.ident, &item.attrs),
                             syn::TraitItem::Macro(item) => {
-                                return attrs_presence(&item.attrs) != Presence::Inactive;
+                                scope.unknown_trait_items |=
+                                    attrs_presence(&item.attrs) != Presence::Inactive;
+                                continue;
                             }
-                            _ => return false,
+                            _ => continue,
                         };
-                        name.unraw() == "try_from" && attrs_presence(attrs) != Presence::Inactive
-                    });
+                        let name = name.unraw().to_string();
+                        if matches!(
+                            name.as_str(),
+                            "try_from" | "from" | "to_owned" | "to_string"
+                        ) && attrs_presence(attrs) != Presence::Inactive
+                        {
+                            scope.conversion_members.insert(name);
+                        }
+                    }
                     Some((
                         item.ident.to_string(),
                         Binding::Nominal(item.generics.clone()),
@@ -426,7 +436,7 @@ impl Scope {
                         // Conditional imports lose their path below. A standard
                         // import cannot introduce a competing trait in either arm
                         // provided the standard roots are unshadowed at the call.
-                        scope.may_shadow_try_from |= !matches!(
+                        scope.unknown_trait_items |= !matches!(
                             &target, Some((path, _))
                                 if matches!(path.first().map(String::as_str), Some("std" | "core"))
                         );
@@ -687,24 +697,24 @@ impl Frame {
             && !bound(name)
             && !bound(&format!("r#{name}"))
     }
-    // An unrelated trait can provide a competing associated function even when
-    // its name is not TryFrom. Do not guess what an unresolved import exports.
-    pub(super) fn primitive_try_from_in_scope(&self) -> bool {
+    // A competing trait can use a different name. Do not guess which
+    // associated functions a glob, unresolved import or macro introduces.
+    pub(super) fn standard_conversion(&self, method: &str) -> bool {
         if !self.source_is_active() || !self.implicit_prelude() {
             return false;
         }
-        // Standalone sources use the modern prelude. Cargo targets require
-        // a known 2021+ edition or an active import of the standard trait.
-        let mut available =
-            SOURCE_CFG.with(|cfg| cfg.borrow().as_ref().is_none_or(|cfg| cfg.try_from_prelude));
+        // Only TryFrom requires a 2021+ prelude or an explicit import.
+        let mut available = method != "try_from"
+            || SOURCE_CFG.with(|cfg| cfg.borrow().as_ref().is_none_or(|cfg| cfg.try_from_prelude));
         for scope in self
             .locals
             .iter()
             .chain(self.catalog.modules.get(&self.module))
         {
             if scope.glob
-                || scope.may_shadow_try_from
-                || scope.bindings.contains_key("TryFrom")
+                || scope.unknown_trait_items
+                || scope.conversion_members.contains(method)
+                || method == "try_from" && scope.bindings.contains_key("TryFrom")
                 || scope
                     .bindings
                     .keys()
@@ -2475,6 +2485,11 @@ pub(super) fn resolve_trait_ufcs(
         .catalog
         .trait_statics
         .resolve_ufcs(qself, path, &frame)
+}
+
+pub(super) fn resolve_str_callback(item: &syn::ExprPath) -> Option<String> {
+    let frame = current()?;
+    frame.catalog.trait_statics.str_callback(item, &frame)
 }
 
 /// Validate the type-vs-trait syntactic role through imports and module paths.

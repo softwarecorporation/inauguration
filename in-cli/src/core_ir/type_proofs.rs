@@ -198,7 +198,7 @@ pub(crate) fn metadata_present(decls: &[super::Decl], mode: MetadataKind) -> boo
         match value {
             Expr::Ident(name)
                 if mode == MetadataKind::RustFloats
-                    && super::rust_floats::bit_method(name).is_some() =>
+                    && super::rust_floats::associated_method(name).is_some() =>
             {
                 return true;
             }

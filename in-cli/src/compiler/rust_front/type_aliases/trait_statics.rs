@@ -371,6 +371,83 @@ impl Index {
                 .and_then(|()| target(record, method, unresolved, frame)),
         )
     }
+
+    /// An explicit `<str as Trait>::member` is a function item, not a dot
+    /// call. Resolve both source scopes before the receiver spelling is lost.
+    pub(super) fn str_callback(&self, item: &syn::ExprPath, frame: &Frame) -> Option<String> {
+        let receiver = item.qself.as_ref()?;
+        let text = Typ::Named(crate::core_ir::source_types::STR.into());
+        if self.incomplete
+            || !frame.catalog.owns_crate_root
+            || attrs_presence(&item.attrs) != Presence::Active
+            || receiver.position == 0
+            || item.path.segments.len() != receiver.position + 1
+            || source_signatures::source_type(&receiver.ty, frame).ok()? != text
+        {
+            return None;
+        }
+        let mut path = item.path.clone();
+        let member = path.segments.pop()?.into_value();
+        let (identity, false) = trait_nominal(&path, frame).ok()?? else {
+            return None;
+        };
+        let (module, declaration) = self.trait_sources.get(&identity)?;
+        let [syn::TraitItem::Fn(required)] = declaration.items.as_slice() else {
+            return None;
+        };
+        let scope = |module: &Identity| Frame {
+            catalog: frame.catalog.clone(),
+            module: module.clone(),
+            locals: vec![],
+        };
+        if !matches!(member.arguments, syn::PathArguments::None)
+            || declaration.unsafety.is_some()
+            || declaration.auto_token.is_some()
+            || constrained(&declaration.generics)
+            || !declaration.supertraits.is_empty()
+            || attrs_presence(&required.attrs) != Presence::Active
+            || required.sig.ident != member.ident
+            || !str_callback_signature(&required.sig, &scope(module))
+        {
+            return None;
+        }
+        let mut selected = None;
+        for record in &self.implementations {
+            let Some((negative, implemented, _)) = &record.item.trait_ else {
+                continue;
+            };
+            let declaring = scope(&record.module).generics(&record.item.generics);
+            let (owner, generic) = trait_nominal(implemented, &declaring).ok()??;
+            if owner != identity {
+                continue;
+            }
+            if generic || constrained(&record.item.generics) {
+                return None;
+            }
+            if source_signatures::source_type(&record.item.self_ty, &declaring).ok()? != text {
+                continue;
+            }
+            let [syn::ImplItem::Fn(method)] = record.item.items.as_slice() else {
+                return None;
+            };
+            if selected.is_some()
+                || negative.is_some()
+                || record.presence != Presence::Active
+                || record.item.unsafety.is_some()
+                || record.item.defaultness.is_some()
+                || method.defaultness.is_some()
+                || !matches!(method.vis, syn::Visibility::Inherited)
+                || attrs_presence(&method.attrs) != Presence::Active
+                || method.sig.ident != member.ident
+                || !str_callback_signature(&method.sig, &declaring)
+            {
+                return None;
+            }
+            selected = Some(method_symbol(record, method));
+        }
+        selected
+    }
+
     fn signature(
         &self,
         record: &Implementation,
@@ -424,13 +501,7 @@ impl Index {
             return Err(unsupported("trait signature depends on unresolved cfg"));
         }
         for signature in [&required.sig, &method.sig] {
-            if constrained(&signature.generics)
-                || signature.asyncness.is_some()
-                || signature.unsafety.is_some()
-                || signature.abi.is_some()
-                || signature.variadic.is_some()
-                || signature.constness.is_some()
-            {
+            if !ordinary_signature(signature) {
                 return Err(unsupported(
                     "trait signature has unsupported qualifiers or generic obligations",
                 ));
@@ -762,6 +833,35 @@ impl Index {
 fn constrained(generics: &syn::Generics) -> bool {
     !generics.params.is_empty() || generics.where_clause.is_some()
 }
+fn ordinary_signature(signature: &syn::Signature) -> bool {
+    !constrained(&signature.generics)
+        && signature.asyncness.is_none()
+        && signature.unsafety.is_none()
+        && signature.abi.is_none()
+        && signature.variadic.is_none()
+        && signature.constness.is_none()
+}
+fn str_callback_signature(signature: &syn::Signature, scope: &Frame) -> bool {
+    let Some(receiver) = signature.receiver() else {
+        return false;
+    };
+    let syn::ReturnType::Type(_, result) = &signature.output else {
+        return false;
+    };
+    let syn::Type::Reference(view) = result.as_ref() else {
+        return false;
+    };
+    ordinary_signature(signature)
+        && signature.inputs.len() == 1
+        && attrs_presence(&receiver.attrs) == Presence::Active
+        && receiver.colon_token.is_none()
+        && matches!(receiver.reference, Some((_, None)))
+        && receiver.mutability.is_none()
+        && view.lifetime.is_none()
+        && view.mutability.is_none()
+        && matches!(source_signatures::source_type(&view.elem, scope),
+            Ok(Typ::Named(name)) if name == crate::core_ir::source_types::STR)
+}
 fn trait_target(path: &syn::Path, frame: &Frame) -> Result<Resolved, Failure> {
     Ok(
         path_type_with_mode(path, frame, &mut HashSet::new(), false, false, true, false)?
@@ -841,12 +941,15 @@ fn target(
             "associated function requires generic or receiver applicability proofs",
         ));
     }
+    Ok(method_symbol(record, method))
+}
+fn method_symbol(record: &Implementation, method: &syn::ImplItemFn) -> String {
     let symbol = super::super::impl_method_symbol(&record.item, &method.sig.ident);
-    Ok(if record.module.is_empty() {
+    if record.module.is_empty() {
         symbol
     } else {
         format!("{}::{symbol}", record.module.join("::"))
-    })
+    }
 }
 
 #[cfg(test)]

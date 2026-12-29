@@ -2,6 +2,13 @@
 use super::*;
 use crate::core_ir::{rust_options, rust_references, type_proofs::ResolutionFailure};
 
+mod tied_views;
+
+pub(super) const MAP_TRIM: &str = "#rust-map-str-trim";
+pub(super) const MAP_OWNED: &str = "#rust-map-owned-text";
+pub(super) const MAP_TRAIT: &str = "#rust-map-str-trait";
+pub(super) const STR_CALLBACK: &str = "#rust-str-callback:";
+
 #[derive(Clone, PartialEq)]
 enum Carrier {
     // A constructor can be known to be Some/None before its payload is inferred.
@@ -10,6 +17,7 @@ enum Carrier {
     StoredResult(Typ, Typ),
     ResultCall(Typ),
     SharedSlice(Typ),
+    Index,
     Text(Typ),
     Other,
 }
@@ -30,7 +38,9 @@ impl Carrier {
         let Typ::Named(name) = typ else {
             return Self::Other;
         };
-        if let Some(payload) = rust_options::payload(name) {
+        if crate::core_ir::rust_integer_type_name(name) == Some("usize") {
+            Self::Index
+        } else if let Some(payload) = rust_options::payload(name) {
             Self::Owned(Some(payload))
         } else if let Some((success, error)) = stored_results::payloads(typ) {
             Self::StoredResult(success, error)
@@ -68,23 +78,29 @@ fn pattern_scope(locals: &Locals, pattern: &str) -> Locals {
 }
 
 pub(super) fn lower(
+    file: &syn::File,
     decls: &mut [Decl],
     checked_callers: &mut HashMap<String, usize>,
     captured: &HashSet<String>,
 ) {
+    let views = tied_views::resolve(file, decls);
     let consumers: Vec<_> = decls
         .iter()
         .enumerate()
         .filter_map(|(index, decl)| {
-            let Decl::Function { body, .. } = decl else {
+            let Decl::Function { name, body, .. } = decl else {
                 return None;
             };
             let mut calls = HashSet::new();
-            (crate::core_effects::scan_body(body, &mut calls, false)
+            (views.contains_key(name)
+                || crate::core_effects::scan_body(body, &mut calls, false)
+                || calls.contains(MAP_TRIM)
+                || calls.contains(MAP_OWNED)
+                || calls.contains(MAP_TRAIT)
                 || calls.iter().any(|name| {
                     matches!(
                         crate::core_ir::receiver_name(name),
-                        Some("find_map" | "filter" | "or_else")
+                        Some("find_map" | "filter" | "or_else" | "map" | "find")
                     )
                 }))
             .then_some(index)
@@ -106,6 +122,9 @@ pub(super) fn lower(
             else {
                 return None;
             };
+            if let Some(sources) = views.get(name) {
+                return Some((name.clone(), (Carrier::from_type(ret), sources.clone())));
+            }
             let signature = source_signature(body)?;
             if !type_params.is_empty() || !signature.ordinary_rust_form() {
                 return None;
@@ -164,11 +183,14 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     else {
         return;
     };
-    if !type_params.is_empty()
-        || implementation.trait_.is_some()
-        || !matches!(Carrier::from_type(ret), Carrier::Owned(_))
-        || !crate::core_effects::scan_body(body, &mut HashSet::new(), false)
-    {
+    if !type_params.is_empty() || implementation.trait_.is_some() {
+        return;
+    }
+    let mut calls = HashSet::new();
+    let propagates = crate::core_effects::scan_body(body, &mut calls, false);
+    let maps_text =
+        calls.contains(MAP_TRIM) || calls.contains(MAP_OWNED) || calls.contains(MAP_TRAIT);
+    if !(maps_text || propagates && matches!(Carrier::from_type(ret), Carrier::Owned(_))) {
         return;
     }
     let Some(method) = implementation.items.iter().find_map(|item| match item {
@@ -186,10 +208,9 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     let syn::ReturnType::Type(_, output) = &method.sig.output else {
         return;
     };
-    if method.sig.asyncness.is_some()
-        || !type_aliases::source_signature_type(output)
-            .is_ok_and(|source| matches!(Carrier::source(&source, ret), Carrier::Owned(_)))
-    {
+    let returns_option = type_aliases::source_signature_type(output)
+        .is_ok_and(|source| matches!(Carrier::source(&source, ret), Carrier::Owned(_)));
+    if method.sig.asyncness.is_some() || !returns_option && !maps_text {
         return;
     }
     let mut locals = Locals::new();
@@ -246,7 +267,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         signatures: &HashMap::new(),
         receiver_fields,
         shared_fields,
-        returns_option: true,
+        returns_option,
         result_error: None,
         captured: false,
         propagated: None,
@@ -327,9 +348,100 @@ fn strip_search(expr: &Expr, locals: &Locals) -> Option<Expr> {
     {
         return None;
     }
-
     // Indexing a slice of &str reads exactly the shared reference that
     // dereferencing the iterator's &&str would give the pattern matcher.
+    Some(search(slice, Expr::IntLit(0), reverse, |pattern| {
+        rust_options::strip_str(prefix, Expr::Ident(input.clone()), pattern).0
+    }))
+}
+
+// `iter().skip(i).map(|s| s.trim()).find(|s| !s.is_empty())` borrows the
+// chosen string, not the iterator. Start at i rather than adding to it: even
+// usize::MAX must produce None without touching any element.
+fn nonempty_text(expr: &Expr, locals: &Locals) -> Option<Expr> {
+    let [map, predicate] = method_args(expr, "find")? else {
+        return None;
+    };
+    let [source, transform] = method_args(map, "map")? else {
+        return None;
+    };
+    let (iter, start) = match method_args(source, "skip") {
+        Some([iter, start @ Expr::Ident(id)]) if locals.get(id) == Some(&Carrier::Index) => {
+            (iter, start.clone())
+        }
+        None => (source, Expr::IntLit(0)),
+        _ => return None,
+    };
+    let [Expr::Ident(slice)] = method_args(iter, "iter")? else {
+        return None;
+    };
+    let Carrier::SharedSlice(item) = locals.get(slice)? else {
+        return None;
+    };
+    let text = rust_references::shared_str();
+    if rust_references::view_read_type(item).as_ref() != Some(&text) {
+        return None;
+    }
+    for (callback, method) in [(transform, "trim"), (predicate, "is_empty")] {
+        let Expr::Closure {
+            params, ret, body, ..
+        } = callback
+        else {
+            return None;
+        };
+        let [(arg, annotation)] = params.as_slice() else {
+            return None;
+        };
+        let inferred = Typ::Generic("_".into());
+        if annotation != &inferred && annotation != item || *ret != inferred {
+            return None;
+        }
+        let [Stmt::Return(Some(value))] = body.as_slice() else {
+            return None;
+        };
+        let call = if method == "is_empty" {
+            let Expr::Unary { op, expr } = value else {
+                return None;
+            };
+            if op != "complement" {
+                return None;
+            }
+            expr.as_ref()
+        } else {
+            value
+        };
+        if !matches!(method_args(call,method), Some([Expr::Ident(id)]) if id==arg) {
+            return None;
+        }
+    }
+    Some(search(slice, start, false, |item| {
+        let local = "#trimmed-item";
+        let call = |name: &str, args| Expr::Call {
+            callee: Box::new(Expr::Ident(name.into())),
+            args,
+        };
+        Expr::Block {
+            body: vec![Stmt::Let(
+                local.into(),
+                Some(text),
+                call(
+                    &format!("{}trim", crate::core_ir::METHOD_PREFIX),
+                    vec![item],
+                ),
+            )],
+            result: Some(Box::new(Expr::Conditional {
+                cond: Box::new(call(
+                    &format!("{}is_empty", crate::core_ir::METHOD_PREFIX),
+                    vec![Expr::Ident(local.into())],
+                )),
+                then_expr: Box::new(call(rust_options::NONE, vec![])),
+                else_expr: Box::new(call(rust_options::SOME, vec![Expr::Ident(local.into())])),
+            })),
+        }
+    }))
+}
+
+fn search(slice: &str, start: Expr, reverse: bool, map: impl FnOnce(Expr) -> Expr) -> Expr {
     let found = "#find-map-result";
     let index = "#find-map-index";
     let length = "#find-map-length";
@@ -348,13 +460,12 @@ fn strip_search(expr: &Expr, locals: &Locals) -> Option<Expr> {
         base: Box::new(id(slice)),
         index: Box::new(at),
     };
-    let (mapped, _) = rust_options::strip_str(prefix, id(input), pattern);
     let word = Typ::Named("#rust-integer-usize".into());
-    Some(Expr::Block {
+    Expr::Block {
         body: vec![
             Stmt::Let(
                 found.into(),
-                Some(option),
+                Some(rust_options::typ(rust_references::shared_str())),
                 Expr::Call {
                     callee: Box::new(id(rust_options::NONE)),
                     args: vec![],
@@ -371,12 +482,12 @@ fn strip_search(expr: &Expr, locals: &Locals) -> Option<Expr> {
                     }),
                 },
             ),
-            Stmt::Let(index.into(), Some(word), Expr::IntLit(0)),
+            Stmt::Let(index.into(), Some(word), start),
             Stmt::Loop {
                 kind: LoopKind::While,
                 cond: Some(binary("<", id(index), id(length))),
                 body: vec![
-                    Stmt::Assign(found.into(), mapped),
+                    Stmt::Assign(found.into(), map(pattern)),
                     Stmt::If {
                         cond: Expr::Field {
                             base: Box::new(id(found)),
@@ -390,7 +501,7 @@ fn strip_search(expr: &Expr, locals: &Locals) -> Option<Expr> {
             },
         ],
         result: Some(Box::new(id(found))),
-    })
+    }
 }
 
 // Only inline a closure whose return target cannot be confused with the
@@ -474,9 +585,82 @@ fn lazy_option(method: &str, receiver: &mut Expr, payload: &Typ, callback: &Expr
 
 impl Lowering<'_> {
     fn expression(&mut self, expr: &mut Expr, locals: &Locals) -> Carrier {
-        if let Some(search) = strip_search(expr, locals) {
+        if let Some(search) = strip_search(expr, locals).or_else(|| nonempty_text(expr, locals)) {
             *expr = search;
             return Carrier::Owned(Some(rust_references::shared_str()));
+        }
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_ref()
+            && (matches!(name.as_str(), MAP_TRIM | MAP_OWNED | MAP_TRAIT)
+                || crate::core_ir::receiver_name(name) == Some("map"))
+            && let [receiver, callback @ ..] = args.as_mut_slice()
+        {
+            let text = rust_references::shared_str();
+            let carrier = self.expression(receiver, locals);
+            if carrier != Carrier::Owned(Some(text.clone())) {
+                return Carrier::Other;
+            }
+            let owned = name == MAP_OWNED;
+            if crate::core_ir::receiver_name(name) == Some("map") {
+                let inferred = Typ::Generic("_".into());
+                let [
+                    Expr::Closure {
+                        params, ret, body, ..
+                    },
+                ] = callback
+                else {
+                    return Carrier::Other;
+                };
+                let [(binding, annotation)] = params.as_slice() else {
+                    return Carrier::Other;
+                };
+                if annotation != &inferred && annotation != &text
+                    || *ret != inferred && *ret != text
+                    || !matches!(body.as_slice(), [Stmt::Return(Some(value))]
+                        if matches!(method_args(value, "trim"), Some([Expr::Ident(id)]) if id == binding))
+                {
+                    return Carrier::Other;
+                }
+            }
+            // Only the live variant holds a string. Construct a fresh None
+            // for the owned output: the original still has a borrowed payload.
+            let local = "#mapped-text";
+            let field = |name: &str| Expr::Field {
+                base: Box::new(Expr::Ident(local.into())),
+                name: name.into(),
+            };
+            let target = if name == MAP_TRAIT {
+                let [Expr::Ident(symbol)] = callback else {
+                    return Carrier::Other;
+                };
+                symbol.clone()
+            } else {
+                let method = if owned { "to_string" } else { "trim" };
+                format!("{}{method}", crate::core_ir::METHOD_PREFIX)
+            };
+            let result = if owned { Typ::String } else { text.clone() };
+            *expr = Expr::Block {
+                body: vec![Stmt::Let(
+                    local.into(),
+                    Some(rust_options::typ(text)),
+                    std::mem::replace(receiver, Expr::UnitLit),
+                )],
+                result: Some(Box::new(Expr::Conditional {
+                    cond: Box::new(field("tag")),
+                    then_expr: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident(rust_options::SOME.into())),
+                        args: vec![Expr::Call {
+                            callee: Box::new(Expr::Ident(target)),
+                            args: vec![field("value")],
+                        }],
+                    }),
+                    else_expr: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident(rust_options::NONE.into())),
+                        args: vec![],
+                    }),
+                })),
+            };
+            return Carrier::Owned(Some(result));
         }
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
@@ -722,7 +906,13 @@ impl Lowering<'_> {
                             carrier = Carrier::Other;
                         }
                     }
-                    if let Stmt::Let(local, _, _) = &stmt {
+                    if let Stmt::Let(local, annotation, _) = &stmt {
+                        if carrier == Carrier::Owned(None)
+                            && let Some(typ) = annotation
+                            && let owned @ Carrier::Owned(Some(_)) = Carrier::from_type(typ)
+                        {
+                            carrier = owned;
+                        }
                         locals.insert(local.clone(), carrier);
                     }
                 }

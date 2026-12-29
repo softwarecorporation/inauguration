@@ -50,7 +50,7 @@ pub(super) fn consumer(
         || call.args.len() != 1
         || method.turbofish.is_some()
         || !matches!(member.arguments, syn::PathArguments::None)
-        || !type_aliases::current()?.primitive_try_from_in_scope()
+        || !type_aliases::current()?.standard_conversion("try_from")
     {
         return None;
     }

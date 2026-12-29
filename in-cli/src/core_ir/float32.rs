@@ -442,19 +442,43 @@ fn whole_number(kind: Whole, original: Expr, id: u32, quiet_nan: bool) -> Expr {
     } else {
         ident(value)
     };
-    let result = conditional(limited(value), result, unchanged);
+    let result = conditional(limited(value, WHOLE_LIMIT), result, unchanged);
     block(
         vec![Stmt::Let(value.to_string(), Some(typ()), original)],
         result,
     )
 }
 
+/// Rust f64 uses the same exact fraction test as f32, but never narrows the
+/// receiver or its truncation. At 2^52 and above every finite f64 is integral.
+pub(crate) fn round_f64(original: Expr, id: u32) -> Expr {
+    let value = temp("#float64-value-", id);
+    let whole = temp("#float64-whole-", id);
+    let rounded = block(
+        vec![Stmt::Let(
+            whole.clone(),
+            Some(Typ::Float),
+            unary("int-to-float", unary("float-to-int", ident(&value))),
+        )],
+        round_of(&ident(&value), &whole),
+    );
+    // Only a signaling NaN changes in this arm: addition quiets it as round does.
+    let unchanged = conditional(
+        binary("!=", ident(&value), ident(&value)),
+        binary("+", ident(&value), ident(&value)),
+        ident(&value),
+    );
+    let limit = (1_u64 << (f64::MANTISSA_DIGITS - 1)) as f64;
+    let result = conditional(limited(&value, limit), rounded, unchanged);
+    block(vec![Stmt::Let(value, Some(Typ::Float), original)], result)
+}
+
 /// Whether a float can be rounded as a whole number.
-fn limited(value: &str) -> Expr {
+fn limited(value: &str, limit: f64) -> Expr {
     binary(
         "&&",
-        binary(">=", ident(value), float_literal(-WHOLE_LIMIT)),
-        binary("<", ident(value), float_literal(WHOLE_LIMIT)),
+        binary(">=", ident(value), Expr::FloatLit(FloatVal(-limit))),
+        binary("<", ident(value), Expr::FloatLit(FloatVal(limit))),
     )
 }
 
@@ -474,12 +498,13 @@ fn floor_of(source: &Expr, whole: &str) -> Expr {
 /// negative zero keeps its sign, and a float below one that is not whole gives
 /// a zero with its sign.
 fn trunc_of(source: &Expr, whole: &str) -> Expr {
+    let zero = Expr::FloatLit(FloatVal(0.0));
     conditional(
         binary("!=", ident(whole), source.clone()),
         conditional(
-            binary("==", ident(whole), float_literal(0.0)),
+            binary("==", ident(whole), zero.clone()),
             conditional(
-                binary("<", source.clone(), float_literal(0.0)),
+                binary("<", source.clone(), zero),
                 unary("-", ident(whole)),
                 ident(whole),
             ),
@@ -489,22 +514,18 @@ fn trunc_of(source: &Expr, whole: &str) -> Expr {
     )
 }
 
-/// Halfway goes away from zero. The fraction `source - WHOLE` is exact.
+/// Halfway goes away from zero. The difference and adjustments are exact at
+/// either width; adding 0.5 before truncation would round the predecessor of
+/// 0.5 up to 1.0. The f32 pass gives these operations their receiver's width.
 fn round_of(source: &Expr, whole: &str) -> Expr {
+    let fraction = binary("-", source.clone(), ident(whole));
+    let one = Expr::FloatLit(FloatVal(1.0));
     conditional(
-        binary(
-            ">=",
-            step("-", source.clone(), ident(whole)),
-            float_literal(0.5),
-        ),
-        step("+", ident(whole), float_literal(1.0)),
+        binary(">=", fraction.clone(), Expr::FloatLit(FloatVal(0.5))),
+        binary("+", ident(whole), one.clone()),
         conditional(
-            binary(
-                "<=",
-                step("-", source.clone(), ident(whole)),
-                float_literal(-0.5),
-            ),
-            step("-", ident(whole), float_literal(1.0)),
+            binary("<=", fraction, Expr::FloatLit(FloatVal(-0.5))),
+            binary("-", ident(whole), one),
             trunc_of(source, whole),
         ),
     )

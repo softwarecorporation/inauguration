@@ -4,6 +4,7 @@ use super::*;
 pub(super) const U64_PARSE: &str = "#rust-parse-u64";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
 pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
+pub(crate) const REPLACE: &str = "#rust-str-replace";
 pub(crate) const FIRST_LINE: &str = "#rust-str-first-line";
 
 /// Recognize the direct chain only. Its receiver still needs a source type proof.
@@ -39,11 +40,13 @@ pub(super) fn unmaterialized_result() -> Expr {
 pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut needed = false;
     let mut split = false;
+    let mut replace = false;
     let mut first_line = false;
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
         first_line = first_line || first_line_source(expr).is_some();
         if let Expr::Ident(name) = expr {
             needed |= name == U64_PARSE;
+            replace |= crate::core_ir::receiver_name(name) == Some("replace");
             split |= matches!(
                 crate::core_ir::receiver_name(name)
                     .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
@@ -98,6 +101,50 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
         "#,
         )?;
     }
+    if replace {
+        // A nonempty match consumes its full width. Empty matches instead
+        // advance one Unicode scalar, including a final match at the end.
+        add_helper(
+            module,
+            REPLACE,
+            r#"
+        fn replace(text: &str, pattern: &str, replacement: &str) -> String {
+            let length = text.len();
+            let width = pattern.len();
+            if width > length || (width == 0 && replacement.len() == 0) {
+                return text.to_string();
+            }
+            let last = length - width;
+            let mut result = "".to_string();
+            let mut start: usize = 0;
+            let mut pos: usize = 0;
+            while pos <= last {
+                let mut i: usize = 0;
+                while i < width {
+                    if __in_str_byte(text, pos+i) != __in_str_byte(pattern, i) { break; }
+                    i += 1;
+                }
+                if i != width { pos += 1; continue; }
+                if start < pos { result = __in_str_concat(result, &text[start..pos]); }
+                if replacement.len() > 0 { result = __in_str_concat(result, replacement); }
+                pos += width;
+                start = pos;
+                if width == 0 {
+                    if pos == length { break; }
+                    pos += 1;
+                    while pos < length {
+                        let byte = __in_str_byte(text, pos);
+                        if byte < 128 || byte >= 192 { break; }
+                        pos += 1;
+                    }
+                }
+            }
+            if start < length { result = __in_str_concat(result, &text[start..]); }
+            result
+        }
+        "#,
+        )?;
+    }
     if !needed {
         return Ok(());
     }
@@ -148,6 +195,7 @@ fn add_helper(module: &mut UnifiedModule, target: &str, source: &str) -> Result<
         if let Expr::Ident(name) = expr {
             match name.as_str() {
                 "__in_str_byte" => *name = STR_BYTE.into(),
+                "__in_str_concat" => *name = "str-concat".into(),
                 "__in_parse_panic" => *name = crate::core_ir::COMPILER_UNREACHABLE.into(),
                 _ => {}
             }

@@ -575,6 +575,7 @@ struct Pass<'a> {
     // Missing call/peer source signatures are not evidence of Rust's i32 default.
     unresolved_width: bool,
     unresolved_bindings: HashSet<String>,
+    float_inputs: HashSet<String>,
     source_places: HashMap<String, SourcePlace>,
     aggregate_sources: HashSet<String>,
     unresolved_projections: HashMap<String, HashSet<Vec<Projection>>>,
@@ -1123,6 +1124,64 @@ impl Pass<'_> {
         }
     }
 
+    // Length intrinsics also serve legacy word arithmetic. Restore Rust's
+    // usize proof only along the value edges that feed a floating cast.
+    fn retain_length_kind(&mut self, value: &mut Expr) {
+        match value {
+            Expr::Call { callee, args }
+                if args.len() == 1
+                    && matches!(callee.as_ref(), Expr::Ident(name)
+                    if matches!(name.as_str(), "array-len" | "str-len")
+                        && !self.facts.functions.contains_key(name)) =>
+            {
+                *value = Expr::Unary {
+                    op: "rust-integer-value-usize".into(),
+                    expr: Box::new(std::mem::replace(value, Expr::UnitLit)),
+                };
+            }
+            Expr::Ident(name) => {
+                self.float_inputs.insert(name.clone());
+            }
+            Expr::Block {
+                result: Some(result),
+                ..
+            } => self.retain_length_kind(result),
+            Expr::Unary { op, expr }
+                if matches!(
+                    op.as_str(),
+                    "~" | "bitnot" | "complement" | "-" | core_ir::rust_references::NEGATE_VALUE
+                ) =>
+            {
+                self.retain_length_kind(expr)
+            }
+            Expr::Binary { op, lhs, rhs }
+                if matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "%" | "|" | "&" | "^" | "xor" | "<<" | ">>"
+                ) =>
+            {
+                self.retain_length_kind(lhs);
+                if !matches!(op.as_str(), "<<" | ">>") {
+                    self.retain_length_kind(rhs);
+                }
+            }
+            Expr::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.retain_length_kind(then_expr);
+                self.retain_length_kind(else_expr);
+            }
+            Expr::MatchValue { arms, .. } => {
+                for arm in arms {
+                    self.retain_length_kind(&mut arm.value);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn expression(
         &mut self,
         expr: &mut Expr,
@@ -1404,6 +1463,9 @@ impl Pass<'_> {
                 let target = core_ir::rust_floats::cast_kind(op);
                 // Infer/default the source independently of the float destination.
                 // The fixed point has retained local source kinds at this point.
+                if !self.rewrite {
+                    self.retain_length_kind(value);
+                }
                 let outer_place = self.active_place.take();
                 let outer_unresolved = std::mem::replace(&mut self.unresolved_width, false);
                 let source_paths = std::mem::take(&mut self.active_projections);
@@ -2318,6 +2380,12 @@ impl Pass<'_> {
     }
     fn body(&mut self, body: &mut [Stmt], env: &mut HashMap<String, Typ>, ret: Option<Kind>) {
         for stmt in body {
+            if !self.rewrite
+                && let Stmt::Let(name, _, value) | Stmt::Assign(name, value) = stmt
+                && self.float_inputs.contains(name)
+            {
+                self.retain_length_kind(value);
+            }
             match stmt {
                 Stmt::Declare(name, typ) => {
                     self.flexible.remove(name);
@@ -2842,6 +2910,7 @@ pub(crate) fn normalize(
             rewrite: false,
             unresolved_width: false,
             unresolved_bindings: HashSet::new(),
+            float_inputs: HashSet::new(),
             source_places: HashMap::new(),
             aggregate_sources: HashSet::new(),
             unresolved_projections: HashMap::new(),
@@ -2867,6 +2936,7 @@ pub(crate) fn normalize(
                         pass.unresolved_bindings.clone(),
                         pass.unresolved_projections.clone(),
                         pass.projection_kinds.clone(),
+                        pass.float_inputs.len(),
                     );
                     pass.body(body, &mut initial.clone(), typ_kind(ret, semantics));
                     if pass.projection_failure.get()
@@ -2874,6 +2944,7 @@ pub(crate) fn normalize(
                             && before.1 == pass.unresolved_bindings
                             && before.2 == pass.unresolved_projections
                             && before.3 == pass.projection_kinds
+                            && before.4 == pass.float_inputs.len()
                     {
                         break;
                     }
@@ -2903,6 +2974,7 @@ pub(crate) fn normalize(
                         pass.unresolved_bindings.clone(),
                         pass.unresolved_projections.clone(),
                         pass.projection_kinds.clone(),
+                        pass.float_inputs.len(),
                     );
                     pass.value(value, Some(typ), &mut globals.clone(), None);
                     if pass.projection_failure.get()
@@ -2910,6 +2982,7 @@ pub(crate) fn normalize(
                             && before.1 == pass.unresolved_bindings
                             && before.2 == pass.unresolved_projections
                             && before.3 == pass.projection_kinds
+                            && before.4 == pass.float_inputs.len()
                     {
                         break;
                     }

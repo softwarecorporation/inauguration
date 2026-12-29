@@ -12,6 +12,11 @@ pub(crate) const JOIN_STRINGS: &str = "#rust-slice-join";
 pub(crate) const TO_VEC: &str = "#rust-slice-to-vec";
 pub(crate) const TRIM: &str = "#rust-str-trim";
 pub(crate) const COPY_LE_BYTES: &str = "#rust-copy-le-bytes";
+pub(crate) const COPY_BYTE_STRING: &str = "#rust-copy-byte-string";
+
+pub(crate) fn is_byte_copy(name: &str) -> bool {
+    matches!(name, COPY_LE_BYTES | COPY_BYTE_STRING)
+}
 
 /// Unicode White_Space in scan order, grouped by UTF-8 width. Keep the
 /// exhaustive check against Rust's Unicode version out of compiler startup.

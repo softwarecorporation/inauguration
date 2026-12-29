@@ -3054,8 +3054,139 @@ fn rust_assert_checks_unsigned_multiples_without_duplicating_effects() {
 }
 
 #[test]
+fn rust_option_map_preserves_qualified_str_callbacks() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"trait Alt { fn trim(&self)->&str; }
+               impl Alt for str { fn trim(&self)->&str { "wrong" } }
+               mod chosen {
+                   pub trait Alt { fn trim(&self)->&str; }
+                   impl Alt for str { fn trim(&self)->&str { "tag" } }
+               }
+               fn custom(x:Option<&str>)->i64 {
+                   match x.map(<str as chosen::Alt>::trim) {
+                       Some(t)=>if t=="tag" {31} else {5}, None=>7
+                   }
+               }
+               fn builtin(x:Option<&str>)->i64 {
+                   match x.map(str::trim) { Some(t)=>if t=="λπ" {11} else {5}, None=>7 }
+               }
+               fn main()->i64 { custom(Some("  λπ\n"))+builtin(Some("  λπ\n")) }"#,
+        ),
+        (
+            true,
+            r#"static mut TRACE:i64=0;
+               trait Alt { fn trim(&self)->&str; }
+               impl Alt for str { fn trim(&self)->&str { unsafe { TRACE=TRACE*10+2; } self } }
+               fn read(x:Option<&str>)->Option<&str> { unsafe { TRACE=TRACE*10+1; } x }
+               fn score(x:Option<&str>)->i64 {
+                   match read(x).map(<str as Alt>::trim) {
+                       Some(t)=>if t==" π " {31} else {5}, None=>11
+                   }
+               }
+               fn main()->i64 {
+                   let miss=score(None);
+                   let hit=score(Some(" π "));
+                   if unsafe { TRACE }==112 { miss+hit } else { 9 }
+               }"#,
+        ),
+        (
+            false,
+            r#"trait Alt { fn trim(&self)->&str; } impl Alt for str { fn trim(&self)->&str { self } }
+               mod other { pub trait Alt { fn trim(&self)->&str; } }
+               fn bad(x:Option<&str>)->i64 { if x.map(<str as other::Alt>::trim).is_none(){42}else{9} }
+               fn main()->i64 { bad(None) }"#,
+        ),
+        (
+            false,
+            r#"struct str;
+               trait Alt { fn trim(&self)->&::core::primitive::str; }
+               impl Alt for str { fn trim(&self)->&::core::primitive::str { "tag" } }
+               fn bad(x:Option<&::core::primitive::str>)->i64 { if x.map(<str as Alt>::trim).is_none(){42}else{9} }
+               fn main()->i64 { bad(None) }"#,
+        ),
+        (
+            false,
+            "trait Alt { fn trim(&self)->&str; } impl Alt for str { fn trim(&self)->&str { self } }
+             fn bad(x:Option<String>)->i64 { if x.map(<str as Alt>::trim).is_none(){42}else{9} }
+             fn main()->i64 { bad(None) }",
+        ),
+        (
+            false,
+            "trait Alt { fn trim(&self)->u8; } impl Alt for str { fn trim(&self)->&str { self } }
+             fn bad(x:Option<&str>)->i64 { if x.map(<str as Alt>::trim).is_none(){42}else{9} }
+             fn main()->i64 { bad(None) }",
+        ),
+        (
+            false,
+            "trait Alt { fn trim(&self)->&str; } impl Alt for str { fn trim(&mut self)->&str { self } }
+             fn bad(x:Option<&str>)->i64 { if x.map(<str as Alt>::trim).is_none(){42}else{9} }
+             fn main()->i64 { bad(None) }",
+        ),
+        (
+            false,
+            "trait Alt { unsafe fn trim(&self)->&str; } impl Alt for str { unsafe fn trim(&self)->&str { self } }
+             fn bad(x:Option<&str>)->i64 { if x.map(<str as Alt>::trim).is_none(){42}else{9} }
+             fn main()->i64 { bad(None) }",
+        ),
+        (
+            false,
+            "type Text=str; trait Alt { fn trim(&self)->&str; }
+             impl Alt for str { fn trim(&self)->&str { self } }
+             impl Alt for Text { fn trim(&self)->&str { self } }
+             fn bad(x:Option<&str>)->i64 { if x.map(<str as Alt>::trim).is_none(){42}else{9} }
+             fn main()->i64 { bad(None) }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_predicates_and_fallbacks_run_only_on_their_live_branch() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn copy(input:Option<&str>)->Option<String>{input.map(str::trim).map(str::to_owned)}
+               fn main()->i64{
+                   let n=match copy(Some(" π ")){Some(text)=>text.len()as i64,None=>7};
+                   if copy(None).is_none(){n+40}else{8}
+               }"#,
+        ),
+        (
+            false,
+            "fn bad(x:Option<&str>)->Option<&str>{x.map(str::to_string)}
+             fn main()->i64{if bad(None).is_none(){42}else{7}}",
+        ),
+        (
+            true,
+            r#"fn score(x:Option<&str>)->i64{
+                   match x.map(str::trim).filter(|s| !s.is_empty()) {
+                       Some(t) if t=="α β"=>40,Some(_)=>7,None=>1
+                   }
+               }
+               fn main()->i64{score(Some("  α β\u{2003}"))+score(Some(" \t"))+score(None)}"#,
+        ),
+        (
+            false,
+            "fn bad(x:Option<String>)->i64{if x.map(str::trim).is_some(){9}else{42}}
+             fn main()->i64{bad(None)}",
+        ),
+        (
+            false,
+            "fn bad(x:Option<&str>)->i64{if x.map(|s:&'static str|s.trim()).is_some(){9}else{42}}
+             fn main()->i64{bad(None)}",
+        ),
+        (
+            false,
+            "fn bad(x:Option<&str>)->i64{if x.map(|s| -> &'static str {s.trim()}).is_some(){9}else{42}}
+             fn main()->i64{bad(None)}",
+        ),
+        (
+            false,
+            "mod str{pub fn trim(x:i64)->i64{x}}
+             fn bad(x:Option<&::core::primitive::str>)->i64{if x.map(str::trim).is_some(){9}else{42}}
+             fn main()->i64{bad(None)}",
+        ),
         (
             true,
             "fn select(n:Option<i64>,d:i64)->Option<i64>{
@@ -3156,6 +3287,84 @@ fn rust_split_once_preserves_both_views_and_overlapping_matches() {
 }
 
 #[test]
+fn rust_replace_preserves_text_boundaries_evaluation_order_and_method_identity() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn payload(code:&str)->String {
+                   let code=code.replace("echo ","print(");
+                   code[6..code.len()-1].to_string()
+               }
+               fn main()->i64 {
+                   let out="console.log(π);println(x)".replace("console.log(","print(").replace("println(","print(");
+                   if payload("echo 42;")=="42" && out=="print(π);print(x)" {42} else {1}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn change(s:&str,p:&str,r:&str)->String { s.replace(p,r) }
+               fn main()->i64 {
+                   if change("π\0🚀π\0","π\0","λ\0!")=="λ\0!🚀λ\0!"
+                       && change("π\0🚀","","|")=="|π|\0|🚀|" && change("","","x")=="x"
+                       && change("aaaaa","aa","aaa")=="aaaaaaa" && change("abcabc","abc","")==""
+                       && change("abc","abcd","x")=="abc" && change("abc","bcx","z")=="abc"
+                   {42} else {2}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64 {
+                   let mut n=0i64;
+                   let out={n=n*10+1;"xababa"}[1..].replace({n=n*10+2;"aba"},{n=n*10+3;"!"});
+                   if n==123 && out=="!ba" {42} else {3}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn replace(_s:&str,_a:&str,_b:&str)->String { "free".to_string() }
+               struct Score{n:i64}
+               impl Score {fn replace(&self,_a:&str,_b:&str)->i64 {self.n}}
+               fn main()->i64 {
+                   let score=Score{n:42}; let s=String::from("aa");
+                   let a=String::from("a"); let b=String::from("b");
+                   let out:String=s.replace(&a,&b);
+                   if out=="bb" && s=="aa" && replace("aa","a","b")=="free" {
+                       score.replace("a","b")
+                   } else {4}
+               }"#,
+        ),
+        (false, r#"fn main()->i64{let v="a".replace("a");42}"#),
+        (
+            false,
+            r#"fn main()->i64{let v="a".replace("a".to_string(),"b");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let v="a".replace("a","b".to_string());42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let v="a".replace::<i32>("a","b");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let v:&str="a".replace("a","b");42}"#,
+        ),
+        (
+            false,
+            r#"fn replace(_s:&[i64],_a:&str,_b:&str)->i64{42}
+               fn main()->i64{let xs=[1i64];xs[..].replace("a","b")}"#,
+        ),
+        (
+            false,
+            r#"trait Other{fn replace(&self,n:i64)->i64;}
+               impl Other for String{fn replace(&self,n:i64)->i64{n}}
+               fn main()->i64{let s=String::from("a");let v=s.replace("a","b");42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_first_line_distinguishes_crlf_empty_lines_and_a_bare_cr() {
     check_rust_execution_cases(&[
         (
@@ -3177,6 +3386,48 @@ fn rust_first_line_distinguishes_crlf_empty_lines_and_a_bare_cr() {
         (
             false,
             r#"fn f(t:&str)->Option<String>{t.lines().next()}fn main()->i64{let s=f("x");42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn cut<'a>(prefixes:&[&str],s:&'a str)->Option<&'a str>{
+                   let line=s.lines().next()?;
+                   let text=line.trim();
+                   let found=prefixes.iter().find_map(|p| text.strip_prefix(p))?;
+                   Some(found)
+               }
+               fn main()->i64{
+                   let source=String::from("  π:ok\nignored");
+                   match cut(&["a","π","π:"],&source){
+                       Some(s)=>if s==":ok"{42}else{1},None=>8
+                   }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn line<'a>(items:&'a [&'a str],start:usize)->Option<&'a str>{
+                    items.iter().skip(start).map(|v| v.trim()).find(|v| !v.is_empty())
+               }
+               fn main()->i64{
+                   let n=match line(&["skip","  ","\u{3000}π ","last"],1){Some(t)=>t.len() as i64,None=>7};
+                   match line(&["wrong"],usize::MAX){None=>n+40,Some(_)=>3}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn bad<'a>(s:&'a str,ps:&[&str])->Option<&'a str>{let s=ps[0];Some(s.trim())}
+               fn main()->i64{if bad("s",&["x"]).is_some(){42}else{7}}"#,
+        ),
+        (
+            false,
+            r#"fn view<'a>(s:&'a str)->Option<&'a str>{s.lines().next()}
+               fn leak(s:&str)->Option<&'static str>{view(s)}
+               fn main()->i64{if leak("text").is_some(){42}else{7}}"#,
         ),
     ]);
 }
@@ -3343,6 +3594,33 @@ fn rust_slice_copies_little_endian_words_into_the_original_array_once() {
                 && bytes[10] == 2 && bytes[11] == 129 { 42 } else { 7 }
         }
         fn main() -> i64 { fill(0x8102030405060708u64) }"#,
+        r#"fn fill(a: &mut [u8; 8]) {
+            let n = match a[0] { 42 => 0x01025344u32, _ => 11u32 };
+            a[0..4].copy_from_slice(&n.to_le_bytes());
+        }
+        fn main() -> i64 {
+            let mut first = [42u8; 8];
+            let mut other = [99u8; 8];
+            fill(&mut first);
+            fill(&mut other);
+            if first[0] == 68 && first[1] == 83 && first[2] == 2 && first[3] == 1
+                && first[4] == 42 && other[0] == 11 && other[1] == 0 && other[4] == 99
+            { 42 } else { 7 }
+        }"#,
+        r#"fn write(header: &mut [u8; 16], base: u64, len: usize) {
+            let address = if len == 0 { 0u64 } else { base };
+            header[5..13].copy_from_slice(&address.to_le_bytes());
+        }
+        fn main() -> i64 {
+            let mut bytes = [99u8; 16];
+            if true { bytes[0..2].copy_from_slice(&0x6301u16.to_le_bytes()); }
+            else { bytes[0] = 0xe9; }
+            bytes[2..5].copy_from_slice(b"S\0\xff");
+            let ptr = &mut bytes;
+            write(ptr, 0x8102030405060708u64, 7);
+            if bytes[0] == 1 && bytes[1] == 99 && bytes[2] == 83 && bytes[3] == 0 && bytes[4] == 255
+                && bytes[5] == 8 && bytes[12] == 129 && bytes[13] == 99 { 42 } else { 7 }
+        }"#,
     ] {
         let path = temp_path("slice-bytes.rs");
         fs::write(&path, source).unwrap();
@@ -3467,11 +3745,24 @@ fn rust_slice_unsupported_sources_do_not_execute() {
 #[test]
 fn rust_slice_byte_stores_require_proven_storage_and_width_before_execution() {
     for source in [
+        r#"fn main()->i64{let mut a=[0u8;4];a[1..3].copy_from_slice(b"ABC");42}"#,
+        r#"fn main()->i64{let mut a=[0u8;4];a[2..5].copy_from_slice(b"ABC");42}"#,
+        r#"fn fill(a:&[u8;4]){a[0..3].copy_from_slice(b"ABC");}fn main()->i64{fill(&[0u8;4]);42}"#,
+        r#"fn fill(a:&mut[u8;4]){a[0..3].copy_from_slice(b"ABC");}fn main()->i64{let mut a=[0u8;3];fill(&mut a);42}"#,
+        r#"fn fill(a:&mut[u8;4]){a[0..3].copy_from_slice(b"ABC");}fn main()->i64{let mut a=[0u8;4];fill(&a);42}"#,
+        r#"fn fill(a:&mut[u8;4]){a[0..3].copy_from_slice(b"ABC");}fn main()->i64{let mut a=[0u16;4];fill(&mut a);42}"#,
+        r#"fn fill(a:&mut[u8;4]){a[0..3].copy_from_slice(b"ABC");}fn main()->i64{let mut a=[0u8;4];let r=&a;fill(&mut a);r[0]as i64}"#,
+        r#"fn fill(a:&mut[u8;4],b:&mut[u8;4]){a[0..3].copy_from_slice(b"ABC");}fn main()->i64{let mut a=[0u8;4];fill(&mut a,&mut a);42}"#,
         "fn main()->i64{let mut a=[0u8;4];a[1..5].copy_from_slice(&42u32.to_le_bytes());42}",
         "fn main()->i64{let mut a=[0u8;4];a[3..1].copy_from_slice(&42u16.to_le_bytes());42}",
         "fn main()->i64{let mut a=[0u8;4];a[0..3].copy_from_slice(&42u32.to_le_bytes());42}",
         "fn main()->i64{let mut a=[0u8;4];a[0..4].copy_from_slice(&42u16.to_le_bytes());42}",
         "fn main()->i64{let mut a=[0u8;4];a[0..4].copy_from_slice(&42.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[42u8;4];let n=match a[0]{42=>1u32,7=>2u64,_=>3u32};a[0..4].copy_from_slice(&n.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[42u8;4];let n=match a[0]{42=>1u32,_=>2i32};a[0..4].copy_from_slice(&n.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[42u8;4];let n=match a[0]{42=>1u16,_=>2u16};a[0..4].copy_from_slice(&n.to_le_bytes());42}",
+        "fn main()->i64{let mut a=[42u8;4];let r=match a[0]{ref b=>b};a[0..4].copy_from_slice(&1u32.to_le_bytes());*r as i64}",
+        "fn main()->i64{let mut a=[42u8;4];let r=&a;let n=match a[0]{42=>1u32,_=>2u32};a[0..4].copy_from_slice(&n.to_le_bytes());r[0] as i64}",
         "fn main()->i64{let mut a=[0u16;4];a[0..4].copy_from_slice(&42u32.to_le_bytes());42}",
         "fn main()->i64{let a=[0u8;4];a[0..4].copy_from_slice(&42u32.to_le_bytes());42}",
         "fn main()->i64{let mut a=[0u8;4];let a=[1u8;4];a[0..4].copy_from_slice(&42u32.to_le_bytes());42}",
@@ -5246,6 +5537,38 @@ fn owned_compile_rejects_unknown_field_write_before_execution() {
         Some("verify-unknown-struct-field")
     );
     assert!(report.eval_result.is_none());
+}
+
+#[test]
+fn rust_integer_vector_sort_mutates_the_original_in_element_order() {
+    check_rust_execution_cases(&[
+        (true, "fn pick(mut v:Vec<u64>)->i64{v.sort_unstable();if v[0]==3 && v[1]==3 && v[2]==42 && v[3]==0x8000000000000000u64 && v[4]==u64::MAX{42}else{7}}
+                fn main()->i64{pick(vec![u64::MAX,3,42,0x8000000000000000u64,3])}"),
+        (true, "fn main()->i64{let mut v:Vec<i64>=vec![17,-3,2,-40];v.sort_unstable();v.push(9);v.sort_unstable();if v[0]==-40&&v[1]==-3&&v[2]==2&&v[3]==9&&v[4]==17{42}else{7}}"),
+        (false, "fn main()->i64{let v:Vec<u64>=vec![9,2];v.sort_unstable();42}"),
+        (false, "fn main()->i64{let mut v:Vec<u8>=vec![9,2];if false{v.sort_unstable(1);}42}"),
+        (true, "fn main()->i64{let mut v:Vec<i64>=vec![23,19];let q=&v[0];let first=*q;v.sort_unstable();first+v[0]}"),
+        (false, "fn main()->i64{let mut v:Vec<i64>=vec![23,19];let q=&v[0];v.sort_unstable();let first=*q;42}"),
+        (false, "fn main()->i64{let mut v:Vec<i64>=vec![23,19];let q=v;v.sort_unstable();42}"),
+    ]);
+}
+
+#[test]
+fn rust_owned_text_moves_but_a_shared_string_view_does_not() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main()->i64{let s=String::from("a");let copy=String::from(&s);40+(s.len()+copy.len())as i64}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=String::from("a");let moved=String::from(s);41+s.len()as i64}"#,
+        ),
+        (
+            false,
+            r#"fn bad(s:&str)->&str{let local=String::from(s);&local}fn main()->i64{41+bad("a").len()as i64}"#,
+        ),
+    ]);
 }
 
 #[test]
@@ -16223,6 +16546,8 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
         return;
     }
     for source in [
+        "struct Row{compatible:bool,hit:bool}fn main()->i64{let rows=[Row{compatible:true,hit:false},Row{compatible:false,hit:true},Row{compatible:true,hit:true}];let n=rows.iter().filter(|m| m.compatible).count();if n as f64==2.0f64 && rows.iter().filter(|m:&&Row| m.hit&&!m.compatible).count()==1usize{42}else{7}}",
+        "struct Row{compatible:bool,ms:u64,hit:bool}fn main()->i64{let rows=vec![Row{hit:true,ms:8,compatible:false},Row{compatible:true,ms:4,hit:false},Row{compatible:false,hit:false,ms:2},Row{ms:1,hit:false,compatible:true}];let n=rows.iter().filter(|m|m.compatible).count();let hits=rows.iter().filter(|m|m.hit).count();if n==2usize && hits==1usize{42}else{7}}",
         "fn main()->i64{let rows=vec![1,2];let n=rows.iter().count();if n as f64==2.0f64{42}else{7}}",
         "fn size(a:&[i64])->f32{a.iter().count() as f32}fn main()->i64{if size(&[5,3,9])==3.0f32{42}else{7}}",
         "fn main()->i64{let a=[4u8,9,2,1];((&a).iter().count()*10+a[1..3].iter().count()) as i64}",
@@ -16301,11 +16626,56 @@ fn rust_shared_iter_count_refuses_unproven_adapters() {
 }
 
 #[test]
+fn rust_shared_len_casts_read_the_sequence_descriptor() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main()->i64{let values=vec![2u64,6,9,20];
+             if (&values).len() as f32==4.0f32 && (&values).len() as f64==4.0f64 && values[2]==9u64{42}else{7}}",
+        ),
+        (
+            true,
+            "fn main()->i64{let values=vec![2u64,6,9,20];let mut calls=0;
+             let n=(&values[{calls+=1;2}..]).len() as f64;let view=&values[1..];
+             if calls==1 && n==2.0f64 && view.len() as f32==3.0f32{42}else{7}}",
+        ),
+        (
+            true,
+            "fn len(_v:Vec<u64>)->i64{-1}fn main()->i64{let values:Vec<u64>=vec![2u64,6,9,20];
+             let n=(&values).len();if n as f64!=4.0f64 || values.len() as f32!=4.0f32{return 7;}
+             let n=len(values);if n as f64 == -1.0f64{42}else{7}}",
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn len(&self)->i64{self.n}}
+             fn main()->i64{let row=Row{n:-1};if (&row).len() as f64 == -1.0f64{42}else{7}}",
+        ),
+        (
+            false,
+            "fn main()->i64{let values=vec![2u64,6,9,20];let n=(&values).len(0) as f64;42}",
+        ),
+        (
+            false,
+            "fn len(_v:Vec<u64>,_x:i64)->usize{4}fn main()->i64{let values:Vec<u64>=vec![2u64,6,9,20];
+             let n=values.len(0i64) as f64;42}",
+        ),
+        (
+            false,
+            "fn take(v:Vec<u64>)->usize{v.len()}fn main()->i64{let values=vec![2u64,6,9,20];
+             let n=take(&values) as f64;42}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_integer_float_casts_preserve_precision_and_sign() {
     if !native_backend::native_subset_host_available() {
         return;
     }
     for source in [
+        "fn main()->i64{let values=vec![1u64,3,8];let count=values.len();let n=count;let index=(values.len()-1) as f64 * 0.5;if index==1.0 && n as f32==3.0f32{42}else{7}}",
+        "fn main()->i64{let size=\"π猫\".len()|0x8000000000000000usize;if size as f64==9223372036854775808.0{42}else{7}}",
+        "struct Row{x:i64}impl Row{fn len(&self)->i64{self.x}}fn main()->i64{let r=Row{x:-1};if r.len()as f64 == -1.0{42}else{7}}",
         "fn main()->i64{let value:i8=-127;let actual:f32=value as f32;if actual==-127.0f32{42}else{7}}",
         "fn main()->i64{let value:i8=-127;let actual:f64=value as f64;if actual==-127.0f64{42}else{7}}",
         "fn main()->i64{let value:u8=255;let actual:f32=value as f32;if actual==255.0f32{42}else{7}}",
@@ -16376,6 +16746,7 @@ fn rust_integer_float_casts_preserve_default_integer_range_refusals() {
         return;
     }
     for source in [
+        "fn main()->i64{let items=vec![1u64];let n=items.len();if false{let bad=(n-1i64)as f64;}42}",
         "fn main()->i64{let value=18446744073709551615;if false{let x=value as f32;}42}",
         "fn main()->i64{let value:i64=18446744073709551615;if false{let x=value as f64;}42}",
         "fn main()->i64{if false{let x=2147483648 as f32;}42}",
@@ -16530,6 +16901,78 @@ fn rust_integer_literal_casts_refuse_invalid_sources_before_execution() {
         }
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn rust_f64_round_matches_rust_at_ieee_boundaries() {
+    let mut source = String::from(
+        "fn rounded(bits:u64)->u64{f64::from_bits(bits).round().to_bits()}fn main()->i64{",
+    );
+    for magnitude in [
+        0.0,
+        f64::from_bits(1),
+        0.25,
+        f64::from_bits(0.5f64.to_bits() - 1),
+        0.5,
+        f64::from_bits(0.5f64.to_bits() + 1),
+        1.49,
+        1.5,
+        2.5,
+        16_777_216.5,
+        4_503_599_627_370_495.5,
+        4_503_599_627_370_496.0,
+        4_503_599_627_370_497.0,
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0x7ff8_1234_5678_9abc),
+        f64::from_bits(0x7ff0_0000_0000_0001),
+    ] {
+        for value in [magnitude, -magnitude] {
+            let bits = value.to_bits();
+            let expected = if value.is_nan() {
+                bits | (1 << 51) // Quiet the NaN, retaining its sign and payload.
+            } else {
+                value.round().to_bits()
+            };
+            source.push_str(&format!(
+                "if rounded({bits}u64)!={expected}u64{{return 7;}}"
+            ));
+        }
+    }
+    source.push_str("42}");
+    check_rust_execution_cases(&[(true, &source)]);
+}
+
+#[test]
+fn rust_f64_round_resolves_only_owned_calls_and_evaluates_once() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn index(len:usize,p:f64)->usize{((len-1) as f64*p).round() as usize}
+             fn main()->i64{if index(6,0.5)==3 && index(6,0.49)==2 && index(11,0.95)==10{42}else{7}}",
+        ),
+        (
+            true,
+            "static mut CALLS:i64=0;fn next()->f64{unsafe{CALLS+=1;}20.5}
+             fn main()->i64{let x=next().round().round();let y=next().round();
+             if x+y==42.0f64 && unsafe{CALLS==2}{42}else{7}}",
+        ),
+        (
+            true,
+            "type Number=f64;fn rounded(x:&Number)->Number{x.round()}
+             fn main()->i64{let x=41.5f64;if rounded(&x)==42.0f64 && Number::round(2.5)==3.0f64{42}else{7}}",
+        ),
+        (
+            true,
+            "struct Price{value:i64}impl Price{fn round(self)->i64{self.value}}
+             fn main()->i64{let p=Price{value:40};p.round()+1.5f64.round() as i64}",
+        ),
+        (false, "fn main()->i64{1.5f64.round(1) as i64}"),
+        (false, "fn main()->i64{let x=1.5;x.round() as i64}"),
+        (false, "fn main()->i64{f64::round(1.5f32) as i64}"),
+        (false, "fn main()->i64{f64::round(&1.5f64) as i64}"),
+        (false, "fn main()->i64{let x:f32=1.5f64.round();42}"),
+    ]);
 }
 
 #[test]

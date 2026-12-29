@@ -679,7 +679,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         let mut found = false;
         crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
             found |= matches!(expr, crate::core_ir::Expr::Ident(name)
-                if name == crate::core_ir::rust_arrays::COPY_LE_BYTES);
+                if crate::core_ir::rust_arrays::is_byte_copy(name));
         });
         found
     };

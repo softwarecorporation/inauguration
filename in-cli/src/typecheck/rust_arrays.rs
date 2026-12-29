@@ -3,6 +3,7 @@ use super::{Facts, ResolvePolicy, TypeChecker};
 use crate::core_ir::{
     Expr, Typ, UnifiedModule, array_copy,
     rust_arrays::{self, scalar},
+    rust_references,
     type_proofs::ResolutionFailure,
 };
 use std::collections::HashMap;
@@ -14,26 +15,277 @@ fn fixed(typ: &Typ) -> Option<rust_arrays::FixedArray> {
     }
 }
 
+/// In-place heapsort. Heap construction and extraction share one sift, with
+/// the element type intact so integer lowering selects signed or unsigned order.
+pub(super) fn sort_unstable(vector: &Expr, element: &Typ) -> Expr {
+    use crate::core_ir::{LoopKind, Stmt};
+    const END: &str = "#heap-end";
+    const START: &str = "#heap-start";
+    const ROOT: &str = "#heap-root";
+    const CHILD: &str = "#heap-child";
+    const TEMP: &str = "#heap-temp";
+    let id = |name: &str| Expr::Ident(name.into());
+    let op = |op: &str, lhs: Expr, rhs: Expr| Expr::Binary {
+        op: op.into(),
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    };
+    let at = |index| Expr::Index {
+        base: Box::new(vector.clone()),
+        index: Box::new(index),
+    };
+    let swap = |a, b| {
+        [
+            Stmt::Let(TEMP.into(), Some(element.clone()), at(id(a))),
+            Stmt::IndexAssign {
+                base: vector.clone(),
+                index: id(a),
+                value: at(id(b)),
+            },
+            Stmt::IndexAssign {
+                base: vector.clone(),
+                index: id(b),
+                value: id(TEMP),
+            },
+        ]
+    };
+    let half = || op(">>", id(END), Expr::IntLit(1));
+    let next = || op("+", id(CHILD), Expr::IntLit(1));
+    let decrement = |name: &str| Stmt::Assign(name.into(), op("-", id(name), Expr::IntLit(1)));
+    let mut extract = vec![decrement(END)];
+    extract.extend(swap(START, END));
+    let mut sift = vec![
+        Stmt::Let(
+            CHILD.into(),
+            Some(Typ::Int),
+            op("+", op("*", id(ROOT), Expr::IntLit(2)), Expr::IntLit(1)),
+        ),
+        Stmt::If {
+            cond: op(
+                "&&",
+                op("<", next(), id(END)),
+                op("<", at(id(CHILD)), at(next())),
+            ),
+            then_body: vec![Stmt::Assign(CHILD.into(), next())],
+            else_body: vec![],
+        },
+        Stmt::If {
+            cond: op(">=", at(id(ROOT)), at(id(CHILD))),
+            then_body: vec![Stmt::Break],
+            else_body: vec![],
+        },
+    ];
+    sift.extend(swap(ROOT, CHILD));
+    sift.push(Stmt::Assign(ROOT.into(), id(CHILD)));
+    Expr::Block {
+        body: vec![
+            Stmt::Let(
+                END.into(),
+                Some(Typ::Int),
+                Expr::Call {
+                    callee: Box::new(id("array-len")),
+                    args: vec![vector.clone()],
+                },
+            ),
+            Stmt::Let(START.into(), Some(Typ::Int), half()),
+            Stmt::Loop {
+                kind: LoopKind::While,
+                cond: Some(op(">", id(END), Expr::IntLit(1))),
+                body: vec![
+                    Stmt::If {
+                        cond: op(">", id(START), Expr::IntLit(0)),
+                        then_body: vec![decrement(START)],
+                        else_body: extract,
+                    },
+                    Stmt::Let(ROOT.into(), Some(Typ::Int), id(START)),
+                    Stmt::Loop {
+                        kind: LoopKind::While,
+                        cond: Some(op("<", id(ROOT), half())),
+                        body: sift,
+                    },
+                ],
+            },
+        ],
+        result: None,
+    }
+}
+
+/// A projection through `&&Row` reads the same field as the shared loop item
+/// `&Row`. Do not make that substitution for calls, moves or address-taking.
+pub(super) fn filtered_count(
+    checker: &TypeChecker,
+    expression: &Expr,
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) -> Option<Expr> {
+    use crate::core_ir::{LoopKind, Stmt, receiver_name};
+    fn arguments<'a>(expr: &'a Expr, method: &str) -> Option<&'a [Expr]> {
+        let Expr::Call { callee, args } = expr else {
+            return None;
+        };
+        // Only filter has a type parameter here: the inferred closure type.
+        let callee = match callee.as_ref() {
+            Expr::Unary { op, expr }
+                if method == "filter"
+                    && matches!(crate::core_ir::rust_generics::decode_arguments(op)?.as_slice(), [Typ::Generic(t)] if t == "_") =>
+            {
+                expr.as_ref()
+            }
+            callee => callee,
+        };
+        let Expr::Ident(name) = callee else {
+            return None;
+        };
+        (receiver_name(name) == Some(method)).then_some(args)
+    }
+    fn predicate(expr: &Expr, binding: &str, fields: &[(String, Typ)]) -> bool {
+        match expr {
+            Expr::Field { base, name } => {
+                matches!(base.as_ref(), Expr::Ident(id) if id == binding)
+                    && fields
+                        .iter()
+                        .any(|(field, typ)| field == name && *typ == Typ::Bool)
+            }
+            Expr::Unary { op, expr } if op == "complement" || op == "!" => {
+                predicate(expr, binding, fields)
+            }
+            Expr::Binary { op, lhs, rhs } if op == "&&" || op == "||" => {
+                predicate(lhs, binding, fields) && predicate(rhs, binding, fields)
+            }
+            _ => false,
+        }
+    }
+    let [filter] = arguments(expression, "count")? else {
+        return None;
+    };
+    let [
+        iter,
+        Expr::Closure {
+            params, ret, body, ..
+        },
+    ] = arguments(filter, "filter")?
+    else {
+        return None;
+    };
+    let source = match iter {
+        Expr::Unary { op, expr } if op == rust_references::ITER_SHARED => expr.as_ref(),
+        _ => {
+            let [source] = arguments(iter, "iter")? else {
+                return None;
+            };
+            source
+        }
+    };
+    let item = super::for_element_type(rust_references::iteration_type(
+        rust_references::ITER_SHARED,
+        checker.expr_type(source, facts, env)?,
+    )?)?;
+    let Typ::Named(record) = rust_references::aggregate_referent(&item)? else {
+        return None;
+    };
+    let [(binding, annotation)] = params.as_slice() else {
+        return None;
+    };
+    let [Stmt::Return(Some(condition))] = body.as_slice() else {
+        return None;
+    };
+    let inferred = Typ::Generic("_".into());
+    if ret != &inferred && ret != &Typ::Bool
+        || annotation != &inferred
+            && !rust_references::same_source_type(
+                annotation,
+                &rust_references::value_type(rust_references::SHARED_VALUE, item)?,
+            )
+        || !predicate(condition, binding, facts.structs.get(&record)?)
+    {
+        return None;
+    }
+    let count = "#filtered-count";
+    Some(Expr::Block {
+        body: vec![
+            Stmt::Let(
+                count.into(),
+                Some(Typ::Named("#rust-integer-usize".into())),
+                Expr::IntLit(0),
+            ),
+            Stmt::Loop {
+                kind: LoopKind::For {
+                    binding: binding.clone(),
+                },
+                cond: Some(iter.clone()),
+                body: vec![Stmt::If {
+                    cond: condition.clone(),
+                    then_body: vec![Stmt::Assign(
+                        count.into(),
+                        Expr::Binary {
+                            op: "+".into(),
+                            lhs: Box::new(Expr::Ident(count.into())),
+                            rhs: Box::new(Expr::IntLit(1)),
+                        },
+                    )],
+                    else_body: vec![],
+                }],
+            },
+        ],
+        result: Some(Box::new(Expr::Ident(count.into()))),
+    })
+}
+
 /// The Rust front proved this place is writable. Check both lengths while
 /// source array and integer metadata still exist, before emitting any store.
-pub(super) fn byte_copy(args: &mut [Expr], types: &[Option<Typ>]) -> Option<Expr> {
+pub(super) fn byte_copy(operation: &str, args: &mut [Expr], types: &[Option<Typ>]) -> Option<Expr> {
     use crate::core_ir::{Stmt, integer_spec, rust_integer_type_name};
     let [Expr::Ident(dst), Expr::IntLit(lo), Expr::IntLit(hi), word] = args else {
         return None;
     };
-    let [Some(array), _, _, Some(Typ::Named(kind))] = types else {
+    let [Some(Typ::Named(name)), _, _, source] = types else {
         return None;
     };
-    let array = fixed(array)?;
-    let (bits, _) = integer_spec(rust_integer_type_name(kind)?)?;
+    let array = if let Some(reference) = crate::core_ir::rust_references::decode(name) {
+        if !reference.mutable {
+            return None;
+        }
+        fixed(&reference.referent)?
+    } else {
+        rust_arrays::decode(name)?
+    };
     if !matches!(array.element, Typ::Named(name) if rust_integer_type_name(&name) == Some("u8"))
         || *lo < 0
         || usize::try_from(*hi).ok()? > array.length
-        || hi.checked_sub(*lo)? != i64::from(bits / 8)
     {
         return None;
     }
-
+    let width = hi.checked_sub(*lo)?;
+    if operation == rust_arrays::COPY_BYTE_STRING {
+        let Expr::ArrayLit(bytes) = word else {
+            return None;
+        };
+        if usize::try_from(width).ok()? != bytes.len() {
+            return None;
+        }
+        let body = (*lo..*hi)
+            .zip(bytes.drain(..))
+            .map(|(index, byte)| Stmt::IndexAssign {
+                base: Expr::Ident(dst.clone()),
+                index: Expr::IntLit(index),
+                value: Expr::Unary {
+                    op: "rust-integer-literal-u8".into(),
+                    expr: Box::new(byte),
+                },
+            })
+            .collect();
+        return Some(Expr::Block {
+            body,
+            result: Some(Box::new(Expr::UnitLit)),
+        });
+    }
+    let Some(Typ::Named(kind)) = source else {
+        return None;
+    };
+    let (bits, _) = integer_spec(rust_integer_type_name(kind)?)?;
+    if width != i64::from(bits / 8) {
+        return None;
+    }
     let temp = "#rust-le-word";
     let mut body = vec![Stmt::Let(
         temp.into(),
@@ -293,6 +545,53 @@ pub(super) fn finish_value_with_actual(
         .and_then(crate::core_ir::type_proofs::failure_in_type)
     {
         report(expr, proof, facts, policy);
+        return actual;
+    }
+    // A reference transfers the original place, not a copy of the array.
+    // Both lengths and the element widths disappear when the ABI is lowered.
+    if let Some(Typ::Named(name)) = expected
+        && let Some(view) = rust_references::decode(name)
+        && let Some(destination) = fixed(&view.referent)
+    {
+        let source = match &actual {
+            Some(Typ::Named(name)) => rust_references::decode(name),
+            _ => None,
+        };
+        let proof = if let Some(source) = source
+            && let Some(array) = fixed(&source.referent)
+        {
+            if view.mutable && !source.mutable {
+                Err(ResolutionFailure::Invalid(
+                    "shared array reference cannot supply a mutable borrow".into(),
+                ))
+            } else if array.length != destination.length {
+                Err(ResolutionFailure::Invalid(
+                    "fixed-array length mismatch".into(),
+                ))
+            } else {
+                merge_element(&array.element, &destination.element, array.length).map(|_| ())
+            }
+        } else {
+            Err(ResolutionFailure::Unsupported(
+                "fixed-array reference requires a proven array borrow".into(),
+            ))
+        };
+        if let Err(proof) = proof {
+            report(expr, proof, facts, policy);
+        } else if let Expr::Unary { op, expr: place } = expr
+            && rust_references::value_kind(op).is_some()
+        {
+            let place = match place.as_ref() {
+                Expr::Call { callee, args }
+                    if matches!(callee.as_ref(), Expr::Ident(id) if id == crate::core_ir::BORROW)
+                        && args.len() == 1 =>
+                {
+                    &args[0]
+                }
+                place => place,
+            };
+            constrain_result(place, &view.referent, facts, env);
+        }
         return actual;
     }
     let source = actual.as_ref().and_then(fixed);

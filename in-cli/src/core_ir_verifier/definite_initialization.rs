@@ -18,6 +18,12 @@ struct State<'a> {
     loans: HashSet<Loan>,
 }
 
+fn array_borrow(typ: &Typ) -> Option<bool> {
+    let Typ::Named(name) = typ else { return None };
+    let view = rust_references::decode(name)?;
+    matches!(view.referent, Typ::Array(_)).then_some(view.mutable)
+}
+
 impl State<'_> {
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
@@ -29,13 +35,20 @@ impl State<'_> {
         }
     }
 
-    fn bind_option(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
-        let Typ::Named(option) = typ else { return };
-        let Some(Typ::Named(payload)) = rust_options::payload(option) else {
-            return;
-        };
-        let Some(view) = rust_references::decode(&payload) else {
-            return;
+    fn bind_view(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
+        let Typ::Named(name) = typ else { return };
+        let array = array_borrow(typ);
+        let direct = rust_references::decode(name);
+        let mutable = if let Some(view) = &direct {
+            view.mutable
+        } else {
+            let Some(Typ::Named(payload)) = rust_options::payload(name) else {
+                return;
+            };
+            let Some(view) = rust_references::decode(&payload) else {
+                return;
+            };
+            view.mutable
         };
         let source = match value {
             Expr::Ident(alias) => {
@@ -49,16 +62,27 @@ impl State<'_> {
                     })
                     .collect();
                 self.loans.extend(copies);
+                if array == Some(true) && inferred {
+                    self.unreadable.insert(alias.clone());
+                }
                 return;
             }
-            Expr::StructInit { name, fields } if name == option => {
+            Expr::Unary { op, expr }
+                if direct.is_some() && rust_references::value_kind(op).is_some() =>
+            {
+                expr.as_ref()
+            }
+            Expr::StructInit {
+                name: option,
+                fields,
+            } if name == option => {
                 let [(_, Expr::BoolLit(true)), (_, inner)] = fields.as_slice() else {
                     return;
                 };
                 // Without a destination there is no coercion site. Some(r)
                 // moves an &mut, whereas Some(&mut *r) explicitly reborrows.
                 if inferred
-                    && view.mutable
+                    && mutable
                     && let Expr::Ident(id) = inner
                 {
                     self.access(id, true);
@@ -73,16 +97,18 @@ impl State<'_> {
         let Some(root) = crate::core_opt::place_root(source) else {
             return;
         };
-        if !matches!(self.types.get(root), Some(Typ::Named(ty))
+        if array.is_none()
+            && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
+            && !matches!(self.types.get(root), Some(Typ::Named(ty))
             if rust_references::decode(ty).is_some_and(|r| r.mutable))
         {
             return;
         }
-        self.access(root, view.mutable);
+        self.access(root, mutable);
         self.loans.insert(Loan {
             source: root.into(),
             holder: holder.into(),
-            exclusive: view.mutable,
+            exclusive: mutable,
         });
     }
 
@@ -222,17 +248,55 @@ fn expression(
                     .is_some_and(|calls| calls.contains(name.as_str())) =>
         {
             let signature = context.facts.functions[name.as_str()];
+            let mut exclusive = HashSet::new();
+            let mut borrowed = HashSet::new();
             for (index, arg) in args.iter().enumerate() {
+                // A borrow passed as an argument stays live through the call.
+                // An earlier scalar argument may have finished reading it.
+                if !exclusive.is_empty() {
+                    let mut reads = HashSet::new();
+                    crate::core_bindings::reserve_expr(arg, &mut reads);
+                    if !exclusive.is_disjoint(&reads) {
+                        return Err(format!(
+                            "overlapping array borrow in `{owner}` calling `{name}`"
+                        ));
+                    }
+                }
                 if !expression(arg, state, context, owner)? {
                     return Ok(false);
+                }
+                let Some((_, typ)) = signature.params.get(index) else {
+                    continue;
+                };
+                if let Some(mutable) = array_borrow(typ)
+                    && let Some(root) = crate::core_opt::place_root(arg)
+                {
+                    state.access(root, mutable);
+                    // A branch join can leave several possible source places.
+                    let sources = state
+                        .loans
+                        .iter()
+                        .filter(|loan| loan.holder == root)
+                        .map(|loan| loan.source.as_str());
+                    for place in std::iter::once(root).chain(sources) {
+                        if exclusive.contains(place) || (mutable && borrowed.contains(place)) {
+                            return Err(format!(
+                                "overlapping array borrow in `{owner}` calling `{name}`"
+                            ));
+                        }
+                        if mutable {
+                            exclusive.insert(place.to_owned());
+                        }
+                        borrowed.insert(place.to_owned());
+                    }
                 }
                 // A by-value argument moves at its evaluation point. Later
                 // arguments in the same call see the updated binding state.
                 if let Expr::Ident(binding) = arg
-                    && let Some((_, typ)) = signature.params.get(index)
                     && state.types.get(binding) == Some(typ)
                     && consumes_value(typ, context.facts)
                 {
+                    state.access(binding, true);
                     state.unreadable.insert(binding.clone());
                 }
             }
@@ -334,6 +398,24 @@ fn expression(
             if !result? {
                 return Ok(false);
             }
+            if state.moving_calls.is_some()
+                && let Expr::Call { callee, args } = value
+                && let Expr::Ident(name) = callee.as_ref()
+                && matches!(
+                    name.as_str(),
+                    "vector-push"
+                        | "vector-extend"
+                        | "vector-clear"
+                        | crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
+                        | crate::core_ir::INDEX_MODIFY_VALUE_FIRST
+                        | crate::core_ir::INDEX_MODIFY_PLACE_FIRST
+                        | crate::core_ir::FIELD_MODIFY_VALUE_FIRST
+                        | crate::core_ir::FIELD_MODIFY_PLACE_FIRST
+                )
+                && let Some(root) = args.first().and_then(crate::core_opt::place_root)
+            {
+                state.access(root, true);
+            }
         }
     }
     Ok(completion_expr(value, &state.types, context).has(Completion::NORMAL))
@@ -433,6 +515,7 @@ fn statement(
                 && let Some(typ) = state.types.get(source)
                 && consumes_value(typ, context.facts)
             {
+                state.access(source, true);
                 state.unreadable.insert(source.clone());
             }
             if let Some(typ) = annotation
@@ -440,7 +523,7 @@ fn statement(
                 .or_else(|| expr_type(value, context.facts, &state.types))
             {
                 if state.moving_calls.is_some() {
-                    state.bind_option(name, &typ, value, annotation.is_none());
+                    state.bind_view(name, &typ, value, annotation.is_none());
                 }
                 state.types.insert(name.clone(), typ);
             }
@@ -452,11 +535,12 @@ fn statement(
                 return Ok(false);
             }
             if state.moving_calls.is_some() && !matches!(value, Expr::Ident(src) if src == name) {
+                state.access(name, true);
                 state
                     .loans
                     .retain(|loan| loan.holder != *name && loan.source != *name);
                 if let Some(typ) = state.types.get(name).cloned() {
-                    state.bind_option(name, &typ, value, false);
+                    state.bind_view(name, &typ, value, false);
                 }
             }
             state.unreadable.remove(name);
@@ -466,6 +550,23 @@ fn statement(
         Stmt::Return(value) => {
             if let Some(value) = value {
                 expression(value, state, context, owner)?;
+                if state.moving_calls.is_some()
+                    && function_sig(context.facts, owner)
+                        .is_some_and(|sig| rust_references::has_reference_proof(sig.ret))
+                    && let Some(root) = crate::core_opt::place_root(value)
+                    && (matches!(state.types.get(root), Some(Typ::String | Typ::Vector(_)))
+                        || state.loans.iter().any(|loan| {
+                            loan.holder == root
+                                && matches!(
+                                    state.types.get(&loan.source),
+                                    Some(Typ::String | Typ::Vector(_))
+                                )
+                        }))
+                {
+                    return Err(format!(
+                        "reference to local storage `{root}` escapes `{owner}`"
+                    ));
+                }
             }
             Ok(false)
         }
@@ -568,7 +669,16 @@ fn statement(
             }
             // Validate the first possible iteration; no body write is assumed
             // to happen before an exit. In particular zero iterations exist.
-            statements(body, &mut state.clone(), context, owner)?;
+            let mut iteration = state.clone();
+            let normal = statements(body, &mut iteration, context, owner)?;
+            if state.moving_calls.is_some()
+                && (normal
+                    || completion_body(body, &mut state.types.clone(), context)
+                        .has(Completion::BREAK))
+            {
+                let entry = state.clone();
+                join(state, &[entry, iteration]);
+            }
             Ok(completion.has(Completion::NORMAL))
         }
         Stmt::Match { scrutinee, arms } => {
@@ -628,7 +738,9 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
             _ => false,
         }
     }
-    let Typ::Named(name) = typ else { return false };
+    let Typ::Named(name) = typ else {
+        return matches!(typ, Typ::Vector(_) | Typ::String);
+    };
     if let Some(payload) = rust_options::payload(name) {
         return !copy_payload(&payload, facts);
     }
@@ -644,13 +756,6 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         matches!(decl, Decl::Struct { name, .. } if rust_options::payload(name)
             .is_some_and(|typ| rust_references::has_reference_proof(&typ)))
     });
-    if !option_views && !module.decls.iter().any(|decl| {
-        matches!(decl, Decl::Struct { fields, .. }
-        if matches!(fields.as_slice(), [(field, Typ::Int)] if field == "__discriminant"))
-            || matches!(decl, Decl::Function { ret: Typ::Named(name), .. } if rust_options::payload(name).is_some())
-    }) {
-        return;
-    }
     let facts = module_type_facts(module);
     let moving_calls: HashSet<_> = facts
         .functions
@@ -659,11 +764,11 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             signature
                 .params
                 .iter()
-                .any(|(_, typ)| consumes_value(typ, &facts))
+                .any(|(_, typ)| consumes_value(typ, &facts) || array_borrow(typ) == Some(true))
                 .then_some(name)
         })
         .collect();
-    let context = CompletionContext::new(module, &facts);
+    let context = std::cell::OnceCell::new();
     let mut failures = Vec::new();
     for (index, decl) in module.decls.iter().enumerate() {
         let Decl::Function {
@@ -682,9 +787,27 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
                     matches!(stmt, Stmt::Let(_, _, Expr::Unary { op, .. })
                 if rust_references::value_kind(op) == Some(true))
                 }));
+        let may_own = params
+            .iter()
+            .any(|(_, typ)| matches!(typ, Typ::Vector(_) | Typ::String))
+            || body
+                .iter()
+                .any(|stmt| matches!(stmt, Stmt::Let(_, Some(Typ::Vector(_) | Typ::String), _)));
         if !may_reborrow
+            && !may_own
             && !used.iter().any(|name| {
-                name.starts_with("#option-try-") || moving_calls.contains(name.as_str())
+                name.starts_with("#option-try-")
+                    || moving_calls.contains(name.as_str())
+                    || matches!(
+                        name.as_str(),
+                        crate::core_ir::rust_arrays::SLICE_FROM
+                            | crate::core_ir::rust_arrays::TO_VEC
+                            | crate::core_ir::rust_arrays::JOIN_STRINGS
+                    )
+                    || facts
+                        .functions
+                        .get(name.as_str())
+                        .is_some_and(|sig| matches!(sig.ret, Typ::Vector(_) | Typ::String))
             })
         {
             continue;
@@ -694,7 +817,8 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             moving_calls: Some(&moving_calls),
             ..State::default()
         };
-        if let Err(reason) = statements(body, &mut state, &context, name) {
+        let context = context.get_or_init(|| CompletionContext::new(module, &facts));
+        if let Err(reason) = statements(body, &mut state, context, name) {
             failures.push((index, ResolutionFailure::Unsupported(reason).symbol()));
         }
     }

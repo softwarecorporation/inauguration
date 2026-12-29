@@ -614,15 +614,35 @@ pub(crate) fn lower_store_local(
             ptr_offset,
             len_offset,
         } => {
-            lower_array_expr_into_regs(
-                emitter,
-                ctx,
-                expr,
-                &elem,
-                functions,
-                pending_calls,
-                fn_name,
-            )?;
+            // A local borrow shares the current frame, like a call argument.
+            // Return lowering would copy inline storage to outlive that frame.
+            if let Expr::Unary { op, expr: place } = expr
+                && crate::core_ir::rust_references::value_kind(op).is_some()
+                && let Expr::Ident(id) = place.as_ref()
+                && let Some(LocalSlot::Array { offsets, .. }) = ctx.locals.get(id)
+                && !offsets.is_empty()
+            {
+                super::lower_call::lower_array_call_arg(
+                    emitter,
+                    ctx,
+                    expr,
+                    &elem,
+                    0,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+            } else {
+                lower_array_expr_into_regs(
+                    emitter,
+                    ctx,
+                    expr,
+                    &elem,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+            }
             emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, ptr_offset));
             emitter.emit_u32(aarch64::str64(1, aarch64::REG_SP, len_offset));
             Ok(())
