@@ -322,6 +322,12 @@ impl Lower {
 
     fn stage_receiver_place(&mut self, expr: &mut Expr, out: &mut Vec<Stmt>) {
         match expr {
+            // Trim returns a str view. Spilling its carrier inside the view
+            // would turn the result into a reference to a fresh String.
+            Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM) =>
+            {
+                self.expr(expr, out);
+            }
             Expr::Index { base, index } => {
                 self.expr(base, out);
                 **base = self.save((**base).clone(), out);

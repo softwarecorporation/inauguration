@@ -5882,6 +5882,30 @@ fn rust_owned_text_moves_but_a_shared_string_view_does_not() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"enum Check { Text(String), Other }
+            fn same(c:&Check, actual:String)->bool{match c{Check::Text(expected)=>actual==*expected,_=>false}}
+            fn main()->i64{let c=Check::Text(String::from("ok"));
+                if same(&c,"ok".to_string())&&!same(&c,"no".to_string()){42}else{7}}"#,
+        ),
+        (
+            true,
+            r#"fn check(p:&String)->bool{*p!="no" && *p=="ok"}
+            fn main()->i64{let s=String::from("ok");if check(&s)&&s==" ok ".trim()&&s.as_str()==s{42}else{7}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let a=String::from("a");let b=&a;if *b==b{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let a=String::from("a");let b=&a;if a==***b{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let a=String::from("a");let b=&a;if false{let moved=*b;}42}"#,
+        ),
+        (
+            true,
             r#"fn main()->i64{let s=String::from("a");let copy=String::from(&s);40+(s.len()+copy.len())as i64}"#,
         ),
         (

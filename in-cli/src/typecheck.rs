@@ -1898,26 +1898,52 @@ impl TypeChecker {
                     context: operand,
                 },
             );
-            // Core IR compares string carriers by contents. In Rust a borrowed
-            // String compares with &str, but not with an owned String.
-            if policy == ResolvePolicy::RustGenericArguments
-                && matches!(op.as_str(), "==" | "!=")
-                && !matches!(lhs.as_ref(), Expr::StringLit(_))
-                && !matches!(rhs.as_ref(), Expr::StringLit(_))
-                && let (Some(Typ::Named(view)), Some(Typ::String))
-                | (Some(Typ::String), Some(Typ::Named(view))) = (&left.typ, &right.typ)
-                && crate::core_ir::rust_references::decode(view)
-                    .is_some_and(|r| r.referent == Typ::String)
-            {
-                let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
-                    "cannot compare a borrowed String with an owned String".into(),
-                );
-                *expr = Expr::Ident(failure.symbol());
-                return ResolvedValue {
-                    typ: Some(failure.typ()),
-                    c_kind: None,
-                    values: None,
-                };
+            if policy == ResolvePolicy::RustGenericArguments && matches!(op.as_str(), "==" | "!=") {
+                use crate::core_ir::rust_references::TextPlace::{self, Str, StrRef, StringRef};
+                let infer = |value: &Expr| self.expr_type(value, facts, env);
+                if let (Some((a, x)), Some((b, y))) = (
+                    TextPlace::operand(lhs, left.typ.as_ref(), &infer),
+                    TextPlace::operand(rhs, right.typ.as_ref(), &infer),
+                ) {
+                    if matches!(
+                        (a, b),
+                        (TextPlace::InvalidDeref, _)
+                            | (_, TextPlace::InvalidDeref)
+                            | (TextPlace::String, StringRef)
+                            | (StringRef, TextPlace::String)
+                            | (Str, StringRef | StrRef)
+                            | (StringRef | StrRef, Str)
+                    ) {
+                        let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            "incompatible Rust text comparison operands".into(),
+                        );
+                        *expr = Expr::Ident(failure.symbol());
+                        return ResolvedValue {
+                            typ: Some(failure.typ()),
+                            c_kind: None,
+                            values: None,
+                        };
+                    }
+                    if !std::ptr::eq(x, lhs.as_ref()) || !std::ptr::eq(y, rhs.as_ref()) {
+                        let equal = Expr::Call {
+                            callee: Box::new(Expr::Ident("str-eq".into())),
+                            args: vec![x.clone(), y.clone()],
+                        };
+                        *expr = if op == "!=" {
+                            Expr::Unary {
+                                op: "!".into(),
+                                expr: Box::new(equal),
+                            }
+                        } else {
+                            equal
+                        };
+                        return ResolvedValue {
+                            typ: Some(Typ::Bool),
+                            c_kind: None,
+                            values: None,
+                        };
+                    }
+                }
             }
             c_operands = [left.c_kind, right.c_kind];
             resolved_operands = Some(vec![left.typ, right.typ]);
@@ -2948,7 +2974,7 @@ impl TypeChecker {
             // A borrowed method result may be known only in this scoped pass.
             // Keep the call intact for the ordinary owned string copy below.
             if let Expr::Call { callee, .. } = expr
-                && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("to_string"))
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::compiler::rust_front::STRING_FROM || crate::core_ir::receiver_name(name) == Some("to_string"))
                 && let Some([Some(receiver)]) = resolved_arguments.as_deref()
                 && crate::core_ir::string_view(receiver)
             {
@@ -4061,6 +4087,20 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
+                        if policy == ResolvePolicy::RustGenericArguments
+                            && let Expr::Unary { op, expr: source } = expr
+                            && op == "*"
+                            && let Some(Typ::Named(ty)) = self.expr_type(source, facts, env)
+                            && crate::core_ir::rust_references::decode(&ty)
+                                .is_some_and(|r| r.referent == Typ::String)
+                        {
+                            *expr = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "cannot move a String out of a reference".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
                         if typ.is_none()
                             && propagate
                             && matches!(&inferred, Some(Typ::Named(name)) if name == crate::core_ir::rust_references::STRING_RESULT)
@@ -6227,7 +6267,8 @@ impl TypeChecker {
                             self.expr_type(args.first()?, facts, env)?,
                         );
                     }
-                    if crate::core_ir::receiver_name(name) == Some("to_string")
+                    if (name == crate::compiler::rust_front::STRING_FROM
+                        || crate::core_ir::receiver_name(name) == Some("to_string"))
                         && let [receiver] = args.as_slice()
                         && crate::core_ir::string_view(&self.expr_type(receiver, facts, env)?)
                     {

@@ -87,6 +87,58 @@ pub(crate) fn shared_view(value: &Typ) -> bool {
     matches!(value, Typ::Named(name) if decode(name).is_some_and(|view| !view.mutable))
 }
 
+// Equality borrows both places. A dereference here reads the text carrier,
+// without moving a String out of its owner or loading through its first word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextPlace {
+    String,
+    StringRef,
+    Str,
+    StrRef,
+    InvalidDeref,
+}
+
+impl TextPlace {
+    pub(crate) fn operand<'a>(
+        expr: &'a Expr,
+        resolved: Option<&Typ>,
+        infer: &impl Fn(&Expr) -> Option<Typ>,
+    ) -> Option<(Self, &'a Expr)> {
+        if let Expr::Unary { op, expr } = expr
+            && op == "*"
+        {
+            let (place, carrier) = Self::operand(expr, infer(expr).as_ref(), infer)?;
+            return Some((
+                match place {
+                    Self::StringRef => Self::String,
+                    Self::StrRef | Self::String => Self::Str,
+                    Self::Str | Self::InvalidDeref => Self::InvalidDeref,
+                },
+                carrier,
+            ));
+        }
+        if let Expr::Call { callee, args } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if super::receiver_name(name) == Some("as_str"))
+            && let [receiver] = args.as_slice()
+            && let Some((Self::String | Self::StringRef, carrier)) =
+                Self::operand(receiver, infer(receiver).as_ref(), infer)
+        {
+            return Some((Self::StrRef, carrier));
+        }
+        let place = match resolved? {
+            Typ::String if matches!(expr, Expr::StringLit(_)) => Self::StrRef,
+            Typ::String => Self::String,
+            Typ::Named(name) => match decode(name)?.referent {
+                Typ::String => Self::StringRef,
+                Typ::Named(name) if name == super::source_types::STR => Self::StrRef,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((place, expr))
+    }
+}
+
 /// Scalar views carry their value; Box views already address the Box record.
 /// Read one source reference, without loading or consuming the Box allocation.
 pub(crate) fn view_read_type(value: &Typ) -> Option<Typ> {
