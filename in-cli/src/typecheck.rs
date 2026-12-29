@@ -2566,7 +2566,13 @@ impl TypeChecker {
             let target = if let Typ::Named(owner) = &receiver {
                 [format!("{owner}::{method}"), format!("{owner}_{method}")]
                     .into_iter()
-                    .find(|name| facts.value_receiver_index(name) == Some(0))
+                    .find(|name| {
+                        // A shared trait method can outrank an inherent `&mut self`.
+                        // Leave mutable borrows to provider resolution below.
+                        facts.value_receiver_index(name) == Some(0)
+                            && !matches!(&facts.functions[name].0[0].1, Typ::Named(ty)
+                                if crate::core_ir::rust_references::decode(ty).is_some_and(|view| view.mutable))
+                    })
             } else {
                 None
             };

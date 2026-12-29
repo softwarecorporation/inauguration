@@ -229,6 +229,112 @@ fn rust_bounds_beyond_the_file_catalog_resolve_through_their_uses() {
 }
 
 #[test]
+fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proof() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("enum-clone.rs");
+    let request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+    fs::write(
+        &path,
+        r#"#[derive(Debug, Clone)] enum Sample { Floor, First(i64), Second(i64) }
+           fn read(x: &Sample) -> i64 {
+               match x.clone() {
+                   Sample::First(n) => n + 3,
+                   Sample::Second(n) => n * 2,
+                   _ => 5,
+               }
+           }
+           fn main() -> i64 {
+               read(&Sample::Floor) + read(&Sample::First(-4)) + read(&Sample::Second(19))
+           }"#,
+    )
+    .unwrap();
+    let report = compile_owned(&request);
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+
+    for (implementation, expected) in [
+        ("", 42),
+        ("impl Flag { fn clone(&self) -> Flag { Flag::Off } }", 9),
+        (
+            "mod m { impl crate::Flag { pub fn clone(&self) -> crate::Flag { crate::Flag::Off } } }",
+            9,
+        ),
+        (
+            "#[cfg(any())] const _: () = { impl Flag { fn clone(&self) -> Flag { Flag::Off } } };",
+            42,
+        ),
+    ] {
+        let source = format!(
+            "#[derive(::core::clone::Clone)] enum Flag {{ Off, On }} {implementation}
+             fn main() -> i64 {{ let x = Flag::On; match x.clone() {{ Flag::On => 42, _ => 9 }} }}"
+        );
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&request);
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{report:?}"
+        );
+    }
+
+    for (outside, inside) in [
+        ("", "impl Flag { fn clone(&self) -> Flag { Flag::Off } }"),
+        (
+            "",
+            "trait Pick { fn clone(self) -> Flag; } impl Pick for Flag { fn clone(self) -> Flag { Flag::Off } }",
+        ),
+        (
+            "const _: () = { impl Flag { fn clone(&self) -> Flag { Flag::Off } } };",
+            "",
+        ),
+        ("impl Flag { fn r#clone(&self) -> Flag { Flag::Off } }", ""),
+        ("impl r#Flag { fn clone(&self) -> Flag { Flag::Off } }", ""),
+        (
+            "impl Flag { fn clone(&mut self) -> Flag { Flag::Off } }",
+            "",
+        ),
+    ] {
+        let source = format!(
+            "#[derive(Clone)] enum Flag {{ Off, On }} {outside}
+             fn main() -> i64 {{ {inside} let mut x = Flag::On; match x.clone() {{ Flag::On => 42, _ => 9 }} }}"
+        );
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&request);
+        assert!(
+            !report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+    }
+
+    for declaration in [
+        "enum Flag { On, Off }",
+        "use std::fmt::Debug as Clone; #[derive(Clone)] enum Flag { On, Off }",
+        "use std::fmt::Debug as r#Clone; #[derive(Clone)] enum Flag { On, Off }",
+        "#![no_std] #[derive(std::clone::Clone)] enum Flag { On, Off }",
+        "mod core { pub mod clone { pub use std::fmt::Debug as Clone; } } #[derive(core::clone::Clone)] enum Flag { On, Off }",
+        "#[derive(other::Clone)] enum Flag { On, Off }",
+        "#[derive(Clone)] enum Flag { On, Off } impl Clone for Flag { fn clone(&self) -> Flag { Flag::Off } }",
+        "#[derive(Clone)] enum Flag { On, Off } use missing::*;",
+        "#[derive(Clone)] enum Flag { On, Extra(String) }",
+        "#[derive(Clone)] enum Flag { On, Extra(u64) }",
+        "#[derive(Clone)] enum Flag { On, #[cfg(unknown)] Off }",
+    ] {
+        let source = format!(
+            "{declaration} fn duplicate(x: &Flag) -> Flag {{ x.clone() }}
+             fn main() -> i64 {{ match duplicate(&Flag::On) {{ Flag::On => 42, _ => 9 }} }}"
+        );
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&request);
+        assert!(
+            !report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn cargo_binary_uses_its_library_enum_in_signatures_patterns_and_clap() {
     if !super::jit::host_supports_jit() {
         return;

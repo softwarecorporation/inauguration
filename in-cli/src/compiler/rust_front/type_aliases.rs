@@ -595,6 +595,20 @@ impl Frame {
             .get(&self.module)
             .is_some_and(|scope| !scope.no_implicit_prelude)
     }
+    /// A standalone module can't rule out macro bindings inherited from its parent.
+    pub(super) fn unshadowed_root_name(&self, name: &str) -> bool {
+        let Some(scope) = self.catalog.modules.get(&self.module) else {
+            return false;
+        };
+        let bound = |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
+        self.catalog.owns_crate_root
+            && self.module.is_empty()
+            && !scope.conditional
+            && !scope.no_implicit_prelude
+            && !scope.glob
+            && !bound(name)
+            && !bound(&format!("r#{name}"))
+    }
     pub(super) fn module(&self, name: &str) -> Self {
         let mut module = self.module.clone();
         module.push(name.into());

@@ -1,17 +1,16 @@
-//! Owned expansion of the procedural macros listed in [`OWNED_MACROS`].
+//! Owned expansion of the procedural macros listed in [`OWNED_MACROS`]
+//! and the built-in `Clone` derive for supported source enums.
 //!
-//! Right after the compiler expands `macro_rules!` items, and before any
-//! lowering, it expands each derive in that list itself: it emits the
-//! declarations the real derive emits, with bodies written against operations
-//! the engine implements. It never runs a macro's own code and never calls
-//! rustc. Any other derive is left on the item as before. Anything an owned
-//! derive does not model is refused where the item is defined, and is never
-//! expanded as something else.
+//! After `macro_rules!` expansion, emit declarations using operations the
+//! engine implements. Never run a macro crate or call rustc. Leave an
+//! unproven derive alone rather than expanding it as something else.
 use super::*;
 use crate::clap_runtime::{Arg, Command, Kind};
 use crate::core_ir::type_proofs::ResolutionFailure;
 use std::collections::HashMap;
 use std::rc::Rc;
+use syn::ext::IdentExt;
+use syn::visit::{self, Visit};
 
 /// A procedural macro this compiler expands itself, and what it supports.
 pub(crate) struct OwnedMacro {
@@ -23,8 +22,7 @@ pub(crate) struct OwnedMacro {
     pub(crate) supports: &'static str,
 }
 
-/// Every procedural macro this compiler expands. A derive or a macro that is
-/// not listed here is not expanded.
+/// Every external procedural macro this compiler expands.
 pub(crate) const OWNED_MACROS: &[OwnedMacro] = &[
     OwnedMacro {
         path: "clap::Parser",
@@ -107,18 +105,15 @@ impl ClapImports {
     }
 }
 
+type DeriveList = syn::punctuated::Punctuated<syn::Path, syn::Token![,]>;
+
 /// The owned derives an item carries. A derive written as a single name is
 /// clap's when the item's module imports that name from `clap`.
 fn owned(attrs: &[syn::Attribute], imports: &ClapImports) -> Vec<&'static OwnedMacro> {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("derive"))
-        .filter_map(|attr| {
-            attr.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-            )
-            .ok()
-        })
+        .filter_map(|attr| attr.parse_args_with(DeriveList::parse_terminated).ok())
         .flatten()
         .filter_map(|path| {
             let mut segments = path.segments.iter();
@@ -185,6 +180,208 @@ pub(super) fn expand_struct(
         body,
         type_params: vec![],
     });
+}
+
+/// An impl in a block still participates in Rust method lookup, even though
+/// block items do not become method declarations in Core IR.
+#[derive(Default)]
+pub(super) struct CloneProviders {
+    incomplete: bool,
+    inherent: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for CloneProviders {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.incomplete || type_aliases::item_presence(item) == type_aliases::Presence::Inactive
+        {
+            return;
+        }
+        let macro_import = |attrs: &[syn::Attribute]| {
+            attrs
+                .iter()
+                .any(|attr| attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr"))
+        };
+        match item {
+            syn::Item::Macro(_) => self.incomplete = true,
+            syn::Item::Mod(module) if module.content.is_none() || macro_import(&module.attrs) => {
+                self.incomplete = true
+            }
+            syn::Item::ExternCrate(external) if macro_import(&external.attrs) => {
+                self.incomplete = true
+            }
+            _ => visit::visit_item(self, item),
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if let syn::Stmt::Item(item @ (syn::Item::Impl(_) | syn::Item::Mod(_))) = stmt
+            && type_aliases::item_presence(item) != type_aliases::Presence::Inactive
+        {
+            self.incomplete = true;
+        } else if !self.incomplete {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
+    fn visit_item_impl(&mut self, implementation: &'ast syn::ItemImpl) {
+        for member in &implementation.items {
+            if let syn::ImplItem::Macro(_) = member {
+                self.incomplete = true;
+                return;
+            }
+            if let syn::ImplItem::Fn(method) = member
+                && method.sig.ident.unraw() == "clone"
+                && let Some(receiver) = method.sig.receiver()
+                && type_aliases::attrs_presence(&method.attrs) != type_aliases::Presence::Inactive
+            {
+                let owner = match implementation.self_ty.as_ref() {
+                    syn::Type::Path(ty) if implementation.generics.params.is_empty() => {
+                        ty.path.segments.last()
+                    }
+                    _ => None,
+                };
+                let Some(owner) = owner else {
+                    self.incomplete = true;
+                    return;
+                };
+                // A shared inherent receiver takes precedence. Other receiver
+                // ranks need both providers visible so lookup can refuse them.
+                if method.sig.ident != "clone"
+                    || owner.ident != owner.ident.unraw()
+                    || (implementation.trait_.is_none()
+                        && receiver.reference.is_some()
+                        && receiver.mutability.is_none())
+                {
+                    self.inherent.insert(owner.ident.unraw().to_string());
+                }
+            }
+        }
+        visit::visit_item_impl(self, implementation);
+    }
+
+    fn visit_trait_item_fn(&mut self, method: &'ast syn::TraitItemFn) {
+        if method.default.is_some() && method.sig.ident.unraw() == "clone" {
+            self.incomplete = true;
+        } else {
+            visit::visit_trait_item_fn(self, method);
+        }
+    }
+}
+
+/// `use std::fmt::Debug as Clone` derives Debug instead. A glob, unresolved
+/// item macro or macro import likewise prevents proving a built-in name.
+fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::Frame) -> bool {
+    let mut derives = HashSet::new();
+    for attr in &item.attrs {
+        if attr.path().is_ident("cfg")
+            || attr.path().is_ident("doc")
+            || attr.path().is_ident("allow")
+        {
+            continue;
+        }
+        if !attr.path().is_ident("derive") {
+            return false;
+        }
+        let Ok(paths) = attr.parse_args_with(DeriveList::parse_terminated) else {
+            return false;
+        };
+        for path in paths {
+            let spelling = compact_rust_tokens(&path);
+            let name = match spelling.as_str() {
+                "std::clone::Clone" | "::std::clone::Clone"
+                    if frame.unshadowed_root_name("std")
+                        && !file.attrs.iter().any(|attr| attr.path().is_ident("no_std")) =>
+                {
+                    "Clone"
+                }
+                "core::clone::Clone" | "::core::clone::Clone"
+                    if frame.unshadowed_root_name("core") =>
+                {
+                    "Clone"
+                }
+                "Clone" | "Copy" | "Debug" | "Eq" | "PartialEq" | "Hash" | "Ord" | "PartialOrd" => {
+                    &spelling
+                }
+                _ => return false,
+            };
+            if !frame.unshadowed_root_name(name) || !derives.insert(name.to_owned()) {
+                return false;
+            }
+        }
+    }
+    derives.contains("Clone")
+        && frame.unshadowed_root_name("derive")
+        && !file
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("cfg_attr") || attr.path().is_ident("no_core"))
+}
+
+pub(super) fn enum_clone(
+    item: &syn::ItemEnum,
+    file: &syn::File,
+    providers: &std::cell::OnceCell<CloneProviders>,
+) -> Option<Decl> {
+    let frame = type_aliases::current()?;
+    if !item.generics.params.is_empty()
+        || item.generics.where_clause.is_some()
+        || type_aliases::attrs_presence(&item.attrs) != type_aliases::Presence::Active
+        || !builtin_clone(item, file, &frame)
+    {
+        return None;
+    }
+    let owner = &item.ident;
+    let providers = providers.get_or_init(|| {
+        let mut providers = CloneProviders::default();
+        providers.visit_file(file);
+        providers
+    });
+    if providers.incomplete || providers.inherent.contains(&owner.unraw().to_string()) {
+        return None;
+    }
+    let field = |name| Expr::Field {
+        base: Box::new(Expr::Ident("self".into())),
+        name,
+    };
+    let mut body = Vec::new();
+    for (tag, variant) in variants(item).ok()? {
+        let member = &variant.ident;
+        let args = match &variant.fields {
+            syn::Fields::Unit => vec![],
+            syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                let value = fields.unnamed.first()?;
+                if !value.attrs.is_empty()
+                    || !frame.unshadowed_root_name("i64")
+                    || !matches!(&value.ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("i64"))
+                {
+                    return None;
+                }
+                vec![field(format!("{member}_0"))]
+            }
+            _ => return None,
+        };
+        body.push(Stmt::If {
+            cond: equals(field("__discriminant".into()), tag as i64),
+            then_body: vec![Stmt::Return(Some(call(
+                &format!("{owner}::{member}"),
+                args,
+            )))],
+            else_body: vec![],
+        });
+    }
+    if body.is_empty() {
+        return None;
+    }
+    body.push(Stmt::Expr(unreachable()));
+    // Distinct from a handwritten `impl Clone`, so normal provider resolution
+    // sees and refuses both rather than coalescing them by symbol.
+    Some(Decl::Function {
+        name: format!("{owner}::#derive-Clone::clone"),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(owner.to_string()),
+        body,
+        type_params: vec![],
+    })
 }
 
 /// Expand `clap::Subcommand` on an enum. Other derives on it are left alone.

@@ -878,12 +878,13 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
                     }
                 }
                 for (binding, path) in imported(&value.tree, "") {
-                    if let Err(error) = check_name(&syn::Ident::new(&binding, value.use_token.span))
+                    let binding = binding.strip_prefix("r#").unwrap_or(&binding);
+                    if let Err(error) = check_name(&syn::Ident::new(binding, value.use_token.span))
                     {
                         let primitive = path
                             .strip_prefix("core::primitive::")
                             .or_else(|| path.strip_prefix("std::primitive::"));
-                        if primitive != Some(binding.as_str()) {
+                        if primitive != Some(binding) {
                             return Err(error);
                         }
                     }
@@ -984,6 +985,7 @@ fn lower_file_items_at_visited(
     let mut decls = Vec::new();
     let mut access = function_access::FunctionAccessFacts::collect(file);
     let mut unary_methods = unary_methods::collect(file);
+    let clone_providers = std::cell::OnceCell::new();
     let mut external_modules: Vec<(String, type_aliases::Presence)> = Vec::new();
     let mut uses: Vec<syn::ItemUse> = Vec::new();
 
@@ -1139,6 +1141,7 @@ fn lower_file_items_at_visited(
             syn::Item::Enum(e) => {
                 if let Some(owned) = enums::declarations(e) {
                     decls.extend(owned);
+                    decls.extend(derive_macros::enum_clone(e, file, &clone_providers));
                 } else if let Some(decl) = lower_enum(e) {
                     decls.push(decl);
                 }
