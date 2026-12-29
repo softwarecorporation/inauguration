@@ -29,6 +29,12 @@ pub(crate) fn lower_call(
             "native-lower: dynamic call target unsupported in `{fn_name}`"
         ));
     };
+    let shadowed = || {
+        functions.contains_key(target)
+            || ctx.locals.contains_key(target)
+            || ctx.param_types.contains_key(target)
+            || ctx.global_types.contains_key(target)
+    };
     if target == crate::core_ir::rust_arrays::JOIN_STRINGS {
         use aarch64::REG_SP;
         let [slice, separator] = args else {
@@ -42,9 +48,7 @@ pub(crate) fn lower_call(
             _ => false,
         };
         if !checked_view
-            || functions.contains_key(target)
-            || ctx.locals.contains_key(target)
-            || ctx.scalar_type(target).is_some()
+            || shadowed()
             || native_expr_type(slice, ctx, functions).map(|t| t.canonical())
                 != Some(Typ::Array(Box::new(Typ::String)))
             || native_expr_type(separator, ctx, functions).map(|t| t.canonical())
@@ -98,7 +102,7 @@ pub(crate) fn lower_call(
     if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(target) {
         use aarch64::{REG_SP, REG_XZR};
         if args.len() != arity
-            || functions.contains_key(target)
+            || shadowed()
             || args[1..].iter().any(|bound| {
                 native_expr_type(bound, ctx, functions).map(|t| t.canonical()) != Some(Typ::Int)
             })

@@ -4558,6 +4558,12 @@ fn lower_call_expr(
         }
     };
 
+    let shadowed = || {
+        ctx.functions.contains_key(&target_name)
+            || ctx.locals.contains_key(&target_name)
+            || ctx.globals.contains_key(&target_name)
+            || ctx.scalar_types.contains_key(&target_name)
+    };
     if target_name == crate::core_ir::rust_arrays::JOIN_STRINGS {
         use x86_64 as x;
         let [receiver, separator] = args else {
@@ -4571,8 +4577,7 @@ fn lower_call_expr(
             _ => false,
         };
         if !checked_view
-            || ctx.functions.contains_key(&target_name)
-            || ctx.scalar_types.contains_key(&target_name)
+            || shadowed()
             || scalar_expr_type(receiver, ctx).map(|t| t.canonical())
                 != Some(Typ::Array(Box::new(Typ::String)))
             || scalar_expr_type(separator, ctx).map(|t| t.canonical()) != Some(Typ::String)
@@ -4619,7 +4624,7 @@ fn lower_call_expr(
     }
     if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(&target_name) {
         if args.len() != arity
-            || ctx.functions.contains_key(&target_name)
+            || shadowed()
             || args[1..]
                 .iter()
                 .any(|bound| scalar_expr_type(bound, ctx).map(|t| t.canonical()) != Some(Typ::Int))

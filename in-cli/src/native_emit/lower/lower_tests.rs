@@ -2869,6 +2869,74 @@ fn rust_slice_join_refuses_invalid_arguments() {
 }
 
 #[test]
+fn rust_slice_calls_reject_shadowing_in_verification_and_both_lowerers() {
+    use crate::core_ir::rust_arrays::{JOIN_STRINGS, SLICE_FROM};
+    use crate::core_ir_verifier::verify_for_entry;
+    use crate::native_emit::x86_64_lower;
+
+    let parts = Expr::Call {
+        callee: Box::new(Expr::Ident(SLICE_FROM.into())),
+        args: vec![Expr::Ident("items".into()), Expr::IntLit(0)],
+    };
+    let mut valid = build_inrt_call_module(
+        JOIN_STRINGS,
+        vec![parts, Expr::StringLit(",".into())],
+        Typ::String,
+    );
+    let Decl::Function { body, .. } = &mut valid.decls[0] else {
+        unreachable!()
+    };
+    body.insert(
+        0,
+        Stmt::Let(
+            "items".into(),
+            Some(Typ::Array(Box::new(Typ::String))),
+            Expr::ArrayLit(vec![Expr::StringLit("a".into())]),
+        ),
+    );
+    assert!(verify_for_entry(&valid, "main").ok);
+    lower_module(&valid, "main", NativeLinkage::Executable).unwrap();
+    x86_64_lower::lower_module(&valid, "main").unwrap();
+
+    for marker in [SLICE_FROM, JOIN_STRINGS] {
+        let mut global = valid.clone();
+        global.decls.push(Decl::Global {
+            name: marker.into(),
+            typ: Typ::Int,
+            init: Some(Box::new(Expr::IntLit(1))),
+            mutable: true,
+            constant_value: false,
+        });
+        let mut param = valid.clone();
+        let Decl::Function { params, .. } = &mut param.decls[0] else {
+            unreachable!()
+        };
+        params.push((marker.into(), Typ::Int));
+        let mut local = valid.clone();
+        let Decl::Function { body, .. } = &mut local.decls[0] else {
+            unreachable!()
+        };
+        body.insert(0, Stmt::Let(marker.into(), Some(Typ::Int), Expr::IntLit(1)));
+        for module in [global, param, local] {
+            let report = verify_for_entry(&module, "main");
+            assert_eq!(
+                report.reason_code.as_deref(),
+                Some("invalid-slice"),
+                "{module:?}"
+            );
+            assert!(
+                lower_module(&module, "main", NativeLinkage::Executable).is_err(),
+                "{module:?}"
+            );
+            assert!(
+                x86_64_lower::lower_module(&module, "main").is_err(),
+                "{module:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn inrt_call_emits_bl_placeholder() {
     let m = build_inrt_call_module(
         "__inrt_str_len",

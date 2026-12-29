@@ -2458,11 +2458,13 @@ fn check_expr_with_array_borrow(
         }
         Expr::Call { callee, args, .. } => {
             if let Expr::Ident(name) = callee.as_ref() {
-                if name == crate::core_ir::rust_arrays::JOIN_STRINGS {
-                    if facts.declared_functions.contains(name.as_str())
+                let shadowed = || {
+                    facts.declared_functions.contains(name.as_str())
+                        || facts.globals.contains_key(name.as_str())
                         || env.contains_key(name)
-                        || args.len() != 2
-                    {
+                };
+                if name == crate::core_ir::rust_arrays::JOIN_STRINGS {
+                    if shadowed() || args.len() != 2 {
                         return Err((
                             "invalid-slice".into(),
                             "invalid private Rust slice join".into(),
@@ -2487,10 +2489,7 @@ fn check_expr_with_array_borrow(
                     return Ok(());
                 }
                 if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(name) {
-                    if facts.declared_functions.contains(name.as_str())
-                        || env.contains_key(name)
-                        || args.len() != arity
-                    {
+                    if shadowed() || args.len() != arity {
                         return Err((
                             "invalid-slice".into(),
                             "invalid private Rust slice operation".into(),
