@@ -82,6 +82,9 @@ impl TypeChecker {
             .collect();
         let mut proofs = HashMap::new();
         let mut edges = HashMap::new();
+        // Only a complete walk from a root is reusable. A recursive field
+        // can see a partial result while its enclosing type is still active.
+        let roots = RefCell::new(HashMap::<String, Option<ResolutionFailure>>::new());
         for decl in &mut view {
             let name = match decl {
                 Decl::Function { name, .. } | Decl::Global { name, .. } => name.clone(),
@@ -94,7 +97,12 @@ impl TypeChecker {
             crate::core_bindings::rewrite_nominal_names_with_candidates(
                 std::slice::from_mut(decl),
                 &|name| {
-                    let proof = facts.type_proof(&Typ::Named(name.into()), &mut HashSet::new());
+                    let mut roots = roots.borrow_mut();
+                    let proof = roots.get(name).cloned().unwrap_or_else(|| {
+                        let proof = facts.type_proof(&Typ::Named(name.into()), &mut HashSet::new());
+                        roots.insert(name.into(), proof.clone());
+                        proof
+                    });
                     let previous = result.take();
                     *result.borrow_mut() = prefer(previous, proof);
                     None
@@ -145,11 +153,13 @@ impl TypeChecker {
         decls: &[Decl],
     ) -> HashMap<String, ResolutionFailure> {
         let mut proofs = self.typed_proof_nodes(decls);
-        proofs.retain(|name, _| {
-            !decls
-                .iter()
-                .any(|decl| matches!(decl, Decl::Global { name: global, .. } if global == name))
-        });
+        if !proofs.is_empty() {
+            for decl in decls {
+                if let Decl::Global { name, .. } = decl {
+                    proofs.remove(name);
+                }
+            }
+        }
         proofs
     }
 
@@ -157,12 +167,16 @@ impl TypeChecker {
     /// dependencies on other globals and callable bodies.
     pub(crate) fn typed_proof_globals(&self, decls: &[Decl]) -> HashMap<String, ResolutionFailure> {
         let mut proofs = self.typed_proof_nodes(decls);
-        proofs.retain(|name, _| {
-            decls
-                .iter()
-                .any(|decl| matches!(decl, Decl::Global { name: global, .. } if global == name))
-        });
-        proofs
+        if proofs.is_empty() {
+            return proofs;
+        }
+        decls
+            .iter()
+            .filter_map(|decl| match decl {
+                Decl::Global { name, .. } => proofs.remove_entry(name),
+                _ => None,
+            })
+            .collect()
     }
 }
 #[cfg(test)]
@@ -180,6 +194,31 @@ mod tests {
     fn invalid() -> Typ {
         ResolutionFailure::Invalid("cycle".into()).typ()
     }
+    #[test]
+    fn recursive_fields_are_checked_again_as_independent_roots() {
+        let a = Typ::Named("A".into());
+        let b = Typ::Named("B".into());
+        let decls = [
+            Decl::Struct {
+                name: "A".into(),
+                fields: vec![("other".into(), b.clone()), ("bad".into(), invalid())],
+                type_params: vec![],
+            },
+            Decl::Struct {
+                name: "B".into(),
+                fields: vec![("back".into(), a.clone())],
+                type_params: vec![],
+            },
+            function("first", a, vec![]),
+            function("second", b.clone(), vec![]),
+            function("third", b, vec![]),
+        ];
+        let proofs = TypeChecker::new().typed_proof_functions(&decls);
+        for name in ["first", "second", "third"] {
+            assert!(proofs[name].is_invalid(), "{name}");
+        }
+    }
+
     #[test]
     fn recursive_proofs_follow_schemas_closures_and_real_globals_but_not_unrelated_roots() {
         let boxed = Typ::Named("Boxed".into());
