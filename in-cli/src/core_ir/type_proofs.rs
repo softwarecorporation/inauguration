@@ -3,7 +3,8 @@ use super::Typ;
 const PREFIX: &str = "#rust-associated-type-proof:";
 const STEM: &str = "#rust-associated-type-proof";
 const LEGACY: &str = "#unsupported-rust-associated-type";
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The smallest failure wins: invalid before unsupported, then lexical message order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ResolutionFailure {
     Invalid(String),
     Unsupported(String),
@@ -60,15 +61,7 @@ pub(crate) fn prefer_failure(
 ) -> Option<ResolutionFailure> {
     match (left, right) {
         (None, value) | (value, None) => value,
-        (Some(left), Some(right)) => {
-            if right.is_invalid() && !left.is_invalid()
-                || right.is_invalid() == left.is_invalid() && right.message() < left.message()
-            {
-                Some(right)
-            } else {
-                Some(left)
-            }
-        }
+        (Some(left), Some(right)) => Some(left.min(right)),
     }
 }
 
