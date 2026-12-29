@@ -1267,6 +1267,82 @@ fn rust_item_macros_refuse_ambiguity_and_receiver_capture() {
 }
 
 #[test]
+fn rust_box_as_ref_borrows_only_known_records() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("box-as-ref.rs");
+    let valid = [
+        "struct Wrap{row:Box<Row>}fn view(w:&Wrap)->&Row{w.row.as_ref()}fn main()->i64{let w=Wrap{row:Box::new(Row{left:13,right:29})};let r=view(&w);r.left+r.right}",
+        "fn read(row:&Row)->i64{row.left+row.right}fn main()->i64{let b=Box::new(Row{left:13,right:29});read(b.as_ref())}",
+        "fn view(b:&Box<Row>)->&Row{b.as_ref()}fn main()->i64{let b=Box::new(Row{left:13,right:29});let r=view(&b);r.left+r.right}",
+        "fn view(b:&mut Box<Row>)->&Row{b.as_ref()}fn main()->i64{let mut b=Box::new(Row{left:13,right:29});let n=view(&mut b).left;n+b.as_ref().right}",
+        "static mut CALLS:i64=0;fn make()->Box<Row>{unsafe{CALLS+=1;}Box::new(Row{left:7,right:41})}fn main()->i64{let n=make().as_ref().right;n+unsafe{CALLS}}",
+        "enum Cell{Number{value:i64},Empty}fn read(b:&Box<Cell>)->i64{match b.as_ref(){Cell::Number{value}=>*value,Cell::Empty=>7,_=>9}}fn main()->i64{let b=Box::new(Cell::Number{value:42});read(&b)}",
+        "trait Read{fn as_ref(&self)->i64;}impl Read for Box<Row>{fn as_ref(&self)->i64{42}}fn main()->i64{let b=Box::new(Row{left:3,right:7});b.as_ref()}",
+        "impl Row{fn as_ref(&self)->i64{7}}fn main()->i64{let b=Box::new(Row{left:3,right:42});b.as_ref().right}",
+    ];
+    let invalid = [
+        "fn main()->i64{let b=Box::new(Row{left:13,right:29});b.as_ref(7).right}",
+        "fn main()->i64{let b=Box::new(Unknown{value:7});let r=b.as_ref();42}",
+        "struct Empty{}fn main()->i64{let b=Box::new(Empty{});let r=b.as_ref();42}",
+        "fn main()->i64{let b=Box::new(42i64);let r=b.as_ref();42}",
+        "fn main()->i64{let b=Box::new(Box::new(Row{left:13,right:29}));let r=b.as_ref();42}",
+        "fn main()->i64{let b=Box::new((13i64,29i64));let r=b.as_ref();42}",
+        "fn main()->i64{let b=Box::new(Some(42i64));let r=b.as_ref();42}",
+        "fn main()->i64{let map=std::collections::BTreeMap::<u64,bool>::new();let b=Box::new(map);let r=b.as_ref();42}",
+        "fn main()->i64{let row=Row{left:13,right:29};let b=Box::new(&row);let r=b.as_ref();42}",
+        "fn main()->i64{let row=Row{left:13,right:29};let r=row.as_ref();42}",
+        "struct Other{left:i64,right:i64}fn read(other:&Other)->i64{other.right}fn main()->i64{let b=Box::new(Row{left:3,right:42});read(b.as_ref())}",
+        "fn take(row:Row)->i64{row.right}fn main()->i64{let b=Box::new(Row{left:7,right:42});take(b.as_ref())}",
+        "fn write(row:&mut Row){row.right=42;}fn main()->i64{let b=Box::new(Row{left:3,right:7});write(b.as_ref());b.right}",
+        "impl Row{fn write(&mut self){self.right=42;}}fn main()->i64{let b=Box::new(Row{left:3,right:7});let r=b.as_ref();r.write();b.right}",
+        "fn main()->i64{let b=Box::new(Row{left:3,right:7});let r=b.as_ref();r.right=42;r.right}",
+        "struct Wrap{row:Row}fn main()->i64{let b=Box::new(Wrap{row:Row{left:3,right:7}});let r=b.as_ref();r.row.right=42;r.row.right}",
+        "struct Bag{items:Vec<i64>}fn main()->i64{let b=Box::new(Bag{items:vec![3,7]});let r=b.as_ref();r.items[1]=42;r.items[1]}",
+        "struct Wrap{row:Row}fn write(row:&mut Row){row.right=42;}fn main()->i64{let b=Box::new(Wrap{row:Row{left:3,right:7}});let r=b.as_ref();write(&mut r.row);r.row.right}",
+        "struct Wrap{row:Box<Row>}trait Take{fn as_ref(self)->i64;}impl Take for Box<Row>{fn as_ref(self)->i64{42}}fn take(w:&Wrap)->i64{w.row.as_ref()}fn main()->i64{let w=Wrap{row:Box::new(Row{left:3,right:7})};take(&w)}",
+        "trait A{fn as_ref(&self)->i64;}impl A for Box<Row>{fn as_ref(&self)->i64{7}}trait B{fn as_ref(&self)->i64;}impl B for Box<Row>{fn as_ref(&self)->i64{11}}fn main()->i64{let b=Box::new(Row{left:3,right:7});let r=b.as_ref();42}",
+    ];
+    let cases = invalid
+        .into_iter()
+        .map(|body| (body, false))
+        .chain(valid.into_iter().map(|body| (body, true)));
+    for (body, accepted) in cases {
+        let source = format!("struct Row{{left:i64,right:i64}}{body}");
+        fs::write(&path, &source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("box-as-ref-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                report.external_invocations.is_empty(),
+                "{source}: {report:?}"
+            );
+            assert_eq!(report.success, accepted, "{source}: {report:?}");
+            if !accepted {
+                assert!(!report.execution_started, "{source}: {report:?}");
+                assert!(!out.exists(), "{source}: {report:?}");
+            } else if target == CompileTarget::Jit {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn rust_borrowed_record_parameters_preserve_caller_storage() {
     if !super::jit::host_supports_jit() {
         return;

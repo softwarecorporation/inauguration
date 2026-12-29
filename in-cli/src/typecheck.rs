@@ -381,6 +381,25 @@ impl Facts {
             if crate::core_ir::rust_references::decode(ty).is_some_and(|view| view.mutable))
     }
 
+    // Generated container layouts also appear in `structs`. They are not
+    // declarations of source records with a proven aggregate borrow ABI.
+    fn is_record(&self, typ: &Typ) -> bool {
+        let Typ::Named(name) = typ else { return false };
+        !name.starts_with('#')
+            && self
+                .structs
+                .get(name)
+                .is_some_and(|fields| !fields.is_empty())
+            && crate::core_ir::tuples::fields(name).is_none()
+            && crate::core_ir::rust_options::payload(name).is_none()
+            && crate::core_ir::rust_boxes::payload(name).is_none()
+    }
+
+    fn is_shared_record(&self, typ: &Typ) -> bool {
+        matches!(typ, Typ::Named(name) if crate::core_ir::rust_references::decode(name)
+            .is_some_and(|reference| !reference.mutable && self.is_record(&reference.referent)))
+    }
+
     /// Project a single Box only for an unambiguous inherent `fn method(&self, ...)`.
     fn boxed_shared_method(&self, owner: &str, method: &str, arity: usize) -> Option<&str> {
         let Typ::Named(payload) = crate::core_ir::rust_boxes::payload(owner)? else {
@@ -1352,18 +1371,10 @@ impl TypeChecker {
         )
         .c_kind
     }
-    fn borrowed_place(&self, expr: &Expr, facts: &Facts, env: &HashMap<String, Typ>) -> bool {
-        if self
-            .expr_type(expr, facts, env)
-            .as_ref()
-            .is_some_and(crate::core_ir::rust_references::has_reference_proof)
-        {
-            return true;
-        }
-        match expr {
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.borrowed_place(base, facts, env)
-            }
+
+    fn place_projections(expr: &Expr) -> impl Iterator<Item = &Expr> {
+        std::iter::successors(Some(expr), |place| match *place {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => Some(base.as_ref()),
             Expr::Unary { op, expr }
                 if matches!(
                     op.as_str(),
@@ -1371,10 +1382,10 @@ impl TypeChecker {
                         | crate::core_ir::rust_references::VIEW_READ
                 ) =>
             {
-                self.borrowed_place(expr, facts, env)
+                Some(expr.as_ref())
             }
-            _ => false,
-        }
+            _ => None,
+        })
     }
 
     fn mutable_receiver_place(
@@ -1386,26 +1397,36 @@ impl TypeChecker {
     ) -> bool {
         // A mutable reference grants write access without `let mut`. A shared
         // reference anywhere along the projection forbids it, even on `mut b`.
-        let mut typ = self.expr_type(place, facts, env);
-        while let Some(Typ::Named(name)) = typ
-            && let Some(reference) = crate::core_ir::rust_references::decode(&name)
-        {
-            if !reference.mutable {
-                return false;
+        for projection in Self::place_projections(place) {
+            let mut typ = self.expr_type(projection, facts, env);
+            while let Some(Typ::Named(name)) = typ
+                && let Some(reference) = crate::core_ir::rust_references::decode(&name)
+            {
+                if !reference.mutable {
+                    return false;
+                }
+                writable = true;
+                typ = Some(reference.referent);
             }
-            writable = true;
-            typ = Some(reference.referent);
+            if matches!(projection, Expr::Ident(_)) {
+                return writable;
+            }
         }
-        match place {
-            Expr::Ident(_) => writable,
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.mutable_receiver_place(base, facts, env, writable)
-            }
-            Expr::Unary { op, expr } if op == "*" || op == crate::core_ir::rust_boxes::DEREF => {
-                self.mutable_receiver_place(expr, facts, env, writable)
-            }
-            // A temporary owns its storage for the duration of the call.
-            _ => true,
+        // A temporary owns its storage for the duration of the call.
+        true
+    }
+
+    fn check_record_write(&self, base: &mut Expr, facts: &Facts, env: &HashMap<String, Typ>) {
+        if Self::place_projections(base)
+            .filter_map(|place| self.expr_type(place, facts, env))
+            .any(|typ| facts.is_shared_record(&typ))
+        {
+            *base = Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                    "cannot write through a shared record reference".into(),
+                )
+                .symbol(),
+            );
         }
     }
 
@@ -1423,6 +1444,27 @@ impl TypeChecker {
         } = scope;
         let mut value_type = None;
         let expected = context.expected();
+        // Keep the dereference visible so place lowering stages a temporary
+        // Box once, before reading its allocation address.
+        let borrow_box = |receiver| Expr::Unary {
+            op: crate::core_ir::rust_references::SHARED_VALUE.into(),
+            expr: Box::new(crate::core_ir::rust_boxes::dereference(receiver)),
+        };
+        // Resolve before arguments can move a borrowed field or index stores
+        // spill their base and lose the shared receiver's source proof.
+        if let Expr::Call { callee, args } = expr
+            && facts.unary_methods.is_none()
+            && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_ref"))
+            && let [receiver] = args.as_slice()
+            && let Some(receiver) = self.expr_type(receiver, facts, env)
+            && let Some(owner) = crate::core_ir::rust_references::receiver_identity(&receiver)
+            && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+            && let Some(payload) = crate::core_ir::rust_boxes::payload(owner)
+            && facts.is_record(&payload)
+            && facts.implementations_of(owner, "as_ref").is_empty()
+        {
+            *expr = borrow_box(args.remove(0));
+        }
         if let Expr::Unary { op, expr: inner } = expr
             && op == "*"
             && let Some(Typ::Named(reference)) = self.expr_type(inner, facts, env)
@@ -1488,7 +1530,9 @@ impl TypeChecker {
         }
         if !matches!(context, ValueContext::Place)
             && matches!(self.expr_type(expr, facts, env), Some(Typ::Named(name)) if crate::core_ir::rust_boxes::payload(&name).is_some())
-            && self.borrowed_place(expr, facts, env)
+            && Self::place_projections(expr)
+                .filter_map(|place| self.expr_type(place, facts, env))
+                .any(|typ| crate::core_ir::rust_references::has_reference_proof(&typ))
         {
             let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
                 "cannot move a Box through a borrowed reference".into(),
@@ -1531,7 +1575,23 @@ impl TypeChecker {
         if let Some(expected) = expected
             && let Some(actual) = self.expr_type(expr, facts, env)
         {
-            crate::core_ir::rust_boxes::coerce(expr, expected, &actual);
+            // The runtime layout alone cannot distinguish `&Row` from `Row`
+            // or `&mut Row`. Check the source proof on actual transfer edges.
+            if context.destination()
+                && let Typ::Named(name) = expected
+                && facts.is_shared_record(&actual)
+                && (facts.is_record(expected)
+                    || crate::core_ir::rust_references::decode(name).is_some_and(|r| r.mutable))
+            {
+                *expr = Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        "cannot use a shared record reference as an owned or mutable record".into(),
+                    )
+                    .symbol(),
+                );
+            } else {
+                crate::core_ir::rust_boxes::coerce(expr, expected, &actual);
+            }
         }
         let mut scoped_result = None;
         let mut live = Vec::new();
@@ -1826,6 +1886,11 @@ impl TypeChecker {
                     context: operand,
                 },
             );
+            if op == crate::core_ir::rust_references::MUTABLE_VALUE
+                && let Expr::Field { base, .. } | Expr::Index { base, .. } = expr.as_mut()
+            {
+                self.check_record_write(base, facts, env);
+            }
             let inner = resolved.c_kind;
             if crate::core_ir::rust_arrays::value_length(op).is_some() {
                 resolved_values = resolved.values;
@@ -2334,16 +2399,19 @@ impl TypeChecker {
                 core_ir::INDEX_ASSIGN_VALUE_FIRST
                     | core_ir::INDEX_MODIFY_VALUE_FIRST
                     | core_ir::INDEX_MODIFY_PLACE_FIRST
-            ) && let Some(Typ::Named(base)) = args
-                .first()
-                .and_then(|base| self.expr_type(base, facts, env))
-                && let Some(reference) = rust_references::decode(&base)
-                && !reference.mutable
-                && matches!(reference.referent, Typ::Array(_))
+            ) && let Some(base) = args.first_mut()
             {
-                *name =
-                    ResolutionFailure::Invalid("cannot write through a shared Rust slice".into())
-                        .symbol();
+                self.check_record_write(base, facts, env);
+                if let Some(Typ::Named(base)) = self.expr_type(base, facts, env)
+                    && let Some(reference) = rust_references::decode(&base)
+                    && !reference.mutable
+                    && matches!(reference.referent, Typ::Array(_))
+                {
+                    *name = ResolutionFailure::Invalid(
+                        "cannot write through a shared Rust slice".into(),
+                    )
+                    .symbol();
+                }
             }
         }
         if policy == ResolvePolicy::RustTraitMethods
@@ -3084,14 +3152,11 @@ impl TypeChecker {
         {
             let providers = facts.implementations_of(owner, method);
             let failure = match providers {
-                [] if let Some(target) = facts.boxed_shared_method(owner, method, args.len()) => {
-                    // Keep the dereference visible so place lowering stages a
-                    // temporary Box once, before reading its allocation address.
+                [] if method != "as_ref"
+                    && let Some(target) = facts.boxed_shared_method(owner, method, args.len()) =>
+                {
                     let receiver = std::mem::replace(&mut args[0], Expr::UnitLit);
-                    args[0] = Expr::Unary {
-                        op: crate::core_ir::rust_references::SHARED_VALUE.into(),
-                        expr: Box::new(crate::core_ir::rust_boxes::dereference(receiver)),
-                    };
+                    args[0] = borrow_box(receiver);
                     **callee = Expr::Ident(target.into());
                     None
                 }
@@ -3775,6 +3840,7 @@ impl TypeChecker {
                         self.resolve_policy_vector_allocation(policy, value, &expected, facts);
                     }
                     self.resolve_typed_expr(base, facts, env, policy, return_type);
+                    self.check_record_write(base, facts, env);
                     if policy.destinations() {
                         let expected = self.expr_type(
                             &Expr::Field {
