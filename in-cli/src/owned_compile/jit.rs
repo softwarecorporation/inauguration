@@ -9,7 +9,7 @@ use crate::native_emit::{self, NativeLinkage, antidecomp, lower, x86_64_lower};
 
 use super::native::NativeCompileResult;
 use super::report::jobs_for_request;
-use super::{EvalValue, OwnedCompileRequest};
+use super::{CompileTarget, EvalValue, OwnedCompileRequest, OwnedEmit};
 
 /// Which register or pointer the entry's result has to be read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,8 +459,68 @@ pub(super) fn compile_jit_with_execution_state(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecutionAbiTarget {
+    Aarch64,
+    X86_64,
+    Unsupported,
+}
+
+impl ExecutionAbiTarget {
+    pub(super) fn host() -> Self {
+        if cfg!(target_arch = "x86_64") {
+            Self::X86_64
+        } else if cfg!(target_arch = "aarch64") {
+            Self::Aarch64
+        } else {
+            Self::Unsupported
+        }
+    }
+
+    pub(super) fn for_triple(triple: Option<&str>) -> Self {
+        let Some(triple) = triple else {
+            return Self::host();
+        };
+        let arch = triple.split('-').next().unwrap_or("");
+        match arch {
+            "aarch64" | "arm64" | "arm64e" if !triple.ends_with("_ilp32") => Self::Aarch64,
+            "x86_64" | "x86_64h" if !triple.ends_with("x32") => Self::X86_64,
+            _ => Self::Unsupported,
+        }
+    }
+
+    pub(super) fn for_request(request: &OwnedCompileRequest) -> Self {
+        if request.target == CompileTarget::Jit {
+            return Self::host();
+        }
+        if matches!(request.emit, Some(OwnedEmit::Sci { .. })) {
+            let triple = request
+                .target_triple
+                .as_deref()
+                .unwrap_or("x86_64-unknown-none");
+            return match Self::for_triple(Some(triple)) {
+                Self::X86_64 => Self::X86_64,
+                _ => Self::Unsupported,
+            };
+        }
+        Self::for_triple(request.target_triple.as_deref())
+    }
+}
+
 pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, requested: &str) -> bool {
+    rust_entry_can_execute_for_target(module, entry, requested, ExecutionAbiTarget::host())
+}
+
+pub(super) fn rust_entry_can_execute_for_target(
+    module: &UnifiedModule,
+    entry: &str,
+    requested: &str,
+    target: ExecutionAbiTarget,
+) -> bool {
     use crate::core_ir::Typ;
+    if target == ExecutionAbiTarget::Unsupported {
+        return false;
+    }
     let scalar = |typ: &Typ| {
         matches!(
             typ.canonical(),
@@ -603,22 +663,26 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         {
             return false;
         }
-        let layout = if cfg!(target_arch = "x86_64") {
-            crate::native_emit::struct_layout::x86_fields(&return_structs, &name)
-        } else {
-            crate::native_emit::struct_layout::arm_fields(&return_structs, &name)
+        let layout = match target {
+            ExecutionAbiTarget::X86_64 => {
+                crate::native_emit::struct_layout::x86_fields(&return_structs, &name)
+            }
+            ExecutionAbiTarget::Aarch64 => {
+                crate::native_emit::struct_layout::arm_fields(&return_structs, &name)
+            }
+            ExecutionAbiTarget::Unsupported => return false,
         };
         layout.is_ok_and(|fields| {
             // ARM returns words in x0..x7; x86 stages words in a u16-offset frame.
-            let max_words = if cfg!(target_arch = "x86_64") {
-                usize::from(u16::MAX) / 8
-            } else {
-                8
+            let max_words = match target {
+                ExecutionAbiTarget::X86_64 => usize::from(u16::MAX) / 8,
+                ExecutionAbiTarget::Aarch64 => 8,
+                ExecutionAbiTarget::Unsupported => return false,
             };
             fields.len() <= max_words
                 && fields.iter().all(|(_, typ)| {
                     (scalar(typ) && typ.canonical() != Typ::Void)
-                        || (cfg!(target_arch = "x86_64")
+                        || (target == ExecutionAbiTarget::X86_64
                             && matches!(typ.canonical(), Typ::Vector(_)))
                 })
         })
@@ -627,9 +691,6 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
         Decl::Function { params, ret, .. } => {
             if !supported_return(ret) {
                 return false;
-            }
-            if params.iter().all(|(_, typ)| internal_parameter(typ)) {
-                return true;
             }
             // Aggregate fields may carry a known vector header. Standalone
             // vectors of records still require their own element-transfer ABI.
@@ -646,53 +707,59 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
             }) {
                 return false;
             }
-            if cfg!(target_arch = "x86_64") {
-                // Each named argument is staged through the backend's scalar-field
-                // pointer ABI, including receivers; unsupported fields stay compile-only.
-                return params.len() <= 16
-                    && params.iter().all(|(_, typ)| {
-                        if internal_parameter(typ) {
-                            return true;
-                        }
-                        let Typ::Named(name) = typ.canonical() else {
-                            return false;
-                        };
-                        crate::native_emit::struct_layout::x86_fields(&return_structs, &name)
-                            .is_ok_and(|fields| {
-                                fields.len() <= usize::from(u16::MAX) / 8
-                                    && fields.iter().all(|(_, field)| {
-                                        (scalar(field) && field.canonical() != Typ::Void)
-                                            || matches!(field.canonical(), Typ::Vector(_))
-                                    })
-                            })
-                    });
-            }
-            if !cfg!(target_arch = "aarch64") {
-                return false;
-            }
-            let words = params.iter().try_fold(0usize, |total, (name, typ)| {
-                // A validated array parameter is a pointer/length pair. It
-                // cannot straddle x7 and the stack. This says nothing about
-                // arrays stored inside an aggregate or returned by the callee.
-                if matches!(typ.canonical(), Typ::Array(_)) {
-                    return (total != 7).then_some(total + 2);
+            match target {
+                ExecutionAbiTarget::X86_64 => {
+                    // Each argument occupies one x86_64 call slot (max 16);
+                    // named arguments are staged through the scalar-field
+                    // pointer ABI, including receivers; unsupported fields stay compile-only.
+                    params.len() <= 16
+                        && params.iter().all(|(_, typ)| {
+                            if internal_parameter(typ) {
+                                return true;
+                            }
+                            let Typ::Named(name) = typ.canonical() else {
+                                return false;
+                            };
+                            crate::native_emit::struct_layout::x86_fields(&return_structs, &name)
+                                .is_ok_and(|fields| {
+                                    fields.len() <= usize::from(u16::MAX) / 8
+                                        && fields.iter().all(|(_, field)| {
+                                            (scalar(field) && field.canonical() != Typ::Void)
+                                                || matches!(field.canonical(), Typ::Vector(_))
+                                        })
+                                })
+                        })
                 }
-                let layout = layout_words(
-                    typ,
-                    &structs,
-                    &mut std::collections::HashSet::new(),
-                    &mut std::collections::HashSet::new(),
-                )?;
-                let words = if (name == "self" && matches!(typ.canonical(), Typ::Named(_)))
-                    || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
-                {
-                    1
-                } else {
-                    layout
-                };
-                total.checked_add(words)
-            });
-            words.is_some_and(|words| words <= 32)
+                ExecutionAbiTarget::Aarch64 => {
+                    let words = params.iter().try_fold(0usize, |total, (name, typ)| {
+                        if typ.canonical() == Typ::Void {
+                            return Some(total);
+                        }
+                        // A validated array parameter is a pointer/length pair. It
+                        // cannot straddle x7 and the stack. This says nothing about
+                        // arrays stored inside an aggregate or returned by the callee.
+                        if matches!(typ.canonical(), Typ::Array(_)) {
+                            return (total != 7).then(|| total.checked_add(2)).flatten();
+                        }
+                        let layout = layout_words(
+                            typ,
+                            &structs,
+                            &mut std::collections::HashSet::new(),
+                            &mut std::collections::HashSet::new(),
+                        )?;
+                        let words = if (name == "self" && matches!(typ.canonical(), Typ::Named(_)))
+                            || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
+                        {
+                            1
+                        } else {
+                            layout
+                        };
+                        total.checked_add(words)
+                    });
+                    words.is_some_and(|words| words <= 32)
+                }
+                ExecutionAbiTarget::Unsupported => false,
+            }
         }
         _ => true,
     })
@@ -882,6 +949,374 @@ mod tests {
         };
         *ret = Typ::Named("Entry".into());
         assert!(!rust_entry_can_execute(&aggregate_entry, "main", "main"));
+    }
+
+    #[test]
+    fn scalar_and_slice_helpers_without_receivers_enforce_target_abi_boundaries() {
+        let scalar_helper = |count: usize| {
+            let params = (0..count)
+                .map(|i| format!("a{i}:i64"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let args = (0..count)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let source = format!("fn take({params})->i64{{a0}} fn main()->i64{{take({args})}}");
+            crate::compiler::rust_front::parse_rust_source(&source).unwrap()
+        };
+        for (count, aarch64, x86_64) in [
+            (16, true, true),
+            (17, true, false),
+            (32, true, false),
+            (33, false, false),
+        ] {
+            let module = scalar_helper(count);
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::Aarch64
+                ),
+                aarch64,
+                "{count} scalar params on aarch64"
+            );
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::X86_64
+                ),
+                x86_64,
+                "{count} scalar params on x86_64"
+            );
+            assert!(!rust_entry_can_execute_for_target(
+                &module,
+                "main",
+                "main",
+                ExecutionAbiTarget::Unsupported
+            ));
+        }
+
+        let slice_helper = |prefix: usize, slice_ty: &str, slice_arg: &str, body: &str| {
+            let mut params: Vec<String> = (0..prefix).map(|i| format!("a{i}:i64")).collect();
+            params.push(format!("items:{slice_ty}"));
+            let mut args: Vec<String> = (0..prefix).map(|i| i.to_string()).collect();
+            args.push(slice_arg.to_string());
+            let source = format!(
+                "fn take({})->i64{{{body}}} fn main()->i64{{take({})}}",
+                params.join(","),
+                args.join(",")
+            );
+            crate::compiler::rust_front::parse_rust_source(&source).unwrap()
+        };
+        for (prefix, aarch64, x86_64) in [
+            (6, true, true),
+            (7, false, true),
+            (8, true, true),
+            (15, true, true),
+            (16, true, false),
+            (30, true, false),
+            (31, false, false),
+        ] {
+            let module = slice_helper(prefix, "&[i64]", "&[42]", "items[0]");
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::Aarch64
+                ),
+                aarch64,
+                "{prefix} scalars + &[i64] on aarch64"
+            );
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::X86_64
+                ),
+                x86_64,
+                "{prefix} scalars + &[i64] on x86_64"
+            );
+        }
+        for (slice_ty, slice_arg, body) in [
+            ("&[&str]", "&[\"ok\"]", "a0"),
+            ("[i64;2]", "[20i64,22i64]", "items[0]"),
+        ] {
+            let straddling = slice_helper(7, slice_ty, slice_arg, body);
+            assert!(!rust_entry_can_execute_for_target(
+                &straddling,
+                "main",
+                "main",
+                ExecutionAbiTarget::Aarch64
+            ));
+            assert!(rust_entry_can_execute_for_target(
+                &straddling,
+                "main",
+                "main",
+                ExecutionAbiTarget::X86_64
+            ));
+            let stacked = slice_helper(8, slice_ty, slice_arg, body);
+            assert!(rust_entry_can_execute_for_target(
+                &stacked,
+                "main",
+                "main",
+                ExecutionAbiTarget::Aarch64
+            ));
+        }
+
+        let vector_helper = |vectors: usize, scalars: usize| {
+            let mut params: Vec<String> = (0..vectors).map(|i| format!("v{i}:Vec<i64>")).collect();
+            params.extend((0..scalars).map(|i| format!("s{i}:i64")));
+            let mut args: Vec<String> = (0..vectors).map(|_| "vec![42]".to_string()).collect();
+            args.extend((0..scalars).map(|i| i.to_string()));
+            let source = format!(
+                "fn take({})->i64{{v0[0]}} fn main()->i64{{take({})}}",
+                params.join(","),
+                args.join(",")
+            );
+            crate::compiler::rust_front::parse_rust_source(&source).unwrap()
+        };
+        for (vectors, scalars, aarch64, x86_64) in [
+            (10, 2, true, true),
+            (11, 0, false, true),
+            (1, 15, true, true),
+            (1, 16, true, false),
+        ] {
+            let module = vector_helper(vectors, scalars);
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::Aarch64
+                ),
+                aarch64,
+                "{vectors} Vec<i64> + {scalars} i64 on aarch64"
+            );
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::X86_64
+                ),
+                x86_64,
+                "{vectors} Vec<i64> + {scalars} i64 on x86_64"
+            );
+        }
+
+        // Unit parameters take 0 ABI words on AArch64 and 1 argument slot on x86_64.
+        let unit_before_slice = crate::compiler::rust_front::parse_rust_source(
+            "fn take(u:(),a0:i64,a1:i64,a2:i64,a3:i64,a4:i64,a5:i64,items:&[i64])->i64{items[0]} fn main()->i64{take((),0,1,2,3,4,5,&[42])}",
+        )
+        .unwrap();
+        assert!(rust_entry_can_execute_for_target(
+            &unit_before_slice,
+            "main",
+            "main",
+            ExecutionAbiTarget::Aarch64
+        ));
+        assert!(rust_entry_can_execute_for_target(
+            &unit_before_slice,
+            "main",
+            "main",
+            ExecutionAbiTarget::X86_64
+        ));
+
+        for (scalars, x86_64) in [(15usize, true), (16usize, false)] {
+            let mut params = vec!["u:()".to_string()];
+            params.extend((0..scalars).map(|i| format!("a{i}:i64")));
+            let mut args = vec!["()".to_string()];
+            args.extend((0..scalars).map(|i| i.to_string()));
+            let source = format!(
+                "fn take({})->i64{{a0}} fn main()->i64{{take({})}}",
+                params.join(","),
+                args.join(",")
+            );
+            let module = crate::compiler::rust_front::parse_rust_source(&source).unwrap();
+            assert!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::Aarch64
+                ),
+                "unit + {scalars} scalars on aarch64"
+            );
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &module,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::X86_64
+                ),
+                x86_64,
+                "unit + {scalars} scalars on x86_64"
+            );
+        }
+    }
+
+    #[test]
+    fn execution_abi_target_honors_selected_executable_target() {
+        assert_eq!(
+            ExecutionAbiTarget::for_triple(None),
+            ExecutionAbiTarget::host()
+        );
+        for triple in [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "arm64e-apple-darwin",
+        ] {
+            assert_eq!(
+                ExecutionAbiTarget::for_triple(Some(triple)),
+                ExecutionAbiTarget::Aarch64,
+                "{triple}"
+            );
+        }
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "x86_64-unknown-none",
+            "x86_64h-apple-darwin",
+        ] {
+            assert_eq!(
+                ExecutionAbiTarget::for_triple(Some(triple)),
+                ExecutionAbiTarget::X86_64,
+                "{triple}"
+            );
+        }
+        for triple in [
+            "armv7-unknown-linux-gnueabihf",
+            "wasm32-unknown-unknown",
+            "i386-unknown-none",
+            "thumbv8m.main-none-eabi",
+            "riscv64gc-unknown-none-elf",
+            "aarch64-unknown-linux-gnu_ilp32",
+            "x86_64-unknown-linux-gnux32",
+        ] {
+            assert_eq!(
+                ExecutionAbiTarget::for_triple(Some(triple)),
+                ExecutionAbiTarget::Unsupported,
+                "{triple}"
+            );
+        }
+
+        let request = |target: CompileTarget,
+                       target_triple: Option<&str>,
+                       emit: Option<OwnedEmit>| OwnedCompileRequest {
+            path: std::path::PathBuf::from("test.rs"),
+            module_id: "test".into(),
+            parser: crate::parser_registry::ParserCli::Auto,
+            target,
+            entry: Some("main".into()),
+            out: None,
+            linkage: NativeLinkage::Executable,
+            target_triple: target_triple.map(str::to_owned),
+            jobs: 1,
+            debug: false,
+            profile: crate::emit_profile::EmitProfile::Default,
+            emit,
+            base: None,
+        };
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(
+                CompileTarget::Jit,
+                Some("x86_64-unknown-linux-gnu"),
+                None,
+            )),
+            ExecutionAbiTarget::host()
+        );
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(
+                CompileTarget::Jit,
+                Some("armv7-unknown-linux-gnueabihf"),
+                None,
+            )),
+            ExecutionAbiTarget::host()
+        );
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(CompileTarget::Native, None, None)),
+            ExecutionAbiTarget::host()
+        );
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(
+                CompileTarget::Native,
+                Some("x86_64-unknown-linux-gnu"),
+                None,
+            )),
+            ExecutionAbiTarget::X86_64
+        );
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(
+                CompileTarget::Native,
+                Some("aarch64-apple-darwin"),
+                None,
+            )),
+            ExecutionAbiTarget::Aarch64
+        );
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(
+                CompileTarget::Native,
+                Some("armv7-unknown-linux-gnueabihf"),
+                None,
+            )),
+            ExecutionAbiTarget::Unsupported
+        );
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(
+                CompileTarget::Native,
+                None,
+                Some(OwnedEmit::Sci { base: 0x1000 }),
+            )),
+            ExecutionAbiTarget::X86_64
+        );
+        assert_eq!(
+            ExecutionAbiTarget::for_request(&request(
+                CompileTarget::Native,
+                Some("aarch64-apple-darwin"),
+                Some(OwnedEmit::Sci { base: 0x1000 }),
+            )),
+            ExecutionAbiTarget::Unsupported
+        );
+
+        let parsed = crate::compiler::rust_front::parse_rust_source(
+            "struct Entry{value:i64} fn make()->Entry{Entry{value:42}} fn main()->i64{make().value}",
+        )
+        .unwrap();
+        for (words, aarch64, x86_64) in [(8, true, true), (9, false, true)] {
+            let mut changed = parsed.clone();
+            let Decl::Struct { fields, .. } = &mut changed.decls[0] else {
+                unreachable!()
+            };
+            *fields = (0..words)
+                .map(|index| (format!("field{index}"), crate::core_ir::Typ::Int))
+                .collect();
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &changed,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::Aarch64
+                ),
+                aarch64,
+                "{words} return words on aarch64"
+            );
+            assert_eq!(
+                rust_entry_can_execute_for_target(
+                    &changed,
+                    "main",
+                    "main",
+                    ExecutionAbiTarget::X86_64
+                ),
+                x86_64,
+                "{words} return words on x86_64"
+            );
+        }
     }
 
     #[test]

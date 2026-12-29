@@ -1644,6 +1644,7 @@ fn rust_borrowed_record_parameters_preserve_caller_storage() {
         "fn read(row:&Row)->i64{row.left+row.right}fn main()->i64{let rows=[Row{left:3,right:7},Row{left:11,right:17}];let mut sum=4;for row in rows.iter(){sum+=read(row);}sum}",
         "fn main()->i64{let mut rows=[Row{left:3,right:7},Row{left:11,right:17},Row{left:5,right:13}];for row in &mut rows{if row.left==3{continue;}update(row);break;}rows[0].right+rows[1].right+rows[2].right-6}",
         "fn apply(rows:&mut[Row;2]){for row in rows{update(row);}}fn main()->i64{let mut rows=[Row{left:3,right:7},Row{left:11,right:17}];apply(&mut rows);rows[0].right+rows[1].right+4}",
+        "fn apply(rows:&mut[Row])->i64{for row in &mut *rows{update(row);}let mut sum=4;for row in &*rows{sum+=row.right;}sum}fn main()->i64{let mut rows=[Row{left:3,right:7},Row{left:11,right:17}];apply(&mut rows)}",
         "fn read(row:&Row)->i64{row.left+row.right}fn sum(rows:&[Row;2])->i64{let mut result=4;for row in rows{result+=read(row);}result}fn main()->i64{let rows=[Row{left:3,right:7},Row{left:11,right:17}];sum(&rows)}",
         "impl Row{fn read(&self)->i64{self.right}}fn main()->i64{let b=Box::new(Row{left:7,right:42});b.read()}",
         "impl Row{fn read(&self)->i64{self.right}}fn get(b:&Box<Row>)->i64{b.read()}fn main()->i64{let b=Box::new(Row{left:7,right:42});get(&b)}",
@@ -1727,6 +1728,8 @@ fn rust_borrowed_record_parameters_preserve_caller_storage() {
     }
     for source in [
         "struct Row{left:i64,right:i64}fn apply<T>(row:&mut Row,tag:T){row.right=42;}fn main()->i64{let rows=[Row{left:3,right:7}];for row in &rows{apply(row,7u8);}42}",
+        "struct Row{n:i64}fn sum(rows:&[Row])->i64{let mut s=0;for row in &rows{s+=row.n;}s}fn main()->i64{sum(&[Row{n:42}])}",
+        "struct Row{n:i64}fn apply(rows:&[Row]){for row in &mut *rows{row.n=42;}}fn main()->i64{apply(&[Row{n:7}]);42}",
         "struct Row{left:i64,right:i64}fn apply(rows:&[Row;1]){for row in rows.iter_mut(){row.right=42;}}fn main()->i64{42}",
         "struct Row{left:i64,right:i64}fn main()->i64{let rows=[Row{left:3,right:7}];for row in rows.iter(7){row.right;}42}",
         "struct Row{n:i64}struct Other{n:i64}impl Other{fn read(&self)->i64{self.n}}fn main()->i64{let b=Box::new(Row{n:42});b.read()}",

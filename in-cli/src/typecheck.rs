@@ -4536,22 +4536,47 @@ impl TypeChecker {
                     }
                     let mut inner = env.clone();
                     if let crate::core_ir::LoopKind::For { binding } = kind {
+                        use crate::core_ir::rust_references::{self, ITER_MUTABLE, ITER_SHARED};
                         if let Some(iterator) = cond.as_mut()
                             && let Some(source @ Typ::Named(_)) =
                                 self.expr_type(iterator, facts, env)
                             && let Typ::Named(name) = &source
-                            && let Some(reference) = crate::core_ir::rust_references::decode(name)
+                            && let Some(reference) = rust_references::decode(name)
                         {
                             let op = if reference.mutable {
-                                crate::core_ir::rust_references::ITER_MUTABLE
+                                ITER_MUTABLE
                             } else {
-                                crate::core_ir::rust_references::ITER_SHARED
+                                ITER_SHARED
                             };
-                            if crate::core_ir::rust_references::iteration_type(op, source).is_some()
-                            {
+                            if rust_references::iteration_type(op, source).is_some() {
                                 *iterator = Expr::Unary {
                                     op: op.into(),
                                     expr: Box::new(std::mem::replace(iterator, Expr::UnitLit)),
+                                };
+                            } else if rust_references::iteration_type(
+                                ITER_SHARED,
+                                reference.referent,
+                            )
+                            .is_some()
+                            {
+                                // `&*rows` reuses the borrowed descriptor. `&rows` adds
+                                // a reference instead and is not an IntoIterator.
+                                *iterator = if let Expr::Unary { op: borrow, expr } = iterator
+                                    && rust_references::value_kind(borrow).is_some()
+                                    && let Expr::Unary { op: deref, expr } = sequence_place(expr)
+                                    && deref == "*"
+                                    && !matches!(expr.as_ref(), Expr::Unary { op, .. } if op == "*")
+                                    && self.expr_type(expr, facts, env).is_some_and(|typ| {
+                                        rust_references::iteration_type(op, typ).is_some()
+                                    }) {
+                                    Expr::Unary {
+                                        op: op.into(),
+                                        expr: std::mem::replace(expr, Box::new(Expr::UnitLit)),
+                                    }
+                                } else {
+                                    Expr::Ident(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                        "sequence iteration requires a compatible single borrow".into(),
+                                    ).symbol())
                                 };
                             }
                         }
@@ -6460,21 +6485,26 @@ impl TypeChecker {
     }
 }
 
+// The place marker can disappear once the borrowed value has a known type.
+fn sequence_place(value: &mut Expr) -> &mut Expr {
+    match value {
+        Expr::Call { callee, args }
+            if args.len() == 1
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
+        {
+            &mut args[0]
+        }
+        place => place,
+    }
+}
+
 // array-len borrows the descriptor itself. Remove only immediate shared
 // borrows, keeping the slice bounds or stored view that supplies its length.
 fn use_sequence_descriptor(source: &mut Expr) {
     while let Expr::Unary { op, expr } = source
         && op == crate::core_ir::rust_references::SHARED_VALUE
     {
-        *source = match expr.as_mut() {
-            Expr::Call { callee, args }
-                if args.len() == 1
-                    && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
-            {
-                args.remove(0)
-            }
-            place => std::mem::replace(place, Expr::UnitLit),
-        };
+        *source = std::mem::replace(sequence_place(expr), Expr::UnitLit);
     }
 }
 

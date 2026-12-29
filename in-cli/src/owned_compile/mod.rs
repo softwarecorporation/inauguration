@@ -753,7 +753,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         && (request.target == CompileTarget::Jit || request.linkage == NativeLinkage::Executable)
     {
         let entry = jit::resolve_jit_entry(&module, requested_entry);
-        jit::rust_entry_can_execute(&module, &entry, requested_entry).then_some(entry)
+        jit::rust_entry_can_execute_for_target(
+            &module,
+            &entry,
+            requested_entry,
+            jit::ExecutionAbiTarget::for_request(request),
+        )
+        .then_some(entry)
     } else {
         None
     };
