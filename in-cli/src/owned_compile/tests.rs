@@ -2460,6 +2460,85 @@ fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
 }
 
 #[test]
+fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for (source, expected) in [
+        (
+            r#"
+            static mut TRACE: i64 = 0;
+            type Maybe<T> = std::option::Option<T>;
+            fn next(ok: bool) -> Maybe<usize> {
+                unsafe { TRACE = TRACE * 10 + 1; }
+                if ok { Some(0usize) } else { None }
+            }
+            fn convert(ok: bool) -> Option<bool> {
+                let index = next(ok)?;
+                unsafe { TRACE = TRACE * 10 + 2; }
+                Some(index == 0usize)
+            }
+            fn main() -> i64 {
+                match convert(false) { Some(_) => return 7, None => {} }
+                let result = match convert(true) { Some(v) => v, None => false };
+                if result && unsafe { TRACE } == 112 { 42 } else { 8 }
+            }
+        "#,
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "fn read(x:Option<usize>)->Option<usize>{let v=x?;Some(v)}fn main()->i64{let x=if true{None}else{Some(42usize)};match read(x){Some(_)=>7,None=>42}}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "fn read(x:i64)->Option<usize>{let value=if x<0{None}else{Some(x as usize)};let index=value?;Some(index)}fn main()->i64{match read(42){Some(v)=>v as i64,None=>7}}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "fn get()->Result<Option<usize>,i64>{Ok(Some(42usize))}fn read()->Result<Option<usize>,i64>{let v=get()?;Ok(v)}fn main()->i64{let value=read();42}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "fn get()->Result<Option<usize>,i64>{Ok(Some(42usize))}fn read()->Option<usize>{let v=get()?;v}fn main(){let v=read();}",
+            None,
+        ),
+        (
+            "fn read(x:&Option<usize>)->Option<usize>{let v=x?;Some(v)}fn main(){let v=read(&Some(42usize));}",
+            None,
+        ),
+        (
+            "fn read(x:Option<usize>)->Result<Option<usize>,i64>{let v=x?;Ok(Some(v))}fn main(){let v=read(Some(1usize));}",
+            None,
+        ),
+        (
+            "struct Option{tag:bool,value:usize}fn read(x:Option)->std::option::Option<usize>{let v=x?;Some(v)}fn main(){let v=read(Option{tag:true,value:42});}",
+            None,
+        ),
+        (
+            "fn read(x:Option<usize>)->Option<u64>{let v:u64=x?;Some(v)}fn main(){let v=read(Some(42usize));}",
+            None,
+        ),
+    ] {
+        let path = temp_path("option-try.rs");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert_eq!(report.success, expected.is_some(), "{source}: {report:?}");
+        assert_eq!(
+            report.execution_started,
+            expected.is_some(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(report.eval_result, expected, "{source}: {report:?}");
+    }
+}
+
+#[test]
 fn rust_unused_constants_do_not_require_runtime_contracts() {
     if !super::jit::host_supports_jit() {
         return;

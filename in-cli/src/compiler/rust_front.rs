@@ -23,6 +23,7 @@ mod function_access;
 mod imports;
 pub(crate) mod integer_parse;
 mod item_macros;
+mod option_try;
 mod type_aliases;
 mod unary_methods;
 mod vector_borrows;
@@ -378,6 +379,7 @@ fn lower_file_items_at(
     if !result_patterns.is_empty() {
         resolve_result_patterns(module, &access, &result_patterns);
     }
+    option_try::lower(&mut module.decls);
     if owns_crate_root {
         let private_root_fns: HashSet<String> = file
             .items
