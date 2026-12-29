@@ -1117,6 +1117,43 @@ fn main() -> Int {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn jit_keeps_signed_division_and_remainders_in_rust_loops() {
+    for divisor in [1_i64, 2, 7, 1 << 40, 2_147_483_647, i64::MAX] {
+        let module = crate::compiler::rust_front::parse_rust_source(&format!(
+            "fn step(mut x: i64, mut n: i64, rem: bool) -> i64 {{
+                let delta = 1;
+                while n > 0 {{
+                    if rem {{ x = x % {divisor}; }} else {{ x = x / {divisor}; }}
+                    n -= delta;
+                }}
+                return x;
+            }}
+            fn main() -> i64 {{ return step(17, 1, false); }}"
+        ))
+        .unwrap();
+        let lowered = lower_module(&module, "main", NativeLinkage::Executable).unwrap();
+        let offsets = lowered
+            .function_offsets
+            .iter()
+            .map(|(name, offset)| (name.clone(), *offset, 0))
+            .collect::<Vec<_>>();
+        let mut rt = crate::jit_runtime::JitRuntime::new();
+        rt.load(&lowered.code, &offsets, &lowered.relocations)
+            .unwrap();
+        for x in [i64::MIN, -divisor, -19, -1, 0, 19, divisor, i64::MAX] {
+            for (rem, expected) in [(0, x / divisor), (1, x % divisor)] {
+                assert_eq!(
+                    unsafe { rt.invoke("step", &[x, 1, rem]) },
+                    Some(expected),
+                    "x={x}, divisor={divisor}, rem={rem}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn lowers_vec_iterator_contract() {
     let module = UnifiedModule {
         identity: Default::default(),

@@ -240,11 +240,11 @@ pub(crate) fn lower_expr_into(
             if let Some(&pointer) = ctx.receiver_pointers.get(name) {
                 emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, pointer));
             } else if let Some(offset) = ctx.params.get(name) {
-                emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, *offset));
+                emitter.emit_u32(ctx.load_word(rd, *offset));
             } else if let Some(slot) = ctx.locals.get(name) {
                 match slot {
                     LocalSlot::Scalar(offset) => {
-                        emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, *offset));
+                        emitter.emit_u32(ctx.load_word(rd, *offset));
                     }
                     LocalSlot::ArrayParam { ptr_offset, .. } => {
                         emitter.emit_u32(aarch64::ldr64(rd, aarch64::REG_SP, *ptr_offset));
@@ -1610,6 +1610,27 @@ pub(crate) fn lower_binary(
             fn_name,
         );
     }
+    if let Expr::IntLit(immediate @ 0..=4095) = rhs
+        && matches!(op, "+" | "+=" | "-" | "-=")
+    {
+        lower_expr_into(emitter, ctx, lhs, rd, functions, pending_calls, fn_name)?;
+        let encode = if matches!(op, "+" | "+=") {
+            aarch64::add_imm64
+        } else {
+            aarch64::sub_imm64
+        };
+        emitter.emit_u32(encode(rd, rd, *immediate as u16));
+        return Ok(());
+    }
+    // Keep the larger reciprocal sequence on the hot side of a loop only.
+    if !ctx.loop_branches.is_empty()
+        && matches!(op, "/" | "/=" | "%")
+        && let Expr::IntLit(divisor @ 1..) = rhs
+    {
+        lower_expr_into(emitter, ctx, lhs, rd, functions, pending_calls, fn_name)?;
+        lower_positive_divisor(emitter, rd, *divisor as u64, op == "%");
+        return Ok(());
+    }
     let (lhs_reg, rhs_reg) = lower_binary_operands(
         emitter,
         ctx,
@@ -2082,6 +2103,39 @@ fn lower_string_concat(
         emitter.emit_u32(aarch64::mov_reg64(rd, 0));
     }
     Ok(())
+}
+
+fn lower_positive_divisor(emitter: &mut CodeEmitter, rd: u8, divisor: u64, modulo: bool) {
+    if divisor == 1 {
+        if modulo {
+            emitter.emit_u32(aarch64::mov_zero64(rd));
+        }
+        return;
+    }
+    let quotient = pick_scratch(&[rd]);
+    let shift = divisor.ilog2();
+    if divisor.is_power_of_two() {
+        // Bias negative dividends by d - 1 before the arithmetic shift.
+        emitter.emit_u32(aarch64::asr_imm64(quotient, rd, 63));
+        emitter.emit_u32(aarch64::add_lsr64(quotient, rd, quotient, 64 - shift));
+        emitter.emit_u32(aarch64::asr_imm64(quotient, quotient, shift));
+    } else {
+        // The rounded-up reciprocal lies in [2^63, 2^64). Compensate for
+        // signed multiply-high, then round negative quotients toward zero.
+        let multiplier = (1_u128 << (64 + shift)).div_ceil(u128::from(divisor));
+        emitter.emit_insns(&aarch64::load_i64(quotient, multiplier as i64));
+        emitter.emit_u32(aarch64::smulh64(quotient, rd, quotient));
+        emitter.emit_u32(aarch64::add_reg64(quotient, quotient, rd));
+        emitter.emit_u32(aarch64::asr_imm64(quotient, quotient, shift));
+        emitter.emit_u32(aarch64::add_lsr64(quotient, quotient, rd, 63));
+    }
+    if modulo {
+        let rhs = pick_scratch(&[rd, quotient]);
+        emitter.emit_insns(&aarch64::load_i64(rhs, divisor as i64));
+        emitter.emit_u32(aarch64::msub64(rd, quotient, rhs, rd));
+    } else {
+        emitter.emit_u32(aarch64::mov_reg64(rd, quotient));
+    }
 }
 
 pub(crate) fn lower_checked_div_or_mod(

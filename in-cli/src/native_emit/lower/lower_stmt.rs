@@ -560,7 +560,7 @@ pub(crate) fn lower_store_local(
             if ctx.scalar_types.get(name).map(Typ::canonical) == Some(Typ::Void) {
                 emitter.emit_insns(&aarch64::load_i64(0, 0));
             }
-            emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, offset));
+            emitter.emit_u32(ctx.store_word(0, offset));
             if let Some(tag_offset) = ctx.error_types.get(name).copied() {
                 emit_error_type(emitter, ctx, expr, functions)?;
                 emitter.emit_u32(aarch64::str64(9, aarch64::REG_SP, tag_offset));

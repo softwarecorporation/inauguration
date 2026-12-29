@@ -1987,6 +1987,29 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_integer_loops_preserve_live_parameters_and_update_order() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn score(mut a:i64,mut b:i64,c:i64,d:i64,e:i64,f:i64,mut rounds:i64)->i64 {
+                while rounds>0 {
+                    a+=4095;
+                    b-=4096;
+                    if rounds%2==1 { a=a+c*d; } else { b=b+e%f; }
+                    rounds-=1;
+                }
+                a+b
+            } fn main()->i64{score(10,11,2,5,11,7,3)}",
+        ),
+        (
+            true,
+            "fn sum(mut x:i64)->i64{while x<7{x+=1;}x}
+             fn main()->i64{let mut n=0i64;let mut i=0i64;while i<2{n+={n=35;sum(2)};i+=1;}n}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_let_chains_short_circuit_and_scope_each_pattern() {
     check_rust_execution_cases(&[
         (

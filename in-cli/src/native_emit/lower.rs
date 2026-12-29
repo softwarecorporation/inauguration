@@ -1167,6 +1167,9 @@ fn lower_function(
         ctx.float_result = func.float_result;
     }
     alloc_declared_locals(&mut ctx, &func.body, &func.name, functions)?;
+    if noalias.is_empty() {
+        ctx.plan_loop_registers(&func.body);
+    }
     for name in crate::core_effects::error_bindings(&func.body) {
         if ctx.locals.contains_key(&name) {
             let offset = ctx.alloc_slot();
@@ -1261,7 +1264,7 @@ fn lower_function(
     }
     ctx.prologue_stack_reserve = ctx.stack_reserve();
     for (reg, offset) in &ctx.param_stores {
-        emitter.emit_u32(aarch64::str64(*reg, aarch64::REG_SP, *offset));
+        emitter.emit_u32(ctx.store_word(*reg, *offset));
     }
     // A float parameter arrives in a register of floats and is stored as the carrier.
     for (register, offset, bits) in &ctx.float_params {
