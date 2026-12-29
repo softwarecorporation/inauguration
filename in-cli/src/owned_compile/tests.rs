@@ -9650,6 +9650,55 @@ fn owned_rust_compile_time_constants_copy_values_at_use() {
 }
 
 #[test]
+fn rust_text_constants_keep_their_borrow_in_branch_values() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"const LEFT: &str = "left";
+               const RIGHT: &str = "right";
+               fn pick(key: &str) -> Option<&'static str> {
+                   Some(match key { "a" => LEFT, "b" => RIGHT, _ => return None })
+               }
+               fn main() -> i64 {
+                   let Some(a) = pick("a") else { return 1; };
+                   let Some(b) = pick("b") else { return 2; };
+                   if a == "left" && b == "right" && pick("c").is_none() { 42 } else { 3 }
+               }"#,
+        ),
+        (
+            true,
+            r#"const CODE: &str = "native";
+               const ALIAS: &str = CODE;
+               struct Row { code: &'static str }
+               fn row(ready: bool) -> Row { Row { code: if ready { ALIAS } else { "other" } } }
+               fn main() -> i64 {
+                   if row(true).code == "native" && row(false).code == "other" { 42 } else { 4 }
+               }"#,
+        ),
+        (
+            false,
+            r#"const LABEL: &str = "label";
+               fn pick(key: &str, s: String) -> Option<&'static str> {
+                   Some(match key { "a" => LABEL, "b" => s, _ => return None })
+               }
+               fn main() -> i64 { if pick("b", "owned".to_string()).is_some() { 42 } else { 5 } }"#,
+        ),
+        (
+            false,
+            r#"const CODE: &str = "native";
+               struct Row { code: &'static str }
+               fn row(ready: bool, s: String) -> Row { Row { code: if ready { CODE } else { s } } }
+               fn main() -> i64 { if row(false, "owned".to_string()).code == "owned" { 42 } else { 6 } }"#,
+        ),
+        (
+            false,
+            r#"const LABEL: &str = "label";
+               fn main() -> i64 { let owned: String = LABEL; owned.len() as i64 + 37 }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn owned_large_repeat_respects_native_frame_limits() {
     if !native_backend::native_subset_host_available() {
         return;
