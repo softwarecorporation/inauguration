@@ -164,9 +164,45 @@ for example in antidecomp_sample:20 collatz:111 even_odd:1 factorial:120 fib:109
   program "${example%:*}" "${example#*:}" '' <"$root/examples/compile/${example%:*}.in"
 done
 for example in nested-range-jumps:6 range-bound-effects:15 range-inclusive:20 range-open-effects:8 \
-               continue-compound:5 in-shift-precedence:42; do
+               continue-compound:5 in-shift-precedence:42 compound-ops:25 array-continue:23 \
+               array-bounds-effects:42 in-index-compound-effects:42 in-bit-compound-effects:42 \
+               array-repeat-effects:42; do
   program "${example%:*}" "${example#*:}" '' <"$root/conformance/control-flow/${example%:*}.in"
 done
+for example in basic:4 direct-argument:42 length-effects:14 literal-index:42 local-return:42 return-writable:42; do
+  program "array-${example%:*}" "${example#*:}" '' <"$root/conformance/types/array-${example%:*}.in"
+done
+program array-ops 3 '' <"$root/conformance/runtime/array-ops.in"
+
+program array-alias 42 '' <<'IN'
+fn main() -> Int {
+  let xs = [11, 38, 99];
+  let ys = xs;
+  let sum = 0;
+  for item in xs {
+    if item == 99 { break; }
+    sum += item;
+    ys[1] = 31;
+  }
+  let empty: [Int] = [];
+  return sum + array-len(empty);
+}
+IN
+
+program writes 42 '' <<'IN'
+var trace: Int = 0;
+fn index() -> Int { trace = trace * 10 + 1; return -1; }
+fn value() -> Int { trace = trace * 10 + 2; return 4; }
+fn assign(xs: [Int]) -> Int { xs[index()] = value(); return 99; }
+fn modify(xs: [Int]) -> Int { xs[index()] += value(); return 99; }
+fn main() -> Int {
+  let xs = [42];
+  if assign(xs) != 1 || trace != 12 { return 3; }
+  trace = 0;
+  if modify(xs) != 1 || trace != 1 { return 5; }
+  return xs[0];
+}
+IN
 
 reject() {
   local status=0
@@ -192,6 +228,12 @@ reject 'fn main() -> Int { for i in 0..3 {} return i; }' 'unknown variable'
 reject 'fn main() -> Int { while true { break; } continue; return 0; }' 'outside loop'
 reject 'fn main() -> Int { break; return 0; }' 'outside loop'
 reject 'fn main() -> Int { if true { let x = 4; } return x; }' 'unknown variable'
+reject 'fn main() -> Int { return array-len("abc"); }' 'type mismatch'
+reject 'fn main() -> Int { let xs = [1, true]; return xs[0]; }' 'type mismatch'
+reject 'fn main() -> Int { let xs = [1]; return xs[true]; }' 'type mismatch'
+reject 'fn main() -> Int { let xs = [1]; xs[0] = false; return xs[0]; }' 'type mismatch'
+reject 'fn main() -> Int { return [][0]; }' 'expected [Int]'
+reject 'fn main() -> Int { return array-len(array-repeat(1, 4097)); }' 'array size limit'
 reject 'fn main() -> Int { return 9223372036854775808; }' 'integer out of range'
 reject 'fn main() -> Int { print("unterminated); }' 'unterminated string'
 

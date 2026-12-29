@@ -23,6 +23,8 @@ Start with optional dotted `package` and `module` declarations. Define `fn main(
 
 Use `if`/`else`, `while`, `for i in start..end`, `start..=end`, `start..`, `break`, `continue` and `return`. Range bounds run once, from left to right. Changing `i` in the body does not change the next iteration. Expressions support signed integer arithmetic, bitwise operations, comparisons and short-circuit Boolean operators. Scalar assignments include compound updates. Calls to `extern c fn`, `print`, `str-len`, and 8- and 64-bit loads and stores are available. Memory addresses are raw integers. Only run trusted programs.
 
+Use `[Int]` for local arrays, function arguments and return values. A literal such as `[1, 2, 3]` evaluates its elements in order. `array-repeat(value, 3)` evaluates `value` once, even for a count of zero. Counts must be decimal literals. Both forms support up to 4,096 elements. Use `array-len(xs)`, `for x in xs`, and checked reads and writes such as `xs[i] += n`. Assigning an array to another variable shares its storage. Arrays live until the process exits and cannot cross `extern c` calls.
+
 Use semicolons, decimal literals, ASCII letter-led names with letters, digits or hyphens, and whitespace around subtraction. There are no imports, structs or closures. Limits are 256 KiB of source, 8 MiB of assembly, 512 declarations, eight parameters per function, 32 simultaneous locals including parameters, and 96 levels of nested blocks and expressions.
 
 [`compiler.in`](compiler.in) remains the separate Rust-backed stdlib fixture that reads and parses [`sample.expr`](sample.expr).

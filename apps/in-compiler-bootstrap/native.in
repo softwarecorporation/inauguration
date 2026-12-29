@@ -200,16 +200,18 @@ fn integer() -> Int {
   return n;
 }
 
-// Type tags: 1 Int, 2 Bool, 3 String, 4 void. All values occupy one word.
+// Type tags: 1 Int, 2 Bool, 3 String, 4 void, 5 [Int], 6 untyped [].
 fn value-type() -> Int {
   if take("Int") { return 1; }
   if take("Bool") { return 2; }
   if take("String") { return 3; }
+  if take("[") { expect("Int"); expect("]"); return 5; }
   fail("expected value type");
   return 0;
 }
 
 fn check(actual: Int, expected: Int) -> void {
+  if actual == 6 && expected == 5 { return; }
   if actual != expected { fail("type mismatch"); }
 }
 
@@ -283,7 +285,7 @@ fn symbol(p: Int) -> void {
 }
 
 fn builtin(name: Int) -> Bool {
-  return spelling(name, "load8") || spelling(name, "load64") || spelling(name, "store8") || spelling(name, "store64") || spelling(name, "str-len") || spelling(name, "print");
+  return spelling(name, "load8") || spelling(name, "load64") || spelling(name, "store8") || spelling(name, "store64") || spelling(name, "str-len") || spelling(name, "print") || spelling(name, "array-len") || spelling(name, "array-repeat");
 }
 
 fn declare() -> void {
@@ -331,6 +333,7 @@ fn declare() -> void {
       let slot = p + 32 + arity * 16;
       if lookup(param, p + 32, slot, 16) != 0 { fail("duplicate parameter"); }
       store64(slot, param);
+      if category == 2 && at("[") { fail("external array parameter"); }
       store64(slot + 8, value-type());
       arity = arity + 1;
       more = take(",");
@@ -344,6 +347,7 @@ fn declare() -> void {
   store64(p + 16, typ);
   if p == entry && (arity != 0 || (typ != 1 && typ != 2)) { fail("expected main() -> Int or Bool"); }
   if category == 2 {
+    if typ == 5 { fail("external array result"); }
     expect(";");
     return;
   }
@@ -352,9 +356,8 @@ fn declare() -> void {
   let nesting = 1;
   let leaf = true;
   while nesting > 0 {
-    // Every possible call has an identifier followed by an opening paren.
-    // Counting parenthesized conditions too is conservative and safe.
-    if kind() == 1 && spelling(following(token), "(") { leaf = false; }
+    // An array literal calls calloc even when no source call is visible.
+    if at("[") || (kind() == 1 && spelling(following(token), "(")) { leaf = false; }
     if at("{") { nesting = nesting + 1; }
     if at("}") { nesting = nesting - 1; }
     advance();
@@ -433,7 +436,38 @@ fn variable(name: Int, store: Bool) -> Int {
   return 1;
 }
 
+// An array is a pointer to its length followed by writable words. The
+// allocation outlives the declaring frame, including through aliases.
+fn array(count: Int, repeat: Bool) -> void {
+  if count > 4096 { fail("array size limit"); }
+  constant(count + 1);
+  emit("mov x1, #8\nbl _calloc\ncbnz x0, 1f\nmov x0, #3\nbl _exit\n1:\n");
+  indexed("mov x1, #", count, "\nstr x1, [x0]\n");
+  if repeat { emit("ldr x2, [sp], #16\n"); }
+  if count > 0 {
+    // The last element evaluated belongs in the last slot.
+    emit("1:\n");
+    if !repeat { emit("ldr x2, [sp], #16\n"); }
+    emit("str x2, [x0, x1, lsl #3]\nsubs x1, x1, #1\nb.ne 1b\n");
+  }
+}
+
 fn intrinsic(name: Int) -> Int {
+  if spelling(name, "array-repeat") {
+    check(expression(1), 1);
+    emit("str x0, [sp, #-16]!\n");
+    expect(",");
+    let count = integer();
+    expect(")");
+    array(count, true);
+    return 5;
+  }
+  if spelling(name, "array-len") {
+    check(expression(1), 5);
+    expect(")");
+    emit("ldr x0, [x0]\n");
+    return 1;
+  }
   if spelling(name, "str-len") || spelling(name, "print") {
     check(expression(1), 3);
     expect(")");
@@ -498,6 +532,19 @@ fn primary() -> Int {
     string-literal();
     return 3;
   }
+  if take("[") {
+    let count = 0;
+    while !at("]") {
+      check(expression(1), 1);
+      emit("str x0, [sp, #-16]!\n");
+      count += 1;
+      if !take(",") { break; }
+    }
+    expect("]");
+    array(count, false);
+    if count == 0 { return 6; }
+    return 5;
+  }
   if take("true") { constant(1); return 2; }
   if take("false") { constant(0); return 2; }
   if take("(") {
@@ -535,6 +582,28 @@ fn precedence(p: Int) -> Int {
   return 0;
 }
 
+fn failure-return() -> void {
+  emit("mov x0, #1\n");
+  if result-type == 3 || result-type == 5 { emit("bl _exit\n"); } else { epilogue(); }
+  emit("1:\n");
+}
+
+fn array-index(typ: Int) -> void {
+  if typ != 5 { fail("expected [Int]"); }
+  emit("str x0, [sp, #-16]!\n");
+  check(expression(1), 1);
+  expect("]");
+  emit("ldr x1, [sp], #16\n");
+}
+
+// Unsigned comparison rejects negative indices too. Leave the element at
+// [x0, #8] and x3 untouched for a pending plain assignment.
+fn array-place() -> void {
+  emit("ldr x2, [x1]\ncmp x0, x2\nb.lo 1f\n");
+  failure-return();
+  emit("add x0, x1, x0, lsl #3\n");
+}
+
 fn binary(op: Int) -> Int {
   if spelling(op, "+") { emit("add x0, x1, x0\n"); return 1; }
   if spelling(op, "-") { emit("sub x0, x1, x0\n"); return 1; }
@@ -542,9 +611,8 @@ fn binary(op: Int) -> Int {
   if spelling(op, "/") || spelling(op, "%") {
     // ARM64 divides by zero without trapping. Match the seed's failure
     // return, unwinding any pending expression temporaries with the frame.
-    emit("cbnz x0, 1f\nmov x0, #1\n");
-    if result-type == 3 { emit("bl _exit\n"); } else { epilogue(); }
-    emit("1:\n");
+    emit("cbnz x0, 1f\n");
+    failure-return();
     if spelling(op, "/") { emit("sdiv x0, x1, x0\n"); }
     else { emit("sdiv x2, x1, x0\nmsub x0, x2, x0, x1\n"); }
     return 1;
@@ -569,13 +637,19 @@ fn binary(op: Int) -> Int {
 fn leaf-operand(rank: Int) -> Bool {
   if kind() != 1 && kind() != 2 { return false; }
   let p = following(token);
-  return !spelling(p, "(") && precedence(p) <= rank;
+  return !spelling(p, "(") && !spelling(p, "[") && precedence(p) <= rank;
 }
 
 fn expression(minimum: Int) -> Int {
   depth = depth + 1;
   if depth > 96 { fail("nesting limit"); }
   let typ = primary();
+  if take("[") {
+    array-index(typ);
+    array-place();
+    emit("ldr x0, [x0, #8]\n");
+    typ = 1;
+  }
   let rank = precedence(token);
   while rank >= minimum {
     let op = token;
@@ -628,25 +702,37 @@ fn loop-body(again: Int, end: Int) -> void {
   continue-label = outer-continue;
 }
 
-fn range-loop() -> void {
+fn for-loop() -> void {
   let name = identifier();
   expect("in");
-  // Evaluate both bounds in the outer scope. The stack holds a private
-  // cursor and limit, independent of assignments to the visible binding.
-  check(expression(1), 1);
-  expect("..");
-  emit("str x0, [sp, #-16]!\n");
-  let inclusive = take("=");
-  let bounded = !at("{");
-  if inclusive && !bounded { fail("missing range end"); }
-  if bounded {
-    check(expression(1), 1);
-    emit("str x0, [sp, #8]\n");
+  // Keep a private cursor and the original array or range bound, even if
+  // the body assigns to the source variable or the loop binding.
+  let source = expression(1);
+  let inclusive = false;
+  let bounded = false;
+  if source == 5 {
+    emit("stp xzr, x0, [sp, #-16]!\n");
+  } else {
+    check(source, 1);
+    expect("..");
+    emit("str x0, [sp, #-16]!\n");
+    inclusive = take("=");
+    bounded = !at("{");
+    if inclusive && !bounded { fail("missing range end"); }
+    if bounded {
+      check(expression(1), 1);
+      emit("str x0, [sp, #8]\n");
+    }
   }
   let start = fresh();
   let step = fresh();
   let end = fresh();
   indexed("Lbranch", start, ":\nldr x0, [sp]\n");
+  if source == 5 {
+    emit("ldr x1, [sp, #8]\nldr x2, [x1]\ncmp x0, x2\n");
+    indexed("b.hs Lbranch", end, "\n");
+    emit("add x0, x1, x0, lsl #3\nldr x0, [x0, #8]\n");
+  }
   if bounded {
     emit("ldr x1, [sp, #8]\ncmp x0, x1\n");
     if inclusive { emit("b.gt"); } else { emit("b.ge"); }
@@ -681,7 +767,7 @@ fn statement() -> Bool {
     expect("=");
     let typ = expression(1);
     if typ == 4 { fail("void initializer"); }
-    if annotation != 0 { check(typ, annotation); }
+    if annotation != 0 { check(typ, annotation); typ = annotation; }
     bind-local(name, typ);
     variable(name, true);
     expect(";");
@@ -714,7 +800,7 @@ fn statement() -> Bool {
     indexed("Lbranch", end, ":\n");
     return false;
   }
-  if take("for") { range-loop(); return false; }
+  if take("for") { for-loop(); return false; }
   if at("break") || at("continue") {
     let target = break-label;
     if at("continue") { target = continue-label; }
@@ -725,19 +811,38 @@ fn statement() -> Bool {
     return false;
   }
   let name = identifier();
+  let element = take("[");
+  if element { array-index(variable(name, false)); }
   let rank = precedence(token);
   if rank >= 8 || (rank >= 3 && rank <= 5) {
     let op = token;
     advance();
     if position != load64(op - 16) + load64(op) { fail("expected compound assignment"); }
     expect("=");
-    let typ = variable(name, false);
+    let typ = 1;
+    if element {
+      // A compound update reads the checked place before any RHS effects.
+      array-place();
+      emit("str x0, [sp, #-16]!\nldr x0, [x0, #8]\n");
+    } else { typ = variable(name, false); }
     if typ != 2 || rank > 5 { check(typ, 1); }
     emit("str x0, [sp, #-16]!\n");
     check(expression(1), typ);
     emit("ldr x1, [sp], #16\n");
     binary(op);
-    variable(name, true);
+    if element { emit("ldr x1, [sp], #16\nstr x0, [x1, #8]\n"); }
+    else { variable(name, true); }
+    expect(";");
+    return false;
+  }
+  if element {
+    // A plain assignment evaluates its RHS even if the store will fail.
+    expect("=");
+    emit("stp x1, x0, [sp, #-16]!\n");
+    check(expression(1), 1);
+    emit("mov x3, x0\nldp x1, x0, [sp], #16\n");
+    array-place();
+    emit("str x3, [x0, #8]\n");
     expect(";");
     return false;
   }
