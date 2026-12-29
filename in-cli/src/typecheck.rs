@@ -342,10 +342,18 @@ impl Facts {
                 // source type, even when Result<T, E> and T share a return slot.
                 let result = source_scalar_result(&sink.result);
                 if propagate {
-                    if !matches!((source_scalar_result(&source.result), result),
-                        (Some((_, expected)), Some((_, actual))) if expected == actual)
-                    {
-                        return;
+                    match (source_scalar_result(&source.result), result) {
+                        (Some((_, expected)), Some((_, actual))) if expected == actual => {}
+                        (Some(_), _) | (_, Some(_)) => {
+                            args[index] = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                                    "cannot propagate `{target}` from `{caller}`: source Result error types disagree"
+                                ))
+                                .symbol(),
+                            );
+                            return;
+                        }
+                        _ => return,
                     }
                 } else if source.result != sink.result {
                     // Do not let the context-free scalar consumer pass retry
@@ -4228,6 +4236,21 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
+                        // A typed Err temporary must own its text before reference
+                        // erasure. Follow the binding even after local renaming.
+                        if policy == ResolvePolicy::RustGenericArguments
+                            && matches!(typ, Some(Typ::String))
+                            && matches!(statements.peek(), Some(Stmt::Throw(Expr::Ident(id))) if id == name)
+                            && inferred != Some(Typ::String)
+                            && !crate::core_ir::expr_diverges(expr)
+                        {
+                            *expr = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                    "Result error requires an owned String".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
                         if policy == ResolvePolicy::RustGenericArguments
                             && let Expr::Unary { op, expr: source } = expr
                             && op == "*"

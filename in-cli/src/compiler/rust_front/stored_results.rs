@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) const CAPTURE: &str = "#rust-capture-result:";
+pub(super) const CAPTURE_DISCARD_ERR: &str = "#rust-capture-result-discard-err:";
 const OK: &str = "#rust-stored-ok";
 const ERR: &str = "#rust-stored-err";
 const MATCHED: &str = "#rust-matched-result";
@@ -157,11 +158,17 @@ pub(super) fn matched(
     if left_ok == right_ok {
         return None;
     }
+    let err_name = if left_ok { &right_name } else { &left_name };
     let (typ, input) = if let Some(target) = result_call_target(&value.expr, locals) {
+        let marker = if err_name.is_none() {
+            CAPTURE_DISCARD_ERR
+        } else {
+            CAPTURE
+        };
         (
             None,
             Expr::Call {
-                callee: Box::new(Expr::Ident(format!("{CAPTURE}{target}"))),
+                callee: Box::new(Expr::Ident(format!("{marker}{target}"))),
                 args: vec![lower_fallible_expr(&value.expr, locals)],
             },
         )
@@ -174,6 +181,9 @@ pub(super) fn matched(
         payloads(&typ)?;
         (Some(typ), Expr::Ident(name))
     };
+    // A direct wildcard catch uses the same Option as Result::ok().
+    let discard = typ.is_none() && err_name.is_none();
+    let tag = if discard { "tag" } else { "_0" };
     let field = |name: &str| Expr::Field {
         base: Box::new(Expr::Ident(MATCHED.into())),
         name: name.into(),
@@ -182,7 +192,14 @@ pub(super) fn matched(
         let mut scope = match_locals(&arm.pat, &value.expr, locals);
         let mut body = Vec::new();
         if let Some(name) = binding {
-            body.push(Stmt::Let(name, None, field(if ok { "_1" } else { "_2" })));
+            let payload = if discard {
+                "value"
+            } else if ok {
+                "_1"
+            } else {
+                "_2"
+            };
+            body.push(Stmt::Let(name, None, field(payload)));
         }
         match position {
             Position::Tail => lower_tail_expr_with_types(&arm.body, &mut body, &mut scope),
@@ -206,13 +223,13 @@ pub(super) fn matched(
     let mut body = vec![Stmt::Let(MATCHED.into(), typ, input)];
     let result = if matches!(position, Position::Value) {
         Some(Box::new(Expr::Conditional {
-            cond: Box::new(field("_0")),
+            cond: Box::new(field(tag)),
             then_expr: Box::new(success),
             else_expr: Box::new(failure),
         }))
     } else {
         body.push(Stmt::If {
-            cond: field("_0"),
+            cond: field(tag),
             then_body: vec![Stmt::Expr(success)],
             else_body: vec![Stmt::Expr(failure)],
         });

@@ -67,7 +67,7 @@ fn inputs(f: &syn::ItemFn, ret: &Typ) -> Option<(usize, Vec<Typ>)> {
         }
     }
     let index = source?;
-    let signature = type_aliases::source_callable_signature(&sig).ok()?;
+    let signature = type_aliases::source_callable_signature(&sig, None).ok()?;
     if collections::storage(&signature.result).as_ref() != Some(ret) {
         return None;
     }

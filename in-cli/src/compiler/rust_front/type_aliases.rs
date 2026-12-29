@@ -2427,6 +2427,7 @@ pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
 }
 pub(super) fn source_callable_signature(
     signature: &syn::Signature,
+    owner: Option<&syn::Type>,
 ) -> Result<crate::core_ir::rust_callables::Signature, Failure> {
     if signature.asyncness.is_some() {
         return Err(unsupported(
@@ -2434,7 +2435,7 @@ pub(super) fn source_callable_signature(
         ));
     }
     let frame = current().ok_or_else(|| unsupported("source callable catalog is not active"))?;
-    source_signatures::declaration(signature, &frame)
+    source_signatures::declaration(signature, &frame, owner)
 }
 
 /// Resolve a source module in the type namespace, independently of value-only imports.

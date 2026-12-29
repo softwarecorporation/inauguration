@@ -8,6 +8,7 @@ pub(super) const MAP_TRIM: &str = "#rust-map-str-trim";
 pub(super) const MAP_OWNED: &str = "#rust-map-owned-text";
 pub(super) const MAP_TRAIT: &str = "#rust-map-str-trait";
 pub(super) const STR_CALLBACK: &str = "#rust-str-callback:";
+pub(super) const OK_RETURN: &str = "#rust-ok-return";
 
 #[derive(Clone, PartialEq)]
 enum Carrier {
@@ -16,7 +17,12 @@ enum Carrier {
     Borrowed(Typ),
     View(Typ),
     StoredResult(Typ, Typ),
-    ResultCall(Typ),
+    ResultCall {
+        source_ok: Typ,
+        source_error: Typ,
+        error: Option<Typ>,
+    },
+    MappedError,
     SharedSlice(Typ),
     Integer(String),
     Text(Typ),
@@ -86,6 +92,21 @@ fn pattern_scope(locals: &Locals, pattern: &str) -> Locals {
     scope
 }
 
+fn strip_ok_returns(decls: &mut [Decl]) {
+    crate::core_opt::map_decl_exprs_mut(decls, &mut |expr| {
+        let replacement = if let Expr::Unary { op, expr: inner } = expr
+            && op.as_str() == OK_RETURN
+        {
+            Some(std::mem::replace(inner.as_mut(), Expr::UnitLit))
+        } else {
+            None
+        };
+        if let Some(value) = replacement {
+            *expr = value;
+        }
+    });
+}
+
 pub(super) fn lower(
     file: &syn::File,
     decls: &mut [Decl],
@@ -93,84 +114,145 @@ pub(super) fn lower(
     captured: &HashSet<String>,
 ) {
     let views = tied_views::resolve(file, decls);
-    let consumers: Vec<_> = decls
-        .iter()
-        .enumerate()
-        .filter_map(|(index, decl)| {
-            let Decl::Function { name, body, .. } = decl else {
-                return None;
-            };
-            let mut calls = HashSet::new();
-            (views.contains_key(name)
-                || crate::core_effects::scan_body(body, &mut calls, false)
-                || calls.contains(MAP_TRIM)
-                || calls.contains(MAP_OWNED)
-                || calls.contains(MAP_TRAIT)
-                || calls.iter().any(|name| {
-                    checked_method(name)
-                        || matches!(
-                            crate::core_ir::receiver_name(name),
-                            Some(
-                                "find_map"
-                                    | "filter"
-                                    | "or_else"
-                                    | "unwrap_or"
-                                    | "map"
-                                    | "find"
-                                    | "ok"
-                                    | "to_string"
-                            )
-                        )
-                }))
-            .then_some(index)
-        })
-        .collect();
-    if consumers.is_empty() {
-        return;
-    }
-    let signatures: HashMap<_, _> = decls
-        .iter()
-        .filter_map(|decl| {
+    let (signatures, checked_results, consumers) = {
+        let mut calls_by_decl: Vec<(bool, HashSet<&str>)> = Vec::with_capacity(decls.len());
+        let mut signatures = HashMap::new();
+        let mut checked_results = HashSet::new();
+        for decl in decls.iter() {
             let Decl::Function {
                 name,
+                params,
                 body,
                 type_params,
                 ret,
                 ..
             } = decl
             else {
-                return None;
+                calls_by_decl.push((false, HashSet::new()));
+                continue;
             };
+            let mut calls = HashSet::new();
+            let effects = crate::core_effects::scan_body(body, &mut calls, false);
             if let Some(sources) = views.get(name) {
-                return Some((name.clone(), (Carrier::from_type(ret), sources.clone())));
-            }
-            let signature = source_signature(body)?;
-            if !type_params.is_empty() || !signature.ordinary_rust_form() {
-                return None;
-            }
-            let result = if let Some((_, error)) = source_result(&signature.result)
-                && let Some(error) = collections::storage(&error)
+                signatures.insert(name.clone(), (Carrier::from_type(ret), sources.clone()));
+            } else if type_params.is_empty()
+                && let Some(signature) = source_signature(body)
+                && signature.ordinary_rust_form()
             {
-                Carrier::ResultCall(error)
-            } else {
-                Carrier::source(&signature.result, ret)
+                let result =
+                    if let Some((source_ok, source_error)) = source_result(&signature.result) {
+                        let error = collections::storage(&source_error);
+                        // A wrapper or direct match can forward or discard this call's
+                        // error. Seed view-borrowing and captured Result functions, then
+                        // close over every reachable Result callee including cold arms.
+                        if captured.contains(name)
+                            || (source_scalar_result(&signature.result).is_some()
+                                && (params.iter().zip(&signature.parameters).any(
+                                    |((_, runtime), source)| {
+                                        rust_options::text_option(runtime)
+                                            && rust_options::accepts_view(source, runtime)
+                                    },
+                                ) || (params
+                                    .iter()
+                                    .any(|(_, runtime)| *runtime == rust_options::owned_string())
+                                    && calls.iter().any(|callee| {
+                                        crate::core_ir::receiver_name(callee) == Some("as_deref")
+                                    }))))
+                        {
+                            checked_results.insert(name.clone());
+                        }
+                        Carrier::ResultCall {
+                            source_ok,
+                            source_error,
+                            error,
+                        }
+                    } else {
+                        Carrier::source(&signature.result, ret)
+                    };
+                signatures.insert(name.clone(), (result, signature.parameters));
+            }
+            calls_by_decl.push((effects, calls));
+        }
+        let calls_by_name: HashMap<&str, &HashSet<&str>> = decls
+            .iter()
+            .zip(&calls_by_decl)
+            .filter_map(|(decl, (_, calls))| match decl {
+                Decl::Function { name, .. } => Some((name.as_str(), calls)),
+                _ => None,
+            })
+            .collect();
+        let mut pending: Vec<String> = checked_results.iter().cloned().collect();
+        while let Some(caller) = pending.pop() {
+            let Some(callees) = calls_by_name.get(caller.as_str()) else {
+                continue;
             };
-            Some((name.clone(), (result, signature.parameters)))
-        })
-        .collect();
+            for callee in *callees {
+                if matches!(
+                    signatures.get(*callee),
+                    Some((Carrier::ResultCall { .. }, _))
+                ) && checked_results.insert((*callee).to_owned())
+                {
+                    pending.push((*callee).to_owned());
+                }
+            }
+        }
+        let consumers: Vec<_> = decls
+            .iter()
+            .zip(&calls_by_decl)
+            .enumerate()
+            .filter_map(|(index, (decl, (effects, calls)))| {
+                let Decl::Function { name, .. } = decl else {
+                    return None;
+                };
+                (views.contains_key(name)
+                    || checked_results.contains(name)
+                    || *effects
+                    || calls.contains(MAP_TRIM)
+                    || calls.contains(MAP_OWNED)
+                    || calls.contains(MAP_TRAIT)
+                    || calls.iter().any(|name| {
+                        matches!(signatures.get(*name), Some((Carrier::ResultCall { source_error, .. }, _)) if source_owned_string(source_error))
+                            || checked_method(name)
+                            || matches!(
+                                crate::core_ir::receiver_name(name),
+                                Some(
+                                    "find_map"
+                                        | "filter"
+                                        | "or_else"
+                                        | "unwrap_or"
+                                        | "map"
+                                        | "find"
+                                        | "ok"
+                                        | "to_string"
+                                )
+                            )
+                    }))
+                .then_some(index)
+            })
+            .collect();
+        (signatures, checked_results, consumers)
+    };
+    if consumers.is_empty() {
+        strip_ok_returns(decls);
+        return;
+    }
     for index in consumers {
         let Decl::Function {
-            name,
-            params,
-            ret,
-            body,
-            ..
+            name, params, body, ..
         } = &mut decls[index]
         else {
             continue;
         };
         let Some((result, sources)) = signatures.get(name) else {
             continue;
+        };
+        let (source_ok, source_error, result_error) = match result {
+            Carrier::ResultCall {
+                source_ok,
+                source_error,
+                error,
+            } => (Some(source_ok), Some(source_error), error.as_ref()),
+            _ => (None, None, None),
         };
         let mut locals: HashMap<_, _> = params
             .iter()
@@ -183,24 +265,19 @@ pub(super) fn lower(
             shared_fields: HashMap::new(),
             self_i64_sources: HashSet::new(),
             returns_option: matches!(result, Carrier::Owned(_)),
-            result_error: match result {
-                Carrier::ResultCall(error) => Some(error),
-                _ => None,
-            },
-            // A wrapper can forward this call's error without catching it here.
-            check_error: captured.contains(name)
-                || matches!(result, Carrier::ResultCall(error) if stored_results::scalar_payload(error))
-                    && stored_results::scalar_payload(ret)
-                    && params.iter().zip(sources).any(|((_, runtime), source)| {
-                        rust_options::text_option(runtime) && rust_options::accepts_view(source, runtime)
-                    }),
+            source_ok,
+            source_error,
+            result_error,
+            check_error: checked_results.contains(name),
+            in_try_body: false,
             propagated: checked_callers.get_mut(name),
         }
         .statements(body, &mut locals);
     }
+    strip_ok_returns(decls);
 }
 
-// Methods have no function-item signature. Resolve their receiver fields in
+// Receiver methods have no function-item signature. Resolve their fields in
 // the declaring module, while aliases and standard type owners are in scope.
 pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, decl: &mut Decl) {
     let Decl::Function {
@@ -213,7 +290,10 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     else {
         return;
     };
-    if !type_params.is_empty() || implementation.trait_.is_some() {
+    if !type_params.is_empty()
+        || implementation.trait_.is_some()
+        || source_signature(body).is_some()
+    {
         return;
     }
     let mut calls = HashSet::new();
@@ -337,8 +417,11 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         shared_fields,
         self_i64_sources,
         returns_option,
+        source_ok: None,
+        source_error: None,
         result_error: None,
         check_error: false,
+        in_try_body: false,
         propagated: None,
     }
     .statements(body, &mut locals);
@@ -350,8 +433,11 @@ struct Lowering<'a> {
     shared_fields: HashMap<String, Typ>,
     self_i64_sources: HashSet<String>,
     returns_option: bool,
+    source_ok: Option<&'a Typ>,
+    source_error: Option<&'a Typ>,
     result_error: Option<&'a Typ>,
     check_error: bool,
+    in_try_body: bool,
     propagated: Option<&'a mut usize>,
 }
 
@@ -952,8 +1038,19 @@ impl Lowering<'_> {
                     });
             }
             Expr::Block { body, result } => {
+                let mapped_error = matches!(
+                    body.as_slice(),
+                    [Stmt::Declare(declared, _), Stmt::Try { .. }]
+                        if declared == "#rust-parsed-value"
+                ) && matches!(
+                    result.as_deref(),
+                    Some(Expr::Ident(name)) if name == "#rust-parsed-value"
+                );
                 let mut scope = locals.clone();
                 self.statements(body, &mut scope);
+                if mapped_error {
+                    return Carrier::MappedError;
+                }
                 return result
                     .as_mut()
                     .map_or(Carrier::Other, |tail| self.expression(tail, &scope));
@@ -1141,6 +1238,46 @@ impl Lowering<'_> {
                             )));
                             carrier = Carrier::Other;
                         }
+                    } else if matches!(statements.peek(), Some(Stmt::Propagate)) && self.check_error
+                    {
+                        match &carrier {
+                            Carrier::ResultCall {
+                                source_ok,
+                                source_error,
+                                ..
+                            } if self.source_error == Some(source_error) => {
+                                carrier = collections::storage(source_ok)
+                                    .map_or(Carrier::Other, |runtime| {
+                                        Carrier::source(source_ok, &runtime)
+                                    });
+                            }
+                            Carrier::MappedError => {
+                                carrier = Carrier::Other;
+                            }
+                            _ => {
+                                statements.next();
+                                body.push(Stmt::Expr(Expr::Ident(
+                                    ResolutionFailure::Invalid(
+                                        "Result ? requires a proven matching error type".into(),
+                                    )
+                                    .symbol(),
+                                )));
+                                carrier = Carrier::Other;
+                            }
+                        }
+                    } else if !self.in_try_body
+                        && !matches!(statements.peek(), Some(Stmt::Propagate))
+                        && (self.check_error
+                            && matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)
+                            || matches!(&carrier, Carrier::ResultCall { source_error, .. } if source_owned_string(source_error)))
+                    {
+                        *value = Expr::Ident(
+                            ResolutionFailure::Unsupported(
+                                "unhandled Result call requires owned Result storage".into(),
+                            )
+                            .symbol(),
+                        );
+                        carrier = Carrier::Other;
                     }
                     if let Stmt::Let(local, annotation, value) = &stmt {
                         if carrier == Carrier::Owned(None)
@@ -1167,17 +1304,97 @@ impl Lowering<'_> {
                     };
                     locals.insert(name.clone(), carrier);
                 }
-                Stmt::Throw(value) if self.check_error && self.result_error.is_some() => {
+                Stmt::Throw(value) if self.check_error && !self.in_try_body => {
                     // Check E before it reaches the untyped Core error slot.
-                    self.expression(value, locals);
-                    let name = "#rust-error-payload";
-                    let input = std::mem::replace(value, Expr::UnitLit);
-                    *value = Expr::Block {
-                        body: vec![Stmt::Let(name.into(), self.result_error.cloned(), input)],
-                        result: Some(Box::new(Expr::Ident(name.into()))),
-                    };
+                    let carrier = self.expression(value, locals);
+                    if matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError) {
+                        *value = Expr::Ident(
+                            ResolutionFailure::Invalid(
+                                "Result call cannot supply an Err payload directly".into(),
+                            )
+                            .symbol(),
+                        );
+                    } else if let Some(expected) = self.result_error {
+                        let name = "#rust-error-payload";
+                        // The ordinary checker visits Let, but skips Throw operands.
+                        let input = std::mem::replace(value, Expr::Ident(name.into()));
+                        body.push(Stmt::Let(name.into(), Some(expected.clone()), input));
+                    } else {
+                        *value = Expr::Ident(
+                            ResolutionFailure::Unsupported(
+                                "Result error path requires a supported error payload".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
                 }
-                Stmt::Assign(_, value) | Stmt::Return(Some(value)) | Stmt::Throw(value) => {
+                Stmt::Return(Some(value)) => {
+                    let ok_wrapped = {
+                        let replacement = if let Expr::Unary { op, expr: inner } = value
+                            && op.as_str() == OK_RETURN
+                        {
+                            Some(std::mem::replace(inner.as_mut(), Expr::UnitLit))
+                        } else {
+                            None
+                        };
+                        if let Some(inner) = replacement {
+                            *value = inner;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let direct_call = matches!(value, Expr::Call { .. });
+                    let carrier = self.expression(value, locals);
+                    if self.check_error {
+                        let valid = if ok_wrapped {
+                            !matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)
+                        } else if crate::core_ir::expr_diverges(value) {
+                            true
+                        } else {
+                            match &carrier {
+                                Carrier::ResultCall {
+                                    source_ok,
+                                    source_error,
+                                    ..
+                                } => {
+                                    direct_call
+                                        && self.source_ok == Some(source_ok)
+                                        && self.source_error == Some(source_error)
+                                }
+                                Carrier::MappedError => self.source_ok.is_some_and(|ok| {
+                                    matches!(ok, Typ::Named(name) if name == "#rust-integer-u64")
+                                }),
+                                _ => false,
+                            }
+                        };
+                        if !valid {
+                            *value = Expr::Ident(
+                                ResolutionFailure::Invalid(
+                                    "Result return requires Ok(...), Err(...), or a matching Result call"
+                                        .into(),
+                                )
+                                .symbol(),
+                            );
+                        }
+                    }
+                }
+                Stmt::Assign(_, value) => {
+                    let carrier = self.expression(value, locals);
+                    if self.check_error
+                        && !self.in_try_body
+                        && matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)
+                    {
+                        *value = Expr::Ident(
+                            ResolutionFailure::Invalid(
+                                "unhandled Result call cannot escape a checked Result function"
+                                    .into(),
+                            )
+                            .symbol(),
+                        );
+                    }
+                }
+                Stmt::Throw(value) => {
                     self.expression(value, locals);
                 }
                 Stmt::FieldAssign { base, value, .. } | Stmt::IndexAssign { base, value, .. } => {
@@ -1217,7 +1434,10 @@ impl Lowering<'_> {
                     }
                 }
                 Stmt::Try { body, catches } => {
+                    let outer = self.in_try_body;
+                    self.in_try_body = true;
                     self.statements(body, &mut locals.clone());
+                    self.in_try_body = outer;
                     for catch in catches {
                         self.statements(
                             &mut catch.body,

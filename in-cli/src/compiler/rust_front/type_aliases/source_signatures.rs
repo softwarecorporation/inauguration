@@ -454,13 +454,13 @@ fn next_id() -> usize {
     static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-fn source_guard(frame: &Frame) -> Guard {
+fn source_guard(frame: &Frame, owner: Option<Typ>) -> Guard {
     let context = Rc::new(Context {
         id: next_id(),
         implementation: None,
         trait_declaration: None,
         declaring: frame.clone(),
-        owner: None,
+        owner,
         allow_parameters: true,
         associated: RefCell::new(HashSet::new()),
     });
@@ -469,11 +469,11 @@ fn source_guard(frame: &Frame) -> Guard {
 /// Bare callable aliases require source identities even in an ordinary alias query.
 /// Preserve an existing trait/source context and the caller's query/recursion state.
 pub(super) fn ensure_source_context(frame: &Frame) -> Option<Guard> {
-    (!active()).then(|| source_guard(frame))
+    (!active()).then(|| source_guard(frame, None))
 }
 /// General source query; never reconstruct source identity from map_type output.
 pub(super) fn source_type(source: &syn::Type, frame: &Frame) -> Result<Typ, Failure> {
-    let _context = source_guard(frame);
+    let _context = source_guard(frame, None);
     let _query = generic_aliases::query()?;
     exact(rhs_type(source, frame, &mut HashSet::new())?)
 }
@@ -481,8 +481,10 @@ pub(super) fn source_type(source: &syn::Type, frame: &Frame) -> Result<Typ, Fail
 pub(super) fn declaration(
     signature: &syn::Signature,
     frame: &Frame,
+    owner: Option<&syn::Type>,
 ) -> Result<crate::core_ir::rust_callables::Signature, Failure> {
-    let _context = source_guard(frame);
+    let owner = owner.map(|ty| source_type(ty, frame)).transpose()?;
+    let _context = source_guard(frame, owner);
     let _query = generic_aliases::query()?;
     if signature.inputs.iter().any(|input| match input {
         syn::FnArg::Typed(input) => attrs_presence(&input.attrs) != Presence::Active,
@@ -538,7 +540,7 @@ mod standalone_source_tests {
         let frame = Frame::root(Catalog::new(&file));
         let function: syn::ItemFn =
             syn::parse_str("fn value(input:i64)->Result<i64,Error>{unreachable!()}").unwrap();
-        let item = declaration(&function.sig, &frame).unwrap();
+        let item = declaration(&function.sig, &frame, None).unwrap();
         assert_eq!(
             crate::core_ir::rust_callables::typ(item),
             source_type(

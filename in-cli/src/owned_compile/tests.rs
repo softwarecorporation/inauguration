@@ -3375,6 +3375,30 @@ fn rust_borrowed_text_consumers_require_the_source_result_destination() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"struct Profile { base: i64 }
+               impl Profile {
+                   fn plan(profile: Self, h: Option<&str>) -> Result<i64, i64> {
+                       if h.is_some() { Ok(profile.base) } else { Err(3) }
+                   }
+               }
+               fn pass(h: Option<String>) -> Result<i64, i64> {
+                   Profile::plan(Profile { base: 39 }, h.as_deref())
+               }
+               fn main() -> i64 {
+                   let n = match pass(Some("out".to_string())) { Ok(v) => v, Err(_) => 0 };
+                   match pass(None) { Err(e) => n + e, Ok(_) => 1 }
+               }"#,
+        ),
+        (
+            false,
+            "struct Profile; impl Profile {
+                 fn plan(h:Option<&str>)->Result<i64,u8>{Err(2u8)}
+             }
+             fn pass(h:Option<String>)->Result<i64,i64>{let n=Profile::plan(h.as_deref())?;Ok(n)}
+             fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>42}}",
+        ),
+        (
+            true,
             r#"type Answer = Result<bool, i64>;
                fn plan(h: Option<&str>) -> Answer { Ok(h.is_some()) }
                fn pass(h: Option<String>) -> Result<bool, i64> { return plan(h.as_deref()); }
@@ -3455,6 +3479,211 @@ fn rust_borrowed_text_consumers_require_the_source_result_destination() {
             "fn plan(h:Option<&str>)->Result<i64,i64>{Ok(42)}
              fn pass(h:Option<String>)->Result<i64,i64>{let moved=h;plan(h.as_deref())}
              fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_path() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"type Answer = Result<bool, String>;
+               fn plan(h: Option<&str>) -> Answer { Ok(h.is_some()) }
+               fn pass(h: Option<String>) -> Result<bool, String> { plan(h.as_deref()) }
+               fn main() -> i64 {
+                   let a = match pass(None) { Ok(v) => if !v { 20 } else { 1 }, Err(_) => 2 };
+                   let b = match pass(Some(String::from("rp"))) { Ok(v) => if v { 22 } else { 3 }, Err(_) => 4 };
+                   a + b
+               }"#,
+        ),
+        (
+            true,
+            r#"fn plan_bool(h: Option<&str>) -> Result<bool, String> { Ok(h.is_some()) }
+               fn plan_num(h: Option<&str>) -> Result<i64, String> { Ok(if h.is_some() { 22 } else { 9 }) }
+               fn load_bool(h: Option<String>) -> Result<i64, String> {
+                   let ok = plan_bool(h.as_deref())?;
+                   Ok(if !ok { 20 } else { 5 })
+               }
+               fn load_num(h: Option<String>) -> Result<i64, String> {
+                   let n = plan_num(h.as_deref())?;
+                   Ok(if n == 22 { 22 } else { 9 })
+               }
+               fn main() -> i64 {
+                   let a = match load_bool(None) { Ok(n) => n, Err(_) => 1 };
+                   let b = match load_num(Some(String::from("rp"))) { Ok(n) => n, Err(_) => 2 };
+                   a + b
+               }"#,
+        ),
+        (
+            true,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if h.is_some() { Ok(22) } else { Err("missing".to_string()) }
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn load(h: Option<String>) -> Result<i64, String> {
+                   let n = plan(h.as_deref())?;
+                   Ok(n)
+               }
+               fn after_discard() -> Result<i64, String> {
+                   let recovered = match pass(None) { Ok(_) => 0, Err(_) => 10 };
+                   let again = match load(None) { Err(_) => 10, Ok(_) => 1 };
+                   let live = load(Some(String::from("ok")))?;
+                   Ok(recovered + again + live)
+               }
+               fn main() -> i64 {
+                   let total = match after_discard() { Ok(n) => n, Err(_) => 3 };
+                   let tail = match pass(None) { Ok(_) => 5, Err(_) => 0 };
+                   total + tail
+               }"#,
+        ),
+        (
+            true,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if false { return Err(String::from("cold")); }
+                   Ok(if h.is_some() { 42 } else { 9 })
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 {
+                   match pass(Some(String::from("yes"))) { Ok(n) => n, Err(_) => 8 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if h.is_some() { Ok(40) } else { Err("no".to_string()) }
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 {
+                   match pass(None) { Ok(_) => 13, Err(e) => if e == "no" { 42 } else { 9 } }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> { Err("no".to_string()) }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(_) => 13, Err(_e) => 42 } }"#,
+        ),
+        (
+            false,
+            r#"fn main() -> i64 {
+                   let r: Result<i64, String> = Ok(42);
+                   match r { Ok(n) => n, Err(_) => 8 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn step(r: Result<i64, String>) -> Result<i64, String> { Ok(r?) }
+               fn main() -> i64 { match step(Ok(42)) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if false { return Err("bad"); }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if false { return Err(h.unwrap()); }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   let s = String::from("bad");
+                   if false { return Err(&s); }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn helper() -> Result<i64, String> { Err("bad") }
+               fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if false { return helper(); }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if false { return Err(false); }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if false { return Err(1i64); }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<u8, String> { Ok(42) }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> {
+                   if false { return Ok(1u8); }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, i64> { Ok(42) }
+               fn load(h: Option<String>) -> Result<i64, String> {
+                   let n = plan(h.as_deref())?;
+                   Ok(n)
+               }
+               fn main() -> i64 { match load(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn wrong() -> Result<i64, u8> { Err(1) }
+               fn plan(h: Option<&str>) -> Result<i64, i64> {
+                   if false { let _ = wrong()?; }
+                   Ok(42)
+               }
+               fn pass(h: Option<String>) -> Result<i64, i64> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, &str> { Ok(42) }
+               fn pass(h: Option<String>) -> Result<i64, &'static str> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"struct String;
+               fn plan(h: Option<&str>) -> Result<i64, String> { Ok(42) }
+               fn pass(h: Option<std::string::String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { match pass(None) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            false,
+            r#"fn plan(h: Option<&str>) -> Result<i64, String> { Ok(42) }
+               fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
+               fn main() -> i64 { let r = pass(None); 42 }"#,
         ),
     ]);
 }

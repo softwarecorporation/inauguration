@@ -378,8 +378,11 @@ fn lower_file_items_at(
                     .strip_prefix(LET_OK)
                     .or_else(|| name.strip_prefix(RESULT_OK))
                     .or_else(|| name.strip_prefix(stored_results::CAPTURE))
+                    .or_else(|| name.strip_prefix(stored_results::CAPTURE_DISCARD_ERR))
                 {
-                    if name.starts_with(stored_results::CAPTURE) {
+                    if name.starts_with(stored_results::CAPTURE)
+                        || name.starts_with(stored_results::CAPTURE_DISCARD_ERR)
+                    {
                         captured.insert(target.to_owned());
                     }
                     result_patterns.insert(target.to_owned());
@@ -1077,7 +1080,7 @@ fn lower_file_items_at_visited(
                     values.map(|values| crate::core_ir::rust_generics::callable_bounds(&values))
                 });
                 let traits = type_aliases::generic_trait_bounds(&function);
-                let mut declaration = lower_fn(function);
+                let mut declaration = lower_fn(function, None);
                 if let (Some(arity), Decl::Function { body, .. }) =
                     (explicit_arity, &mut declaration)
                 {
@@ -1283,7 +1286,7 @@ fn lower_file_items_at_visited(
                                 sig: method.sig.clone(),
                                 block: Box::new(block.clone()),
                             };
-                            let mut declaration = lower_fn(f);
+                            let mut declaration = lower_fn(f, None);
                             if let Decl::Function { name, .. } = &mut declaration {
                                 // A default body belongs to its trait, never the free-function namespace.
                                 *name = format!("{}::{name}", tr.ident);
@@ -2439,6 +2442,27 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             if method_presence == type_aliases::Presence::Inactive {
                 continue;
             }
+            // A concrete inherent function without a receiver has the same
+            // argument and Result rules as a free function. Keep its Self scope.
+            if method_presence == type_aliases::Presence::Active
+                && i.trait_.is_none()
+                && i.generics.params.is_empty()
+                && i.generics.where_clause.is_none()
+                && method.sig.receiver().is_none()
+                && method.sig.generics.params.is_empty()
+                && method.sig.generics.where_clause.is_none()
+            {
+                decls.push(lower_fn(
+                    syn::ItemFn {
+                        attrs: method.attrs.clone(),
+                        vis: method.vis.clone(),
+                        sig: method.sig.clone(),
+                        block: Box::new(method.block.clone()),
+                    },
+                    Some(i),
+                ));
+                continue;
+            }
             let _type_parameters = type_aliases::generic_scope(&method.sig.generics);
             let _primitive_roots =
                 PrimitiveRootScope::new(primitive_root_generics(&method.sig.generics), true);
@@ -2677,10 +2701,6 @@ fn type_to_string(ty: &Typ) -> String {
     }
 }
 
-fn lower_fn(f: syn::ItemFn) -> Decl {
-    lower_fn_with_types(f, &mut HashMap::new())
-}
-
 fn source_signature(body: &[Stmt]) -> Option<crate::core_ir::rust_callables::Signature> {
     let Stmt::Expr(Expr::Unary { op, expr }) = body.first()? else {
         return None;
@@ -2702,9 +2722,14 @@ fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
 }
 
+fn source_owned_string(source: &Typ) -> bool {
+    matches!(source, Typ::Named(name) if name == "#rust-source-signature:std:string:String")
+}
+
 pub(crate) fn source_scalar_result(source: &Typ) -> Option<(Typ, Typ)> {
     source_result(source).filter(|(ok, error)| {
-        stored_results::scalar_payload(ok) && stored_results::scalar_payload(error)
+        stored_results::scalar_payload(ok)
+            && (stored_results::scalar_payload(error) || source_owned_string(error))
     })
 }
 
@@ -2808,13 +2833,15 @@ fn retain_generic_scope(decl: &mut Decl, parameters: Vec<String>) {
     }
 }
 
-fn lower_fn_with_types(mut f: syn::ItemFn, local_types: &mut HashMap<String, String>) -> Decl {
+fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
-    let name = f.sig.ident.to_string();
-    let signature_locals = signature_length_locals(&f.sig);
-    let _length_shadows = LengthShadowScope::new(&signature_locals);
-    local_types.extend(signature_locals);
+    let name = implementation.map_or_else(
+        || f.sig.ident.to_string(),
+        |i| impl_method_symbol(i, &f.sig.ident),
+    );
+    let mut local_types = signature_length_locals(&f.sig);
+    let _length_shadows = LengthShadowScope::new(&local_types);
     let params: Vec<_> = f
         .sig
         .inputs
@@ -2837,16 +2864,23 @@ fn lower_fn_with_types(mut f: syn::ItemFn, local_types: &mut HashMap<String, Str
             syn::ReturnType::Default => Typ::Void,
             syn::ReturnType::Type(_, ty) => map_type(ty),
         };
-        (ret, type_aliases::source_callable_signature(&f.sig))
+        (
+            ret,
+            type_aliases::source_callable_signature(
+                &f.sig,
+                implementation.map(|i| i.self_ty.as_ref()),
+            ),
+        )
     };
-    if signature
-        .as_ref()
-        .is_ok_and(|s| source_result(&s.result).is_none())
-    {
-        local_types.insert(NON_RESULT_RETURN.into(), String::new());
+    if let Ok(sig) = &signature {
+        if source_result(&sig.result).is_none() {
+            local_types.insert(NON_RESULT_RETURN.into(), String::new());
+        } else {
+            local_types.insert(RESULT_RETURN.into(), String::new());
+        }
     }
     let collected_map = collections::infer_cloned_pair_maps(&mut f);
-    let mut body = lower_block_with_types(&f.block, local_types, Some(&ret));
+    let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
     if collected_map {
         // The iterator shortcut cannot turn a slice header into a map.
         body.insert(
@@ -4034,6 +4068,7 @@ fn block_import_references(block: &syn::Block) -> HashMap<String, String> {
 
 const MUTABLE_RESULT: &str = "#rust-mutable-result";
 const NON_RESULT_RETURN: &str = "#rust-non-result-return";
+const RESULT_RETURN: &str = "#rust-result-return";
 
 fn lower_block_with_types(
     block: &syn::Block,
@@ -4044,6 +4079,7 @@ fn lower_block_with_types(
     // blocks, match arms and early returns inherit the callable's target.
     if result.is_none() {
         local_types.remove(NON_RESULT_RETURN);
+        local_types.remove(RESULT_RETURN);
     }
     if let Some(Typ::Named(name)) = result
         && crate::core_ir::rust_references::decode(name).is_some_and(|r| r.mutable)
@@ -4409,10 +4445,16 @@ fn resolve_result_patterns(
             parameters.insert(name.clone(), destinations);
             let (payload, _) = source_result(&signature.result)?;
             let success = collections::storage(&payload)?;
+            let discard_err = source_scalar_result(&signature.result).is_some() && success == *ret;
             (success == *ret
                 || (success == Typ::String
                     && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
-                .then(|| (name.clone(), (success, collections::storage(&signature.result))))
+                .then(|| {
+                    (
+                        name.clone(),
+                        (success, collections::storage(&signature.result), discard_err),
+                    )
+                })
         })
         .collect();
     let destinations = |target: &str| {
@@ -4451,7 +4493,7 @@ fn resolve_result_patterns(
             }
         }
         if let Some(target) = marker.strip_prefix(stored_results::CAPTURE) {
-            if let Some((_, Some(typ))) = payloads.get(target)
+            if let Some((_, Some(typ), _)) = payloads.get(target)
                 && let [call] = args.as_slice()
                 && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
                 && let Some(stored) =
@@ -4466,11 +4508,26 @@ fn resolve_result_patterns(
             }
             return;
         }
+        if let Some(target) = marker.strip_prefix(stored_results::CAPTURE_DISCARD_ERR) {
+            if let Some((success, _, true)) = payloads.get(target)
+                && let [call] = args.as_slice()
+                && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+            {
+                *expr =
+                    catch_result_call(call.clone(), destinations(target), success.clone(), None);
+            } else {
+                *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "match requires a proven source Result with supported payloads".into(),
+                )
+                .symbol();
+            }
+            return;
+        }
         let as_option = marker.starts_with(RESULT_OK);
         let Some(target) = marker.strip_prefix(if as_option { RESULT_OK } else { LET_OK }) else {
             return;
         };
-        if let Some((typ, _)) = payloads.get(target)
+        if let Some((typ, _, _)) = payloads.get(target)
             && let [call, otherwise @ ..] = args.as_mut_slice()
             && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
         {
@@ -5439,6 +5496,12 @@ fn lower_return_expr(
                 out.push(Stmt::Let("#rust-ok-payload".into(), None, value));
                 value = Expr::Ident("#rust-ok-payload".into());
             }
+            if local_types.contains_key(RESULT_RETURN) {
+                value = Expr::Unary {
+                    op: option_try::OK_RETURN.into(),
+                    expr: Box::new(value),
+                };
+            }
             out.push(Stmt::Return(Some(value)));
         }
         ("Err", 1) => {
@@ -5919,6 +5982,8 @@ fn lower_expr_with_types_inner(
                     mode.clear();
                 }
             }
+            closure_types.remove(NON_RESULT_RETURN);
+            closure_types.remove(RESULT_RETURN);
             let mut body = Vec::new();
             let params = closure
                 .inputs
