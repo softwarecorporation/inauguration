@@ -4834,7 +4834,13 @@ fn lower_block_inner_with_types_go(
                         "late"
                     };
                     local_types.insert(format!("{LENGTH_LOCAL}{name}"), mode.into());
-                    out.push(Stmt::Declare(name, typ));
+                    out.push(Stmt::Declare(name.clone(), typ));
+                    if binding.mutability.is_none() {
+                        out.push(Stmt::Expr(Expr::Unary {
+                            op: crate::core_ir::RUST_WRITE_ONCE.into(),
+                            expr: Box::new(Expr::Ident(name)),
+                        }));
+                    }
                 } else {
                     out.push(Stmt::Expr(Expr::Call {
                         callee: Box::new(Expr::Ident(
@@ -5173,7 +5179,7 @@ fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, 
     Stmt::Loop {
         kind: LoopKind::While,
         cond: Some(lower_expr_with_types(&w.cond, local_types)),
-        body: lower_block_no_implicit_return_with_types(&w.body, local_types),
+        body: lower_block_no_implicit_return_with_types(&w.body, &mut local_types.clone()),
     }
 }
 
@@ -5342,7 +5348,7 @@ fn lower_expr_stmt(
             out.push(Stmt::Loop {
                 kind: LoopKind::Infinite,
                 cond: None,
-                body: lower_block_no_implicit_return_with_types(&l.body, local_types),
+                body: lower_block_no_implicit_return_with_types(&l.body, &mut local_types.clone()),
             });
         }
         syn::Expr::Match(value) => lower_match_with_types(value, false, out, local_types),
@@ -5904,6 +5910,12 @@ fn lower_expr_with_types_inner(
                 }
             }
             let mut closure_types = local_types.clone();
+            // A captured variable must already be initialized at capture.
+            for (key, mode) in &mut closure_types {
+                if key.starts_with(LENGTH_LOCAL) && mode == "late" {
+                    mode.clear();
+                }
+            }
             let mut body = Vec::new();
             let params = closure
                 .inputs
@@ -6545,12 +6557,15 @@ fn lower_expr_with_types_inner(
                 },
             },
             cond: Some(lower_expr_with_types(&f.expr, local_types)),
-            body: lower_block_no_implicit_return_with_types(&f.body, local_types),
+            body: lower_block_no_implicit_return_with_types(
+                &f.body,
+                &mut length_pattern_locals(&f.pat, local_types),
+            ),
         }]),
         syn::Expr::Loop(l) => void_loop_expression(vec![Stmt::Loop {
             kind: LoopKind::Infinite,
             cond: None,
-            body: lower_block_no_implicit_return_with_types(&l.body, local_types),
+            body: lower_block_no_implicit_return_with_types(&l.body, &mut local_types.clone()),
         }]),
         syn::Expr::Let(l) => lower_expr_with_types(&l.expr, local_types),
         syn::Expr::While(w) => void_loop_expression(vec![lower_while_with_types(w, local_types)]),

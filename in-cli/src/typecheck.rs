@@ -219,6 +219,12 @@ struct ClosureCalls {
     inferred: HashSet<String>,
 }
 
+enum RankedProviders<'a> {
+    None,
+    Unique { target: &'a str, adjustment: usize },
+    Ambiguous(Vec<&'a str>),
+}
+
 pub(crate) struct Facts {
     functions: HashMap<String, (Vec<(String, Typ)>, Typ)>,
     generic_parameters: HashMap<String, Vec<String>>,
@@ -388,9 +394,62 @@ impl Facts {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Rank all `self`-taking implementations of `method` for `owner` against
+    /// `receiver` in Rust deref + autoref order, with inherent methods ahead of
+    /// trait methods at the same adjustment.
+    fn rank_method_providers<'a>(
+        &'a self,
+        receiver: &Typ,
+        owner: &str,
+        method: &str,
+    ) -> RankedProviders<'a> {
+        let mut best: Option<(usize, bool)> = None;
+        let mut first: Option<&'a str> = None;
+        let mut ambiguous = Vec::new();
+        for target in self.implementations_of(owner, method) {
+            let Some((_, parameter)) = self.functions.get(target).and_then(|(p, _)| p.first())
+            else {
+                continue;
+            };
+            let Some(adjustment) = rust_trait_methods::receiver_rank(receiver, parameter) else {
+                continue;
+            };
+            let inherent = target
+                .rsplit_once("::")
+                .is_some_and(|(prefix, _)| prefix == owner);
+            let rank = (adjustment, !inherent);
+            match best {
+                Some(current) if rank > current => {}
+                Some(current) if rank == current => {
+                    if ambiguous.is_empty()
+                        && let Some(prev) = first
+                    {
+                        ambiguous.push(prev);
+                    }
+                    ambiguous.push(target.as_str());
+                }
+                _ => {
+                    best = Some(rank);
+                    first = Some(target.as_str());
+                    ambiguous.clear();
+                }
+            }
+        }
+        if !ambiguous.is_empty() {
+            RankedProviders::Ambiguous(ambiguous)
+        } else if let (Some((adjustment, _)), Some(target)) = (best, first) {
+            RankedProviders::Unique { target, adjustment }
+        } else {
+            RankedProviders::None
+        }
+    }
+
     fn takes_mutable_self(&self, function: &str) -> bool {
-        matches!(self.functions[function].0.first(), Some((_, Typ::Named(ty)))
-            if crate::core_ir::rust_references::decode(ty).is_some_and(|view| view.mutable))
+        matches!(
+            self.functions.get(function).and_then(|(params, _)| params.first()),
+            Some((_, Typ::Named(ty)))
+                if crate::core_ir::rust_references::decode(ty).is_some_and(|view| view.mutable)
+        )
     }
 
     // Generated container layouts also appear in `structs`. They are not
@@ -1464,12 +1523,17 @@ impl TypeChecker {
         facts: &Facts,
         env: &HashMap<String, Typ>,
         mut writable: bool,
+        adjustment: usize,
     ) -> bool {
         // A mutable reference grants write access without `let mut`. A shared
-        // reference anywhere along the projection forbids it, even on `mut b`.
-        for projection in Self::place_projections(place) {
+        // reference anywhere along the dereferenced path forbids it, even on `mut b`.
+        let mut deref_limit = Some(adjustment / 3 + usize::from(adjustment % 3 == 0));
+        let mut current = Some(place);
+        while let Some(projection) = current {
             let mut typ = self.expr_type(projection, facts, env);
-            while let Some(Typ::Named(name)) = typ
+            let mut remaining = deref_limit;
+            while remaining.is_none_or(|count| count > 0)
+                && let Some(Typ::Named(name)) = typ
                 && let Some(reference) = crate::core_ir::rust_references::decode(&name)
             {
                 if !reference.mutable {
@@ -1477,10 +1541,28 @@ impl TypeChecker {
                 }
                 writable = true;
                 typ = Some(reference.referent);
+                if let Some(count) = &mut remaining {
+                    *count -= 1;
+                }
             }
             if matches!(projection, Expr::Ident(_)) {
                 return writable;
             }
+            (current, deref_limit) = match projection {
+                Expr::Field { base, .. } | Expr::Index { base, .. } => (Some(base.as_ref()), None),
+                Expr::Unary { op, expr }
+                    if matches!(
+                        op.as_str(),
+                        "*" | crate::core_ir::rust_references::VIEW_READ
+                    ) =>
+                {
+                    (Some(expr.as_ref()), Some(1))
+                }
+                Expr::Unary { op, expr } if op == crate::core_ir::rust_boxes::DEREF => {
+                    (Some(expr.as_ref()), None)
+                }
+                _ => (None, None),
+            };
         }
         // A temporary owns its storage for the duration of the call.
         true
@@ -2330,7 +2412,8 @@ impl TypeChecker {
                         crate::core_ir::rust_references::receiver_identity(receiver)
                     && let Some(owner) =
                         crate::core_ir::rust_references::receiver_nominal_identity(&owner)
-                    && let [target] = facts.implementations_of(owner, method)
+                    && let RankedProviders::Unique { target, .. } =
+                        facts.rank_method_providers(receiver, owner, method)
                     && facts.generic_parameters[target].is_empty()
                     && let Some((parameters, _)) = facts.function_signature(target)
                     && parameters.len() == arity
@@ -3399,10 +3482,20 @@ impl TypeChecker {
                 [format!("{owner}::{method}"), format!("{owner}_{method}")]
                     .into_iter()
                     .find(|name| {
-                        // A shared trait method can outrank an inherent `&mut self`.
-                        // Leave mutable borrows to provider resolution below.
+                        // A trait method with a closer receiver adjustment can outrank
+                        // a borrowed inherent method. Leave borrowed nominal receivers
+                        // to provider resolution below.
                         facts.value_receiver_index(name) == Some(0)
                             && !facts.takes_mutable_self(name)
+                            && !(crate::core_ir::rust_references::receiver_identity(&receiver)
+                                .is_some()
+                                && facts
+                                    .functions
+                                    .get(name)
+                                    .and_then(|(params, _)| params.first())
+                                    .is_some_and(|(_, typ)| {
+                                        crate::core_ir::rust_references::has_reference_proof(typ)
+                                    }))
                     })
             } else {
                 None
@@ -3701,62 +3794,48 @@ impl TypeChecker {
             && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)
             && facts.structs.contains_key(owner)
         {
-            let mut providers = facts.implementations_of(owner, method);
-            if providers.len() > 1
-                && crate::core_ir::rust_references::has_reference_proof(&receiver)
-            {
-                let rank = |target: &String| {
-                    let parameter = &facts.functions[target].0[0].1;
-                    let adjustment = rust_trait_methods::receiver_rank(&receiver, parameter)?;
-                    let inherent = target.rsplit_once("::")?.0 == owner;
-                    Some((adjustment, !inherent))
-                };
-                if let Some(best) = providers.iter().filter_map(rank).min() {
-                    let mut matches = providers.iter().filter(|target| rank(target) == Some(best));
-                    if let (Some(target), None) = (matches.next(), matches.next()) {
-                        providers = std::slice::from_ref(target);
-                    }
-                }
-            }
-            let failure = match providers {
-                [] if method != "as_ref"
-                    && let Some(target) = facts.boxed_shared_method(owner, method, args.len()) =>
+            let failure = match facts.rank_method_providers(&receiver, owner, method) {
+                RankedProviders::None
+                    if method != "as_ref"
+                        && let Some(target) =
+                            facts.boxed_shared_method(owner, method, args.len()) =>
                 {
                     let receiver = std::mem::replace(&mut args[0], Expr::UnitLit);
                     args[0] = borrow_box(receiver);
                     **callee = Expr::Ident(target.into());
                     None
                 }
-                [] => Some(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    format!(
+                RankedProviders::None => Some(
+                    crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                         "no implementation in this module provides method `{method}` for type `{owner}`"
-                    ),
-                )),
-                [only]
-                    if facts.takes_mutable_self(only)
+                    )),
+                ),
+                RankedProviders::Unique { target, adjustment }
+                    if facts.takes_mutable_self(target)
                         && !self.mutable_receiver_place(
                             &args[0],
                             facts,
                             env,
                             name.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE),
+                            adjustment,
                         ) =>
                 {
                     Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
                         format!("method `{method}` requires a mutable receiver of type `{owner}`"),
                     ))
                 }
-                [only] => {
+                RankedProviders::Unique { target, .. } => {
                     if crate::core_ir::rust_references::has_reference_proof(&receiver)
-                        && matches!(facts.functions[only].0.first(), Some((_, Typ::Named(typ))) if typ == owner)
+                        && matches!(facts.functions[target].0.first(), Some((_, Typ::Named(typ))) if typ == owner)
                         && matches!(facts.structs.get(owner).map(Vec::as_slice), Some([(field, Typ::Int)]) if field == "__discriminant")
                     {
                         facts.copy_enum(owner, &mut args[0]);
                     }
-                    **callee = Expr::Ident(only.clone());
+                    **callee = Expr::Ident(target.into());
                     None
                 }
-                _ => {
-                    let names = providers.join("`, `");
+                RankedProviders::Ambiguous(targets) => {
+                    let names = targets.join("`, `");
                     Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
                         format!(
                             "several implementations provide method `{method}` for type `{owner}`: `{names}`"
@@ -4561,17 +4640,18 @@ impl TypeChecker {
                             {
                                 // `&*rows` reuses the borrowed descriptor. `&rows` adds
                                 // a reference instead and is not an IntoIterator.
-                                *iterator = if let Expr::Unary { op: borrow, expr } = iterator
-                                    && rust_references::value_kind(borrow).is_some()
-                                    && let Expr::Unary { op: deref, expr } = sequence_place(expr)
+                                *iterator = if let Expr::Unary { op: borrow, expr } =
+                                    std::mem::replace(iterator, Expr::UnitLit)
+                                    && rust_references::value_kind(&borrow).is_some()
+                                    && let Expr::Unary { op: deref, expr } = sequence_place(*expr)
                                     && deref == "*"
                                     && !matches!(expr.as_ref(), Expr::Unary { op, .. } if op == "*")
-                                    && self.expr_type(expr, facts, env).is_some_and(|typ| {
+                                    && self.expr_type(&expr, facts, env).is_some_and(|typ| {
                                         rust_references::iteration_type(op, typ).is_some()
                                     }) {
                                     Expr::Unary {
                                         op: op.into(),
-                                        expr: std::mem::replace(expr, Box::new(Expr::UnitLit)),
+                                        expr,
                                     }
                                 } else {
                                     Expr::Ident(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
@@ -6486,13 +6566,13 @@ impl TypeChecker {
 }
 
 // The place marker can disappear once the borrowed value has a known type.
-fn sequence_place(value: &mut Expr) -> &mut Expr {
+fn sequence_place(value: Expr) -> Expr {
     match value {
-        Expr::Call { callee, args }
+        Expr::Call { callee, mut args }
             if args.len() == 1
                 && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
         {
-            &mut args[0]
+            args.remove(0)
         }
         place => place,
     }
@@ -6504,7 +6584,7 @@ fn use_sequence_descriptor(source: &mut Expr) {
     while let Expr::Unary { op, expr } = source
         && op == crate::core_ir::rust_references::SHARED_VALUE
     {
-        *source = std::mem::replace(sequence_place(expr), Expr::UnitLit);
+        *source = sequence_place(std::mem::replace(expr.as_mut(), Expr::UnitLit));
     }
 }
 
@@ -10851,6 +10931,301 @@ mod generic_policy_purity_tests {
             assert_eq!(
                 constants, 0,
                 "compile-time value must be evaluated before execution"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod receiver_ranking_tests {
+    use super::*;
+    use crate::core_ir::rust_references::{self, ReferenceType};
+
+    fn normalize_rust(source: &str) -> UnifiedModule {
+        let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        normalize_module(crate::parser_registry::ParserId::Rust, &parsed)
+    }
+
+    fn returned_callee(module: &UnifiedModule, name: &str) -> String {
+        let Decl::Function { body, .. } = module
+            .decls
+            .iter()
+            .find(|decl| matches!(decl, Decl::Function { name: found, .. } if found == name))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let Some(Stmt::Return(Some(Expr::Call { callee, .. }))) = body.last() else {
+            panic!("expected trailing call return in `{name}`: {body:?}");
+        };
+        let Expr::Ident(target) = callee.as_ref() else {
+            panic!("expected identifier callee in `{name}`: {callee:?}");
+        };
+        target.clone()
+    }
+
+    fn reference(mutable: bool, referent: Typ) -> Typ {
+        let runtime = rust_references::erase_type(referent.clone());
+        rust_references::typ(ReferenceType {
+            mutable,
+            referent,
+            runtime,
+        })
+    }
+
+    fn method_decl(name: &str, receiver: Typ) -> Decl {
+        Decl::Function {
+            name: name.into(),
+            params: vec![("self".into(), receiver)],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::IntLit(42)))],
+            type_params: vec![],
+        }
+    }
+
+    fn resolve_core_dot_call(
+        providers: Vec<(&str, Typ)>,
+        receiver: Typ,
+        mutable_place: bool,
+    ) -> String {
+        let mut decls = vec![Decl::Struct {
+            name: "C".into(),
+            fields: vec![("v".into(), Typ::Int)],
+            type_params: vec![],
+        }];
+        for (name, param) in providers {
+            decls.push(method_decl(name, param));
+        }
+        let mut callee = format!("{}bump", crate::core_ir::METHOD_PREFIX);
+        if mutable_place {
+            callee.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
+        }
+        decls.push(Decl::Function {
+            name: "caller".into(),
+            params: vec![("r".into(), receiver)],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::Call {
+                callee: Box::new(Expr::Ident(callee)),
+                args: vec![Expr::Ident("r".into())],
+            }))],
+            type_params: vec![],
+        });
+        let mut module = UnifiedModule::new(decls);
+        TypeChecker::new().resolve_complements(&mut module);
+        returned_callee(&module, "caller")
+    }
+
+    #[test]
+    fn owned_and_borrowed_dispatch_follows_rust_receiver_order() {
+        for (source, expected) in [
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&self)->i64{42}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&self)->i64{42}}fn main()->i64{let mut c=C{v:41};c.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&mut self)->i64{0}}fn main()->i64{let mut c=C{v:41};c.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn bump(self)->i64;}struct C{v:i64}impl C{fn bump(&self)->i64{1}}impl T for C{fn bump(self)->i64{42}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(self)->i64;}struct C{v:i64}impl C{fn bump(self)->i64{42}}impl T for C{fn bump(self)->i64{1}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&self)->i64{42}}impl T for C{fn bump(&self)->i64{1}}fn main()->i64{let c=C{v:41};c.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{1}}impl T for C{fn bump(&self)->i64{42}}fn main()->i64{let c=C{v:41};let r=&c;r.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&self)->i64{1}}impl T for C{fn bump(&mut self)->i64{42}}fn main()->i64{let mut c=C{v:41};let r=&mut c;r.bump()}",
+                "C::T::bump",
+            ),
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{42}}impl T for C{fn bump(&mut self)->i64{1}}fn main()->i64{let mut c=C{v:41};let r=&mut c;r.bump()}",
+                "C::bump",
+            ),
+            (
+                "trait T{fn take(&self,x:f32)->i64;}struct C{v:i64}impl C{fn take(&mut self,x:f64)->i64{1}}impl T for C{fn take(&self,x:f32)->i64{if x==1.0f32{42}else{7}}}fn main()->i64{let c=C{v:41};c.take(1.0)}",
+                "C::T::take",
+            ),
+        ] {
+            let module = normalize_rust(source);
+            assert!(
+                TypeChecker::new()
+                    .typed_proof_nodes(&module.decls)
+                    .is_empty(),
+                "{source}: {module:#?}"
+            );
+            assert_eq!(returned_callee(&module, "main"), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn owned_dispatch_preserves_true_ambiguity_mutability_and_inapplicable_rejections() {
+        for (source, expected_invalid, needle) in [
+            (
+                "trait T{fn bump(&mut self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{self.v+=1;self.v}}impl T for C{fn bump(&mut self)->i64{0}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "requires a mutable receiver",
+            ),
+            (
+                "trait T1{fn bump(&self)->i64;}trait T2{fn bump(&self)->i64;}struct C{v:i64}impl T1 for C{fn bump(&self)->i64{1}}impl T2 for C{fn bump(&self)->i64{2}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T1{fn bump(&self)->i64;}trait T2{fn bump(&self)->i64;}struct C{v:i64}impl C{fn bump(&mut self)->i64{42}}impl T1 for C{fn bump(&self)->i64{1}}impl T2 for C{fn bump(&self)->i64{2}}fn main()->i64{let mut c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T1{fn bump(&mut self)->i64;}trait T2{fn bump(&mut self)->i64;}struct C{v:i64}impl T1 for C{fn bump(&mut self)->i64{1}}impl T2 for C{fn bump(&mut self)->i64{2}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T1{fn bump(&self)->i64;}trait T2{fn bump(self)->i64;}struct C{v:i64}impl T1 for C{fn bump(&self)->i64{1}}impl T2 for &C{fn bump(self)->i64{2}}fn main()->i64{let c=C{v:41};c.bump()}",
+                true,
+                "several implementations provide method `bump`",
+            ),
+            (
+                "trait T{fn bump(&self)->i64;}struct C{v:i64}impl T for &C{fn bump(&self)->i64{42}}fn main()->i64{let c=C{v:41};c.bump()}",
+                false,
+                "no implementation in this module provides method `bump`",
+            ),
+        ] {
+            let module = normalize_rust(source);
+            let proofs = TypeChecker::new().typed_proof_nodes(&module.decls);
+            let proof = proofs
+                .get("main")
+                .unwrap_or_else(|| panic!("expected proof failure for `{source}`: {module:#?}"));
+            assert_eq!(proof.is_invalid(), expected_invalid, "{source}: {proof:?}");
+            assert!(
+                proof.message().contains(needle),
+                "{source}: got `{}` expected `{needle}`",
+                proof.message()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_reference_ranking_and_mutable_receiver_depth() {
+        let owned = Typ::Named("C".into());
+        let shared = reference(false, owned.clone());
+        let mutable = reference(true, owned.clone());
+        let ref_shared = reference(false, shared.clone());
+        let mut_shared = reference(true, shared.clone());
+        let ref_mut = reference(false, mutable.clone());
+        let mut_mut = reference(true, mutable.clone());
+
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![("C::bump", shared.clone()), ("&C::T::bump", shared.clone())],
+                shared.clone(),
+                false,
+            ),
+            "C::bump"
+        );
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![
+                    ("C::bump", mutable.clone()),
+                    ("&C::T::bump", ref_shared.clone()),
+                ],
+                shared.clone(),
+                false,
+            ),
+            "&C::T::bump"
+        );
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![
+                    ("C::bump", shared.clone()),
+                    ("&mutC::T::bump", ref_mut.clone()),
+                ],
+                mutable.clone(),
+                false,
+            ),
+            "&mutC::T::bump"
+        );
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![
+                    ("C::bump", shared.clone()),
+                    ("&C::T::bump", ref_shared.clone()),
+                ],
+                ref_shared.clone(),
+                false,
+            ),
+            "&C::T::bump"
+        );
+
+        // `&mut (&C)` borrows `r` itself without dereferencing the inner `&C`.
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![("&C::T::bump", mut_shared.clone())],
+                shared.clone(),
+                true,
+            ),
+            "&C::T::bump"
+        );
+        let immut_shared_ref = resolve_core_dot_call(
+            vec![("&C::T::bump", mut_shared.clone())],
+            shared.clone(),
+            false,
+        );
+        assert!(
+            crate::core_ir::type_proofs::decode(&immut_shared_ref)
+                .is_some_and(|proof| proof.is_invalid()
+                    && proof.message().contains("requires a mutable receiver")),
+            "{immut_shared_ref}"
+        );
+
+        // `&mut (&mut C)` borrows `r` itself and requires `let mut r`.
+        let immut_mut_ref = resolve_core_dot_call(
+            vec![("&mutC::T::bump", mut_mut.clone())],
+            mutable.clone(),
+            false,
+        );
+        assert!(
+            crate::core_ir::type_proofs::decode(&immut_mut_ref)
+                .is_some_and(|proof| proof.is_invalid()
+                    && proof.message().contains("requires a mutable receiver")),
+            "{immut_mut_ref}"
+        );
+        assert_eq!(
+            resolve_core_dot_call(vec![("&mutC::T::bump", mut_mut)], mutable.clone(), true,),
+            "&mutC::T::bump"
+        );
+
+        // Dereferencing through a shared `&` still forbids `&mut C`, while an
+        // exact `&mut &C` receiver stops at the outer `&mut`.
+        assert_eq!(
+            resolve_core_dot_call(
+                vec![("&C::T::bump", mut_shared.clone())],
+                mut_shared.clone(),
+                false,
+            ),
+            "&C::T::bump"
+        );
+        for (receiver, mutable_place) in [(shared, true), (ref_mut, false), (mut_shared, false)] {
+            let rejected =
+                resolve_core_dot_call(vec![("C::bump", mutable.clone())], receiver, mutable_place);
+            assert!(
+                crate::core_ir::type_proofs::decode(&rejected)
+                    .is_some_and(|proof| proof.is_invalid()
+                        && proof.message().contains("requires a mutable receiver")),
+                "{rejected}"
             );
         }
     }

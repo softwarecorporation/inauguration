@@ -2395,6 +2395,53 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main()->i64{let mut x=1;while x<2{let x=10;break;}x=42;x}",
+        ),
+        (
+            false,
+            "fn main()->i64{let x=1;loop{let mut x=10;break;}x=42;x}",
+        ),
+        (true, "fn main()->i64{let x:i64;loop{x=42;break;}x}"),
+        (true, "fn main()->i64{let x:i64;if true{x=42;}else{x=9;}x}"),
+        (false, "fn main()->i64{let x:i64;if false{x=7;}x=42;x}"),
+        (false, "fn main()->i64{let x:i64;loop{x=1;break;}x=42;x}"),
+        (
+            false,
+            "fn main()->i64{let x:i64;let mut i=0;while i<2{x=1;i+=1;}42}",
+        ),
+        (
+            false,
+            r#"fn take(s:String){}fn main()->i64{let s=String::from("hi");let mut i=0;while i<2{take(s);i+=1;continue;}42}"#,
+        ),
+        (
+            false,
+            r#"fn take(s:String){}fn main()->i64{let s=String::from("hi");while true{take(s);break;}take(s);42}"#,
+        ),
+        (
+            true,
+            r#"fn take(s:String){}fn main()->i64{let mut s=String::from("hi");let mut i=0;while i<2{take(s);s=String::from("again");i+=1;}take(s);42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=String::from("ab");let mut t=String::from("c");t=s;s.len()as i64+40}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let mut s=String::from("ab");let t:String;t=s;s=String::from("x");t.len()as i64+40*s.len()as i64}"#,
+        ),
+        (
+            false,
+            r#"fn pick(b:bool,s:String,t:String)->i64{let r=if b{&s}else{&t};let u=s;r.len()as i64+40}
+               fn main()->i64{pick(false,String::from("x"),String::from("ab"))}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_integer_loops_preserve_live_parameters_and_update_order() {
     check_rust_execution_cases(&[
         (
@@ -6201,6 +6248,14 @@ fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
         (true, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn relay(x:u8,v:&mut Vec<u8>){put(v,x);}
                 fn bytes()->Vec<u8>{let mut v=Vec::with_capacity(1);relay(19,&mut v);relay(23,&mut v);v}
                 fn main()->i64{let v=bytes();(v[0]+v[1])as i64}"),
+        (true, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
+                fn main()->i64{let mut v=vec![20i64];let n=fill(&mut v);v.push(n);v[0]+v[1]+v[2]}"),
+        (true, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
+                fn main()->i64{let mut v=vec![20i64];let mut w=vec![7i64];v.push(fill(&mut w));v[0]+v[1]+w[1]}"),
+        (false, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
+                 fn main()->i64{let mut v=vec![20i64];v.push(fill(&mut v));42}"),
+        (false, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
+                 fn main()->i64{let mut v=vec![42i64];v[{fill(&mut v);0}]}"),
         (false, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn main()->i64{let mut v=Vec::<u16>::new();put(&mut v,12);42}"),
         (false, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn main()->i64{let mut v=vec![1u8];put(&mut v,v[0]);42}"),
     ]);

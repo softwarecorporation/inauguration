@@ -13,10 +13,64 @@ struct Loan {
 #[derive(Clone, Default)]
 struct State<'a> {
     types: HashMap<String, Typ>,
-    unreadable: HashSet<String>,
     moving_calls: Option<&'a HashSet<&'a str>>,
-    loans: HashSet<Loan>,
+    flow: Flow,
 }
+
+#[derive(Clone, Default)]
+struct Flow {
+    unreadable: HashSet<String>,
+    loans: HashSet<Loan>,
+    // A move cancels readability, but never permits a second initialization.
+    write_once: HashMap<String, bool>,
+}
+
+impl Flow {
+    // Each set tracks facts true on at least one path. Only bindings in the
+    // enclosing scope can survive a branch, continue or break.
+    fn merge(&mut self, other: &Self, scope: &HashMap<String, Typ>) -> bool {
+        let before = (self.unreadable.len(), self.loans.len());
+        self.unreadable.extend(
+            other
+                .unreadable
+                .iter()
+                .filter(|n| scope.contains_key(*n))
+                .cloned(),
+        );
+        self.loans.extend(
+            other
+                .loans
+                .iter()
+                .filter(|l| scope.contains_key(&l.holder))
+                .cloned(),
+        );
+        let mut changed = before != (self.unreadable.len(), self.loans.len());
+        for (name, written) in &other.write_once {
+            if scope.contains_key(name) {
+                let seen = self.write_once.entry(name.clone()).or_default();
+                changed |= *written && !*seen;
+                *seen |= *written;
+            }
+        }
+        changed
+    }
+}
+
+struct LoopControl<'a> {
+    scope: &'a HashMap<String, Typ>,
+    breaks: Option<Flow>,
+    continues: Flow,
+}
+
+impl LoopControl<'_> {
+    fn record_continue(&mut self, state: &State<'_>) {
+        self.continues.merge(&state.flow, self.scope);
+    }
+}
+
+// A single proof walks an immutable function body. Reuse inner loop headers
+// when an outer back edge adds another move or loan to their entry state.
+type LoopMemo = HashMap<*const Stmt, Flow>;
 
 fn array_borrow(typ: &Typ) -> Option<bool> {
     let Typ::Named(name) = typ else { return None };
@@ -28,9 +82,53 @@ impl State<'_> {
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
     fn access(&mut self, source: &str, write: bool) {
-        for loan in &self.loans {
+        for loan in &self.flow.loans {
             if loan.source == source && (write || loan.exclusive) {
-                self.unreadable.insert(loan.holder.clone());
+                self.flow.unreadable.insert(loan.holder.clone());
+            }
+        }
+    }
+
+    // A binding takes ownership of its initializer's result, not of every
+    // operand used to compute it. At a join, any returning arm can supply it.
+    fn transfer(
+        &mut self,
+        dest: &str,
+        typ: Option<&Typ>,
+        value: &Expr,
+        inferred: bool,
+        facts: &ModuleFacts<'_>,
+    ) {
+        match value {
+            Expr::Block {
+                result: Some(tail), ..
+            } => self.transfer(dest, typ, tail, inferred, facts),
+            Expr::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.transfer(dest, typ, then_expr, inferred, facts);
+                self.transfer(dest, typ, else_expr, inferred, facts);
+            }
+            Expr::MatchValue { arms, .. } => {
+                for arm in arms {
+                    self.transfer(dest, typ, &arm.value, inferred, facts);
+                }
+            }
+            Expr::Ident(source)
+                if self
+                    .types
+                    .get(source)
+                    .is_some_and(|t| consumes_value(t, facts)) =>
+            {
+                self.access(source, true);
+                self.flow.unreadable.insert(source.clone());
+            }
+            _ => {
+                if let Some(typ) = typ {
+                    self.bind_view(dest, typ, value, inferred);
+                }
             }
         }
     }
@@ -53,6 +151,7 @@ impl State<'_> {
         let source = match value {
             Expr::Ident(alias) => {
                 let copies: Vec<_> = self
+                    .flow
                     .loans
                     .iter()
                     .filter(|loan| loan.holder == *alias)
@@ -61,9 +160,9 @@ impl State<'_> {
                         ..loan.clone()
                     })
                     .collect();
-                self.loans.extend(copies);
+                self.flow.loans.extend(copies);
                 if array == Some(true) && inferred {
-                    self.unreadable.insert(alias.clone());
+                    self.flow.unreadable.insert(alias.clone());
                 }
                 return;
             }
@@ -86,7 +185,7 @@ impl State<'_> {
                     && let Expr::Ident(id) = inner
                 {
                     self.access(id, true);
-                    self.unreadable.insert(id.clone());
+                    self.flow.unreadable.insert(id.clone());
                     return;
                 }
                 inner
@@ -105,7 +204,7 @@ impl State<'_> {
             return;
         }
         self.access(root, mutable);
-        self.loans.insert(Loan {
+        self.flow.loans.insert(Loan {
             source: root.into(),
             holder: holder.into(),
             exclusive: mutable,
@@ -187,28 +286,14 @@ fn has_declaration(decls: &[Decl]) -> bool {
     })
 }
 
-/// Preserve only bindings in the enclosing scope. A declaration in a child
-/// branch/block cannot initialize or introduce a different enclosing binding.
 fn join(state: &mut State, normal: &[State]) -> bool {
     if normal.is_empty() {
         return false;
     }
-    state.unreadable = state
-        .types
-        .keys()
-        .filter(|name| {
-            normal
-                .iter()
-                .any(|branch| branch.unreadable.contains(*name))
-        })
-        .cloned()
-        .collect();
-    state.loans = normal
-        .iter()
-        .flat_map(|branch| &branch.loans)
-        .filter(|loan| state.types.contains_key(&loan.holder))
-        .cloned()
-        .collect();
+    state.flow = Flow::default();
+    for branch in normal {
+        state.flow.merge(&branch.flow, &state.types);
+    }
     true
 }
 fn unsupported(owner: &str, feature: &str) -> String {
@@ -217,7 +302,7 @@ fn unsupported(owner: &str, feature: &str) -> String {
     )
 }
 fn read(name: &str, state: &State, owner: &str) -> Result<(), String> {
-    if state.unreadable.contains(name) {
+    if state.flow.unreadable.contains(name) {
         if state.moving_calls.is_some() {
             return Err(format!(
                 "use of moved or uninitialized `{name}` in `{owner}`"
@@ -235,6 +320,8 @@ fn expression(
     state: &mut State,
     context: &CompletionContext<'_, '_>,
     owner: &str,
+    mut loop_control: Option<&mut LoopControl<'_>>,
+    memo: &mut LoopMemo,
 ) -> Result<bool, String> {
     match value {
         Expr::Ident(name) => {
@@ -262,7 +349,14 @@ fn expression(
                         ));
                     }
                 }
-                if !expression(arg, state, context, owner)? {
+                if !expression(
+                    arg,
+                    state,
+                    context,
+                    owner,
+                    loop_control.as_deref_mut(),
+                    memo,
+                )? {
                     return Ok(false);
                 }
                 let Some((_, typ)) = signature.params.get(index) else {
@@ -274,6 +368,7 @@ fn expression(
                     state.access(root, mutable);
                     // A branch join can leave several possible source places.
                     let sources = state
+                        .flow
                         .loans
                         .iter()
                         .filter(|loan| loan.holder == root)
@@ -297,18 +392,25 @@ fn expression(
                     && consumes_value(typ, context.facts)
                 {
                     state.access(binding, true);
-                    state.unreadable.insert(binding.clone());
+                    state.flow.unreadable.insert(binding.clone());
                 }
             }
         }
         Expr::Closure { .. } => return Err(unsupported(owner, "an unlifted closure")),
         Expr::Block { body, result } => {
             let mut inner = state.clone();
-            if !statements(body, &mut inner, context, owner)? {
+            if !statements(
+                body,
+                &mut inner,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 return Ok(false);
             }
             if let Some(value) = result
-                && !expression(value, &mut inner, context, owner)?
+                && !expression(value, &mut inner, context, owner, loop_control, memo)?
             {
                 return Ok(false);
             }
@@ -319,31 +421,73 @@ fn expression(
             then_expr,
             else_expr,
         } => {
-            if !expression(cond, state, context, owner)? {
+            if !expression(
+                cond,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 return Ok(false);
             }
+            let truth = state.condition(cond);
+            let left_live = truth != Some(false);
+            let right_live = truth != Some(true);
             let mut left = state.clone();
             let mut right = state.clone();
-            let left_normal = expression(then_expr, &mut left, context, owner)?;
-            let right_normal = expression(else_expr, &mut right, context, owner)?;
+            let left_normal = expression(
+                then_expr,
+                &mut left,
+                context,
+                owner,
+                if left_live {
+                    loop_control.as_deref_mut()
+                } else {
+                    None
+                },
+                memo,
+            )?;
+            let right_normal = expression(
+                else_expr,
+                &mut right,
+                context,
+                owner,
+                if right_live { loop_control } else { None },
+                memo,
+            )?;
             let mut normal = Vec::new();
-            if left_normal && state.condition(cond) != Some(false) {
+            if left_normal && left_live {
                 normal.push(left);
             }
-            if right_normal && state.condition(cond) != Some(true) {
+            if right_normal && right_live {
                 normal.push(right);
             }
             return Ok(join(state, &normal));
         }
         Expr::Binary { op, lhs, rhs } if matches!(op.trim(), "&&" | "||" | "and" | "or") => {
-            if !expression(lhs, state, context, owner)? {
+            if !expression(
+                lhs,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 return Ok(false);
             }
             let mut right = state.clone();
-            let normal_right = expression(rhs, &mut right, context, owner)?;
             let is_and = matches!(op.trim(), "&&" | "and");
             let must_right = state.condition(lhs) == Some(is_and);
             let skips_right = state.condition(lhs) == Some(!is_and);
+            let normal_right = expression(
+                rhs,
+                &mut right,
+                context,
+                owner,
+                if !skips_right { loop_control } else { None },
+                memo,
+            )?;
             let mut normal = Vec::new();
             if !must_right {
                 normal.push(state.clone());
@@ -354,19 +498,45 @@ fn expression(
             return Ok(join(state, &normal));
         }
         Expr::MatchValue { scrutinee, arms } => {
-            if !expression(scrutinee, state, context, owner)? {
+            if !expression(
+                scrutinee,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 return Ok(false);
             }
             let mut normal = Vec::new();
             for arm in arms {
                 let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
                 if let Some(guard) = &arm.guard
-                    && !expression(guard, &mut branch, context, owner)?
+                    && !expression(
+                        guard,
+                        &mut branch,
+                        context,
+                        owner,
+                        loop_control.as_deref_mut(),
+                        memo,
+                    )?
                 {
                     continue;
                 }
+                if let Some(guard) = &arm.guard
+                    && state.condition(guard) != Some(true)
+                {
+                    state.flow.merge(&branch.flow, &state.types);
+                }
                 if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
-                    && expression(&arm.value, &mut branch, context, owner)?
+                    && expression(
+                        &arm.value,
+                        &mut branch,
+                        context,
+                        owner,
+                        loop_control.as_deref_mut(),
+                        memo,
+                    )?
                 {
                     normal.push(branch);
                 }
@@ -392,7 +562,14 @@ fn expression(
             let mut result = Ok(true);
             crate::core_ir::for_each_expr_child(value, &mut |child| {
                 if matches!(result, Ok(true)) {
-                    result = expression(child, state, context, owner);
+                    result = expression(
+                        child,
+                        state,
+                        context,
+                        owner,
+                        loop_control.as_deref_mut(),
+                        memo,
+                    );
                 }
             });
             if !result? {
@@ -442,7 +619,7 @@ fn pattern_state<'a>(
     };
     let mut result = state.clone();
     for (name, typ) in bindings {
-        result.unreadable.remove(&name);
+        result.flow.unreadable.remove(&name);
         result.types.insert(name, typ);
     }
     Ok(result)
@@ -484,9 +661,18 @@ fn statements(
     state: &mut State,
     context: &CompletionContext<'_, '_>,
     owner: &str,
+    mut loop_control: Option<&mut LoopControl<'_>>,
+    memo: &mut LoopMemo,
 ) -> Result<bool, String> {
     for stmt in body {
-        if !statement(stmt, state, context, owner)? {
+        if !statement(
+            stmt,
+            state,
+            context,
+            owner,
+            loop_control.as_deref_mut(),
+            memo,
+        )? {
             return Ok(false);
         }
     }
@@ -497,65 +683,79 @@ fn statement(
     state: &mut State,
     context: &CompletionContext<'_, '_>,
     owner: &str,
+    mut loop_control: Option<&mut LoopControl<'_>>,
+    memo: &mut LoopMemo,
 ) -> Result<bool, String> {
     match stmt {
         Stmt::Declare(name, typ) => {
             state.types.insert(name.clone(), typ.clone());
-            state.unreadable.insert(name.clone());
+            state.flow.unreadable.insert(name.clone());
+            Ok(true)
+        }
+        Stmt::Expr(Expr::Unary { op, expr }) if op == crate::core_ir::RUST_WRITE_ONCE => {
+            let Expr::Ident(name) = expr.as_ref() else {
+                return Err(unsupported(owner, "an invalid write-once binding"));
+            };
+            state.flow.write_once.insert(name.clone(), false);
             Ok(true)
         }
         Stmt::Let(name, annotation, value) => {
-            if !expression(value, state, context, owner)? {
+            if !expression(value, state, context, owner, loop_control, memo)? {
                 return Ok(false);
             }
-            // `?` stages its operand in a local before testing the tag. Moving
-            // into that local has the same ownership effect as an explicit let.
-            if state.moving_calls.is_some()
-                && let Expr::Ident(source) = value
-                && let Some(typ) = state.types.get(source)
-                && consumes_value(typ, context.facts)
-            {
-                state.access(source, true);
-                state.unreadable.insert(source.clone());
-            }
-            if let Some(typ) = annotation
+            let typ = annotation
                 .clone()
-                .or_else(|| expr_type(value, context.facts, &state.types))
-            {
-                if state.moving_calls.is_some() {
-                    state.bind_view(name, &typ, value, annotation.is_none());
-                }
+                .or_else(|| expr_type(value, context.facts, &state.types));
+            if state.moving_calls.is_some() {
+                state.transfer(
+                    name,
+                    typ.as_ref(),
+                    value,
+                    annotation.is_none(),
+                    context.facts,
+                );
+            }
+            if let Some(typ) = typ {
                 state.types.insert(name.clone(), typ);
             }
-            state.unreadable.remove(name);
+            state.flow.unreadable.remove(name);
             Ok(true)
         }
         Stmt::Assign(name, value) => {
-            if !expression(value, state, context, owner)? {
+            if !expression(value, state, context, owner, loop_control, memo)? {
                 return Ok(false);
+            }
+            if let Some(written) = state.flow.write_once.get_mut(name)
+                && std::mem::replace(written, true)
+            {
+                return Err(format!(
+                    "cannot assign to immutable binding `{name}` in `{owner}`"
+                ));
             }
             if state.moving_calls.is_some() && !matches!(value, Expr::Ident(src) if src == name) {
                 state.access(name, true);
                 state
+                    .flow
                     .loans
                     .retain(|loan| loan.holder != *name && loan.source != *name);
-                if let Some(typ) = state.types.get(name).cloned() {
-                    state.bind_view(name, &typ, value, false);
-                }
+                let typ = state.types.get(name).cloned();
+                state.transfer(name, typ.as_ref(), value, false, context.facts);
             }
-            state.unreadable.remove(name);
+            state.flow.unreadable.remove(name);
             Ok(true)
         }
-        Stmt::Expr(value) => expression(value, state, context, owner),
+        Stmt::Expr(value) => expression(value, state, context, owner, loop_control, memo),
         Stmt::Return(value) => {
             if let Some(value) = value {
-                expression(value, state, context, owner)?;
+                if !expression(value, state, context, owner, loop_control, memo)? {
+                    return Ok(false);
+                }
                 if state.moving_calls.is_some()
                     && function_sig(context.facts, owner)
                         .is_some_and(|sig| rust_references::has_reference_proof(sig.ret))
                     && let Some(root) = crate::core_opt::place_root(value)
                     && (matches!(state.types.get(root), Some(Typ::String | Typ::Vector(_)))
-                        || state.loans.iter().any(|loan| {
+                        || state.flow.loans.iter().any(|loan| {
                             loan.holder == root
                                 && matches!(
                                     state.types.get(&loan.source),
@@ -570,9 +770,23 @@ fn statement(
             }
             Ok(false)
         }
-        Stmt::Break | Stmt::Continue => Ok(false),
+        Stmt::Break => {
+            if let Some(control) = loop_control {
+                control
+                    .breaks
+                    .get_or_insert_default()
+                    .merge(&state.flow, control.scope);
+            }
+            Ok(false)
+        }
+        Stmt::Continue => {
+            if let Some(control) = loop_control {
+                control.record_continue(state);
+            }
+            Ok(false)
+        }
         Stmt::Throw(value) => {
-            expression(value, state, context, owner)?;
+            expression(value, state, context, owner, loop_control, memo)?;
             Ok(false)
         }
         Stmt::Propagate => Ok(true),
@@ -580,7 +794,14 @@ fn statement(
             let entry = state.clone();
             let mut normal = Vec::new();
             let mut success = entry.clone();
-            if statements(body, &mut success, context, owner)? {
+            if statements(
+                body,
+                &mut success,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 normal.push(success);
             }
             for catch in catches {
@@ -594,7 +815,7 @@ fn statement(
                 };
                 match pattern {
                     MatchPattern::IdentPat(name) => {
-                        handler.unreadable.remove(&name);
+                        handler.flow.unreadable.remove(&name);
                         handler.types.insert(name, Typ::Generic("_".into()));
                     }
                     MatchPattern::WildPat
@@ -603,14 +824,21 @@ fn statement(
                     | MatchPattern::StringPat(_) => {}
                     _ => return Err(unsupported(owner, "an unowned exception pattern")),
                 }
-                if statements(&catch.body, &mut handler, context, owner)? {
+                if statements(
+                    &catch.body,
+                    &mut handler,
+                    context,
+                    owner,
+                    loop_control.as_deref_mut(),
+                    memo,
+                )? {
                     // The caught value is a handler-local binding, even when
                     // its spelling shadows an uninitialized enclosing local.
                     if let Some(name) = binding {
-                        if entry.unreadable.contains(&name) {
-                            handler.unreadable.insert(name);
+                        if entry.flow.unreadable.contains(&name) {
+                            handler.flow.unreadable.insert(name);
                         } else {
-                            handler.unreadable.remove(&name);
+                            handler.flow.unreadable.remove(&name);
                         }
                     }
                     normal.push(handler);
@@ -619,10 +847,17 @@ fn statement(
             Ok(join(state, &normal))
         }
         Stmt::FieldAssign { base, value, .. } => {
-            if !expression(base, state, context, owner)? {
+            if !expression(
+                base,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 return Ok(false);
             }
-            let normal = expression(value, state, context, owner)?;
+            let normal = expression(value, state, context, owner, loop_control, memo)?;
             if let Some(root) = crate::core_opt::place_root(base) {
                 state.access(root, true);
             }
@@ -630,7 +865,14 @@ fn statement(
         }
         Stmt::IndexAssign { base, index, value } => {
             for value in [base, index, value] {
-                if !expression(value, state, context, owner)? {
+                if !expression(
+                    value,
+                    state,
+                    context,
+                    owner,
+                    loop_control.as_deref_mut(),
+                    memo,
+                )? {
                     return Ok(false);
                 }
             }
@@ -644,57 +886,173 @@ fn statement(
             then_body,
             else_body,
         } => {
-            if !expression(cond, state, context, owner)? {
+            if !expression(
+                cond,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 return Ok(false);
             }
+            let truth = state.condition(cond);
+            let left_live = truth != Some(false);
+            let right_live = truth != Some(true);
             let mut left = state.clone();
             let mut right = state.clone();
-            let left_normal = statements(then_body, &mut left, context, owner)?;
-            let right_normal = statements(else_body, &mut right, context, owner)?;
+            let left_normal = statements(
+                then_body,
+                &mut left,
+                context,
+                owner,
+                if left_live {
+                    loop_control.as_deref_mut()
+                } else {
+                    None
+                },
+                memo,
+            )?;
+            let right_normal = statements(
+                else_body,
+                &mut right,
+                context,
+                owner,
+                if right_live { loop_control } else { None },
+                memo,
+            )?;
             let mut normal = Vec::new();
-            if left_normal && state.condition(cond) != Some(false) {
+            if left_normal && left_live {
                 normal.push(left);
             }
-            if right_normal && state.condition(cond) != Some(true) {
+            if right_normal && right_live {
                 normal.push(right);
             }
             Ok(join(state, &normal))
         }
-        Stmt::Loop { cond, body, .. } => {
-            let completion = completion_stmt(stmt, &mut state.types.clone(), context);
-            if let Some(cond) = cond
-                && !expression(cond, state, context, owner)?
+        Stmt::Loop { kind, cond, body } => {
+            let is_for = matches!(kind, crate::core_ir::LoopKind::For { .. });
+            if is_for
+                && let Some(iter) = cond
+                && !expression(
+                    iter,
+                    state,
+                    context,
+                    owner,
+                    loop_control.as_deref_mut(),
+                    memo,
+                )?
             {
                 return Ok(false);
             }
-            // Validate the first possible iteration; no body write is assumed
-            // to happen before an exit. In particular zero iterations exist.
-            let mut iteration = state.clone();
-            let normal = statements(body, &mut iteration, context, owner)?;
-            if state.moving_calls.is_some()
-                && (normal
-                    || completion_body(body, &mut state.types.clone(), context)
-                        .has(Completion::BREAK))
-            {
-                let entry = state.clone();
-                join(state, &[entry, iteration]);
+            let loop_key = std::ptr::from_ref(stmt);
+            let scope = &state.types;
+            let mut header = state.clone();
+            if let Some(previous) = memo.get(&loop_key) {
+                header.flow.merge(previous, scope);
             }
-            Ok(completion.has(Completion::NORMAL))
+
+            // The header only gains facts about a finite set of bindings.
+            // Recheck until all paths through `continue` and fallthrough agree.
+            loop {
+                let mut after_cond = header.clone();
+                let cond_truth = if !is_for && let Some(cond) = cond {
+                    if !expression(
+                        cond,
+                        &mut after_cond,
+                        context,
+                        owner,
+                        loop_control.as_deref_mut(),
+                        memo,
+                    )? {
+                        return Ok(false);
+                    }
+                    after_cond.condition(cond)
+                } else {
+                    None
+                };
+
+                if cond_truth == Some(false) {
+                    // Validate a dead body, but none of its exits reach the caller.
+                    state.flow = after_cond.flow.clone();
+                    statements(body, &mut after_cond, context, owner, None, memo)?;
+                    return Ok(true);
+                }
+
+                let mut control = LoopControl {
+                    scope,
+                    breaks: None,
+                    continues: Flow::default(),
+                };
+                let mut iteration = after_cond.clone();
+                if let crate::core_ir::LoopKind::For { binding } = kind {
+                    iteration.flow.unreadable.remove(binding);
+                }
+                let body_normal = statements(
+                    body,
+                    &mut iteration,
+                    context,
+                    owner,
+                    Some(&mut control),
+                    memo,
+                )?;
+                if body_normal {
+                    control.record_continue(&iteration);
+                }
+                if header.flow.merge(&control.continues, scope) {
+                    memo.insert(loop_key, header.flow.clone());
+                    continue;
+                }
+
+                let mut exits = control.breaks;
+                if is_for || (cond.is_some() && cond_truth != Some(true)) {
+                    exits.get_or_insert_default().merge(&after_cond.flow, scope);
+                }
+                let Some(exits) = exits else { return Ok(false) };
+                state.flow = exits;
+                return Ok(true);
+            }
         }
         Stmt::Match { scrutinee, arms } => {
-            if !expression(scrutinee, state, context, owner)? {
+            if !expression(
+                scrutinee,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
                 return Ok(false);
             }
             let mut normal = Vec::new();
             for arm in arms {
                 let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
                 if let Some(guard) = &arm.guard
-                    && !expression(guard, &mut branch, context, owner)?
+                    && !expression(
+                        guard,
+                        &mut branch,
+                        context,
+                        owner,
+                        loop_control.as_deref_mut(),
+                        memo,
+                    )?
                 {
                     continue;
                 }
+                if let Some(guard) = &arm.guard
+                    && state.condition(guard) != Some(true)
+                {
+                    state.flow.merge(&branch.flow, &state.types);
+                }
                 if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
-                    && statements(&arm.body, &mut branch, context, owner)?
+                    && statements(
+                        &arm.body,
+                        &mut branch,
+                        context,
+                        owner,
+                        loop_control.as_deref_mut(),
+                        memo,
+                    )?
                 {
                     normal.push(branch);
                 }
@@ -770,6 +1128,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         .collect();
     let context = std::cell::OnceCell::new();
     let mut failures = Vec::new();
+    let mut declarations = Vec::new();
     for (index, decl) in module.decls.iter().enumerate() {
         let Decl::Function {
             name, params, body, ..
@@ -787,13 +1146,16 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
                     matches!(stmt, Stmt::Let(_, _, Expr::Unary { op, .. })
                 if rust_references::value_kind(op) == Some(true))
                 }));
-        let may_own = params
-            .iter()
-            .any(|(_, typ)| matches!(typ, Typ::Vector(_) | Typ::String))
-            || body
-                .iter()
-                .any(|stmt| matches!(stmt, Stmt::Let(_, Some(Typ::Vector(_) | Typ::String), _)));
-        if !may_reborrow
+        let may_own = params.iter().any(|(_, typ)| consumes_value(typ, &facts))
+            || body.iter().any(|stmt| match stmt {
+                Stmt::Let(_, Some(typ), _) => consumes_value(typ, &facts),
+                Stmt::Let(_, None, value) => expr_type(value, &facts, &HashMap::new())
+                    .is_some_and(|typ| consumes_value(&typ, &facts)),
+                _ => false,
+            });
+        if body_has_declaration(body) {
+            declarations.push(index);
+        } else if !may_reborrow
             && !may_own
             && !used.iter().any(|name| {
                 name.starts_with("#option-try-")
@@ -818,9 +1180,17 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             ..State::default()
         };
         let context = context.get_or_init(|| CompletionContext::new(module, &facts));
-        if let Err(reason) = statements(body, &mut state, context, name) {
+        if let Err(reason) = statements(body, &mut state, context, name, None, &mut LoopMemo::new())
+        {
             failures.push((index, ResolutionFailure::Unsupported(reason).symbol()));
         }
+    }
+    for index in declarations {
+        crate::core_opt::map_decl_exprs_mut(&mut module.decls[index..=index], &mut |expr| {
+            if matches!(expr, Expr::Unary { op, .. } if op == crate::core_ir::RUST_WRITE_ONCE) {
+                *expr = Expr::UnitLit;
+            }
+        });
     }
     for (index, failure) in failures {
         if let Decl::Function { body, .. } = &mut module.decls[index] {
@@ -901,7 +1271,8 @@ fn errors_in_declarations(decls: &[Decl]) -> (HashMap<String, String>, HashMap<S
                     ..State::default()
                 };
                 state.types.extend(params.iter().cloned());
-                statements(body, &mut state, &context, name)
+                let mut memo = LoopMemo::new();
+                statements(body, &mut state, &context, name, None, &mut memo)
                     .err()
                     .map(|error| (name.clone(), error))
             }
@@ -914,9 +1285,17 @@ fn errors_in_declarations(decls: &[Decl]) -> (HashMap<String, String>, HashMap<S
                     types: global_types.clone(),
                     ..State::default()
                 };
-                expression(value, &mut state, &context, &format!("global {name}"))
-                    .err()
-                    .map(|error| (name.clone(), error))
+                let mut memo = LoopMemo::new();
+                expression(
+                    value,
+                    &mut state,
+                    &context,
+                    &format!("global {name}"),
+                    None,
+                    &mut memo,
+                )
+                .err()
+                .map(|error| (name.clone(), error))
             }
             _ => None,
         };

@@ -61,7 +61,7 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     let Decl::Function {
         name,
         params,
-        ret: Typ::Void,
+        ret,
         body,
         type_params,
     } = decl
@@ -92,7 +92,8 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     let vector = payload(input, "#rust-source-signature:ref-mut")?;
     let element = payload(&vector, VECTOR)?;
     if !signature.ordinary_rust_form()
-        || signature.result != Typ::Void
+        || signature.result != *ret
+        || (*ret != Typ::Void && !core_ir::rust_arrays::scalar(ret))
         || !(element == Typ::Bool
             || core_ir::rust_floats::kind(&element).is_some()
             || matches!(&element, Typ::Named(n) if core_ir::rust_integer_type_name(n).is_some()))
@@ -175,12 +176,13 @@ fn header(name: &str) -> String {
 }
 
 // The postorder visitor has already resolved any operation in the operand.
-// Reads such as v.push(v[0]) are valid, but a nested push can invalidate
-// the storage reserved by an outer push or index. Leave that use unproved.
+// Reads such as v.push(v[0]) are valid, but a nested push or mutable helper
+// call can invalidate the storage reserved by an outer push or index.
 fn project_place(
     receiver: &mut Expr,
     operand: Option<&mut Expr>,
     places: &HashSet<String>,
+    helpers: &HashMap<String, VectorParam>,
 ) -> bool {
     let Expr::Ident(id) = receiver else {
         return false;
@@ -193,10 +195,14 @@ fn project_place(
         let mut conflict = false;
         core_opt::map_expr_mut(value, &mut |inner| {
             if let Expr::Call { callee, args } = inner
-                && matches!(&**callee, Expr::Ident(op) if op == "vector-push")
-                && args.first().and_then(core_opt::place_root) == Some(root.as_str())
+                && let Expr::Ident(op) = callee.as_ref()
             {
-                conflict = true;
+                let target = if op == "vector-push" {
+                    args.first()
+                } else {
+                    helpers.get(op).and_then(|helper| args.get(helper.index))
+                };
+                conflict |= target.and_then(core_opt::place_root) == Some(root.as_str());
             }
         });
         if conflict {
@@ -309,7 +315,7 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
             }
             core_opt::map_stmt_exprs_mut(stmt, &mut |expr| match expr {
                 Expr::Index { base, index } => {
-                    project_place(base, Some(index), &places);
+                    project_place(base, Some(index), &places, helpers);
                 }
                 Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(n) if helpers.contains_key(n)) =>
                 {
@@ -351,7 +357,7 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                         (Some("capacity"), 0) => "vector-capacity",
                         _ => return,
                     };
-                    if project_place(receiver, rest.first_mut(), &places) {
+                    if project_place(receiver, rest.first_mut(), &places, helpers) {
                         *method = intrinsic.into();
                     }
                 }
@@ -376,7 +382,7 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
             && let Expr::Ident(id) = value
             && owners.get(id) == Some(ret)
         {
-            project_place(value, None, &places);
+            project_place(value, None, &places, helpers);
         }
         // Only proven operations move to the new storage. Any old name left
         // behind is an escape, assignment, or other unowned use of the vector.

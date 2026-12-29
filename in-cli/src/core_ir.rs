@@ -32,6 +32,9 @@ pub(crate) const INLINE_CONST: &str = "#rust-inline-const";
 pub(crate) const VECTOR_ALLOCATION: &str = "#vector-with-capacity";
 /// Transient Rust declaration ownership, consumed by integer normalization.
 pub(crate) const RUST_DECL_ORIGIN: &str = "#rust-declaration-origin";
+/// A `let x: T;` can be assigned once along each path. Keep the binding
+/// visible to lexical renaming until the Rust move pass checks those paths.
+pub(crate) const RUST_WRITE_ONCE: &str = "#rust-write-once";
 /// Compiler-generated output never resolves through source-language bindings.
 pub(crate) const COMPILER_PRINT: &str = "#print";
 pub(crate) const COMPILER_PRINT_INT: &str = "#print_int";
