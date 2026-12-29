@@ -104,6 +104,19 @@ fn main() -> Int {
 }
 IN
 
+program slots 42 '' <<'IN'
+fn combine(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
+  let x = b + a * c;
+  h = h + 1;
+  return x + d + e + f + g + h + 4095 - 4096;
+}
+fn main() -> Int {
+  let keep = 7;
+  let x = combine(1, 2, 3, 4, 5, 6, 7, 8);
+  return x + keep;
+}
+IN
+
 program memory 86 '' <<'IN'
 extern c fn calloc(count: Int, size: Int) -> Int;
 fn main() -> Int {
@@ -184,14 +197,17 @@ reject 'fn main() -> Int { print("unterminated); }' 'unterminated string'
 
 # Compile a different compiler, then observe its changed semantics on new
 # input. Copying an existing executable would also pass a fixed-point check.
-sed 's/emit("add x0, x1, x0/emit("sub x0, x1, x0/' "$source_file" >"$work/changed.in"
+sed -e 's/emit("add x0, x1, x0/emit("sub x0, x1, x0/' -e 's/emit("add")/emit("sub")/' \
+  "$source_file" >"$work/changed.in"
 compile "$work/3/compiler" "$work/changed.in" "$work/changed"
-echo 'fn main() -> Int { return 77 + 13; }' >"$work/add.in"
-compile "$work/3/compiler" "$work/add.in" "$work/original"
-compile "$work/changed" "$work/add.in" "$work/mutated"
 : >"$work/expected"
-run "$work/original" 90
-run "$work/mutated" 64
+for operand in 13 value; do
+  echo "fn main() -> Int { let value = 13; return 77 + $operand; }" >"$work/add.in"
+  compile "$work/3/compiler" "$work/add.in" "$work/original"
+  compile "$work/changed" "$work/add.in" "$work/mutated"
+  run "$work/original" 90
+  run "$work/mutated" 64
+done
 if [[ $# -eq 2 ]]; then
   cp "$work/3/compiler" "$2"
   cmp "$work/3/compiler" "$2"

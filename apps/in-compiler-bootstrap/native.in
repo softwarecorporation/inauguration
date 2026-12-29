@@ -213,14 +213,15 @@ fn check(actual: Int, expected: Int) -> void {
   if actual != expected { fail("type mismatch"); }
 }
 
-// Each declaration holds a name, kind, result, arity, eight (name, type)
-// pairs, and a cursor into the token stream for its body. Scan signatures
-// before emitting functions so calls can resolve in either source order.
+// Each declaration holds a name, kind (0 global, 1 function, 2 extern,
+// 3 leaf), result, arity, eight (name, type) pairs and the body cursor.
+// Scan signatures first so calls can resolve in either source order.
 var declarations: Int = 0;
 var end-decls: Int = 0;
 var entry: Int = 0;
 var locals: Int = 0;
 var top: Int = 0;
+var register-count: Int = 0;
 var result-type: Int = 0;
 var labels: Int = 0;
 var depth: Int = 0;
@@ -349,11 +350,16 @@ fn declare() -> void {
   store64(p + 160, token);
   expect("{");
   let nesting = 1;
+  let leaf = true;
   while nesting > 0 {
+    // Every possible call has an identifier followed by an opening paren.
+    // Counting parenthesized conditions too is conservative and safe.
+    if kind() == 1 && spelling(following(token), "(") { leaf = false; }
     if at("{") { nesting = nesting + 1; }
     if at("}") { nesting = nesting - 1; }
     advance();
   }
+  if leaf { store64(p + 8, 3); }
 }
 
 fn indexed(prefix: String, n: Int, suffix: String) -> void {
@@ -392,11 +398,27 @@ fn string-literal() -> void {
   advance();
 }
 
+fn store-local(index: Int, source: Int) -> void {
+  if index < register-count {
+    indexed("mov x", 10 + index, ", x");
+    number(source);
+    emit("\n");
+  } else {
+    indexed("stur x", source, ", [x29, #-");
+    number((index + 1) * 8);
+    emit("]\n");
+  }
+}
+
 fn variable(name: Int, store: Bool) -> Int {
   let slot = local(name);
   if slot != 0 {
-    if store { emit("stur"); } else { emit("ldur"); }
-    indexed(" x0, [x29, #-", (slot - locals) / 2 + 8, "]\n");
+    let index = (slot - locals) / 16;
+    if store { store-local(index, 0); }
+    else {
+      if index < register-count { indexed("mov x0, x", 10 + index, "\n"); }
+      else { indexed("ldur x0, [x29, #-", (index + 1) * 8, "]\n"); }
+    }
     return load64(slot + 8);
   }
   let p = global(name);
@@ -498,18 +520,18 @@ fn primary() -> Int {
   return variable(name, false);
 }
 
-fn precedence() -> Int {
-  if kind() != 4 { return 0; }
-  if at("||") { return 1; }
-  if at("&&") { return 2; }
-  if at("|") { return 3; }
-  if at("^") { return 4; }
-  if at("&") { return 5; }
-  if at("==") || at("!=") { return 6; }
-  if at("<") || at(">") || at("<=") || at(">=") { return 7; }
-  if at("<<") || at(">>") { return 8; }
-  if at("+") || at("-") { return 9; }
-  if at("*") || at("/") || at("%") { return 10; }
+fn precedence(p: Int) -> Int {
+  if load64(p - 8) != 4 { return 0; }
+  if spelling(p, "||") { return 1; }
+  if spelling(p, "&&") { return 2; }
+  if spelling(p, "|") { return 3; }
+  if spelling(p, "^") { return 4; }
+  if spelling(p, "&") { return 5; }
+  if spelling(p, "==") || spelling(p, "!=") { return 6; }
+  if spelling(p, "<") || spelling(p, ">") || spelling(p, "<=") || spelling(p, ">=") { return 7; }
+  if spelling(p, "<<") || spelling(p, ">>") { return 8; }
+  if spelling(p, "+") || spelling(p, "-") { return 9; }
+  if spelling(p, "*") || spelling(p, "/") || spelling(p, "%") { return 10; }
   return 0;
 }
 
@@ -542,20 +564,19 @@ fn binary(op: Int) -> Int {
   return 2;
 }
 
-// Constants and variable loads leave x1 intact. A call or a nested binary
-// operation can overwrite it, so only trust a single token at a delimiter.
-fn leaf-operand() -> Bool {
+// The right operand ends before any operator of equal or lower precedence.
+// Only a call or nested operation can overwrite x1 while reading it.
+fn leaf-operand(rank: Int) -> Bool {
   if kind() != 1 && kind() != 2 { return false; }
   let p = following(token);
-  if load64(p - 8) != 4 { return false; }
-  return spelling(p, ";") || spelling(p, ",") || spelling(p, ")") || spelling(p, "{");
+  return !spelling(p, "(") && precedence(p) <= rank;
 }
 
 fn expression(minimum: Int) -> Int {
   depth = depth + 1;
   if depth > 96 { fail("nesting limit"); }
   let typ = primary();
-  let rank = precedence();
+  let rank = precedence(token);
   while rank >= minimum {
     let op = token;
     advance();
@@ -568,14 +589,26 @@ fn expression(minimum: Int) -> Int {
       indexed("Lbranch", done, ":\n");
     } else {
       if rank != 6 || typ != 2 { check(typ, 1); }
-      let leaf = leaf-operand();
-      if leaf { emit("mov x1, x0\n"); }
-      else { emit("str x0, [sp, #-16]!\n"); }
-      check(expression(rank + 1), typ);
-      if !leaf { emit("ldr x1, [sp], #16\n"); }
-      typ = binary(op);
+      let leaf = leaf-operand(rank);
+      if leaf && rank == 9 && kind() == 2 {
+        let value = integer();
+        if value <= 4095 {
+          if spelling(op, "+") { emit("add"); } else { emit("sub"); }
+          indexed(" x0, x0, #", value, "\n");
+        } else {
+          emit("mov x1, x0\n");
+          constant(value);
+          typ = binary(op);
+        }
+      } else {
+        if leaf { emit("mov x1, x0\n"); }
+        else { emit("str x0, [sp, #-16]!\n"); }
+        check(expression(rank + 1), typ);
+        if !leaf { emit("ldr x1, [sp], #16\n"); }
+        typ = binary(op);
+      }
     }
-    rank = precedence();
+    rank = precedence(token);
   }
   depth = depth - 1;
   return typ;
@@ -692,7 +725,7 @@ fn statement() -> Bool {
     return false;
   }
   let name = identifier();
-  let rank = precedence();
+  let rank = precedence(token);
   if rank >= 8 || (rank >= 3 && rank <= 5) {
     let op = token;
     advance();
@@ -737,6 +770,9 @@ fn function(p: Int) -> void {
   token = load64(p + 160);
   position = load64(token - 16);
   top = locals;
+  // x10..x15 are caller-saved. The expression emitter uses x0..x9.
+  register-count = 0;
+  if load64(p + 8) == 3 { register-count = 6; }
   result-type = load64(p + 16);
   symbol(p);
   emit(":\nstp x29, x30, [sp, #-16]!\nmov x29, sp\nsub sp, sp, #256\n");
@@ -744,9 +780,7 @@ fn function(p: Int) -> void {
   while i < load64(p + 24) {
     let slot = p + 32 + i * 16;
     bind-local(load64(slot), load64(slot + 8));
-    indexed("stur x", i, ", [x29, #-");
-    number((i + 1) * 8);
-    emit("]\n");
+    store-local(i, i);
     i = i + 1;
   }
   if !block() {
@@ -791,7 +825,7 @@ fn main() -> Int {
   emit(".text\n.p2align 2\n.globl _main\n");
   let p = declarations;
   while p < end-decls {
-    if load64(p + 8) == 1 { function(p); }
+    if load64(p + 8) == 1 || load64(p + 8) == 3 { function(p); }
     p = p + 168;
   }
   flush(1);
