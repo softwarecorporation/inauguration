@@ -664,6 +664,12 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
                 return false;
             }
             let words = params.iter().try_fold(0usize, |total, (name, typ)| {
+                // A validated array parameter is a pointer/length pair. It
+                // cannot straddle x7 and the stack. This says nothing about
+                // arrays stored inside an aggregate or returned by the callee.
+                if matches!(typ.canonical(), Typ::Array(_)) {
+                    return (total != 7).then_some(total + 2);
+                }
                 let layout = layout_words(
                     typ,
                     &structs,
@@ -782,6 +788,14 @@ mod tests {
             rust_entry_can_execute(&wide, "main", "main"),
             cfg!(target_arch = "aarch64")
         );
+        for decl in &mut wide.decls {
+            if let Decl::Function { name, params, .. } = decl
+                && name == "Bag::read"
+            {
+                params.last_mut().unwrap().1 = Typ::Array(Box::new(Typ::String));
+            }
+        }
+        assert!(!rust_entry_can_execute(&wide, "main", "main"));
     }
 
     #[test]

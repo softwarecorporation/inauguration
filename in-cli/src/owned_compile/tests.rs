@@ -2990,6 +2990,22 @@ fn rust_slice_get_borrows_only_in_bounds_and_evaluates_the_index_once() {
                }"#,
         ),
         (
+            true,
+            r#"fn next_value(args: &[String], index: &mut usize) -> Option<String> {
+                   let next = args.get(*index)?;
+                   if next.starts_with('-') && next != "-" { return None; }
+                   *index += 1;
+                   Some(next.clone())
+               }
+               fn main()->i64 {
+                   let mut n = 1usize;
+                   let xs = ["wrong".to_string(), "ok".to_string()];
+                   match next_value(&xs, &mut n) {
+                       Some(w) => if w=="ok" {40+n as i64} else {3}, None => 7
+                   }
+               }"#,
+        ),
+        (
             false,
             "fn read(xs:&[i64],i:i64)->Option<i64>{Some(*xs.get(i)?)}fn main()->i64{let n=read(&[42],0);42}",
         ),
