@@ -653,10 +653,10 @@ fn divide-constant(d: Int, remainder: Bool) -> void {
   } else { emit("mov x0, x2\n"); }
 }
 
-fn binary(op: Int) -> Int {
-  if spelling(op, "+") { emit("add x0, x1, x0\n"); return 1; }
-  if spelling(op, "-") { emit("sub x0, x1, x0\n"); return 1; }
-  if spelling(op, "*") { emit("mul x0, x1, x0\n"); return 1; }
+fn binary(op: Int) -> void {
+  if spelling(op, "+") { emit("add x0, x1, x0\n"); return; }
+  if spelling(op, "-") { emit("sub x0, x1, x0\n"); return; }
+  if spelling(op, "*") { emit("mul x0, x1, x0\n"); return; }
   if spelling(op, "/") || spelling(op, "%") {
     // ARM64 divides by zero without trapping. Match the seed's failure
     // return, unwinding any pending expression temporaries with the frame.
@@ -664,21 +664,29 @@ fn binary(op: Int) -> Int {
     failure-return();
     if spelling(op, "/") { emit("sdiv x0, x1, x0\n"); }
     else { emit("sdiv x2, x1, x0\nmsub x0, x2, x0, x1\n"); }
-    return 1;
+    return;
   }
-  if spelling(op, "|") { emit("orr x0, x1, x0\n"); return 1; }
-  if spelling(op, "^") { emit("eor x0, x1, x0\n"); return 1; }
-  if spelling(op, "&") { emit("and x0, x1, x0\n"); return 1; }
-  if spelling(op, "<<") { emit("lsl x0, x1, x0\n"); return 1; }
-  if spelling(op, ">>") { emit("asr x0, x1, x0\n"); return 1; }
-  emit("cmp x1, x0\ncset x0, ");
-  if spelling(op, "==") { emit("eq\n"); }
-  if spelling(op, "!=") { emit("ne\n"); }
-  if spelling(op, "<") { emit("lt\n"); }
-  if spelling(op, "<=") { emit("le\n"); }
-  if spelling(op, ">") { emit("gt\n"); }
-  if spelling(op, ">=") { emit("ge\n"); }
-  return 2;
+  if spelling(op, "|") { emit("orr x0, x1, x0\n"); return; }
+  if spelling(op, "^") { emit("eor x0, x1, x0\n"); return; }
+  if spelling(op, "&") { emit("and x0, x1, x0\n"); return; }
+  if spelling(op, "<<") { emit("lsl x0, x1, x0\n"); return; }
+  if spelling(op, ">>") { emit("asr x0, x1, x0\n"); return; }
+  fail("unknown binary operator");
+}
+
+fn flags(yes: String, inverse: String, no: Int) -> void {
+  if no == 0 { emit("cset x0, "); emit(yes); emit("\n"); }
+  else { emit("b."); emit(inverse); indexed(" Lbranch", no, "\n"); }
+}
+
+fn compare(op: Int, no: Int) -> void {
+  if spelling(op, "==") { flags("eq", "ne", no); return; }
+  if spelling(op, "!=") { flags("ne", "eq", no); return; }
+  if spelling(op, "<") { flags("lt", "ge", no); return; }
+  if spelling(op, "<=") { flags("le", "gt", no); return; }
+  if spelling(op, ">") { flags("gt", "le", no); return; }
+  if spelling(op, ">=") { flags("ge", "lt", no); return; }
+  fail("unknown comparison");
 }
 
 // The right operand ends before any operator of equal or lower precedence.
@@ -690,6 +698,12 @@ fn leaf-operand(rank: Int) -> Bool {
 }
 
 fn expression(minimum: Int) -> Int {
+  return parse-expression(minimum, 0);
+}
+
+// Only the last operation before a block may consume its false label.
+// Nested expressions and short-circuit paths still need a Boolean in x0.
+fn parse-expression(minimum: Int, no: Int) -> Int {
   depth = depth + 1;
   if depth > 96 { fail("nesting limit"); }
   let typ = primary();
@@ -724,19 +738,33 @@ fn expression(minimum: Int) -> Int {
           } else {
             emit("mov x1, x0\n");
             constant(value);
-            typ = binary(op);
+            binary(op);
           }
         }
       } else {
-        if leaf { emit("mov x1, x0\n"); }
-        else { emit("str x0, [sp, #-16]!\n"); }
-        check(expression(rank + 1), typ);
-        if !leaf { emit("ldr x1, [sp], #16\n"); }
-        typ = binary(op);
+        let comparison = rank == 6 || rank == 7;
+        if comparison && leaf && kind() == 2 {
+          check(typ, 1);
+          let value = integer();
+          if value <= 4095 { indexed("cmp x0, #", value, "\n"); }
+          else { emit("mov x1, x0\n"); constant(value); emit("cmp x1, x0\n"); }
+        } else {
+          if leaf { emit("mov x1, x0\n"); }
+          else { emit("str x0, [sp, #-16]!\n"); }
+          check(expression(rank + 1), typ);
+          if !leaf { emit("ldr x1, [sp], #16\n"); }
+          if comparison { emit("cmp x1, x0\n"); }
+        }
+        if comparison {
+          if no != 0 && at("{") { compare(op, no); no = 0; }
+          else { compare(op, 0); }
+          typ = 2;
+        } else { binary(op); }
       }
     }
     rank = precedence(token);
   }
+  if no != 0 { indexed("cbz x0, Lbranch", no, "\n"); }
   depth = depth - 1;
   return typ;
 }
@@ -828,8 +856,7 @@ fn statement() -> Bool {
   }
   if take("if") {
     let no = fresh();
-    check(expression(1), 2);
-    indexed("cbz x0, Lbranch", no, "\n");
+    check(parse-expression(1, no), 2);
     let yes-returns = block();
     if take("else") {
       let end = fresh();
@@ -846,8 +873,7 @@ fn statement() -> Bool {
     let start = fresh();
     let end = fresh();
     indexed("Lbranch", start, ":\n");
-    check(expression(1), 2);
-    indexed("cbz x0, Lbranch", end, "\n");
+    check(parse-expression(1, end), 2);
     loop-body(start, end);
     indexed("b Lbranch", start, "\n");
     indexed("Lbranch", end, ":\n");

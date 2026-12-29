@@ -104,6 +104,22 @@ fn main() -> Int {
 }
 IN
 
+program comparisons 42 '' <<'IN'
+var calls: Int = 0;
+fn limit() -> Int { calls += 1; return 4096; }
+fn main() -> Int {
+  let x = -1;
+  let negative = x < 0;
+  if negative != true { return 3; }
+  if x >= 4095 { return 5; }
+  if x < 0 || limit() == 4096 { x = 4095; }
+  while x <= 4095 { x += 1; }
+  if x > 4096 { return 7; }
+  if x == limit() { return 41 + calls; }
+  return 9;
+}
+IN
+
 program slots 42 '' <<'IN'
 fn combine(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
   let x = b + a * c;
@@ -231,6 +247,7 @@ reject() {
 }
 reject 'fn main() -> Int { if true { return 1; } }' 'missing return'
 reject 'fn main() -> Int { return false; }' 'type mismatch'
+reject 'fn main() -> Int { if true == 1 { return 1; } return 0; }' 'type mismatch'
 reject 'fn main() -> Int { return missing(1); }' 'unknown function'
 reject 'fn main() -> Int { let true = false; if true { return 1; } return 2; }' 'expected identifier'
 reject 'fn test(false: Bool) -> Bool { return false; } fn main() -> Int { return 0; }' 'expected identifier'
