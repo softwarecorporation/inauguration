@@ -2017,9 +2017,8 @@ impl TypeChecker {
                 self, rust_arrays, rust_references, type_proofs::ResolutionFailure,
             };
             let borrowed_string = |patterns: &[Option<Typ>]| {
-                matches!(patterns, [Some(Typ::Named(pattern))]
-                    if rust_references::decode(pattern).is_some_and(|reference|
-                        !reference.mutable && reference.referent == Typ::String && reference.runtime == Typ::String))
+                matches!(patterns, [Some(pattern)]
+                    if rust_references::shared_view(pattern) && core_ir::string_view(pattern))
             };
             if name.strip_prefix(core_ir::METHOD_PREFIX) == Some("join")
                 && let Some([Some(receiver), rest @ ..]) = resolved_arguments.as_deref()
@@ -5028,6 +5027,12 @@ impl TypeChecker {
                 };
                 Some(crate::core_ir::rust_arrays::typ(element, length))
             }
+            Expr::Unary { op, expr }
+                if op == crate::core_ir::rust_references::SHARED_VALUE
+                    && matches!(expr.as_ref(), Expr::StringLit(_)) =>
+            {
+                Some(crate::core_ir::rust_references::str_literal())
+            }
             Expr::Unary { op, expr, .. }
                 if crate::core_ir::rust_references::value_kind(op).is_some() =>
             {
@@ -5041,7 +5046,12 @@ impl TypeChecker {
                     self.expr_type(expr, facts, env)?,
                 )
             }
-            Expr::Unary { op, expr } if op == crate::core_ir::rust_references::VIEW_READ => {
+            Expr::Unary { op, expr }
+                if matches!(
+                    op.as_str(),
+                    crate::core_ir::rust_references::VIEW_READ | rust_integers::COPY_SHARED_ITEM
+                ) =>
+            {
                 crate::core_ir::rust_references::view_read_type(&self.expr_type(expr, facts, env)?)
             }
             Expr::Unary { op, expr }
@@ -5224,9 +5234,8 @@ impl TypeChecker {
                         )?);
                     }
                     if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("to_string")
-                        && let [slice @ Expr::Call { callee, .. }] = args.as_slice()
-                        && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some())
-                        && self.expr_type(slice, facts, env) == Some(Typ::String)
+                        && let [receiver] = args.as_slice()
+                        && crate::core_ir::string_view(&self.expr_type(receiver, facts, env)?)
                     {
                         return Some(Typ::String);
                     }
@@ -5263,7 +5272,15 @@ impl TypeChecker {
                     if name == crate::core_ir::BORROW
                         && let [value] = args.as_slice()
                     {
-                        return self.expr_type(value, facts, env);
+                        let typ = self.expr_type(value, facts, env)?;
+                        // A string range borrows str even when its base is an owned String.
+                        if typ == Typ::String
+                            && let Expr::Call { callee, .. } = value
+                            && matches!(callee.as_ref(), Expr::Ident(slice) if crate::core_ir::rust_arrays::slice_arity(slice).is_some())
+                        {
+                            return Some(Typ::Named(crate::core_ir::source_types::STR.into()));
+                        }
+                        return Some(typ);
                     }
                     if let [value] = args.as_slice() {
                         if crate::core_ir::rust_boxes::is_constructor(name) {

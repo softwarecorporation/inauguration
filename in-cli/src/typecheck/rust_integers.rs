@@ -1164,9 +1164,14 @@ impl Pass<'_> {
                 let kind = copied
                     .as_ref()
                     .and_then(|typ| typ_kind(typ, self.semantics));
-                if kind.is_none() && copied != Some(Typ::Bool) {
+                if kind.is_none()
+                    && copied != Some(Typ::Bool)
+                    && !copied
+                        .as_ref()
+                        .is_some_and(core_ir::rust_references::shared_view)
+                {
                     mismatch = Some(core_ir::type_proofs::ResolutionFailure::Unsupported(
-                        "shared iteration pattern requires a proven scalar reference".into(),
+                        "shared iteration pattern requires a proven Copy item".into(),
                     ));
                 } else if self.rewrite {
                     *op = core_ir::rust_references::VIEW_READ.into();

@@ -219,7 +219,7 @@ impl Typ {
             return Typ::Array(Box::new(array.element.canonical()));
         }
         match self {
-            Typ::Named(name) if source_types::is_path(name) => Typ::String,
+            Typ::Named(name) if source_types::uses_string_storage(name) => Typ::String,
             Typ::Named(name) if rust_floats::is_proof(name) => Typ::Float,
             Typ::Named(name)
                 if integer_type_name(name).is_some() || rust_integer_type_name(name).is_some() =>
@@ -246,7 +246,7 @@ impl Typ {
         match self {
             Typ::Named(name)
                 if rust_integer_type_name(name).is_some()
-                    || source_types::is_path(name)
+                    || source_types::uses_string_storage(name)
                     || rust_floats::is_proof(name)
                     || rust_references::decode(name).is_some()
                     || rust_boxes::address_payload(name).is_some()
@@ -367,7 +367,9 @@ pub(crate) fn string_view(typ: &Typ) -> bool {
     match typ {
         Typ::String => true,
         Typ::Named(name) => rust_references::decode(name).is_some_and(|reference| {
-            reference.referent == Typ::String && reference.runtime == Typ::String
+            reference.runtime == Typ::String
+                && (reference.referent == Typ::String
+                    || matches!(reference.referent, Typ::Named(name) if name == source_types::STR))
         }),
         _ => false,
     }

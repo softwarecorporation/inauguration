@@ -70,6 +70,18 @@ pub(crate) fn dereferenced(value: &Typ) -> Typ {
     aggregate_referent(value).unwrap_or_else(|| value.canonical())
 }
 
+pub(crate) fn str_literal() -> Typ {
+    typ(ReferenceType {
+        mutable: false,
+        referent: Typ::Named(super::source_types::STR.into()),
+        runtime: Typ::String,
+    })
+}
+
+pub(crate) fn shared_view(value: &Typ) -> bool {
+    matches!(value, Typ::Named(name) if decode(name).is_some_and(|view| !view.mutable))
+}
+
 /// Scalar views carry their value; Box views already address the Box record.
 /// Read one source reference, without loading or consuming the Box allocation.
 pub(crate) fn view_read_type(value: &Typ) -> Option<Typ> {
@@ -77,6 +89,7 @@ pub(crate) fn view_read_type(value: &Typ) -> Option<Typ> {
     let reference = decode(name)?;
     let runtime = reference.runtime.canonical();
     (matches!(runtime, Typ::Int | Typ::Bool | Typ::Float)
+        || (runtime == Typ::String && shared_view(&reference.referent))
         || matches!(&runtime, Typ::Named(name) if super::rust_boxes::payload(name).is_some()))
     .then_some(reference.referent)
 }
@@ -226,7 +239,7 @@ pub(crate) fn has_reference_proof(typ: &Typ) -> bool {
 pub(crate) fn erase_type(value: Typ) -> Typ {
     match value {
         Typ::Named(name) => {
-            if super::source_types::is_path(&name) {
+            if super::source_types::uses_string_storage(&name) {
                 return Typ::String;
             }
             if let Some(reference) = decode(&name) {
@@ -308,7 +321,7 @@ pub(crate) fn qualify_receiver_identity(
 pub(crate) fn erase_declarations(decls: &mut Vec<super::Decl>) {
     super::tuples::project_declarations(decls, |decls| {
         crate::core_bindings::rewrite_named_types(decls, &|name| {
-            (super::source_types::is_path(name) || decode(name).is_some())
+            (super::source_types::uses_string_storage(name) || decode(name).is_some())
                 .then(|| erase_type(Typ::Named(name.into())))
         });
         crate::core_opt::map_decl_exprs_mut(decls, &mut erase_value);

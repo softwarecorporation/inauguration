@@ -23,6 +23,9 @@ pub(crate) fn slice_arity(name: &str) -> Option<usize> {
 /// their source identities until reference and integer proofs have run.
 pub(crate) fn slice_type(mut base: Typ) -> Option<Typ> {
     while let Typ::Named(name) = &base {
+        if name == super::source_types::STR {
+            return Some(Typ::String);
+        }
         if let Some(reference) = super::rust_references::decode(name) {
             base = reference.referent;
         } else {

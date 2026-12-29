@@ -1910,10 +1910,12 @@ fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
     }
 }
 
-/// A return-slot Result<T, E> maps to T, and str maps to String. Neither
-/// projection proves scalar storage for a vector annotation or constructor.
+/// Neither a projected Result payload nor a string slice proves owned
+/// scalar storage for a vector annotation or constructor.
 pub(super) fn checked_vector_element(source: &syn::Type, mapped: Typ) -> Result<Typ, Failure> {
-    if (mapped == Typ::String || vector_numeric_or_bool(&mapped))
+    if (mapped == Typ::String
+        || matches!(&mapped, Typ::Named(name) if name == crate::core_ir::source_types::STR)
+        || vector_numeric_or_bool(&mapped))
         && let Some(frame) = current()
     {
         return owned_vector_scalar(source_signatures::source_type(source, &frame)?);
@@ -2108,7 +2110,12 @@ fn primitive(parts: &[String], generic: bool) -> Result<Resolved, Failure> {
         ));
     }
     match builtin {
-        Some("String" | "str") => return Ok(Resolved::Type(Typ::String)),
+        Some("String") => return Ok(Resolved::Type(Typ::String)),
+        Some("str") => {
+            return Ok(Resolved::Type(Typ::Named(
+                crate::core_ir::source_types::STR.into(),
+            )));
+        }
         Some("bool") => return Ok(Resolved::Type(Typ::Bool)),
         Some("f32") => {
             return Ok(Resolved::Type(crate::core_ir::rust_floats::typ(

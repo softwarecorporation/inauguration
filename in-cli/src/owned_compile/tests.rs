@@ -1403,6 +1403,85 @@ fn rust_borrowed_record_parameters_preserve_caller_storage() {
 }
 
 #[test]
+fn rust_shared_loop_pattern_copies_one_borrow_before_option_construction() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("rust-loop-view.rs");
+    let request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+    for target in ["&str", "&&str", "&String", "String", "&u8"] {
+        let source = format!(
+            r#"fn count(items: &[&str]) -> i64 {{
+                let mut total = 0;
+                for &item in items {{
+                    let view: Option<{target}> = Some(item);
+                    total += match view {{ Some(s) => s.len() as i64, None => 90 }};
+                }}
+                total
+            }}
+            fn main() -> i64 {{ count(&["cat", "π"]) + 37 }}"#
+        );
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&request);
+        if target == "&str" {
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+        } else {
+            assert!(
+                !report.success && !report.execution_started,
+                "{source}: {report:?}"
+            );
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_option_payloads_preserve_reference_depth_and_string_ownership() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("option-borrows.rs");
+    let request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+    for (target, input, accepted) in [
+        ("&str", "Some(*r)", true),
+        ("&str", "Some(&owner)", true),
+        ("&str", "Some(&owner[..])", true),
+        ("&String", "Some(&x[..])", false),
+        ("&String", "Some(&owner[..])", false),
+        ("String", "Some(x.to_string())", true),
+        ("&&str", "Some(*r)", false),
+        ("String", "Some(*r)", false),
+        ("&str", "Some(x.to_string())", false),
+        ("&String", "Some(x)", false),
+        ("&str", "prebuilt", false),
+        ("&str", "if true { Some(x) } else { prebuilt }", false),
+    ] {
+        let source = format!(
+            r#"type Text = &'static str;
+               fn main() -> i64 {{
+                   let x: Text = "catπ";
+                   let r: &&str = &x;
+                   let owner: String = x.to_string();
+                   let prebuilt: Option<&String> = Some(&owner);
+                   let view: Option<{target}> = {input};
+                   match view {{ Some(s) => s.len() as i64 + 37, None => 9 }}
+               }}"#
+        );
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&request);
+        if accepted {
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+        } else {
+            assert!(
+                !report.success && !report.execution_started,
+                "{source}: {report:?}"
+            );
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn rust_option_coerces_function_items_only_at_construction() {
     if !super::jit::host_supports_jit() {
         return;

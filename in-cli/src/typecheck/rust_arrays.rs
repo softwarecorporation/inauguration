@@ -270,13 +270,7 @@ pub(super) fn source_element_type(
     env: &HashMap<String, Typ>,
 ) -> Option<Typ> {
     if matches!(expr, Expr::StringLit(_)) {
-        Some(crate::core_ir::rust_references::typ(
-            crate::core_ir::rust_references::ReferenceType {
-                mutable: false,
-                referent: Typ::String,
-                runtime: Typ::String,
-            },
-        ))
+        Some(crate::core_ir::rust_references::str_literal())
     } else {
         checker.expr_type(expr, facts, env)
     }
@@ -947,7 +941,7 @@ mod nested_and_literal_tests {
         let expected =
             crate::core_ir::rust_references::typ(crate::core_ir::rust_references::ReferenceType {
                 mutable: false,
-                referent: Typ::String,
+                referent: Typ::Named(crate::core_ir::source_types::STR.into()),
                 runtime: Typ::String,
             });
         assert_eq!(

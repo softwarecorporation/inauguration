@@ -3235,6 +3235,11 @@ fn map_type(ty: &syn::Type) -> Typ {
                         type_aliases::source_signature_type(ty),
                         type_aliases::source_signature_type(&standard),
                     ) {
+                        (Ok(source), Ok(standard))
+                            if source == standard && last.as_deref() == Some("str") =>
+                        {
+                            source
+                        }
                         (Ok(source), Ok(standard)) if source == standard => Typ::String,
                         _ => Typ::Named(nominal_path_name(&tp.path)),
                     }
