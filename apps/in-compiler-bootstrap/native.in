@@ -45,6 +45,12 @@ fn byte(c: Int) -> void {
 }
 
 fn number(n: Int) -> void {
+  if n < 0 {
+    byte(45);
+    if n <= -10 { number(0 - (n / 10)); }
+    byte(48 - (n % 10));
+    return;
+  }
   if n >= 10 { number(n / 10); }
   byte(48 + n % 10);
 }
@@ -93,10 +99,14 @@ fn lex(input: Int, size: Int) -> Int {
   let first = allocate((size + 1) * 32) + 16;
   let p = first;
   let i = 0;
+  let grouped = 0;
+  let can-end = false;
   while i < size {
     position = i;
     let c = load8(input + i);
     let next = load8(input + i + 1);
+    // Closing braces already separate statements and may precede an else.
+    if c == 10 && grouped == 0 && can-end { c = 59; }
     if c == 32 || c == 9 || c == 13 || c == 10 {
       i = i + 1;
     } else {
@@ -129,14 +139,18 @@ fn lex(input: Int, size: Int) -> Int {
           } else {
             if digit(c) {
               kind = 2;
-              while digit(load8(input + i)) { i = i + 1; }
+              while digit(load8(input + i)) || letter(load8(input + i)) { i = i + 1; }
             } else {
               if pair(c, next) { i = i + 1; }
             }
           }
           length = i - position;
-          memmove(p + 8, input + position, length);
+          if length == 1 { store8(p + 8, c); }
+          else { memmove(p + 8, input + position, length); }
         }
+        if c == 40 || c == 91 { grouped += 1; }
+        if c == 41 || c == 93 { grouped -= 1; }
+        can-end = kind != 4 || c == 41 || c == 93;
         store64(p - 16, position);
         store64(p - 8, kind);
         store64(p, length);
@@ -177,6 +191,10 @@ fn expect(text: String) -> void {
   if !take(text) { fail(text); }
 }
 
+fn finish() -> void {
+  if !take(";") && !at("}") && kind() != 0 { fail("expected statement separator"); }
+}
+
 fn identifier() -> Int {
   if kind() != 1 || at("true") || at("false") { fail("expected identifier"); }
   let p = token;
@@ -184,20 +202,36 @@ fn identifier() -> Int {
   return p;
 }
 
-fn integer() -> Int {
-  if kind() != 2 { fail("expected decimal integer"); }
+fn integer(negative: Bool) -> Int {
+  if kind() != 2 { fail("expected integer"); }
   let i = 0;
+  let base = 10;
+  if load64(token) >= 2 && load8(token + 8) == 48 {
+    let prefix = load8(token + 9) | 32;
+    if prefix == 120 { base = 16; }
+    if prefix == 111 { base = 8; }
+    if prefix == 98 { base = 2; }
+    if base != 10 { i = 2; }
+  }
+  if i == load64(token) { fail("missing integer digits"); }
+  // Accumulate below zero: the magnitude of Int::MIN does not fit in an Int.
+  let limit = -9223372036854775807;
+  if negative { limit -= 1; }
+  let cutoff = limit / base;
+  let last = 0 - (limit % base);
   let n = 0;
   while i < load64(token) {
-    let d = load8(token + 8 + i) - 48;
-    if n > 922337203685477580 || (n == 922337203685477580 && d > 7) {
-      fail("integer out of range");
-    }
-    n = n * 10 + d;
-    i = i + 1;
+    let c = load8(token + 8 + i);
+    let d = c - 48;
+    if letter(c) { d = (c | 32) - 87; }
+    if d >= base { fail("invalid integer digit"); }
+    if n < cutoff || (n == cutoff && d > last) { fail("integer out of range"); }
+    n = n * base - d;
+    i += 1;
   }
   advance();
-  return n;
+  if negative { return n; }
+  return 0 - n;
 }
 
 // Type tags: 1 Int, 2 Bool, 3 String, 4 void, 5 [Int], 6 untyped [].
@@ -216,7 +250,8 @@ fn check(actual: Int, expected: Int) -> void {
 }
 
 // Each declaration holds a name, kind (0 global, 1 function, 2 extern,
-// 3 leaf), result, arity, eight (name, type) pairs and the body cursor.
+// 3 leaf, 4 constant), result or constant value, arity, eight (name, type)
+// pairs and the body cursor.
 // Scan signatures first so calls can resolve in either source order.
 var declarations: Int = 0;
 var end-decls: Int = 0;
@@ -284,14 +319,20 @@ fn symbol(p: Int) -> void {
   }
 }
 
+fn memory-load(name: Int) -> Bool {
+  return spelling(name, "load8") || spelling(name, "load16") || spelling(name, "load32") || spelling(name, "load64");
+}
+
 fn builtin(name: Int) -> Bool {
-  return spelling(name, "load8") || spelling(name, "load64") || spelling(name, "store8") || spelling(name, "store64") || spelling(name, "str-len") || spelling(name, "print") || spelling(name, "array-len") || spelling(name, "array-repeat");
+  return memory-load(name) || spelling(name, "store8") || spelling(name, "store16") || spelling(name, "store32") || spelling(name, "store64") || spelling(name, "str-len") || spelling(name, "print") || spelling(name, "array-len") || spelling(name, "array-repeat");
 }
 
 fn declare() -> void {
   let category = 1;
   if take("var") {
     category = 0;
+  } else if take("const") {
+    category = 4;
   } else {
     if take("extern") {
       expect("c");
@@ -310,16 +351,20 @@ fn declare() -> void {
     if category != 1 { fail("main must have a body"); }
     entry = p;
   }
-  if category == 0 {
-    expect(":");
-    expect("Int");
+  if category == 0 || category == 4 {
+    if take(":") { expect("Int"); }
     expect("=");
+    let value = integer(take("-"));
+    finish();
+    if category == 4 {
+      store64(p + 16, value);
+      return;
+    }
     emit(".data\n.p2align 3\n");
     symbol(p);
     emit(": .quad ");
-    number(integer());
+    number(value);
     emit("\n");
-    expect(";");
     return;
   }
   expect("(");
@@ -348,7 +393,7 @@ fn declare() -> void {
   if p == entry && (arity != 0 || (typ != 1 && typ != 2)) { fail("expected main() -> Int or Bool"); }
   if category == 2 {
     if typ == 5 { fail("external array result"); }
-    expect(";");
+    finish();
     return;
   }
   store64(p + 160, token);
@@ -372,17 +417,21 @@ fn indexed(prefix: String, n: Int, suffix: String) -> void {
 }
 
 fn constant(n: Int) -> void {
-  indexed("movz x0, #", n % 65536, "\n");
+  if n < 0 && n >= -65536 {
+    indexed("movn x0, #", -1 - n, "\n");
+    return;
+  }
+  indexed("movz x0, #", n & 65535, "\n");
   let shift = 16;
-  let rest = n / 65536;
-  while rest != 0 {
-    if rest % 65536 != 0 {
-      indexed("movk x0, #", rest % 65536, ", lsl #");
+  while shift < 64 {
+    let rest = n >> shift;
+    if rest == 0 { break; }
+    if (rest & 65535) != 0 {
+      indexed("movk x0, #", rest & 65535, ", lsl #");
       number(shift);
       emit("\n");
     }
     shift = shift + 16;
-    rest = rest / 65536;
   }
 }
 
@@ -425,6 +474,11 @@ fn variable(name: Int, store: Bool) -> Int {
     return load64(slot + 8);
   }
   let p = global(name);
+  if p != 0 && load64(p + 8) == 4 {
+    if store { fail("cannot assign to constant"); }
+    constant(load64(p + 16));
+    return 1;
+  }
   if p == 0 || load64(p + 8) != 0 { fail("unknown variable"); }
   emit("adrp x9, ");
   symbol(p);
@@ -457,7 +511,7 @@ fn intrinsic(name: Int) -> Int {
     check(expression(1), 1);
     emit("str x0, [sp, #-16]!\n");
     expect(",");
-    let count = integer();
+    let count = integer(false);
     expect(")");
     array(count, true);
     return 5;
@@ -479,9 +533,12 @@ fn intrinsic(name: Int) -> Int {
     return 4;
   }
   check(expression(1), 1);
-  if spelling(name, "load8") || spelling(name, "load64") {
+  if memory-load(name) {
     expect(")");
-    if spelling(name, "load8") { emit("ldrb w0, [x0]\n"); } else { emit("ldr x0, [x0]\n"); }
+    if spelling(name, "load8") { emit("ldrb w0, [x0]\n"); }
+    else if spelling(name, "load16") { emit("ldrh w0, [x0]\n"); }
+    else if spelling(name, "load32") { emit("ldr w0, [x0]\n"); }
+    else { emit("ldr x0, [x0]\n"); }
     return 1;
   }
   expect(",");
@@ -489,7 +546,10 @@ fn intrinsic(name: Int) -> Int {
   check(expression(1), 1);
   expect(")");
   emit("ldr x1, [sp], #16\n");
-  if spelling(name, "store8") { emit("strb w0, [x1]\n"); } else { emit("str x0, [x1]\n"); }
+  if spelling(name, "store8") { emit("strb w0, [x1]\n"); }
+  else if spelling(name, "store16") { emit("strh w0, [x1]\n"); }
+  else if spelling(name, "store32") { emit("str w0, [x1]\n"); }
+  else { emit("str x0, [x1]\n"); }
   return 4;
 }
 
@@ -499,7 +559,7 @@ fn call(name: Int) -> Int {
   if local(name) != 0 { fail("local is not callable"); }
   if builtin(name) { return intrinsic(name); }
   let p = global(name);
-  if p == 0 || load64(p + 8) == 0 { fail("unknown function"); }
+  if p == 0 || load64(p + 8) == 0 || load64(p + 8) == 4 { fail("unknown function"); }
   let count = load64(p + 24);
   let i = 0;
   while i < count {
@@ -525,7 +585,7 @@ fn call(name: Int) -> Int {
 
 fn primary() -> Int {
   if kind() == 2 {
-    constant(integer());
+    constant(integer(false));
     return 1;
   }
   if kind() == 3 {
@@ -558,6 +618,7 @@ fn primary() -> Int {
     return 2;
   }
   if take("-") {
+    if kind() == 2 { constant(integer(true)); return 1; }
     check(expression(11), 1);
     emit("neg x0, x0\n");
     return 1;
@@ -589,18 +650,20 @@ fn failure-return() -> void {
 }
 
 fn array-index(typ: Int) -> void {
-  if typ != 5 { fail("expected [Int]"); }
+  if typ != 5 && typ != 1 { fail("expected [Int] or Int address"); }
   emit("str x0, [sp, #-16]!\n");
   check(expression(1), 1);
   expect("]");
   emit("ldr x1, [sp], #16\n");
 }
 
-// Unsigned comparison rejects negative indices too. Leave the element at
-// [x0, #8] and x3 untouched for a pending plain assignment.
-fn array-place() -> void {
-  emit("ldr x2, [x1]\ncmp x0, x2\nb.lo 1f\n");
-  failure-return();
+// An Int address points at word zero. Only [Int] has a length prefix.
+// Advance past it while checking both bounds with one unsigned comparison.
+fn array-place(typ: Int) -> void {
+  if typ == 5 {
+    emit("ldr x2, [x1], #8\ncmp x0, x2\nb.lo 1f\n");
+    failure-return();
+  }
   emit("add x0, x1, x0, lsl #3\n");
 }
 
@@ -709,8 +772,8 @@ fn parse-expression(minimum: Int, no: Int) -> Int {
   let typ = primary();
   if take("[") {
     array-index(typ);
-    array-place();
-    emit("ldr x0, [x0, #8]\n");
+    array-place(typ);
+    emit("ldr x0, [x0]\n");
     typ = 1;
   }
   let rank = precedence(token);
@@ -728,7 +791,7 @@ fn parse-expression(minimum: Int, no: Int) -> Int {
       if rank != 6 || typ != 2 { check(typ, 1); }
       let leaf = leaf-operand(rank);
       if leaf && kind() == 2 && (rank == 9 || spelling(op, "/") || spelling(op, "%")) {
-        let value = integer();
+        let value = integer(false);
         if rank == 10 {
           divide-constant(value, spelling(op, "%"));
         } else {
@@ -745,7 +808,7 @@ fn parse-expression(minimum: Int, no: Int) -> Int {
         let comparison = rank == 6 || rank == 7;
         if comparison && leaf && kind() == 2 {
           check(typ, 1);
-          let value = integer();
+          let value = integer(false);
           if value <= 4095 { indexed("cmp x0, #", value, "\n"); }
           else { emit("mov x1, x0\n"); constant(value); emit("cmp x1, x0\n"); }
         } else {
@@ -837,7 +900,7 @@ fn for-loop() -> void {
 fn statement() -> Bool {
   if take("return") {
     if result-type != 4 { check(expression(1), result-type); }
-    expect(";");
+    finish();
     epilogue();
     return true;
   }
@@ -851,7 +914,7 @@ fn statement() -> Bool {
     if annotation != 0 { check(typ, annotation); typ = annotation; }
     bind-local(name, typ);
     variable(name, true);
-    expect(";");
+    finish();
     return false;
   }
   if take("if") {
@@ -862,7 +925,12 @@ fn statement() -> Bool {
       let end = fresh();
       if !yes-returns { indexed("b Lbranch", end, "\n"); }
       indexed("Lbranch", no, ":\n");
-      let no-returns = block();
+      let no-returns = false;
+      if at("if") {
+        depth += 1;
+        no-returns = statement();
+        depth -= 1;
+      } else { no-returns = block(); }
       indexed("Lbranch", end, ":\n");
       return yes-returns && no-returns;
     }
@@ -885,13 +953,16 @@ fn statement() -> Bool {
     if at("continue") { target = continue-label; }
     if target == 0 { fail("jump outside loop"); }
     advance();
-    expect(";");
+    finish();
     indexed("b Lbranch", target, "\n");
     return false;
   }
   let name = identifier();
-  let element = take("[");
-  if element { array-index(variable(name, false)); }
+  let base-type = 0;
+  if take("[") {
+    base-type = variable(name, false);
+    array-index(base-type);
+  }
   let rank = precedence(token);
   if rank >= 8 || (rank >= 3 && rank <= 5) {
     let op = token;
@@ -899,30 +970,30 @@ fn statement() -> Bool {
     if position != load64(op - 16) + load64(op) { fail("expected compound assignment"); }
     expect("=");
     let typ = 1;
-    if element {
+    if base-type != 0 {
       // A compound update reads the checked place before any RHS effects.
-      array-place();
-      emit("str x0, [sp, #-16]!\nldr x0, [x0, #8]\n");
+      array-place(base-type);
+      emit("str x0, [sp, #-16]!\nldr x0, [x0]\n");
     } else { typ = variable(name, false); }
     if typ != 2 || rank > 5 { check(typ, 1); }
     emit("str x0, [sp, #-16]!\n");
     check(expression(1), typ);
     emit("ldr x1, [sp], #16\n");
     binary(op);
-    if element { emit("ldr x1, [sp], #16\nstr x0, [x1, #8]\n"); }
+    if base-type != 0 { emit("ldr x1, [sp], #16\nstr x0, [x1]\n"); }
     else { variable(name, true); }
-    expect(";");
+    finish();
     return false;
   }
-  if element {
+  if base-type != 0 {
     // A plain assignment evaluates its RHS even if the store will fail.
     expect("=");
     emit("stp x1, x0, [sp, #-16]!\n");
     check(expression(1), 1);
     emit("mov x3, x0\nldp x1, x0, [sp], #16\n");
-    array-place();
-    emit("str x3, [x0, #8]\n");
-    expect(";");
+    array-place(base-type);
+    emit("str x3, [x0]\n");
+    finish();
     return false;
   }
   if take("=") {
@@ -932,7 +1003,7 @@ fn statement() -> Bool {
     expect("(");
     call(name);
   }
-  expect(";");
+  finish();
   return false;
 }
 
@@ -943,7 +1014,7 @@ fn block() -> Bool {
   let base = top;
   let returns = false;
   while !take("}") {
-    if statement() { returns = true; }
+    if !take(";") && statement() { returns = true; }
   }
   top = base;
   depth = depth - 1;
@@ -1002,7 +1073,7 @@ fn main() -> Int {
     }
     identifier();
     while take(".") { identifier(); }
-    expect(";");
+    finish();
   }
   while kind() != 0 { declare(); }
   if entry == 0 { fail("missing main"); }

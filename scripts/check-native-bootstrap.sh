@@ -144,6 +144,63 @@ fn main() -> Int {
 }
 IN
 
+program narrow-memory 42 '' <<'IN'
+extern c fn calloc(count: Int, size: Int) -> Int;
+fn main() -> Int {
+  let p = calloc(2, 8);
+  if p == 0 { return 1; }
+  store64(p, -1);
+  store16(p + 1, 0x180AB);
+  if load16(p + 1) != 0x80AB || load32(p) != 0xFF80ABFF { return 2; }
+  store32(p + 3, 0x18000002A);
+  if load32(p + 3) != 0x8000002A || load16(p + 6) != 0xFF80 { return 3; }
+  if load16(p + 1) != 0x80AB { return 4; }
+  return load8(p + 3);
+}
+IN
+
+program address-words 42 '' <<'IN'
+extern c fn calloc(count: Int, size: Int) -> Int;
+fn fill(p: Int, i: Int) -> Int {
+  p[0] = 0;
+  p[i] = 38;
+  p[i] += 4;
+  return p[i];
+}
+fn main() -> Int {
+  let p = calloc(4, 8);
+  if p == 0 { return 1; }
+  store64(p + 8, 93);
+  store64(p + 24, 27);
+  if fill(p, 2) != 42 || p[1] != 93 || p[3] != 27 { return 2; }
+  return load64(p + 16);
+}
+IN
+
+program constants 42 '' <<'IN'
+package example.words
+const MASK = 0xFFFFFFFF
+const LOW: Int = -0x8000000000000000
+var offset = -3
+fn choose(x: Int) -> Int {
+  if x < 0 { return 3 }
+  else if x == 0o52 { return x }
+  else if x > 255 { return 5 }
+  else { return 7 }
+}
+fn main() -> Int {
+  if LOW != -9223372036854775808 || MASK != 4294967295 { return 1 }
+  if (0X7fffFFFFffffFFFF >> 32) != 2147483647 { return 9 }
+  if true { let MASK = 0b101; offset += MASK }; // keep the outer constant
+  let values = [
+    40,
+    41
+  ]
+  if MASK != 4294967295 || choose(256) != 5 || choose(0) != 7 { return 11 }
+  return choose(values[0] + offset)
+}
+IN
+
 program division 47 '' <<'IN'
 fn divide(n: Int, d: Int) -> Int { return 7 + n / d; }
 fn remainder(n: Int, d: Int) -> Int { return 11 + n % d; }
@@ -249,6 +306,8 @@ reject 'fn main() -> Int { if true { return 1; } }' 'missing return'
 reject 'fn main() -> Int { return false; }' 'type mismatch'
 reject 'fn main() -> Int { if true == 1 { return 1; } return 0; }' 'type mismatch'
 reject 'fn main() -> Int { return missing(1); }' 'unknown function'
+reject 'fn main() -> Int { return load16(true); }' 'type mismatch'
+reject 'fn main() -> Int { store32(0, "x"); return 0; }' 'type mismatch'
 reject 'fn main() -> Int { let true = false; if true { return 1; } return 2; }' 'expected identifier'
 reject 'fn test(false: Bool) -> Bool { return false; } fn main() -> Int { return 0; }' 'expected identifier'
 reject 'fn test(x: Int, x: Int) -> Int { return x; } fn main() -> Int { return 0; }' 'duplicate parameter'
@@ -266,8 +325,18 @@ reject 'fn main() -> Int { let xs = [1, true]; return xs[0]; }' 'type mismatch'
 reject 'fn main() -> Int { let xs = [1]; return xs[true]; }' 'type mismatch'
 reject 'fn main() -> Int { let xs = [1]; xs[0] = false; return xs[0]; }' 'type mismatch'
 reject 'fn main() -> Int { return [][0]; }' 'expected [Int]'
+reject 'fn main() -> Int { let s = "abc"; return s[0]; }' 'expected [Int] or Int address'
+reject 'fn main() -> Int { let p = 0; p[true] = 2; return 0; }' 'type mismatch'
 reject 'fn main() -> Int { return array-len(array-repeat(1, 4097)); }' 'array size limit'
 reject 'fn main() -> Int { return 9223372036854775808; }' 'integer out of range'
+reject 'fn main() -> Int { return 0x8000000000000000 }' 'integer out of range'
+reject 'fn main() -> Int { return -0X8000000000000001 }' 'integer out of range'
+reject 'fn main() -> Int { return 0b2 }' 'invalid integer digit'
+reject 'fn main() -> Int { return 0o }' 'missing integer digits'
+reject 'fn main() -> Int { let a = 12 return a }' 'expected statement separator'
+reject 'fn main() -> Int { if true { return 2 } else if false { return 3 } }' 'missing return'
+reject 'const N = 5; fn main() -> Int { N += 2; return N }' 'cannot assign to constant'
+reject 'const N = 5; fn main() -> Int { return N() }' 'unknown function'
 reject 'fn main() -> Int { print("unterminated); }' 'unterminated string'
 
 # Compile a different compiler, then observe its changed semantics on new
