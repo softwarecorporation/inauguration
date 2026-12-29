@@ -6157,6 +6157,10 @@ fn step(a: f32, b: f32) -> f32 {
     fn closure_parameters_infer_monomorphic_call_types() {
         for source in [
             "fn main()->i64 { let f=|x|x+2; f(40) }",
+            "fn main()->i64 { let bias=8i64; let f=|x|x^bias; f(3i64)+f(23i64) }",
+            "fn main()->i64 { let bias=8i64; (|x|x^bias)(34i64) }",
+            "fn main()->i64 { let bias=8i64; let f=|x,y|{if y{return x^bias;}x}; f(3i64,true)+f(31i64,false) }",
+            "fn main()->i64 { let bias=8i64; let f=|x|x^bias; let pass=|g|g; let other=pass(f); f(3i64)+other(23i64) }",
             "fn main()->i64 { let outer=|g|g(10.5)+g(10.5); let make=|| |x|x; let id=make(); (outer(id)*2.0) as i64 }",
             "fn main()->i64 { let f=|x|x; f(42) }",
             "fn main()->i64 { let f=|x|x+x; f(21.0) as i64 }",

@@ -210,6 +210,13 @@ fn join_vector_kinds(
     }
 }
 
+#[derive(Clone, Default)]
+struct ClosureCalls {
+    targets: HashMap<String, String>,
+    // These snapshot signatures came from calls, not source annotations.
+    inferred: HashSet<String>,
+}
+
 pub(crate) struct Facts {
     functions: HashMap<String, (Vec<(String, Typ)>, Typ)>,
     generic_parameters: HashMap<String, Vec<String>>,
@@ -223,7 +230,7 @@ pub(crate) struct Facts {
     /// through exactly one of them.
     implementations: HashMap<String, HashMap<String, Vec<String>>>,
     structs: HashMap<String, Vec<(String, Typ)>>,
-    closures: HashMap<String, String>,
+    closures: ClosureCalls,
     closure_environments: std::collections::HashSet<String>,
     unary_methods: Option<crate::boundary_ir::UnaryMethodBindings>,
     unary_method_errors: std::cell::RefCell<Vec<String>>,
@@ -336,13 +343,26 @@ impl Facts {
         self.rigid_callables.get(name).cloned()
     }
 
-    fn closure_target(&self, captures: &str) -> Option<&str> {
-        if !self.structs.get(captures)?.is_empty() && !self.closure_environments.contains(captures)
-        {
+    fn closure_target(&self, captures: &str, arguments: Option<&[Option<Typ>]>) -> Option<&str> {
+        let snapshot = !self.structs.get(captures)?.is_empty();
+        if snapshot && !self.closure_environments.contains(captures) {
             return None;
         }
-        let target = self.closures.get(captures)?;
+        let target = self.closures.targets.get(captures)?;
         let (params, ret) = self.functions.get(target)?;
+        // Aliases and match guards may resolve after the first call fixes the signature.
+        if self.closures.inferred.contains(target) {
+            let arguments = arguments?;
+            if !matches!(ret, Typ::Void) && !closure_inference::source_scalar(ret)
+                || params.len() != arguments.len() + 1
+                || params[1..]
+                    .iter()
+                    .zip(arguments)
+                    .any(|((_, expected), actual)| actual.as_ref() != Some(expected))
+            {
+                return None;
+            }
+        }
         (resolved_closure_type(ret) && params.iter().all(|(_, typ)| resolved_closure_type(typ)))
             .then_some(target.as_str())
     }
@@ -574,6 +594,10 @@ impl TypeChecker {
         closures: &HashMap<String, String>,
     ) {
         let generated: std::collections::HashSet<_> = closures.values().cloned().collect();
+        let mut calls = ClosureCalls {
+            targets: closures.clone(),
+            inferred: HashSet::new(),
+        };
         loop {
             let returns: HashMap<_, _> = module
                 .decls
@@ -586,8 +610,8 @@ impl TypeChecker {
                 })
                 .collect();
             let _ =
-                self.resolve_typed_operators(module, ResolvePolicy::Ordinary, Some(closures), None);
-            let parameters_changed = closure_inference::infer(self, module, closures);
+                self.resolve_typed_operators(module, ResolvePolicy::Ordinary, Some(&calls), None);
+            let parameters_changed = closure_inference::infer(self, module, &mut calls);
             let returns_changed = module.decls.iter().any(|decl| match decl {
                 Decl::Function { name, ret, .. } => {
                     returns.get(name).is_some_and(|previous| previous != ret)
@@ -601,7 +625,7 @@ impl TypeChecker {
         let _ = self.resolve_typed_operators(
             module,
             ResolvePolicy::ClosureValidate,
-            Some(closures),
+            Some(&calls),
             None,
         );
     }
@@ -639,7 +663,7 @@ impl TypeChecker {
         &self,
         module: &mut UnifiedModule,
         policy: ResolvePolicy,
-        closures: Option<&HashMap<String, String>>,
+        closures: Option<&ClosureCalls>,
         unary_methods: Option<&crate::boundary_ir::UnaryMethodBindings>,
     ) -> Vec<String> {
         crate::core_bindings::normalize_decls(&mut module.decls);
@@ -649,7 +673,7 @@ impl TypeChecker {
         if let Some(closures) = closures {
             facts.closures = closures.clone();
             facts.closure_environments =
-                closure_inference::proven_environments(module, &facts, closures);
+                closure_inference::proven_environments(module, &facts, &closures.targets);
         }
         let globals: HashMap<String, Typ> = module
             .decls
@@ -659,7 +683,8 @@ impl TypeChecker {
                 _ => None,
             })
             .collect();
-        let generated: std::collections::HashSet<_> = facts.closures.values().cloned().collect();
+        let generated: std::collections::HashSet<_> =
+            facts.closures.targets.values().cloned().collect();
         let mut float_invalid = None;
         // Nested closures are appended before their parents during lifting.
         for closure_phase in [true, false] {
@@ -755,13 +780,22 @@ impl TypeChecker {
                             }
                         }
                         if closure_phase {
+                            let snapshot = facts.closures.inferred.contains(name);
+                            let unknown = matches!(ret, Typ::Generic(name) if name == "_");
                             if !policy.arrays()
-                                && matches!(ret, Typ::Generic(name) if name == "_")
+                                && (unknown || snapshot)
                                 && params.iter().all(|(_, typ)| resolved_closure_type(typ))
-                                && let Some(inferred) =
-                                    self.infer_closure_return(body, &facts, &initial)
                             {
-                                *ret = inferred;
+                                let inferred =
+                                    self.infer_closure_return(body, &facts, &initial, snapshot);
+                                if unknown && let Some(inferred) = inferred {
+                                    *ret = inferred;
+                                } else if snapshot
+                                    && inferred.as_ref() != Some(ret)
+                                    && let Some((_, Typ::Named(captures))) = params.first()
+                                {
+                                    facts.closure_environments.remove(captures);
+                                }
                             }
                             facts
                                 .functions
@@ -892,24 +926,34 @@ impl TypeChecker {
         body: &[Stmt],
         facts: &Facts,
         initial: &HashMap<String, Typ>,
+        inferred_snapshot: bool,
     ) -> Option<Typ> {
-        self.infer_return_with(
+        let returns = self.return_types_with(
             body,
             facts,
             initial,
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
-        )
+        )?;
+        if inferred_snapshot {
+            // Canonical carriers erase both borrowed results and integer widths.
+            let typ = returns.first()?;
+            return returns
+                .iter()
+                .all(|other| other == typ)
+                .then(|| typ.clone());
+        }
+        Self::join_return_types(&returns)
     }
 
-    fn infer_return_with(
+    fn return_types_with(
         &self,
         body: &[Stmt],
         facts: &Facts,
         initial: &HashMap<String, Typ>,
         resolve: &impl Fn(&Expr, &HashMap<String, Typ>) -> Option<Typ>,
         update: &impl Fn(&Stmt, &mut HashMap<String, Typ>) -> Option<()>,
-    ) -> Option<Typ> {
+    ) -> Option<Vec<Typ>> {
         fn walk(
             checker: &TypeChecker,
             body: &[Stmt],
@@ -1058,6 +1102,10 @@ impl TypeChecker {
         )? {
             returns.push(Typ::Void);
         }
+        Some(returns)
+    }
+
+    fn join_return_types(returns: &[Typ]) -> Option<Typ> {
         if let Some(typ) =
             rust_floats::join_types(&returns.iter().cloned().map(Some).collect::<Vec<_>>())
         {
@@ -1649,7 +1697,7 @@ impl TypeChecker {
                 && !policy.callables()
                 && matches!(ret, Typ::Generic(name) if name == "_")
                 && params.iter().all(|(_, typ)| resolved_closure_type(typ))
-                && let Some(inferred) = self.infer_closure_return(body, facts, &initial)
+                && let Some(inferred) = self.infer_closure_return(body, facts, &initial, false)
             {
                 *ret = inferred;
             }
@@ -3083,22 +3131,15 @@ impl TypeChecker {
             }
         }
         if let Expr::Call { callee, args } = expr {
-            let captures = match callee.as_ref() {
-                Expr::Ident(local) if !crate::core_ir::is_compiler_callee(local) => {
-                    match env.get(local) {
-                        Some(Typ::Named(name)) => Some(name.as_str()),
-                        _ => None,
-                    }
-                }
-                Expr::StructInit { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            if let Some(function) = captures.and_then(|captures| facts.closure_target(captures)) {
+            let captures = closure_inference::captures(callee, env);
+            if let Some(function) = captures
+                .and_then(|captures| facts.closure_target(captures, resolved_arguments.as_deref()))
+            {
                 args.insert(0, callee.as_ref().clone());
                 **callee = Expr::Ident(function.to_string());
             } else if policy == ResolvePolicy::ClosureValidate
                 && captures.is_some_and(|captures| {
-                    facts.closures.contains_key(captures)
+                    facts.closures.targets.contains_key(captures)
                         && facts
                             .structs
                             .get(captures)
@@ -4050,7 +4091,7 @@ impl TypeChecker {
             neg_implementations,
             implementations,
             structs,
-            closures: HashMap::new(),
+            closures: ClosureCalls::default(),
             closure_environments: Default::default(),
             unary_methods: None,
             unary_method_errors: std::cell::RefCell::new(Vec::new()),
@@ -6459,13 +6500,14 @@ fn normalize_function_ret(parser_id: ParserId, ret: &Typ, body: &[Stmt]) -> Typ 
             Some(())
         };
         return checker
-            .infer_return_with(
+            .return_types_with(
                 body,
                 &checker.collect_decl_facts(&[]),
                 &HashMap::new(),
                 &resolve,
                 &update,
             )
+            .and_then(|returns| TypeChecker::join_return_types(&returns))
             .unwrap_or(normalized);
     }
     if matches!(

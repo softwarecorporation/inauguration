@@ -14572,24 +14572,41 @@ fn rust_f32_generic_call_contexts_preserve_precision() {
 }
 
 #[test]
-fn mutable_captured_closures_refuse_before_execution() {
+fn invalid_or_unproven_captured_closures_refuse_before_execution() {
     if !native_backend::native_subset_host_available() {
         return;
     }
     for source in [
         "fn main()->i64{let mut x=41;let mut f=||{x+=1;x};f()}",
         "fn main()->i64{let mut x=41;(||{x+=1;x})()}",
+        "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64)+f(12u32)}",
+        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let y=7i64;f(3i64)+f(&y)}",
+        "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64);if false{f(true);}42}",
+        "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64);if false{f(1i64,2i64);}42}",
+        "fn main()->i64{let bias=8i64;let f=|x,y|{if y{return x^bias;}x};let id=|g|g;let other=id(f);f(3i64,true);if false{other(23i64,0u8);}42}",
+        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let pass=|g|g;let other=pass(f);let y=7i64;f(3i64);if false{other(&y);}42}",
+        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let id=|v|v;let y=7i64;let a=f(3i64);match id(0i64){z if f(&y)>z=>a,_=>42}}",
+        "fn main()->i64{let bias=8;let f=|x|x^bias;let _:u32=bias;f(34i64)}",
+        "fn main()->i64{let bias=8;let f=|x|x^bias;f(34)}",
+        "fn main()->i64{let mut bias=8i64;let f=|x|x^bias;bias=9;f(3i64)}",
+        "fn main()->i64{let bias=8i64;let alias=&bias;let f=|x|x^bias;f(3i64)}",
+        "fn main()->i64{let bias=8i64;let f=|x|{let value=x^bias;&value};let _r=f(34i64);42}",
+        "fn main()->i64{let bias=8i64;let f=|x|{let value=x^bias;(&value,3i64)};let _r=f(34i64);42}",
+        "fn main()->i64{let bias=8i64;let f=|x|->i64{let y=x^bias;&y};let _r=f(34i64);42}",
+        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let y:u32=f(34i64);y as i64}",
+        "fn main()->i64{let f={let bias=8i64;|x|x^bias};f(34i64)}",
+        "fn main()->i64{let make=||{let bias=8i64;|x|x^bias};let f=make();f(34i64)}",
     ] {
-        let path = temp_path("mutable-capture.rs");
+        let path = temp_path("refused-capture.rs");
         fs::write(&path, source).unwrap();
         for target in [CompileTarget::Jit, CompileTarget::Native] {
             for profile in [EmitProfile::Default, EmitProfile::Lean, EmitProfile::Harden] {
-                let out = temp_path("mutable-capture-out");
+                let out = temp_path("refused-capture-out");
                 let mut request =
                     default_request(path.clone(), target, Some("main"), Some(out.clone()));
                 request.profile = profile;
                 let report = compile_owned(&request);
-                assert!(!report.success, "{report:?}");
+                assert!(!report.success, "{source}: {report:?}");
                 assert!(!report.execution_started, "{report:?}");
                 assert_eq!(report.eval_result, None);
                 assert_eq!(report.eval_exit_code, None);
