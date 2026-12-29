@@ -69,7 +69,7 @@ pub(crate) fn try_emit_native_object(
         }
         (COFF_WINDOWS_TRIPLE, NativeLinkage::StaticLib) => {
             crate::native_emit::x86_64::set_32bit(false);
-            let bytes = super::coff::static_archive(request.module, request.entry)?;
+            let (bytes, exports) = super::coff::static_archive(request.module, request.entry)?;
             Ok(Some(NativeObjectArtifact {
                 bytes,
                 artifact_kind: "coff-static-archive",
@@ -77,7 +77,10 @@ pub(crate) fn try_emit_native_object(
                 runtime_level: "none",
                 reason_code: NATIVE_OBJECT_SUBSET,
                 reason: "AMD64 COFF archive with Microsoft x64 exports and external call relocations",
-                abi_manifest: Some(object_abi_manifest(request)),
+                abi_manifest: Some(object_abi_manifest(
+                    request,
+                    exports.iter().map(String::as_str),
+                )),
             }))
         }
         (AARCH64_LINUX_TRIPLE | ANDROID_ARM64, NativeLinkage::StaticLib) => {
@@ -377,6 +380,7 @@ fn emit_x86_64_macho_archive(
     {
         return Err("x86_64 Mach-O does not support absolute relocations or writable data".into());
     }
+    lowered.exports.retain(|(name, _)| name != "main");
     if lowered.exports.is_empty() || !lowered.degradations.is_empty() {
         return Err("x86_64 Mach-O requires fully lowered exports".into());
     }
@@ -415,7 +419,10 @@ fn emit_x86_64_macho_archive(
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "x86_64 Mach-O static archive with SysV scalar exports and external call relocations",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            image.exports.iter().map(|e| e.name.as_str()),
+        )),
     }))
 }
 
@@ -703,6 +710,30 @@ mod tests {
         let abi: BoundaryModule = serde_json::from_str(&artifact.abi_manifest.unwrap()).unwrap();
         assert_eq!(abi.layout_hash, abi.compute_layout_hash());
         assert!(matches!(abi.symbols.as_slice(), [symbol] if symbol.name == "answer"));
+    }
+
+    #[test]
+    fn x86_archives_keep_the_callers_main_out_of_the_abi() {
+        let module = crate::in_lang_parse::parse_in_source(
+            "fn answer() -> Int { return 42; }\nfn main() -> Int { return answer(); }",
+        )
+        .unwrap();
+        for target_triple in [COFF_WINDOWS_TRIPLE, "x86_64-apple-darwin"] {
+            let artifact = emit_native_object(&NativeObjectRequest {
+                target_triple,
+                linkage: NativeLinkage::StaticLib,
+                entry: "answer",
+                exit_code: 0,
+                module: &module,
+                module_id: "App",
+                base: None,
+            })
+            .expect("static archive");
+            let abi: BoundaryModule =
+                serde_json::from_str(&artifact.abi_manifest.unwrap()).unwrap();
+            assert!(matches!(abi.symbols.as_slice(), [symbol] if symbol.name == "answer"));
+            assert!(!artifact.bytes.windows(5).any(|w| w == b"main\0"));
+        }
     }
 
     #[test]

@@ -19,7 +19,10 @@ enum Arg {
     Record(usize),
 }
 
-pub(crate) fn static_archive(module: &UnifiedModule, entry: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn static_archive(
+    module: &UnifiedModule,
+    entry: &str,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     let signatures = float32::lent_signatures();
     let mut functions = BTreeMap::new();
     for decl in &module.decls {
@@ -101,7 +104,8 @@ pub(crate) fn static_archive(module: &UnifiedModule, entry: &str) -> Result<Vec<
     if symbols.is_empty() {
         return Err("COFF static library has no exported functions".into());
     }
-    archive(&code.bytes, &symbols, &lowered.extern_calls)
+    let bytes = archive(&code.bytes, &symbols, &lowered.extern_calls)?;
+    Ok((bytes, symbols.into_keys().collect()))
 }
 
 fn adapter(code: &mut CodeEmitter, body: u32, args: &[Arg], result: u8) -> Result<(), String> {
