@@ -2306,6 +2306,33 @@ impl TypeChecker {
             )
             .symbol();
         }
+        // Generic calls need the shared str proof before source types are erased.
+        // A generic receiver may only become concrete after specialization.
+        if matches!(
+            policy,
+            ResolvePolicy::RustGenericArguments | ResolvePolicy::RustCallables { lower: false, .. }
+        ) && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && crate::core_ir::receiver_name(name) == Some("trim")
+            && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
+            && crate::core_ir::string_view(receiver)
+        {
+            use crate::core_ir::{rust_arrays, rust_references, type_proofs::ResolutionFailure};
+            let range = matches!(&args[0], Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Ident(op) if rust_arrays::slice_arity(op).is_some()));
+            if args.len() == 1 && (rust_references::shared_view(receiver) || range) {
+                *name = rust_arrays::TRIM.into();
+                *expr = Expr::Unary {
+                    op: rust_references::SHARED_VALUE.into(),
+                    expr: Box::new(std::mem::replace(expr, Expr::UnitLit)),
+                };
+            } else {
+                *name = ResolutionFailure::Unsupported(
+                    "Rust str::trim requires a borrowed string and no arguments".into(),
+                )
+                .symbol();
+            }
+        }
         // Resolve while arguments still retain their source references, before place spills.
         if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
             && let Expr::Call { callee, args } = expr
@@ -2623,6 +2650,19 @@ impl TypeChecker {
                     .or(resolved_call_type.clone())
                     .unwrap_or_else(|| self.expr_type(expr, facts, env)),
             };
+            if context.destination()
+                && let Some(dest) = expected
+                && crate::core_ir::string_view(dest)
+                && let Some(src) = &typ
+                && src != dest
+                && *src == crate::core_ir::rust_references::shared_str()
+            {
+                let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                    "shared Rust str cannot supply an owned String or a different borrow".into(),
+                );
+                *expr = Expr::Ident(failure.symbol());
+                typ = Some(failure.typ());
+            }
             // Keep a contradictory branch visible even when the result is only
             // indexed locally and never reaches a typed destination like Some.
             if let Some(Typ::Vector(item)) = &typ
@@ -2942,10 +2982,33 @@ impl TypeChecker {
             } else {
                 None
             };
+            let copy_str = method == "to_string"
+                && crate::core_ir::rust_references::shared_view(&receiver)
+                && crate::core_ir::string_view(&receiver);
             let receiver = receiver.canonical();
             let sequence_method = matches!(method, "iter" | "count" | "to_vec")
                 && matches!(receiver, Typ::Array(_) | Typ::Vector(_));
-            if method == "to_string"
+            if copy_str {
+                // A direct trim already owns a fresh string. A forwarded view
+                // still needs a copy to produce owned String storage.
+                if args.len() != 1 {
+                    **callee = Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            "Rust str::to_string takes no arguments".into(),
+                        )
+                        .symbol(),
+                    );
+                } else if let Expr::Unary { op, expr: inner } = &mut args[0]
+                    && op == crate::core_ir::rust_references::SHARED_VALUE
+                    && matches!(inner.as_ref(), Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))
+                {
+                    *expr = std::mem::replace(inner.as_mut(), Expr::UnitLit);
+                } else {
+                    **callee = Expr::Ident(crate::core_ir::rust_arrays::SLICE_FROM.into());
+                    args.push(Expr::IntLit(0));
+                }
+            } else if method == "to_string"
                 && let [Expr::Call { callee: slice, .. }] = args.as_slice()
                 && matches!(slice.as_ref(), Expr::Ident(name) if crate::core_ir::rust_arrays::slice_arity(name).is_some())
             {
@@ -3007,7 +3070,10 @@ impl TypeChecker {
                 });
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
                 && !sequence_method
-                && !matches!(method, "starts_with" | "ends_with" | "contains" | "join")
+                && !matches!(
+                    method,
+                    "starts_with" | "ends_with" | "contains" | "join" | "trim"
+                )
                 && facts.functions.get(method).is_some_and(|(params, _)| {
                     params.len() == args.len()
                         && params.iter().zip(args.iter()).all(|((_, expected), arg)| {
@@ -5461,7 +5527,9 @@ impl TypeChecker {
             }
             Expr::Unary { op, expr }
                 if op == crate::core_ir::rust_references::SHARED_VALUE
-                    && matches!(expr.as_ref(), Expr::StringLit(_)) =>
+                    && (matches!(expr.as_ref(), Expr::StringLit(_))
+                        || matches!(expr.as_ref(), Expr::Call { callee, .. }
+                            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))) =>
             {
                 Some(crate::core_ir::rust_references::shared_str())
             }

@@ -2335,6 +2335,39 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
     check_borrowed_slices(&sources);
 }
 
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+#[test]
+fn rust_trim_preserves_borrowed_strings_and_evaluation_order() {
+    check_borrowed_slices(&[
+        r#"fn field(t: &str, idx: usize) -> &str { t[idx + 1..].trim() }
+        struct Score { value: i64 }
+        impl Score { fn trim(&self) -> i64 { self.value } }
+        fn main() -> i64 {
+            let score = Score { value: 42 };
+            let mut n = 0usize;
+            let text = { n += 1; "xx π y" }[{ n += 1; n }..{ n += 3; n }].trim();
+            let t = "  x=\u{3000}π x\u{85}\t".trim();
+            let value = field(t, 1);
+            if value == "π x" && value.len() == 4 && "".trim().is_empty()
+                && "\u{a0}\u{2007}\n".trim().is_empty() && " \u{200b} ".trim() == "\u{200b}"
+                && n == 5 && text == "π" { score.trim() } else { 7 }
+        }"#,
+        r#"struct Record { value: i64 }
+           impl Record { fn trim<T>(self, other: T) -> T { other } }
+           fn main() -> i64 { let s = Record { value: 5 }; s.trim::<i64>(42i64) }"#,
+        r#"fn pass<T>(s: T) -> T { s }
+           fn owned(a: String, b: String) -> i64 {
+               if a == "snow" && b == "π" { 42 } else { 7 }
+           }
+           fn main() -> i64 {
+               owned(pass(" snow ".trim()).to_string(), " π\u{85}".trim().to_string())
+           }"#,
+    ]);
+}
+
 fn check_borrowed_slices(sources: &[&str]) {
     if !super::jit::host_supports_jit() {
         return;
@@ -2383,6 +2416,8 @@ fn rust_slice_bounds_trap_before_access() {
         "a[..=usize::MAX].len() as i64",
         "\"π\"[1..].len() as i64",
         "\"π\"[..1].len() as i64",
+        "\"π\"[1..].trim().len() as i64",
+        "\"π\"[..1].trim().len() as i64",
         "let mut n=0;for x in a[3..].iter(){n+=*x;}n",
         "a[3..].to_vec().len() as i64",
     ] {
@@ -2471,6 +2506,18 @@ fn rust_slice_unsupported_sources_do_not_execute() {
         "fn f<T>(a:&[T])->&T{&a[0]}fn main()->i64{let a=[1i64,2i64];let r=f(&a);*r}",
         "fn main()->i64{let a=[1,2];a[1u32..].len() as i64}",
         "fn main()->i64{let a=[1,2];let b=a[1..].to_string();42}",
+        "fn trim(_: &[i64])->i64{42}fn main()->i64{let a=[1,2];a[..].trim()}",
+        r#"fn main()->i64{let b="abc".trim(1);42}"#,
+        r#"fn main()->i64{let b="abc"[..].trim::<i64>();42}"#,
+        r#"fn main()->i64{let b=42i64.trim();42}"#,
+        r#"fn main()->i64{let b=" snow ".trim().to_string(7);42}"#,
+        r#"fn take(_:String)->i64{42}fn main()->i64{take(" snow ".trim())}"#,
+        r#"fn take(_:String)->i64{42}fn main()->i64{let t=" snow ".trim();take(t)}"#,
+        r#"fn take(_:&mut str)->i64{42}fn main()->i64{take(" snow ".trim())}"#,
+        r#"fn take<T>(_:T)->i64{42}fn main()->i64{take::<String>(" snow ".trim())}"#,
+        r#"struct Record { value: i64 }
+           impl Record { fn trim<T>(self, other: T) -> T { other } }
+           fn main() -> i64 { let s = Record { value: 5 }; let t = s.trim::<bool>(42i64); 42 }"#,
         "fn main()->i64{let b=\"abc\"[1..].to_string(7);42}",
         r#"fn main()->i64{let b="abc"[1..].starts_with(7);42}"#,
         r#"fn main()->i64{let b="abc"[1..].ends_with("b", "c");42}"#,

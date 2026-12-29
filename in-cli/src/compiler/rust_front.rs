@@ -5492,6 +5492,7 @@ fn lower_expr_with_types_inner(
                 || m.method == "is_empty"
                 || m.method == "join"
                 || m.method == "to_vec"
+                || m.method == "trim"
                 || pattern
                 || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
             args.push(if shared {

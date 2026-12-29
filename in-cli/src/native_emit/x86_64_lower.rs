@@ -6077,6 +6077,55 @@ fn lower_array_elem_read(
     Ok(())
 }
 
+// RSI addresses the payload; RCX..RAX is the remaining byte range. Probe
+// with r8 so a partial UTF-8 match never advances either edge.
+fn trim_bounds(e: &mut CodeEmitter) {
+    use x86_64 as x;
+    for (edge, limit, backwards) in [(RCX, RAX, false), (RAX, RCX, true)] {
+        let head = e.len();
+        e.emit_insns(&x::mov_rr(8, edge));
+        e.emit_insns(&x::xor_rr(9, 9));
+        let mut done = Vec::new();
+        let mut matched = Vec::new();
+        for words in crate::core_ir::rust_arrays::whitespace_words(backwards) {
+            if words.is_empty() {
+                break;
+            }
+            e.emit_insns(&x::cmp_rr(8, limit));
+            done.push(e.len());
+            e.emit_insns(&x::jcc_near(4, 0));
+            if backwards {
+                e.emit_insns(&x::sub_rmi8(8, 1));
+            }
+            e.emit_insns(&x::mov_rr(RDI, RSI));
+            e.emit_insns(&x::add_rr(RDI, 8));
+            e.emit_insns(&x::movzx_m8(RDI, RDI));
+            if !backwards {
+                e.emit_insns(&x::add_rmi8(8, 1));
+            }
+            e.emit_insns(&x::shl_reg_imm(9, 8));
+            e.emit_insns(&x::or_rr(9, RDI));
+            for &word in words {
+                e.emit_insns(&x::load_i64(RDI, word));
+                e.emit_insns(&x::cmp_rr(9, RDI));
+                matched.push(e.len());
+                e.emit_insns(&x::jcc_near(4, 0));
+            }
+        }
+        let miss = e.len();
+        e.emit_insns(&x::jmp_rel32(0));
+        for site in matched {
+            e.patch_u32(site + 2, e.len() - site - 6);
+        }
+        e.emit_insns(&x::mov_rr(edge, 8));
+        e.emit_insns(&x::jmp_rel32(head as i32 - e.len() as i32 - 5));
+        e.patch_u32(miss + 1, e.len() - miss - 5);
+        for site in done {
+            e.patch_u32(site + 2, e.len() - site - 6);
+        }
+    }
+}
+
 /// x86 sequences have inline payloads, not a separate data pointer. Only a
 /// shared range can be materialized without losing writes to the receiver.
 fn lower_shared_slice(
@@ -6113,11 +6162,11 @@ fn lower_shared_slice(
     let length = slot(ctx)?;
     lower_expr_into(emitter, ctx, &args[0], RAX, pending_calls)?;
     emitter.emit_insns(&x::str64(RAX, source));
-    // A scalar to_vec copies the entire inline payload into a fresh header.
+    // Both trim and to_vec start with the full inline payload.
     if let Some(start) = args.get(1) {
         lower_expr_into(emitter, ctx, start, RAX, pending_calls)?;
     } else {
-        emitter.emit_insns(&x::load_i64(RAX, 0));
+        emitter.emit_insns(&x::xor_rr(RAX, RAX));
     }
     emitter.emit_insns(&x::str64(RAX, length));
     if let Some(end) = args.get(2) {
@@ -6152,6 +6201,9 @@ fn lower_shared_slice(
     let header = if string { 8 } else { 16 };
     emitter.emit_insns(&x::add_rmi8(RSI, header));
     if string {
+        if op == crate::core_ir::rust_arrays::TRIM {
+            trim_bounds(emitter);
+        }
         for offset in [RCX, RAX] {
             emitter.emit_insns(&x::cmp_rr(offset, RDX));
             let end = emitter.len();

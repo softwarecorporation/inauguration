@@ -10,13 +10,33 @@ pub(crate) const SLICE_INCLUSIVE: &str = "#rust-slice-inclusive";
 pub(crate) const SLICE_FROM: &str = "#rust-slice-from";
 pub(crate) const JOIN_STRINGS: &str = "#rust-slice-join";
 pub(crate) const TO_VEC: &str = "#rust-slice-to-vec";
+pub(crate) const TRIM: &str = "#rust-str-trim";
 pub(crate) const COPY_LE_BYTES: &str = "#rust-copy-le-bytes";
+
+/// Unicode White_Space in scan order, grouped by UTF-8 width. Keep the
+/// exhaustive check against Rust's Unicode version out of compiler startup.
+const WHITESPACE: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+pub(crate) fn whitespace_words(backwards: bool) -> &'static [Vec<i64>; 4] {
+    static WORDS: std::sync::LazyLock<[[Vec<i64>; 4]; 2]> = std::sync::LazyLock::new(|| {
+        let mut words: [[Vec<i64>; 4]; 2] = Default::default();
+        for ch in WHITESPACE.chars() {
+            let mut bytes = [0; 4];
+            let bytes = ch.encode_utf8(&mut bytes).as_bytes();
+            let pack = |word, byte: &u8| (word << 8) | i64::from(*byte);
+            words[0][bytes.len() - 1].push(bytes.iter().fold(0, pack));
+            words[1][bytes.len() - 1].push(bytes.iter().rev().fold(0, pack));
+        }
+        words
+    });
+    &WORDS[usize::from(backwards)]
+}
 
 pub(crate) fn slice_arity(name: &str) -> Option<usize> {
     match name {
         SLICE | SLICE_INCLUSIVE => Some(3),
         SLICE_FROM => Some(2),
-        TO_VEC => Some(1),
+        TO_VEC | TRIM => Some(1),
         _ => None,
     }
 }
@@ -38,6 +58,9 @@ pub(crate) fn slice_type(op: &str, mut base: Typ) -> Option<Typ> {
         } else {
             base = Typ::Array(Box::new(decode(name)?.element));
         }
+    }
+    if op == TRIM {
+        return (base == Typ::String).then_some(Typ::String);
     }
     if op == TO_VEC {
         let (Typ::Array(elem) | Typ::Vector(elem)) = base else {
@@ -102,6 +125,15 @@ pub(crate) fn has_metadata(module: &super::UnifiedModule) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_trim_whitespace_matches_rust_unicode_tables() {
+        assert!(
+            WHITESPACE
+                .chars()
+                .eq(('\0'..=char::MAX).filter(|c| c.is_whitespace()))
+        );
+    }
 
     #[test]
     fn fixed_array_facts_preserve_exact_element_identity_and_length() {

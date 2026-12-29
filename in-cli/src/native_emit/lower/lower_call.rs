@@ -48,6 +48,51 @@ fn emit_string_copy(
     Ok(())
 }
 
+// x0 points at the payload. Commit a new edge only after matching every
+// byte of a whitespace scalar; x2..x3 then feeds the usual slice copy.
+fn trim_bounds(e: &mut CodeEmitter) {
+    use aarch64 as a;
+    e.emit_u32(a::movz64(8, 8, 0));
+    for (edge, limit, backwards) in [(2, 3, false), (3, 2, true)] {
+        let head = e.len();
+        e.emit_u32(a::mov_reg64(4, edge));
+        e.emit_u32(a::mov_zero64(5));
+        let mut done = Vec::new();
+        let mut matched = Vec::new();
+        for words in crate::core_ir::rust_arrays::whitespace_words(backwards) {
+            if words.is_empty() {
+                break;
+            }
+            e.emit_u32(a::cmp_reg64(4, limit));
+            done.push(e.emit_insn(a::b_cond(0, 0)));
+            if backwards {
+                e.emit_u32(a::sub_imm64(4, 4, 1));
+            }
+            e.emit_u32(a::add_reg64(6, 0, 4));
+            e.emit_u32(a::ldrb(6, 6, 0));
+            if !backwards {
+                e.emit_u32(a::add_imm64(4, 4, 1));
+            }
+            e.emit_u32(a::lsl_reg64(5, 5, 8));
+            e.emit_u32(a::orr_reg64(5, 5, 6));
+            for &word in words {
+                e.emit_insns(&a::load_i64(7, word));
+                e.emit_u32(a::cmp_reg64(5, 7));
+                matched.push(e.emit_insn(a::b_cond(0, 0)));
+            }
+        }
+        e.emit_u32(a::b(12));
+        for site in matched {
+            e.patch_u32(site, a::b_cond(0, (e.len() - site) as i32));
+        }
+        e.emit_u32(a::mov_reg64(edge, 4));
+        e.emit_u32(a::b(head as i32 - e.len() as i32));
+        for site in done {
+            e.patch_u32(site, a::b_cond(0, (e.len() - site) as i32));
+        }
+    }
+}
+
 pub(crate) fn lower_call(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -222,7 +267,13 @@ pub(crate) fn lower_call(
         }
         emitter.emit_u32(aarch64::str64(0, REG_SP, ptr));
         emitter.emit_u32(aarch64::str64(1, REG_SP, len));
-        lower_expr_into(emitter, ctx, &args[1], 0, functions, pending_calls, fn_name)?;
+        if let Some(bound) = args.get(1) {
+            lower_expr_into(emitter, ctx, bound, 0, functions, pending_calls, fn_name)?;
+        } else if view == Typ::String {
+            emitter.emit_u32(aarch64::mov_zero64(0));
+        } else {
+            return Err("native-lower: Rust trim requires a string".into());
+        }
         emitter.emit_u32(aarch64::str64(0, REG_SP, start));
         if let Some(end) = args.get(2) {
             lower_expr_into(emitter, ctx, end, 3, functions, pending_calls, fn_name)?;
@@ -245,6 +296,9 @@ pub(crate) fn lower_call(
         emitter.emit_u32(aarch64::b_cond(9, 8));
         emitter.emit_u32(aarch64::brk(0));
         if view == Typ::String {
+            if target == crate::core_ir::rust_arrays::TRIM {
+                trim_bounds(emitter);
+            }
             // Both byte offsets must be at the end or outside a UTF-8 continuation byte.
             emitter.emit_u32(aarch64::movz64(5, 0xc0, 0));
             emitter.emit_u32(aarch64::movz64(6, 0x80, 0));
