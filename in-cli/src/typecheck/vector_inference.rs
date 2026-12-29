@@ -239,10 +239,9 @@ fn expression(
             }
         }
     }
-    if matches!(
-        callee.as_str(),
-        "#receiver-method:extend" | "Vec::extend" | "vector-extend"
-    ) && let [destination, source] = args.as_slice()
+    let method = crate::core_ir::receiver_name(callee);
+    if (method == Some("extend") || matches!(callee.as_str(), "Vec::extend" | "vector-extend"))
+        && let [destination, source] = args.as_slice()
     {
         let source_type = closure_inference::argument_type(checker, source, facts, env);
         let destination_type = closure_inference::argument_type(checker, destination, facts, env);
@@ -267,10 +266,8 @@ fn expression(
             constrain(name, *item, candidates, constraints);
         }
     }
-    if matches!(
-        callee.as_str(),
-        "#receiver-method:push" | "Vec::push" | "vector-push"
-    ) && let [Expr::Ident(name), value] = args.as_slice()
+    if (method == Some("push") || matches!(callee.as_str(), "Vec::push" | "vector-push"))
+        && let [Expr::Ident(name), value] = args.as_slice()
         && matches!(env.get(name), Some(Typ::Vector(_)))
         && let Some(typ) = closure_inference::argument_type(checker, value, facts, env)
     {

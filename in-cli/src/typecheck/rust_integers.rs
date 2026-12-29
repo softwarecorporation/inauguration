@@ -148,7 +148,7 @@ fn wrapping_target(
     name: &str,
     semantics: IntegerSemantics,
 ) -> Option<(Option<Kind>, &'static str)> {
-    if let Some(member) = name.strip_prefix(core_ir::METHOD_PREFIX) {
+    if let Some(member) = core_ir::receiver_name(name) {
         return Some((None, wrapping_operator(member)?));
     }
     let (kind, member) = primitive_member(name, semantics)?;

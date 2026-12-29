@@ -1525,8 +1525,50 @@ fn rust_option_coerces_function_items_only_at_construction() {
 }
 
 #[test]
+fn rust_mutable_methods_use_the_callers_current_binding_and_reference() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}fn call(mut row:Row)->i64{let saved={let row=Row{n:17};row.n};row.bump();saved+row.n}fn main()->i64{call(Row{n:20})}",
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}fn main()->i64{let mut row=Row{n:37};let r=&mut row;r.bump();row.n}",
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn iter(&mut self)->i64{self.n}}fn main()->i64{Row{n:42}.iter()}",
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}struct Parent<'a>{row:&'a mut Row}fn main()->i64{let mut row=Row{n:37};let p=Parent{row:&mut row};p.row.bump();row.n}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}impl Row{fn bump(&mut self){self.n+=5;}}struct Parent<'a>{row:&'a mut Row}fn main()->i64{let mut row=Row{n:37};let p=&Parent{row:&mut row};p.row.bump();row.n}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}impl Row{fn read(&self)->i64{self.n}}fn main()->i64{let row=Row{n:42};(&mut row).read()}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}impl Row{fn iter(&mut self)->i64{self.n}}fn main()->i64{let mut row=Row{n:4};let row=Row{n:row.n+7};row.iter()}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}impl Row{fn read(&mut self)->i64{self.n}}fn main()->i64{let row=Row{n:42};let mut r=&row;r.read()}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}impl Row{fn read(&mut self)->i64{self.n}}fn call(row:Row)->i64{row.read()}fn main()->i64{call(Row{n:42})}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_and_then_checks_function_items_and_short_circuits() {
-    check_rust_option_cases(&[
+    check_rust_execution_cases(&[
         (
             true,
             "static mut CALLS:i64=0;fn read()->Option<i64>{unsafe{CALLS+=10;}Some(0)}fn next(x:i64)->Option<i64>{unsafe{CALLS+=1;}Some(x+31)}fn main()->i64{let Some(v)=read().and_then(next)else{return 9;};v+unsafe{CALLS}}",
@@ -1560,7 +1602,7 @@ fn rust_option_and_then_checks_function_items_and_short_circuits() {
 
 #[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
-    check_rust_option_cases(&[
+    check_rust_execution_cases(&[
         (
             true,
             "struct Key { n:i64 } impl Key { fn as_deref<T>(self)->i64 { self.n+2 } } fn main()->i64 { let key=Key{n:40}; key.as_deref::<u8>() }",
@@ -1619,15 +1661,15 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     ]);
 }
 
-fn check_rust_option_cases(cases: &[(bool, &str)]) {
+fn check_rust_execution_cases(cases: &[(bool, &str)]) {
     if !super::jit::host_supports_jit() {
         return;
     }
     for &(valid, source) in cases {
-        let path = temp_path("option.rs");
+        let path = temp_path("execution.rs");
         fs::write(&path, source).unwrap();
         for target in [CompileTarget::Jit, CompileTarget::Native] {
-            let out = temp_path("option-native");
+            let out = temp_path("execution-native");
             let report = compile_owned(&default_request(
                 path.clone(),
                 target,

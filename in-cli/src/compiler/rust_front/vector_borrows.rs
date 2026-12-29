@@ -295,10 +295,10 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                         return;
                     };
                     // A free function with the same spelling takes a by-value copy.
-                    let intrinsic = match (method.as_str(), rest.len()) {
-                        ("#receiver-method:push", 1) => "vector-push",
-                        ("#receiver-method:len", 0) => "array-len",
-                        ("#receiver-method:capacity", 0) => "vector-capacity",
+                    let intrinsic = match (core_ir::receiver_name(method), rest.len()) {
+                        (Some("push"), 1) => "vector-push",
+                        (Some("len"), 0) => "array-len",
+                        (Some("capacity"), 0) => "vector-capacity",
                         _ => return,
                     };
                     if project_place(receiver, rest.first_mut(), &places) {

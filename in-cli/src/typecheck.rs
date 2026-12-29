@@ -273,7 +273,7 @@ impl Facts {
             let [Expr::Ident(owner)] = operands.as_slice() else {
                 continue;
             };
-            if !matches!(callee.as_ref(), Expr::Ident(name) if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("as_deref"))
+            if !matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_deref"))
             {
                 continue;
             }
@@ -354,6 +354,11 @@ impl Facts {
             .get(owner)
             .and_then(|methods| methods.get(method))
             .map_or(&[], Vec::as_slice)
+    }
+
+    fn takes_mutable_self(&self, function: &str) -> bool {
+        matches!(self.functions[function].0.first(), Some((_, Typ::Named(ty)))
+            if crate::core_ir::rust_references::decode(ty).is_some_and(|view| view.mutable))
     }
 
     /// Project a single Box only for an unambiguous inherent `fn method(&self, ...)`.
@@ -1172,7 +1177,7 @@ impl TypeChecker {
         let Expr::Ident(name) = callee.as_ref() else {
             return false;
         };
-        if name == "#receiver-method:clone"
+        if crate::core_ir::receiver_name(name) == Some("clone")
             && let [source] = args.as_mut_slice()
         {
             return self.resolve_vector_allocation(source, expected, facts);
@@ -1324,6 +1329,38 @@ impl TypeChecker {
         }
     }
 
+    fn mutable_receiver_place(
+        &self,
+        place: &Expr,
+        facts: &Facts,
+        env: &HashMap<String, Typ>,
+        mut writable: bool,
+    ) -> bool {
+        // A mutable reference grants write access without `let mut`. A shared
+        // reference anywhere along the projection forbids it, even on `mut b`.
+        let mut typ = self.expr_type(place, facts, env);
+        while let Some(Typ::Named(name)) = typ
+            && let Some(reference) = crate::core_ir::rust_references::decode(&name)
+        {
+            if !reference.mutable {
+                return false;
+            }
+            writable = true;
+            typ = Some(reference.referent);
+        }
+        match place {
+            Expr::Ident(_) => writable,
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.mutable_receiver_place(base, facts, env, writable)
+            }
+            Expr::Unary { op, expr } if op == "*" || op == crate::core_ir::rust_boxes::DEREF => {
+                self.mutable_receiver_place(expr, facts, env, writable)
+            }
+            // A temporary owns its storage for the duration of the call.
+            _ => true,
+        }
+    }
+
     fn resolve_typed_expr_context(
         &self,
         expr: &mut Expr,
@@ -1457,10 +1494,10 @@ impl TypeChecker {
         // Adapter shortcuts can erase a call while resolving the receiver. Only
         // a direct iter().count() may use the original sequence's length.
         let direct_iter_count = matches!(expr, Expr::Call { callee, args }
-        if matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:count")
+        if matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("count"))
             && match args.as_slice() {
                 [Expr::Call { callee, args }] => args.len() == 1
-                    && matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:iter"),
+                    && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("iter")),
                 // Range receivers already carry the shared iterator proof.
                 [Expr::Unary { op, .. }] => op == crate::core_ir::rust_references::ITER_SHARED,
                 _ => false,
@@ -2168,7 +2205,7 @@ impl TypeChecker {
                 matches!(patterns, [Some(pattern)]
                     if rust_references::shared_view(pattern) && core_ir::string_view(pattern))
             };
-            if name.strip_prefix(core_ir::METHOD_PREFIX) == Some("join")
+            if core_ir::receiver_name(name) == Some("join")
                 && let Some([Some(receiver), rest @ ..]) = resolved_arguments.as_deref()
                 && let Some(Typ::Array(element)) =
                     rust_arrays::slice_type(rust_arrays::SLICE_FROM, receiver.clone())
@@ -2193,9 +2230,9 @@ impl TypeChecker {
                     )
                     .symbol();
                 }
-            } else if let Some(method @ ("starts_with" | "ends_with" | "contains")) = name
-                .strip_prefix(core_ir::METHOD_PREFIX)
-                .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
+            } else if let Some(method @ ("starts_with" | "ends_with" | "contains")) =
+                core_ir::receiver_name(name)
+                    .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
                 && core_ir::string_view(receiver)
             {
@@ -2208,7 +2245,7 @@ impl TypeChecker {
                     ))
                     .symbol()
                 };
-            } else if name.strip_prefix(core_ir::METHOD_PREFIX) == Some("to_vec")
+            } else if core_ir::receiver_name(name) == Some("to_vec")
                 && let Some([Some(receiver)]) = resolved_arguments.as_deref()
                 && let Some(result) = rust_arrays::slice_type(rust_arrays::TO_VEC, receiver.clone())
             {
@@ -2432,7 +2469,7 @@ impl TypeChecker {
             // The rigid template audit runs before ordinary method resolution.
             // A slice owns its length even when its element is still symbolic.
             if let Expr::Call { callee, .. } = expr
-                && matches!(callee.as_ref(), Expr::Ident(name) if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("len"))
+                && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("len"))
                 && let Some([Some(Typ::Named(name))]) = resolved_arguments.as_deref()
                 && let Some(reference) = crate::core_ir::rust_references::decode(name)
                 && !reference.mutable
@@ -2475,7 +2512,7 @@ impl TypeChecker {
             }
             if let Expr::Call { callee, args } = expr
                 && let Expr::Ident(name) = callee.as_ref()
-                && name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("and_then")
+                && crate::core_ir::receiver_name(name) == Some("and_then")
                 && let [_, Expr::Ident(callback)] = args.as_slice()
                 && !env.contains_key(callback)
                 && let Some([Some(Typ::Named(receiver)), Some(Typ::Named(item))]) =
@@ -2779,8 +2816,7 @@ impl TypeChecker {
                         // A shared trait method can outrank an inherent `&mut self`.
                         // Leave mutable borrows to provider resolution below.
                         facts.value_receiver_index(name) == Some(0)
-                            && !matches!(&facts.functions[name].0[0].1, Typ::Named(ty)
-                                if crate::core_ir::rust_references::decode(ty).is_some_and(|view| view.mutable))
+                            && !facts.takes_mutable_self(name)
                     })
             } else {
                 None
@@ -3018,6 +3054,19 @@ impl TypeChecker {
                         "no implementation in this module provides method `{method}` for type `{owner}`"
                     ),
                 )),
+                [only]
+                    if facts.takes_mutable_self(only)
+                        && !self.mutable_receiver_place(
+                            &args[0],
+                            facts,
+                            env,
+                            name.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE),
+                        ) =>
+                {
+                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        format!("method `{method}` requires a mutable receiver of type `{owner}`"),
+                    ))
+                }
                 [only] => {
                     **callee = Expr::Ident(only.clone());
                     None
@@ -5510,7 +5559,7 @@ impl TypeChecker {
                             self.expr_type(args.first()?, facts, env)?,
                         );
                     }
-                    if name.strip_prefix(crate::core_ir::METHOD_PREFIX) == Some("to_string")
+                    if crate::core_ir::receiver_name(name) == Some("to_string")
                         && let [receiver] = args.as_slice()
                         && crate::core_ir::string_view(&self.expr_type(receiver, facts, env)?)
                     {

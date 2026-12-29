@@ -48,9 +48,17 @@ pub(crate) const BORROW: &str = "#rust-borrow";
 pub(crate) const METHOD_PREFIX: &str = "#receiver-method:";
 pub(crate) const RUST_CHAR_PATTERN: &str = "#rust-char-pattern:";
 pub(crate) const METHOD_GENERIC_ARGS: &str = "#generic-args";
+pub(crate) const METHOD_MUTABLE_PLACE: &str = "#mutable-place";
+
+/// Binding mutability matters to the selected receiver, not to method lookup.
+pub(crate) fn receiver_name(name: &str) -> Option<&str> {
+    let method = name.strip_prefix(METHOD_PREFIX)?;
+    Some(method.strip_suffix(METHOD_MUTABLE_PLACE).unwrap_or(method))
+}
+
 /// Keep the source name available for nominal lookup until the receiver is known.
 pub(crate) fn receiver_method(name: &str) -> Option<(&str, bool)> {
-    let method = name.strip_prefix(METHOD_PREFIX)?;
+    let method = receiver_name(name)?;
     Some(match method.strip_suffix(METHOD_GENERIC_ARGS) {
         Some(method) => (method, true),
         None => (method, false),

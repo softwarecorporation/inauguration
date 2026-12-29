@@ -186,7 +186,7 @@ fn bit_method_with_types(
             receiver_syntax: false,
         });
     }
-    let method = name.strip_prefix(crate::core_ir::METHOD_PREFIX)?;
+    let method = crate::core_ir::receiver_name(name)?;
     if !matches!(method, "to_bits" | "from_bits") {
         return None;
     }

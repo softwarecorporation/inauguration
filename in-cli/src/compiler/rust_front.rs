@@ -654,8 +654,9 @@ fn refuse_static_array_value_uses(module: &mut UnifiedModule) {
                             | "is_empty"
                             | "__method__len"
                             | "__method__is_empty"
-                            | "#receiver-method:len"
-                            | "#receiver-method:is_empty"
+                    ) || matches!(
+                        crate::core_ir::receiver_name(name),
+                        Some("len" | "is_empty")
                     ) || name.ends_with("::is_empty"));
                 let store = matches!(
                     name,
@@ -2430,11 +2431,10 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     map_type(ty)
                 }
             };
-            let mut local_types = HashMap::new();
+            let mut local_types = signature_locals;
             // Add self type to local types for method dispatch
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
-                local_types.insert(format!("{LENGTH_LOCAL}{pname}"), String::new());
             }
             let mut body = lower_block_with_types(&f.block, &mut local_types);
             if let Some((_, trait_path, _)) = &i.trait_
@@ -2642,6 +2642,7 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
     let name = f.sig.ident.to_string();
     let signature_locals = signature_length_locals(&f.sig);
     let _length_shadows = LengthShadowScope::new(&signature_locals);
+    local_types.extend(signature_locals);
     let params: Vec<_> = f
         .sig
         .inputs
@@ -2653,7 +2654,6 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
                 // Track parameter types for method dispatch
                 let ty = map_type(&pat_ty.ty);
                 local_types.insert(pname.clone(), type_to_string(&ty));
-                local_types.insert(format!("{LENGTH_LOCAL}{pname}"), String::new());
                 (pname, ty)
             }
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
@@ -3328,6 +3328,17 @@ fn map_type(ty: &syn::Type) -> Typ {
 }
 
 const LENGTH_LOCAL: &str = "#rust-length-local:";
+// These keys already track lexical bindings independently of type hints. Keep
+// the binding mode here until dot calls can carry it through name resolution.
+fn binding_mode(pattern: &syn::Pat) -> String {
+    match pattern {
+        syn::Pat::Type(p) => binding_mode(&p.pat),
+        syn::Pat::Paren(p) => binding_mode(&p.pat),
+        syn::Pat::Reference(p) => binding_mode(&p.pat),
+        syn::Pat::Ident(p) if p.mutability.is_some() && p.by_ref.is_none() => "mut".into(),
+        _ => String::new(),
+    }
+}
 thread_local! {
     static LENGTH_SHADOWS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
 }
@@ -3337,8 +3348,12 @@ fn signature_length_locals(signature: &syn::Signature) -> HashMap<String, String
         .iter()
         .fold(HashMap::new(), |mut locals, argument| match argument {
             syn::FnArg::Typed(argument) => length_pattern_locals(&argument.pat, &locals),
-            syn::FnArg::Receiver(_) => {
-                locals.insert(format!("{LENGTH_LOCAL}self"), String::new());
+            syn::FnArg::Receiver(receiver) => {
+                let mutable = receiver.reference.is_none() && receiver.mutability.is_some();
+                locals.insert(
+                    format!("{LENGTH_LOCAL}self"),
+                    if mutable { "mut".into() } else { String::new() },
+                );
                 locals
             }
         })
@@ -3352,7 +3367,7 @@ fn length_pattern_locals(
             syn::Pat::Ident(value) => {
                 let name = value.ident.to_string();
                 locals.remove(&name);
-                locals.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                locals.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(pattern));
                 if let Some((_, pattern)) = &value.subpat {
                     add(pattern, locals);
                 }
@@ -4370,10 +4385,7 @@ fn lower_block_inner_with_types_go(
                             out.push(Stmt::Propagate);
                         }
                         // A new binding must not inherit an earlier receiver type hint.
-                        for name in names {
-                            local_types.remove(&name);
-                            local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
-                        }
+                        *local_types = length_pattern_locals(&local.pat, local_types);
                         lower_tuple_let_bindings(&local.pat, Expr::Ident(name), &mut out);
                         continue;
                     }
@@ -4418,7 +4430,8 @@ fn lower_block_inner_with_types_go(
                     if let syn::Expr::Try(try_expr) = init.expr.as_ref() {
                         let typ = local_decl_type(&local.pat, local_types);
                         let value = lower_fallible_expr(&try_expr.expr, local_types);
-                        local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                        local_types
+                            .insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
                         out.push(Stmt::Let(name, typ, value));
                         out.push(Stmt::Propagate);
                         continue;
@@ -4444,7 +4457,7 @@ fn lower_block_inner_with_types_go(
                     {
                         local_types.insert(name.clone(), type_to_string(typ));
                     }
-                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
                     let expr = vector_borrows::mark_local(&local.pat, local_ty.as_ref(), expr);
                     out.push(Stmt::Let(name, local_ty, expr));
                 } else if let syn::Pat::Type(typed) = &local.pat
@@ -4456,7 +4469,7 @@ fn lower_block_inner_with_types_go(
                     let _length_shadows = LengthShadowScope::new(local_types);
                     let typ = map_type(&typed.ty);
                     local_types.insert(name.clone(), type_to_string(&typ));
-                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
                     out.push(Stmt::Declare(name, typ));
                 } else {
                     out.push(Stmt::Expr(Expr::Call {
@@ -5174,24 +5187,43 @@ fn lower_expr_with_types_inner(
                 }
             })
         }
-        syn::Expr::Reference(r) => Expr::Unary {
-            op: if r.mutability.is_some() {
-                crate::core_ir::rust_references::MUTABLE_VALUE
-            } else {
-                crate::core_ir::rust_references::SHARED_VALUE
+        syn::Expr::Reference(r) => {
+            // An explicit borrow must be legal before method resolution can
+            // coerce it to a shared receiver, e.g. `(&mut row).read()`.
+            if r.mutability.is_some()
+                && let syn::Expr::Path(path) = unparenthesized(&r.expr)
+                && path.qself.is_none()
+                && let Some(name) = path.path.get_ident()
+                && local_types
+                    .get(&format!("{LENGTH_LOCAL}{name}"))
+                    .is_some_and(|mode| mode != "mut")
+            {
+                return Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                        "cannot borrow immutable binding `{name}` as mutable"
+                    ))
+                    .symbol(),
+                );
             }
-            .into(),
-            // Preserve the existing place/spill preparation, independently of
-            // the source proof which must survive argument substitution.
-            expr: Box::new(Expr::Call {
-                callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
-                args: vec![if r.mutability.is_none() {
-                    lower_expr_in_position(&r.expr, local_types, ExprPosition::SharedPlace)
+            Expr::Unary {
+                op: if r.mutability.is_some() {
+                    crate::core_ir::rust_references::MUTABLE_VALUE
                 } else {
-                    lower_expr_with_types(&r.expr, local_types)
-                }],
-            }),
-        },
+                    crate::core_ir::rust_references::SHARED_VALUE
+                }
+                .into(),
+                // Preserve the existing place/spill preparation, independently of
+                // the source proof which must survive argument substitution.
+                expr: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
+                    args: vec![if r.mutability.is_none() {
+                        lower_expr_in_position(&r.expr, local_types, ExprPosition::SharedPlace)
+                    } else {
+                        lower_expr_with_types(&r.expr, local_types)
+                    }],
+                }),
+            }
+        }
         syn::Expr::Paren(p) => lower_expr_with_types(&p.expr, local_types),
         syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => Expr::UnitLit,
         syn::Expr::Array(array) => crate::core_ir::rust_arrays::value(
@@ -5316,18 +5348,14 @@ fn lower_expr_with_types_inner(
                     let typ = local_decl_type(input, &closure_types)
                         .unwrap_or_else(|| Typ::Generic("_".to_string()));
                     closure_types.insert(name.clone(), type_to_string(&typ));
-                    closure_types.insert(format!("{LENGTH_LOCAL}{name}"), String::new());
+                    closure_types.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(input));
                     if !simple {
                         let mut names = HashSet::new();
                         if tuple_let_pattern(input)
                             && tuple_bindings_supported(input)
                             && tuple_let_names(input, &mut names)
                         {
-                            for name in names {
-                                closure_types.remove(&name);
-                                closure_types
-                                    .insert(format!("{LENGTH_LOCAL}{name}"), String::new());
-                            }
+                            closure_types = length_pattern_locals(input, &closure_types);
                             lower_tuple_let_bindings(input, Expr::Ident(name.clone()), &mut body);
                         } else {
                             unsupported_pattern_shadows(
@@ -5494,6 +5522,14 @@ fn lower_expr_with_types_inner(
                     })
                 {
                     name.push_str(crate::core_ir::METHOD_GENERIC_ARGS);
+                }
+                if prefix == crate::core_ir::METHOD_PREFIX
+                    && let Some(root) = crate::core_opt::place_root(&args[0])
+                    && local_types
+                        .get(&format!("{LENGTH_LOCAL}{root}"))
+                        .is_some_and(|mode| mode == "mut")
+                {
+                    name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
                 }
                 name
             };
@@ -7285,7 +7321,7 @@ fn main() {
         assert!(matches!(
             body.get(1),
             Some(Stmt::Expr(Expr::Call { callee, args }))
-                if matches!(callee.as_ref(), Expr::Ident(name) if name == "#receiver-method:extend")
+                if matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("extend"))
                     && matches!(args.as_slice(), [Expr::Ident(receiver), Expr::Call { callee, .. }]
                         if receiver == "values"
                             && matches!(callee.as_ref(), Expr::Ident(name) if name == "produced"))
