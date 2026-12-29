@@ -181,6 +181,12 @@ pub(super) fn builtin(
         ["Option"] | ["std" | "core", "option", "Option"] => ("std:option:Option", 1),
         ["Vec"] | ["std" | "alloc", "vec", "Vec"] => ("std:vec:Vec", 1),
         ["Box"] | ["std" | "alloc", "boxed", "Box"] => ("std:boxed:Box", 1),
+        // A constructor lookup proves the collection owner, not its layout or ABI.
+        ["std", "collections", "HashMap"] | ["std", "collections", "hash_map", "HashMap"]
+            if context.ordinary_value_owner && context.arguments.is_none() =>
+        {
+            ("std:collections:HashMap", 2)
+        }
         ["std" | "alloc", "collections", "BTreeMap"]
         | ["std" | "alloc", "collections", "btree_map", "BTreeMap"] => {
             ("std:collections:BTreeMap", 2)

@@ -2702,6 +2702,12 @@ fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
 }
 
+pub(crate) fn source_scalar_result(source: &Typ) -> Option<(Typ, Typ)> {
+    source_result(source).filter(|(ok, error)| {
+        stored_results::scalar_payload(ok) && stored_results::scalar_payload(error)
+    })
+}
+
 // The error slot belongs to a returning call. A local or parameter holding
 // Result<T, E> needs its own tag and payload, even if T itself is an Option.
 fn binding_type(ty: &syn::Type) -> Typ {
@@ -2802,7 +2808,7 @@ fn retain_generic_scope(decl: &mut Decl, parameters: Vec<String>) {
     }
 }
 
-fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>) -> Decl {
+fn lower_fn_with_types(mut f: syn::ItemFn, local_types: &mut HashMap<String, String>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
     let name = f.sig.ident.to_string();
@@ -2839,7 +2845,20 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
     {
         local_types.insert(NON_RESULT_RETURN.into(), String::new());
     }
+    let collected_map = collections::infer_cloned_pair_maps(&mut f);
     let mut body = lower_block_with_types(&f.block, local_types, Some(&ret));
+    if collected_map {
+        // The iterator shortcut cannot turn a slice header into a map.
+        body.insert(
+            0,
+            Stmt::Expr(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "collecting a Rust HashMap requires owned entry storage".into(),
+                )
+                .symbol(),
+            )),
+        );
+    }
     if f.sig.inputs.iter().any(|arg| {
         matches!(arg, syn::FnArg::Typed(pat)
         if matches!(pat.pat.as_ref(), syn::Pat::Ident(id) if id.by_ref.is_some()))
@@ -4380,11 +4399,11 @@ fn resolve_result_patterns(
             if !signature.ordinary_rust_form() {
                 return None;
             }
-            for (index, ((_, typ), source)) in params.iter().zip(&signature.parameters).enumerate() {
-                if stored_results::payloads(typ).is_some() && collections::storage(source).as_ref() == Some(typ) {
-                    parameters.entry(name.clone()).or_insert_with(Vec::new).push((index, typ.clone()));
-                }
-            }
+            // Keep the slot even when its source type has no proven storage.
+            let destinations = params.iter().zip(&signature.parameters)
+                .map(|((_, typ), source)| collections::storage(source).filter(|storage| storage == typ))
+                .collect::<Vec<_>>();
+            parameters.insert(name.clone(), destinations);
             let (payload, _) = source_result(&signature.result)?;
             let success = collections::storage(&payload)?;
             (success == *ret
@@ -4393,6 +4412,12 @@ fn resolve_result_patterns(
                 .then(|| (name.clone(), (success, collections::storage(&signature.result))))
         })
         .collect();
+    let destinations = |target: &str| {
+        parameters
+            .get(target)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
         // A source enum variant such as Other::Ok follows ordinary match
         // lowering. It cannot match the erased T of a Result<T, E> call.
@@ -4417,18 +4442,17 @@ fn resolve_result_patterns(
         let Expr::Ident(marker) = callee.as_mut() else {
             return;
         };
-        if let Some(slots) = parameters.get(marker) {
-            for (index, typ) in slots {
-                if let Some(argument) = args.get_mut(*index) {
-                    stored_results::materialize(argument, typ);
-                }
+        for (argument, slot) in args.iter_mut().zip(destinations(marker)) {
+            if let Some(typ) = slot {
+                stored_results::materialize(argument, typ);
             }
         }
         if let Some(target) = marker.strip_prefix(stored_results::CAPTURE) {
             if let Some((_, Some(typ))) = payloads.get(target)
                 && let [call] = args.as_slice()
                 && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
-                && let Some(stored) = stored_results::capture(call.clone(), typ)
+                && let Some(stored) =
+                    stored_results::capture(call.clone(), typ, destinations(target))
             {
                 *expr = stored;
             } else {
@@ -4449,6 +4473,7 @@ fn resolve_result_patterns(
         {
             *expr = catch_result_call(
                 std::mem::replace(call, Expr::UnitLit),
+                destinations(target),
                 typ.clone(),
                 otherwise
                     .first_mut()
@@ -4467,7 +4492,7 @@ fn resolve_result_patterns(
     });
 }
 
-fn stage_result_arguments(call: &mut Expr) -> Vec<Stmt> {
+fn stage_result_arguments(call: &mut Expr, destinations: &[Option<Typ>]) -> Vec<Stmt> {
     let Expr::Call { args, .. } = call else {
         unreachable!("a proven Result call has a callee")
     };
@@ -4477,14 +4502,21 @@ fn stage_result_arguments(call: &mut Expr) -> Vec<Stmt> {
     for (index, argument) in args.iter_mut().enumerate() {
         let name = format!("#rust-let-ok-arg-{index}");
         let value = std::mem::replace(argument, Expr::Ident(name.clone()));
-        body.push(Stmt::Let(name, None, value));
+        // The temporary now supplies the call's context to values such as None.
+        let expected = destinations.get(index).cloned().flatten();
+        body.push(Stmt::Let(name, expected, value));
     }
     body
 }
 
-fn catch_result_call(mut call: Expr, payload: Typ, otherwise: Option<Expr>) -> Expr {
+fn catch_result_call(
+    mut call: Expr,
+    destinations: &[Option<Typ>],
+    payload: Typ,
+    otherwise: Option<Expr>,
+) -> Expr {
     use crate::core_ir::rust_options;
-    let mut body = stage_result_arguments(&mut call);
+    let mut body = stage_result_arguments(&mut call, destinations);
     // Only this Try's success arm can pass the text to a binding or Some.
     if payload == Typ::String {
         call = Expr::Unary {
@@ -5383,10 +5415,23 @@ fn lower_return_expr(
         return;
     }
     match (name.as_str(), call.args.len()) {
-        ("Ok", 1) => out.push(Stmt::Return(Some(lower_expr_with_types(
-            call.args.first().expect("one Ok argument"),
-            local_types,
-        )))),
+        ("Ok", 1) => {
+            let mut value = lower_expr_with_types(&call.args[0], local_types);
+            // Ok(f(view)) needs a success payload. Keep the call in value
+            // position so it cannot acquire the proof for forwarding f(view).
+            if let Expr::Call { args, .. } = &value
+                && args.iter().any(|arg| {
+                    matches!(
+                        option_try::method_args(arg, "as_deref"),
+                        Some([Expr::Ident(_)])
+                    )
+                })
+            {
+                out.push(Stmt::Let("#rust-ok-payload".into(), None, value));
+                value = Expr::Ident("#rust-ok-payload".into());
+            }
+            out.push(Stmt::Return(Some(value)));
+        }
         ("Err", 1) => {
             out.push(Stmt::Throw(lower_expr_with_types(
                 call.args.first().expect("one Err argument"),
@@ -6039,6 +6084,7 @@ fn lower_expr_with_types_inner(
                     {
                         return catch_result_call(
                             call,
+                            &[],
                             Typ::Named("#rust-integer-u64".into()),
                             None,
                         );

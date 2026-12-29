@@ -222,6 +222,48 @@ impl Index {
         }
         Ok(visible)
     }
+
+    pub(super) fn uncontested_iterator(&self, frame: &Frame) -> bool {
+        // An anonymous trait import has no path for visible_traits to query.
+        if frame
+            .locals
+            .iter()
+            .chain(frame.catalog.modules.get(&frame.module))
+            .any(|scope| {
+                scope.unexpanded_items
+                    || scope.imports.contains_key("_")
+                    || scope
+                        .bindings
+                        .keys()
+                        .chain(scope.imports.keys())
+                        .any(|name| name.starts_with("r#"))
+            })
+        {
+            return false;
+        }
+        let Ok(visible) = self.visible_traits(frame) else {
+            return false;
+        };
+        // A generic trait declared here can supply a method even when its
+        // bare name cannot resolve as a concrete trait application.
+        self.trait_sources.iter().all(|(identity, (module, item))| {
+            if module != &frame.module && !visible.contains(identity) {
+                return true;
+            }
+            item.items.iter().all(|member| match member {
+                syn::TraitItem::Fn(method) => {
+                    use syn::ext::IdentExt;
+                    !matches!(
+                        method.sig.ident.unraw().to_string().as_str(),
+                        "iter" | "cloned" | "collect"
+                    ) || attrs_presence(&method.attrs) == Presence::Inactive
+                }
+                syn::TraitItem::Macro(_) => false,
+                _ => true,
+            })
+        })
+    }
+
     pub(super) fn resolve(
         &self,
         path: &syn::Path,

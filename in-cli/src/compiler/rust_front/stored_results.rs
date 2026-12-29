@@ -39,14 +39,16 @@ pub(super) fn constructor(value: &Expr) -> bool {
         if matches!(callee.as_ref(), Expr::Ident(name) if matches!(name.as_str(), OK | ERR)))
 }
 
+pub(super) fn scalar_payload(typ: &Typ) -> bool {
+    *typ == Typ::Bool
+        || matches!(typ, Typ::Named(n) if crate::core_ir::rust_integer_type_name(n).is_some())
+}
+
 pub(super) fn payloads(typ: &Typ) -> Option<(Typ, Typ)> {
     let Typ::Named(name) = typ else { return None };
     let fields = collections::result_fields(name)?;
     // No layout or ownership assumptions about inactive reference/record slots.
-    if !fields[1..].iter().all(|(_, typ)| {
-        *typ == Typ::Bool
-            || matches!(typ, Typ::Named(n) if crate::core_ir::rust_integer_type_name(n).is_some())
-    }) {
+    if !fields[1..].iter().all(|(_, typ)| scalar_payload(typ)) {
         return None;
     }
     Some((fields[1].1.clone(), fields[2].1.clone()))
@@ -84,8 +86,8 @@ pub(super) fn materialize(value: &mut Expr, typ: &Typ) {
     }
 }
 
-pub(super) fn capture(mut call: Expr, typ: &Typ) -> Option<Expr> {
-    let mut body = stage_result_arguments(&mut call);
+pub(super) fn capture(mut call: Expr, typ: &Typ, destinations: &[Option<Typ>]) -> Option<Expr> {
+    let mut body = stage_result_arguments(&mut call, destinations);
     let name = "#rust-returned-result";
     // A catch binding is a Core pattern, so its name must be valid there but
     // impossible to spell as a Rust identifier.

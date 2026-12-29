@@ -1970,6 +1970,157 @@ mod implicit_argument_tests {
             }
         }
     }
+
+    fn collected_map(module: &UnifiedModule) -> &Typ {
+        module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Function { name, body, .. } if name == "prepare" => {
+                    body.iter().find_map(|stmt| match stmt {
+                        crate::core_ir::Stmt::Let(name, Some(typ), _) if name == "env" => Some(typ),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("typed map local")
+    }
+
+    #[test]
+    fn cloned_pair_map_infers_both_slots_before_checking_a_nested_generic_call() {
+        for (expected, invalid) in [
+            ("HashMap<String, Typ>", false),
+            ("HashMap<u32, Typ>", true),
+            ("HashMap<String, bool>", true),
+            ("HashSet<String>", true),
+        ] {
+            let source = format!(
+                r#"
+                mod ir {{ #[derive(Clone)] pub enum Typ {{ Number, Text }} }}
+                use crate::ir::Typ;
+                use std::collections::{{HashMap, HashSet}};
+                fn consume(map: &{expected}, mut visit: impl FnMut(&mut i64)) {{}}
+                fn prepare(params: &[(String, Typ)]) {{
+                    let mut env: HashMap<_, _> = params.iter().cloned().collect();
+                    let walk = || {{ consume(&env, |_| {{}}); }};
+                }}
+            "#
+            );
+            let mut module = source_module(&source).unwrap();
+            assert_eq!(
+                collected_map(&module),
+                &Typ::Named("HashMap<String, Typ>".into())
+            );
+            let checker = super::super::TypeChecker::new();
+            checker.resolve_typed_operators(
+                &mut module,
+                super::super::ResolvePolicy::RustGenericArguments,
+                None,
+                None,
+            );
+            let result = crate::owned_compile::reject_invalid_type_proofs(&module);
+            assert_eq!(
+                result.is_err(),
+                invalid,
+                "source contradictions must remain invalid: {source}: {result:?}"
+            );
+            assert!(
+                crate::core_ir_verifier::check_entry_contracts(&module, "prepare").is_err(),
+                "even a matching source type still needs map storage: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn cloned_pair_map_storage_never_masks_width_contradictions() {
+        for call in ["choose", "choose::<i64>"] {
+            for (slots, other, invalid) in [
+                ("u8, u16", "42i64", false),
+                ("u16, u8", "42i64", true),
+                ("u8, u16", "42u64", true),
+            ] {
+                let source = format!(
+                    "fn choose<T>(map:&std::collections::HashMap<{slots}>,a:T,b:T){{}}fn prepare(rows:&[(u8,u16)]){{let env:std::collections::HashMap<_,_>=rows.iter().cloned().collect();{call}(&env,7i64,{other});}}"
+                );
+                let module = source_module(&source).unwrap();
+                let module =
+                    super::super::normalize_module(crate::parser_registry::ParserId::Rust, &module);
+                let proofs = super::super::TypeChecker::new().typed_proof_nodes(&module.decls);
+                assert_eq!(
+                    proofs.get("prepare").map(ResolutionFailure::is_invalid),
+                    Some(invalid),
+                    "{source}: {proofs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cloned_pair_map_requires_a_proven_owner_receiver_and_chain() {
+        let std_map = "use std::collections::HashMap;";
+        let collect = "rows.iter().cloned().collect()";
+        for (scope, pair, prior, slots, initializer) in [
+            (
+                "struct HashMap<K,V>{key:K,value:V}",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (
+                "use std::collections::HashMap;trait Other{fn cloned(self);}",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (
+                "use std::collections::HashMap;trait Other<T>{fn collect(self)->T;}",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (
+                "use std::collections::HashMap;mod ext{pub trait Other{fn collect(self);}}use ext::Other as _;",
+                "u8,u16",
+                "",
+                "_, _",
+                collect,
+            ),
+            (std_map, "u8,Missing", "", "_, _", collect),
+            (std_map, "u8,u16", "let rows=other;", "_, _", collect),
+            (std_map, "u8,u16", "let (rows,)=(other,);", "_, _", collect),
+            (std_map, "u8,u16", "", "u32, _", collect),
+            (
+                std_map,
+                "u8,u16",
+                "",
+                "_, _",
+                "other.iter().cloned().collect()",
+            ),
+            (std_map, "u8,u16", "", "_, _", "rows.iter().collect()"),
+            (
+                std_map,
+                "u8,u16",
+                "",
+                "_, _",
+                "rows.iter().cloned().collect::<Vec<_>>()",
+            ),
+        ] {
+            let source = format!(
+                "{scope}fn prepare(rows:&[({pair})],other:Unknown){{{prior}let env:HashMap<{slots}>={initializer};}}"
+            );
+            let module = source_module(&source).unwrap();
+            assert_eq!(
+                collected_map(&module),
+                &Typ::Named(format!("HashMap<{slots}>")),
+                "{source}"
+            );
+        }
+    }
+
     #[test]
     fn string_literals_preserve_borrowed_source_types_in_generic_calls() {
         for (source, invalid) in [

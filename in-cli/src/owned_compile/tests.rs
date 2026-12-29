@@ -259,6 +259,77 @@ fn rust_fieldless_matches_cover_only_active_unguarded_variants_of_one_enum() {
 }
 
 #[test]
+fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
+    for (pattern, value) in [
+        ("E::U(op)", r#"E::U("two".to_string())"#),
+        ("E::F(E2::V(op))", r#"E::F(E2::V("two".to_string()))"#),
+    ] {
+        for (input, scrutinee, argument) in [
+            ("&E", "Some(item)", "&v"),
+            ("Option<&E>", "item", "Some(&v)"),
+        ] {
+            let source = format!(
+                "enum E2{{V(String),X}} enum E{{U(String),F(E2),Nil}}
+                 fn read(s:&str)->i64{{39+s.len() as i64}}
+                 fn project(item:{input})->i64{{
+                     let Some({pattern})={scrutinee} else{{return 0;}};read(op)
+                 }}
+                 fn main()->i64{{let v={value};project({argument})}}"
+            );
+            check_rust_execution_cases(&[
+                (true, &source),
+                (false, &source.replace("s:&str", "s:String")),
+            ]);
+        }
+    }
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum E2{V(String),X} enum E{U(String),F(E2),Nil}
+                fn score(v:E)->i64{match v{E::F(E2::V(_))=>9,E::F(E2::X)=>40,E::Nil=>2,_=>7}}
+                fn main()->i64{if score(E::F(E2::X))==40&&score(E::Nil)==2{42}else{0}}",
+        ),
+        (
+            true,
+            "type Word=bool; mod inner{type Word=i64;pub enum Key{N{n:Word},Empty}}
+                enum E{F(inner::Key),Nil}
+                fn main()->i64{let v=E::F(inner::Key::N{n:4294967338i64});
+                    match v{E::F(inner::Key::N{n})=>if n>1000{n-4294967296i64}else{0},_=>0}}",
+        ),
+        (
+            false,
+            "enum Key{V(i64),X} enum Other{V(i64),X} enum E{F(Key),Nil}
+                 fn main()->i64{match E::F(Other::V(42)){E::F(Key::V(n))=>n,_=>0}}",
+        ),
+        (
+            false,
+            "enum Key{V(i64),X} enum Other{V(i64),X} enum E{F(Key),Nil}
+                 fn main()->i64{match E::F(Key::V(42)){E::F(Other::V(n))=>n,_=>0}}",
+        ),
+        (
+            false,
+            "enum Key{V(i64),X} enum E{F(Result<Key,i64>),Nil}
+                 fn main()->i64{match E::F(Key::V(42)){E::Nil=>0,_=>42}}",
+        ),
+        (
+            false,
+            "enum Key{V(Result<i64,bool>),X} enum E{F(Key),Nil}
+                 fn main()->i64{match E::F(Key::V(42)){E::Nil=>0,_=>42}}",
+        ),
+        (
+            false,
+            "enum Key{V(Missing),X} enum E{F(Key),Nil}
+                 fn main()->i64{match E::Nil{E::Nil=>42,_=>0}}",
+        ),
+        (
+            false,
+            "enum Key{V(E),X} enum E{F(Key),Nil}
+                 fn main()->i64{match E::Nil{E::Nil=>42,_=>0}}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
     check_rust_execution_cases(&[
         (
@@ -2998,6 +3069,154 @@ fn rust_stored_results_preserve_the_error_across_calls_and_propagation() {
 }
 
 #[test]
+fn rust_result_capture_preserves_argument_destinations() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn plan(h: Option<&str>) -> Result<i64, i64> {
+                   if h.is_some() { Ok(40) } else { Err(2) }
+               }
+               fn pass(h: Option<String>) -> Result<i64, i64> { plan(h.as_deref()) }
+               fn main() -> i64 {
+                   let a = match pass(Some("yes".to_string())) { Ok(n) => n, Err(_) => 0 };
+                   match pass(None) { Err(e) => a + e, Ok(_) => 7 }
+               }"#,
+        ),
+        (
+            true,
+            r#"type Byte = Option<u8>;
+               fn read(base: i64, byte: Byte, flag: Option<bool>) -> Result<i64, i64> {
+                   if flag.is_some() { return Err(9); }
+                   let Some(n) = byte else { return Err(base); };
+                   Ok(base + n as i64)
+               }
+               fn main() -> i64 {
+                   let Ok(a) = read(40, Some(2), None) else { return 1; };
+                   let Some(b) = read(a, Some(0), None).ok() else { return 2; };
+                   match read(b, None, None) { Ok(_) => 3, Err(e) => e }
+               }"#,
+        ),
+        (
+            true,
+            r#"static mut ORDER: i64 = 0;
+               fn mark(n: i64) -> i64 { unsafe { ORDER = ORDER * 10 + n; } n }
+               fn fail() -> Result<i64, i64> { Err(mark(2)) }
+               fn take(a: i64, b: Option<i64>, c: i64, d: i64) -> Result<i64, i64> { Ok(mark(4)) }
+               fn run() -> Result<i64, i64> {
+                   match take(mark(1), None, fail()?, mark(3)) { Ok(v) => Ok(v), Err(_) => Ok(9) }
+               }
+               fn main() -> i64 {
+                   match run() { Err(e) => if e == 2 && unsafe { ORDER } == 12 { 42 } else { 1 }, Ok(_) => 2 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn pass(h: Option<String>) -> Result<i64, i64> { Ok(42) }
+               fn main() -> i64 { match pass(Some("borrowed")) { Ok(n) => n, Err(_) => 3 } }"#,
+        ),
+        (
+            false,
+            "fn read(x:Option<u8>)->Result<i64,i64>{Ok(42)}
+             fn main()->i64{match read(Some(2u32)){Ok(n)=>n,Err(_)=>3}}",
+        ),
+        (
+            false,
+            "fn read(x:Option<i64>)->Result<i64,i64>{Ok(42)}
+             fn main()->i64{let x:Option<u64>=None;let Ok(v)=read(x)else{return 9;};v}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_borrowed_text_consumers_require_the_source_result_destination() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"type Answer = Result<bool, i64>;
+               fn plan(h: Option<&str>) -> Answer { Ok(h.is_some()) }
+               fn pass(h: Option<String>) -> Result<bool, i64> { return plan(h.as_deref()); }
+               fn main() -> i64 {
+                   match pass(Some("yes".to_string())) { Ok(v) => if v { 42 } else { 1 }, Err(_) => 2 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn plan(h: Option<&str>) -> Result<bool, i64> {
+                   if h.is_some() { Ok(true) } else { Err(2) }
+               }
+               fn pass(h: Option<String>) -> Result<i64, i64> {
+                   let found = plan(h.as_deref())?;
+                   Ok(if found { 40 } else { 9 })
+               }
+               fn main() -> i64 {
+                   let a = match pass(Some("yes".to_string())) { Ok(n) => n, Err(_) => 0 };
+                   match pass(None) { Err(e) => a + e, Ok(_) => 7 }
+               }"#,
+        ),
+        (
+            true,
+            "fn read(h:Option<&str>)->i64{if h.is_none(){42}else{0}}
+             fn pass(h:Option<String>)->Result<i64,i64>{Ok(read(h.as_deref()))}
+             fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            r#"fn plan(h:Option<&str>)->Result<i64,i64>{Err(1)}
+               fn pass(h:Option<String>)->Result<i64,u8>{plan(h.as_deref())}
+               fn main()->i64{let h=Some(String::from("w"));let r=pass(h);42}"#,
+        ),
+        (
+            false,
+            "fn plan(h:Option<&str>)->Result<i64,i64>{Ok(1)}
+             fn pass(h:Option<String>)->Result<u8,i64>{plan(h.as_deref())}
+             fn main()->i64{let r=pass(None);42}",
+        ),
+        (
+            false,
+            r#"fn plan(h:Option<&str>)->Result<i64,i64>{Ok(1)}
+               fn pass(h:Option<String>)->i64{plan(h.as_deref())}
+               fn main()->i64{let h=Some(String::from("w"));let r=pass(h);42}"#,
+        ),
+        (
+            false,
+            "fn read(h:Option<&str>)->i64{42}
+             fn pass(h:Option<String>)->Result<i64,i64>{read(h.as_deref())}
+             fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "fn plan(h:Option<&str>)->Result<i64,i64>{Ok(42)}
+             fn pass(h:Option<String>)->Result<i64,i64>{Ok(plan(h.as_deref()))}
+             fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "fn plan(h:Option<&str>)->Result<i64,i64>{Ok(42)}
+             fn pass(h:Option<String>)->Result<i64,u8>{let n=plan(h.as_deref())?;Ok(n)}
+             fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "fn plan(h:Option<&str>)->Result<i64,i64>{Err(42u8)}
+             fn pass(h:Option<String>)->Result<i64,i64>{plan(h.as_deref())}
+             fn main()->i64{match pass(None){Ok(_)=>1,Err(e)=>e}}",
+        ),
+        (
+            false,
+            r#"fn plan(h:Option<&str>)->Result<i64,&str>{Err("bad")}
+               fn pass(h:Option<String>)->Result<i64,&'static str>{plan(h.as_deref())}
+               fn main()->i64{let r=pass(None);42}"#,
+        ),
+        (
+            false,
+            "fn plan(h:Option<&str>)->Result<i64,i64>{Ok(42)}
+             fn pass(h:Option<String>)->Result<i64,i64>{let moved=h;plan(h.as_deref())}
+             fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_result_ok_catches_the_receiver_but_not_its_arguments() {
     check_rust_execution_cases(&[
         (
@@ -3270,6 +3489,22 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
 #[test]
 fn rust_slice_get_borrows_only_in_bounds_and_evaluates_the_index_once() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn head(xs:&[i64])->Option<i64>{Some(*xs.first()?)}
+               fn score(xs:&[i64])->i64{match head(xs){Some(n)=>n,None=>11}}
+               fn main()->i64{score(&[31,17])+score(&[])}"#,
+        ),
+        (
+            true,
+            r#"fn read(xs:&[String])->i64{let Some(s)=xs.first() else{return 12;};s.len()as i64}
+               fn main()->i64{let xs=[String::from("two"),String::from("wrong")];
+                   read(&xs)*10+read(&[])}"#,
+        ),
+        (
+            false,
+            "fn first(xs:&[i64],n:i64)->i64{n}fn read(xs:&[i64])->i64{xs.first(42)}fn main()->i64{read(&[1])}",
+        ),
         (
             true,
             r#"fn read(xs:&[i64], i:usize)->Option<i64>{
@@ -5891,6 +6126,25 @@ fn rust_owned_text_moves_but_a_shared_string_view_does_not() {
             true,
             r#"fn check(p:&String)->bool{*p!="no" && *p=="ok"}
             fn main()->i64{let s=String::from("ok");if check(&s)&&s==" ok ".trim()&&s.as_str()==s{42}else{7}}"#,
+        ),
+        (
+            true,
+            r#"enum E{Unary{op:String},Other}
+            fn read(s:&String)->i64{39+s.len()as i64}
+            fn project(item:&mut E)->i64{let E::Unary{op}=item else{return 0;};read(op)}
+            fn main()->i64{let mut v=E::Unary{op:String::from("two")};project(&mut v)}"#,
+        ),
+        (
+            false,
+            r#"struct E{op:String} fn read(s:&String)->i64{39+s.len()as i64}
+            fn project(item:E)->i64{match item{E{op}=>read(op)}}
+            fn main()->i64{let v=E{op:String::from("two")};project(v)}"#,
+        ),
+        (
+            false,
+            r#"enum E{Unary(String),Other} fn edit(s:&mut String)->i64{39+s.len()as i64}
+            fn project(item:&E)->i64{let E::Unary(op)=item else{return 0;};edit(op)}
+            fn main()->i64{let v=E::Unary(String::from("two"));project(&v)}"#,
         ),
         (
             false,

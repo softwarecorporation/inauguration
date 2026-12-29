@@ -252,12 +252,20 @@ impl Facts {
         self.structs.get(name).map(Vec::as_slice)
     }
 
-    /// A final call can borrow a by-value parameter that no earlier statement
-    /// or sibling argument touches. Do not generalize this to stored views:
-    /// reference carriers do not track lifetimes after the call.
+    /// Only borrow an untouched parameter for the duration of a direct call.
+    /// The source destination must rule out a borrow in either Result arm.
     fn borrow_option_arguments(&self, caller: &str, body: &mut [Stmt]) {
-        let Some((Stmt::Return(Some(Expr::Call { callee, args })), prior)) = body.split_last_mut()
-        else {
+        use crate::compiler::rust_front::source_scalar_result;
+        let (prior, call, propagate) = match body {
+            [prior @ .., Stmt::Return(Some(call))] => (prior, call, false),
+            [
+                prior @ ..,
+                Stmt::Let(_, _, call) | Stmt::Expr(call),
+                Stmt::Propagate,
+            ] => (prior, call, true),
+            _ => return,
+        };
+        let Expr::Call { callee, args } = call else {
             return;
         };
         let Expr::Ident(target) = callee.as_ref() else {
@@ -291,12 +299,7 @@ impl Facts {
             else {
                 return;
             };
-            // An elided borrow can flow back through the result. Inspect the
-            // source type, including both Result arms, before ABI projection.
-            if params.len() != args.len()
-                || source.result != sink.result
-                || !rust_option_views::consuming_result(&sink.result)
-            {
+            if params.len() != args.len() {
                 return;
             }
             let Some(input) = inputs.iter().position(|(name, _)| name == owner) else {
@@ -314,6 +317,27 @@ impl Facts {
                     (&sink.parameters[index], &params[index].1),
                 )
             {
+                // `?` forwards only E. A bare return must forward the whole
+                // source type, even when Result<T, E> and T share a return slot.
+                let result = source_scalar_result(&sink.result);
+                if propagate {
+                    if !matches!((source_scalar_result(&source.result), result),
+                        (Some((_, expected)), Some((_, actual))) if expected == actual)
+                    {
+                        return;
+                    }
+                } else if source.result != sink.result {
+                    // Do not let the context-free scalar consumer pass retry
+                    // a call whose source destination already contradicted it.
+                    if result.is_some() || source_scalar_result(&source.result).is_some() {
+                        args[index] = Expr::Ident(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            format!("cannot forward `{target}` from `{caller}`: source Result types disagree")
+                        ).symbol());
+                    }
+                    return;
+                } else if result.is_none() && !rust_option_views::consuming_result(&sink.result) {
+                    return;
+                }
                 args[index] = view;
             }
         }
@@ -713,7 +737,7 @@ impl TypeChecker {
         crate::core_ir::tuples::register(module);
         let mut facts = self.collect_facts(module);
         // A by-value trait method could win before Option's shared borrow.
-        // Keep the direct final-call proof first, then check remaining chains.
+        // Check direct call destinations first, then the remaining chains.
         if policy == ResolvePolicy::RustGenericArguments
             && !facts.functions.iter().any(|(name, (parameters, _))| {
                 name.ends_with("::as_deref")
@@ -729,7 +753,11 @@ impl TypeChecker {
                 } = decl
                     && type_params.is_empty()
                 {
-                    facts.borrow_option_arguments(name, body);
+                    for index in 0..body.len() {
+                        if index + 1 == body.len() || matches!(body[index], Stmt::Propagate) {
+                            facts.borrow_option_arguments(name, &mut body[..=index]);
+                        }
+                    }
                 }
             }
             rust_option_views::prepare(&mut module.decls, &facts);
@@ -2313,13 +2341,23 @@ impl TypeChecker {
             }
             resolved_arguments = Some(argument_types);
         } else if let Expr::StructInit { name, fields } = expr {
-            let schema = expected
+            let mut schema = expected
                 .and_then(|typ| match typ {
                     Typ::Named(name) => crate::core_ir::tuples::fields(name),
                     _ => None,
                 })
                 .or_else(|| facts.structs.get(name).cloned())
                 .or_else(|| crate::core_ir::tuples::fields(name));
+            // None initializes storage, not a source borrow. Check its padding
+            // against the carrier without changing the type of the Option.
+            if matches!(fields.first(), Some((tag, Expr::BoolLit(false))) if tag == "tag")
+                && rust_options::payload(name).is_some()
+                && let Some([_, (_, payload)]) = schema.as_deref_mut()
+                && let Typ::Named(key) = payload
+                && let Some(view) = crate::core_ir::rust_references::decode(key)
+            {
+                *payload = view.runtime;
+            }
             let tuple = crate::core_ir::tuples::fields(name).is_some();
             let mut values = Vec::with_capacity(fields.len());
             let nominal_name = name.clone();
@@ -2561,9 +2599,9 @@ impl TypeChecker {
                         .symbol();
                     }
                 }
-            } else if core_ir::receiver_name(name) == Some("get")
-                && let Some([Some(receiver), _]) = resolved_arguments.as_deref()
-                && let Some((lookup, typ)) = rust_options::slice_get(receiver, args)
+            } else if let Some(method) = core_ir::receiver_name(name)
+                && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
+                && let Some((lookup, typ)) = rust_options::slice_lookup(receiver, method, args)
             {
                 *expr = if context.destination()
                     && let Some(failure) =
@@ -3480,6 +3518,7 @@ impl TypeChecker {
                         | "ends_with"
                         | "contains"
                         | "get"
+                        | "first"
                         | "join"
                         | "trim"
                         | "replace"

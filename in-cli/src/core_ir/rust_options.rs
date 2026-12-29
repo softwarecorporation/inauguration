@@ -210,14 +210,34 @@ pub(crate) fn slice_view(receiver: &Typ) -> Option<Typ> {
     rust_references::value_type(rust_references::SHARED_VALUE, *element)
 }
 
-pub(crate) fn slice_get(receiver: &Typ, args: &mut Vec<Expr>) -> Option<(Expr, Typ)> {
+pub(crate) fn slice_lookup(
+    receiver: &Typ,
+    method: &str,
+    args: &mut Vec<Expr>,
+) -> Option<(Expr, Typ)> {
+    if !matches!((method, args.len()), ("first", 1) | ("get", 2)) {
+        return None;
+    }
     let item = slice_view(receiver)?;
     let inactive = zero(&item, &|_| None, &mut Default::default())?;
     let Typ::Named(name) = typ(item) else {
         return None;
     };
     let base = Expr::Ident("#get-slice".into());
-    let at = Expr::Ident("#get-index".into());
+    let mut body = vec![Stmt::Let("#get-slice".into(), None, args.remove(0))];
+    let at = if let Some(index) = args.pop() {
+        body.push(Stmt::Let(
+            "#get-index".into(),
+            Some(Typ::Named("#rust-integer-usize".into())),
+            index,
+        ));
+        Expr::Ident("#get-index".into())
+    } else {
+        Expr::Unary {
+            op: "rust-integer-literal-usize".into(),
+            expr: Box::new(Expr::IntLit(0)),
+        }
+    };
     let length = Expr::Unary {
         op: "rust-integer-value-usize".into(),
         expr: Box::new(Expr::Call {
@@ -238,14 +258,7 @@ pub(crate) fn slice_get(receiver: &Typ, args: &mut Vec<Expr>) -> Option<(Expr, T
         }),
     };
     let block = Expr::Block {
-        body: vec![
-            Stmt::Let("#get-slice".into(), None, args.remove(0)),
-            Stmt::Let(
-                "#get-index".into(),
-                Some(Typ::Named("#rust-integer-usize".into())),
-                args.remove(0),
-            ),
-        ],
+        body,
         result: Some(Box::new(Expr::Conditional {
             cond: Box::new(in_bounds),
             then_expr: Box::new(value(name.clone(), true, element)),
@@ -733,8 +746,22 @@ pub(crate) fn destination_failure(
     let conflict = if expected == &Typ::String {
         matches!(actual, Typ::Named(name) if rust_references::uses_string_storage(name))
             || reference(actual).is_some_and(|r| r.runtime == Typ::String)
-    } else if is_str_ref(expected) {
-        actual == &Typ::String && !matches!(value, Expr::StringLit(_))
+    } else if let Some(dst) = reference(expected)
+        && dst.runtime == Typ::String
+        && (dst.referent == Typ::String
+            || matches!(&dst.referent, Typ::Named(name) if name == super::source_types::STR))
+    {
+        // A plain argument may weaken a borrow or deref String to str, but
+        // it cannot borrow an owner, invent mutability, or reverse the deref.
+        if actual == &Typ::String {
+            dst.mutable || dst.referent == Typ::String || !matches!(value, Expr::StringLit(_))
+        } else {
+            reference(actual).is_some_and(|src| {
+                dst.mutable && !src.mutable
+                    || dst.referent == Typ::String
+                        && matches!(src.referent, Typ::Named(name) if name == super::source_types::STR)
+            })
+        }
     } else {
         text_option(expected)
             && reference(expected).is_none_or(|dst| {

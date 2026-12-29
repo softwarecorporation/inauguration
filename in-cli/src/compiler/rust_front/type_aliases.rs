@@ -284,6 +284,7 @@ struct Scope {
     conditional: bool,
     no_implicit_prelude: bool,
     may_shadow_assert: bool,
+    unexpanded_items: bool,
     unknown_trait_items: bool,
     conversion_members: HashSet<String>,
     imports_try_from: bool,
@@ -350,6 +351,10 @@ impl Scope {
                 _ => false,
             };
             let named = match item {
+                syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
+                    scope.unexpanded_items = true;
+                    None
+                }
                 syn::Item::Type(item) => Some((
                     item.ident.to_string(),
                     Binding::Alias(Rc::new((item.generics.clone(), (*item.ty).clone()))),
@@ -787,7 +792,7 @@ impl Frame {
     pub(super) fn enter(&self) -> Guard {
         Guard(CURRENT.with(|value| value.replace(Some(self.clone()))))
     }
-    fn in_library(&self) -> bool {
+    pub(super) fn in_library(&self) -> bool {
         self.module
             .first()
             .is_some_and(|name| Some(name) == self.catalog.library.as_ref())
@@ -2362,7 +2367,7 @@ pub(super) fn source_signature_type(source: &syn::Type) -> Result<Typ, Failure> 
 }
 
 /// Preserve explicit payload arguments and aliases after lexical ownership lookup.
-pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
+fn source_constructor(path: &syn::Path) -> Option<Typ> {
     let frame = current()?;
     let _source = source_signatures::ensure_source_context(&frame);
     let parts = path
@@ -2398,6 +2403,20 @@ pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
     let Resolved::Type(source) = result.visibility().0 else {
         return None;
     };
+    Some(source)
+}
+
+pub(super) fn standard_pair_map(owner: &syn::Path) -> bool {
+    matches!(source_constructor(owner), Some(Typ::Named(name)) if name == "#rust-source-signature:std:collections:HashMap")
+        && current().is_some_and(|frame| {
+            frame.catalog.owns_crate_root
+                && frame.implicit_prelude()
+                && frame.catalog.trait_statics.uncontested_iterator(&frame)
+        })
+}
+
+pub(super) fn box_constructor(path: &syn::Path) -> Option<String> {
+    let source = source_constructor(path)?;
     if matches!(&source, Typ::Named(name) if name == "#rust-source-signature:std:boxed:Box") {
         return Some(crate::core_ir::rust_boxes::NEW.into());
     }

@@ -17,28 +17,57 @@ pub(super) fn zero(typ: &Typ) -> Option<Expr> {
         Typ::Float => Some(Expr::FloatLit(crate::core_ir::FloatVal(0.0))),
         Typ::String => Some(Expr::StringLit(String::new())),
         Typ::Void => Some(Expr::UnitLit),
-        Typ::Named(name) => {
-            // A fieldless source enum can pad an inactive tuple slot without
-            // inventing a layout or recursing into an opaque payload.
-            let (_, declared) = type_aliases::enum_declaration(name)?;
-            let mut active = false;
-            for variant in &declared.item.variants {
-                match type_aliases::attrs_presence(&variant.attrs) {
-                    type_aliases::Presence::Inactive => continue,
-                    type_aliases::Presence::Conditional => return None,
-                    type_aliases::Presence::Active => active = true,
-                }
-                if !matches!(variant.fields, syn::Fields::Unit) || variant.discriminant.is_some() {
-                    return None;
-                }
-            }
-            active.then(|| Expr::StructInit {
-                name: name.clone(),
-                fields: vec![("__discriminant".into(), Expr::IntLit(0))],
-            })
-        }
         _ => None,
     }
+}
+
+// Resolve the owner at the use site and its fields in the declaring module.
+// Only scalar leaves can pad this inner record; never follow a recursive edge.
+fn enum_padding(field: &syn::Field, typ: &Typ) -> Option<Expr> {
+    let Typ::Named(name) = typ else { return None };
+    let (frame, declared) = type_aliases::enum_declaration(name)?;
+    let identity = name.strip_prefix("crate::").unwrap_or(name);
+    if type_aliases::source_signature_type(&field.ty).ok()?
+        != crate::core_ir::source_types::nominal(identity)
+        || type_aliases::attrs_presence(&field.attrs) != type_aliases::Presence::Active
+        || !frame.source_is_active()
+        || type_aliases::attrs_presence(&declared.item.attrs) != type_aliases::Presence::Active
+        || !declared.item.generics.params.is_empty()
+        || declared.item.generics.where_clause.is_some()
+    {
+        return None;
+    }
+    let _scope = frame.enter();
+    let mut variants = HashSet::new();
+    let mut fields = vec![("__discriminant".into(), Expr::IntLit(0))];
+    for variant in &declared.item.variants {
+        match type_aliases::attrs_presence(&variant.attrs) {
+            type_aliases::Presence::Inactive => continue,
+            type_aliases::Presence::Conditional => return None,
+            type_aliases::Presence::Active => {}
+        }
+        if variant.discriminant.is_some() || !variants.insert(&variant.ident) {
+            return None;
+        }
+        // The sibling catalog indexes enum names but omits imports and aliases.
+        if frame.in_library() && !matches!(variant.fields, syn::Fields::Unit) {
+            return None;
+        }
+        for (source, (slot, typ)) in variant.fields.iter().zip(variant_fields(variant)) {
+            let exact = type_aliases::source_signature_type(&source.ty).ok()?;
+            if type_aliases::attrs_presence(&source.attrs) != type_aliases::Presence::Active
+                || typ == Typ::Void
+                || (exact != typ && collections::storage(&exact).as_ref() != Some(&typ))
+            {
+                return None;
+            }
+            fields.push((format!("{}_{slot}", variant.ident), zero(&typ)?));
+        }
+    }
+    (!variants.is_empty()).then(|| Expr::StructInit {
+        name: name.clone(),
+        fields,
+    })
 }
 
 pub(super) fn variant_fields(variant: &syn::Variant) -> impl Iterator<Item = (String, Typ)> {
@@ -92,7 +121,7 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
             .map(|(field, typ)| (format!("{member}_{field}"), typ))
             .collect::<Vec<_>>();
         fields.extend(payload.clone());
-        variants.push((variant.ident.to_string(), tag, payload));
+        variants.push((variant, tag, payload));
     }
     let mut declarations = vec![Decl::Struct {
         name: name.clone(),
@@ -102,13 +131,15 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
     // Inactive variant slots are padding. Only materialize a constructor when
     // every slot has an owned representation; recursive/opaque payloads must
     // not be replaced by guessed integer storage.
-    let Some(defaults) = fields
-        .iter()
-        .map(|(_, typ)| zero(typ))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Some(declarations);
-    };
+    let mut defaults = vec![Expr::IntLit(0)];
+    for (variant, _, payload) in &variants {
+        for (field, (_, typ)) in variant.fields.iter().zip(payload) {
+            let Some(value) = zero(typ).or_else(|| enum_padding(field, typ)) else {
+                return Some(declarations);
+            };
+            defaults.push(value);
+        }
+    }
     for (variant, tag, payload) in variants {
         let params = payload
             .iter()
@@ -127,7 +158,7 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
             }
         }
         declarations.push(Decl::Function {
-            name: format!("{name}::{variant}"),
+            name: format!("{name}::{}", variant.ident),
             params,
             ret: Typ::Named(name.clone()),
             body: vec![Stmt::Return(Some(Expr::StructInit {

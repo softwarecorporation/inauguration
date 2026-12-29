@@ -151,7 +151,11 @@ pub(super) fn lower(
         .collect();
     for index in consumers {
         let Decl::Function {
-            name, params, body, ..
+            name,
+            params,
+            ret,
+            body,
+            ..
         } = &mut decls[index]
         else {
             continue;
@@ -174,7 +178,13 @@ pub(super) fn lower(
                 Carrier::ResultCall(error) => Some(error),
                 _ => None,
             },
-            captured: captured.contains(name),
+            // A wrapper can forward this call's error without catching it here.
+            check_error: captured.contains(name)
+                || matches!(result, Carrier::ResultCall(error) if stored_results::scalar_payload(error))
+                    && stored_results::scalar_payload(ret)
+                    && params.iter().zip(sources).any(|((_, runtime), source)| {
+                        rust_options::text_option(runtime) && rust_options::accepts_view(source, runtime)
+                    }),
             propagated: checked_callers.get_mut(name),
         }
         .statements(body, &mut locals);
@@ -319,7 +329,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         self_i64_sources,
         returns_option,
         result_error: None,
-        captured: false,
+        check_error: false,
         propagated: None,
     }
     .statements(body, &mut locals);
@@ -332,11 +342,11 @@ struct Lowering<'a> {
     self_i64_sources: HashSet<String>,
     returns_option: bool,
     result_error: Option<&'a Typ>,
-    captured: bool,
+    check_error: bool,
     propagated: Option<&'a mut usize>,
 }
 
-fn method_args<'a>(expr: &'a Expr, method: &str) -> Option<&'a [Expr]> {
+pub(super) fn method_args<'a>(expr: &'a Expr, method: &str) -> Option<&'a [Expr]> {
     let Expr::Call { callee, args } = expr else {
         return None;
     };
@@ -764,7 +774,7 @@ impl Lowering<'_> {
             && let Expr::Ident(name) = callee.as_ref()
             && let Some(
                 method @ ("strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "trim"
-                | "get"),
+                | "get" | "first"),
             ) = crate::core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN))
             && let [receiver, rest @ ..] = args.as_mut_slice()
@@ -776,7 +786,7 @@ impl Lowering<'_> {
             // Method spelling alone is not proof of an Option result.
             // The typed method resolver checks the pattern and the arity.
             return match (owner, method) {
-                (Carrier::SharedSlice(item), "get") => Carrier::Owned(Some(item)),
+                (Carrier::SharedSlice(item), "get" | "first") => Carrier::Owned(Some(item)),
                 (Carrier::Text(_), "trim") => Carrier::Text(rust_references::shared_str()),
                 (Carrier::Text(_), "split_once" | "rsplit_once") => {
                     Carrier::Owned(Some(rust_options::split_pair()))
@@ -1021,7 +1031,7 @@ impl Lowering<'_> {
                     };
                     locals.insert(name.clone(), carrier);
                 }
-                Stmt::Throw(value) if self.captured && self.result_error.is_some() => {
+                Stmt::Throw(value) if self.check_error && self.result_error.is_some() => {
                     // Check E before it reaches the untyped Core error slot.
                     self.expression(value, locals);
                     let name = "#rust-error-payload";
