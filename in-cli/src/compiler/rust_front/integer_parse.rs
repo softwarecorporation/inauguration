@@ -24,7 +24,9 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     // Keep the algorithm in owned code rather than importing rustc's Result or
     // ParseIntError layout. Errors use the existing fallible-call error slot;
     // they can be propagated or mapped without inventing a foreign ABI.
-    let mut helper = parse_rust_source(
+    // The callers still carry source types. Erasing the helper's `&str` here
+    // would make the type checker demand an owned String from those callers.
+    let mut helper = parse_rust_artifact_source(
         r#"
         fn parse_u64(text: &str, radix: u32) -> Result<u64, i64> {
             if radix < 2 || radix > 36 { __in_parse_panic(); }
@@ -50,7 +52,9 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
             Ok(value)
         }
         "#,
-    )?;
+        U64_PARSE,
+    )?
+    .semantic;
     for declaration in &mut helper.decls {
         if let Decl::Function { name, .. } = declaration {
             *name = U64_PARSE.into();

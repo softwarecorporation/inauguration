@@ -26,7 +26,9 @@ fn is_variable_modify(expr: &Expr) -> bool {
 
 fn is_addressable(expr: &Expr) -> bool {
     match expr {
-        Expr::Ident(_) => true,
+        // String literals already name static storage. Spilling the inner
+        // literal would change Rust's `&str` into a borrow of an owned String.
+        Expr::Ident(_) | Expr::StringLit(_) => true,
         Expr::Field { base, .. } | Expr::Index { base, .. } => is_addressable(base),
         Expr::Unary { op, expr }
             if crate::core_ir::rust_references::value_kind(op).is_some()

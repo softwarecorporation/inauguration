@@ -1564,6 +1564,24 @@ fn rust_shared_loop_pattern_copies_one_borrow_before_option_construction() {
 }
 
 #[test]
+fn rust_array_arguments_keep_literal_and_parameter_string_borrows() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn read(words: [&str; 2]) -> i64 { words[0].len() as i64 * 5 + words[1].len() as i64 }
+               fn choose(value: &str) -> i64 { read(["--target", value]) }
+               fn main() -> i64 { choose("cp") }"#,
+        ),
+        (
+            false,
+            r#"fn read(words: [String; 2]) -> i64 { 42 }
+               fn choose(value: &str) -> i64 { read(["--target".to_string(), value]) }
+               fn main() -> i64 { choose("cp") }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_payloads_preserve_reference_depth_and_string_ownership() {
     if !super::jit::host_supports_jit() {
         return;
