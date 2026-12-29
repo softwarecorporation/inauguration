@@ -7,7 +7,7 @@ const OK: &str = "#rust-try-from-ok:";
 const OR: &str = "#rust-try-from-or:";
 
 // A type alias to Result<u8, E> has u8 return storage, but is not a u8 owner.
-fn integer_owner(path: &syn::ExprPath) -> Option<String> {
+pub(super) fn integer_owner(path: &syn::ExprPath) -> Option<String> {
     let mut owner = path.path.clone();
     owner.segments.pop()?;
     owner.segments.pop_punct();

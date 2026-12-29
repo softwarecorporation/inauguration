@@ -18,6 +18,7 @@ enum Carrier {
     ResultCall(Typ),
     SharedSlice(Typ),
     Index,
+    I64,
     Text(Typ),
     Other,
 }
@@ -40,6 +41,8 @@ impl Carrier {
         };
         if crate::core_ir::rust_integer_type_name(name) == Some("usize") {
             Self::Index
+        } else if name == rust_options::I64 {
+            Self::I64
         } else if let Some(payload) = rust_options::payload(name) {
             Self::Owned(Some(payload))
         } else if let Some((success, error)) = stored_results::payloads(typ) {
@@ -68,6 +71,12 @@ impl Carrier {
 }
 
 type Locals = HashMap<String, Carrier>;
+
+fn checked_method(name: &str) -> bool {
+    crate::core_ir::receiver_name(name)
+        .and_then(rust_options::CheckedI64::parse)
+        .is_some()
+}
 
 fn pattern_scope(locals: &Locals, pattern: &str) -> Locals {
     let mut names = HashSet::new();
@@ -98,10 +107,11 @@ pub(super) fn lower(
                 || calls.contains(MAP_OWNED)
                 || calls.contains(MAP_TRAIT)
                 || calls.iter().any(|name| {
-                    matches!(
-                        crate::core_ir::receiver_name(name),
-                        Some("find_map" | "filter" | "or_else" | "map" | "find")
-                    )
+                    checked_method(name)
+                        || matches!(
+                            crate::core_ir::receiver_name(name),
+                            Some("find_map" | "filter" | "or_else" | "map" | "find")
+                        )
                 }))
             .then_some(index)
         })
@@ -158,6 +168,7 @@ pub(super) fn lower(
             signatures: &signatures,
             receiver_fields: HashMap::new(),
             shared_fields: HashMap::new(),
+            self_i64_sources: HashSet::new(),
             returns_option: matches!(result, Carrier::Owned(_)),
             result_error: match result {
                 Carrier::ResultCall(error) => Some(error),
@@ -190,7 +201,10 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     let propagates = crate::core_effects::scan_body(body, &mut calls, false);
     let maps_text =
         calls.contains(MAP_TRIM) || calls.contains(MAP_OWNED) || calls.contains(MAP_TRAIT);
-    if !(maps_text || propagates && matches!(Carrier::from_type(ret), Carrier::Owned(_))) {
+    let checked = calls.iter().any(|name| checked_method(name));
+    if !(maps_text
+        || (propagates || checked) && matches!(Carrier::from_type(ret), Carrier::Owned(_)))
+    {
         return;
     }
     let Some(method) = implementation.items.iter().find_map(|item| match item {
@@ -219,6 +233,41 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
             && let Ok(source) = type_aliases::source_signature_type(&arg.ty)
         {
             locals.insert(name.clone(), Carrier::source(&source, runtime));
+        }
+    }
+    // A checked operand can itself come from `self.method(x)?`. Only a
+    // by-value inherent method on this same owner proves its source result.
+    let mut self_i64_sources = HashSet::new();
+    if checked
+        && propagates
+        && method
+            .sig
+            .receiver()
+            .is_some_and(|r| r.reference.is_none() && r.colon_token.is_none())
+    {
+        let signed = Typ::Named(rust_options::I64.into());
+        let result = rust_options::typ(signed.clone());
+        for member in &implementation.items {
+            if let syn::ImplItem::Fn(f) = member
+                && type_aliases::attrs_presence(&f.attrs) == type_aliases::Presence::Active
+                && f.sig.generics.params.is_empty()
+                && f.sig.generics.where_clause.is_none()
+                && f.sig.asyncness.is_none()
+                && f.sig.unsafety.is_none()
+                && f.sig.abi.is_none()
+                && f.sig.variadic.is_none()
+                && f.sig.inputs.len() == 2
+                && f.sig
+                    .receiver()
+                    .is_some_and(|r| r.reference.is_none() && r.colon_token.is_none())
+                && let syn::FnArg::Typed(arg) = &f.sig.inputs[1]
+                && type_aliases::source_signature_type(&arg.ty).as_ref() == Ok(&signed)
+                && let syn::ReturnType::Type(_, output) = &f.sig.output
+                && let Ok(source) = type_aliases::source_signature_type(output)
+                && collections::storage(&source).as_ref() == Some(&result)
+            {
+                self_i64_sources.insert(f.sig.ident.to_string());
+            }
         }
     }
     let mut receiver_fields = HashMap::new();
@@ -267,6 +316,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         signatures: &HashMap::new(),
         receiver_fields,
         shared_fields,
+        self_i64_sources,
         returns_option,
         result_error: None,
         captured: false,
@@ -279,6 +329,7 @@ struct Lowering<'a> {
     signatures: &'a HashMap<String, (Carrier, Vec<Typ>)>,
     receiver_fields: HashMap<String, Typ>,
     shared_fields: HashMap<String, Typ>,
+    self_i64_sources: HashSet<String>,
     returns_option: bool,
     result_error: Option<&'a Typ>,
     captured: bool,
@@ -682,6 +733,34 @@ impl Lowering<'_> {
             };
         }
         if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && let Some(method) = crate::core_ir::receiver_name(name)
+            && let [receiver, rest @ ..] = args.as_mut_slice()
+        {
+            let own_source = matches!(receiver, Expr::Ident(id) if id == "self")
+                && self.self_i64_sources.contains(method)
+                && rest.len() == 1;
+            if own_source
+                || rust_options::CheckedI64::parse(method)
+                    .is_some_and(|op| op.rhs_count() == rest.len())
+            {
+                let mut signed = own_source || self.expression(receiver, locals) == Carrier::I64;
+                for arg in rest {
+                    signed &= self.expression(arg, locals) == Carrier::I64
+                        || rust_options::contextual_i64_literal(arg);
+                }
+                if signed {
+                    if !own_source {
+                        // Keep Result<i64, E> and nominal methods out of primitive dispatch
+                        // even when their return storage happens to be a machine word.
+                        *name = format!("{}::{method}", rust_options::I64);
+                    }
+                    return Carrier::Owned(Some(Typ::Named(rust_options::I64.into())));
+                }
+                return Carrier::Other;
+            }
+        }
+        if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
             && let Some(
                 method @ ("strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "trim"
@@ -708,8 +787,20 @@ impl Lowering<'_> {
                 _ => Carrier::Other,
             };
         }
+        if rust_options::i64_bound(expr) {
+            return Carrier::I64;
+        }
         match expr {
             Expr::Ident(name) => return locals.get(name).cloned().unwrap_or(Carrier::Other),
+            Expr::Unary { op, expr }
+                if matches!(
+                    op.as_str(),
+                    "rust-integer-literal-i64" | "rust-integer-value-i64"
+                ) =>
+            {
+                self.expression(expr, locals);
+                return Carrier::I64;
+            }
             Expr::Unary { op, expr }
                 if op == rust_references::SHARED_VALUE
                     && matches!(expr.as_ref(), Expr::StringLit(_)) =>
@@ -906,12 +997,16 @@ impl Lowering<'_> {
                             carrier = Carrier::Other;
                         }
                     }
-                    if let Stmt::Let(local, annotation, _) = &stmt {
+                    if let Stmt::Let(local, annotation, value) = &stmt {
                         if carrier == Carrier::Owned(None)
                             && let Some(typ) = annotation
                             && let owned @ Carrier::Owned(Some(_)) = Carrier::from_type(typ)
                         {
                             carrier = owned;
+                        } else if matches!(annotation, Some(Typ::Named(name)) if name == rust_options::I64)
+                            && rust_options::contextual_i64_literal(value)
+                        {
+                            carrier = Carrier::I64;
                         }
                         locals.insert(local.clone(), carrier);
                     }

@@ -6111,6 +6111,19 @@ fn lower_expr_with_types_inner(
                 // Only a proven str receiver may consume the UTF-8 spelling.
                 args.push(Expr::StringLit(ch.value().to_string()));
                 crate::core_ir::RUST_CHAR_PATTERN
+            } else if m.method == "and_then"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
+                && let Some(member) = item.path.segments.last()
+                && member.ident == "checked_neg"
+                && matches!(member.arguments, syn::PathArguments::None)
+                && let Some(kind) = integer_try::integer_owner(item)
+                && kind.starts_with('i')
+            {
+                // Preserve the lexical owner until the receiver's Option payload is known.
+                args.push(Expr::Ident(format!("#rust-integer-{kind}::checked_neg")));
+                crate::core_ir::METHOD_PREFIX
             } else {
                 args.extend(
                     m.args

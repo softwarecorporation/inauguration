@@ -11,6 +11,7 @@ pub(crate) const SOME_PATTERN: &str = "in-rust-option-some";
 pub(crate) const NONE_PATTERN: &str = "in-rust-option-none";
 pub(crate) const REBORROW: &str = "#rust-option-reborrow";
 pub(crate) const PERMITTED: &str = "#rust-option-consumed";
+pub(crate) const I64: &str = "#rust-integer-i64";
 const PREFIX: &str = "in-rust-option-";
 
 pub(crate) fn typ(payload: Typ) -> Typ {
@@ -465,42 +466,243 @@ pub(crate) fn string_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Optio
     Some(output)
 }
 
+pub(crate) fn i64_bound(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ident(name) if matches!(name.rsplit_once("::"), Some((I64, "MIN" | "MAX"))))
+}
+
+// Only an unsuffixed literal can acquire i64 from a proven destination.
+pub(crate) fn contextual_i64_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Unary { op, .. } if op == "rust-integer-literal")
+}
+
+pub(crate) enum CheckedI64 {
+    Neg,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl CheckedI64 {
+    pub(crate) fn parse(method: &str) -> Option<Self> {
+        Some(match method {
+            "checked_neg" => Self::Neg,
+            "checked_add" => Self::Add,
+            "checked_sub" => Self::Sub,
+            "checked_mul" => Self::Mul,
+            "checked_div" => Self::Div,
+            "checked_rem" => Self::Rem,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn rhs_count(&self) -> usize {
+        usize::from(!matches!(self, Self::Neg))
+    }
+}
+
+fn checked_negation(owner: &str, operand: Expr) -> (Expr, Expr) {
+    let fits = Expr::Binary {
+        op: "!=".into(),
+        lhs: Box::new(operand.clone()),
+        rhs: Box::new(Expr::Ident(format!("{owner}::MIN"))),
+    };
+    let negated = Expr::Unary {
+        op: rust_references::NEGATE_VALUE.into(),
+        expr: Box::new(operand),
+    };
+    (fits, negated)
+}
+
+/// The frontend proves the primitive owner before Result storage is erased.
+/// Check the scoped operand widths as well, before replacing the call.
+pub(crate) fn checked_i64_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Option<Typ> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let Expr::Ident(target) = callee.as_ref() else {
+        return None;
+    };
+    let (I64, method) = target.rsplit_once("::")? else {
+        return None;
+    };
+    let method = CheckedI64::parse(method)?;
+    if args.len() != 1 + method.rhs_count() || arguments.len() != args.len() {
+        return None;
+    }
+    let signed = Typ::Named(I64.into());
+    for (index, (arg, actual)) in args.iter().zip(arguments).enumerate() {
+        if actual.as_ref() != Some(&signed)
+            && !i64_bound(arg)
+            && !(index == 1 && contextual_i64_literal(arg))
+        {
+            return None;
+        }
+    }
+    let Typ::Named(result) = typ(signed.clone()) else {
+        return None;
+    };
+    let left = "#checked-left";
+    let right = "#checked-right";
+    let mut body = vec![Stmt::Let(left.into(), Some(signed.clone()), args.remove(0))];
+    if let Some(operand) = args.pop() {
+        body.push(Stmt::Let(right.into(), Some(signed), operand));
+    }
+    let lhs = || Expr::Ident(left.into());
+    let rhs = || Expr::Ident(right.into());
+    let min = || Expr::Ident(format!("{I64}::MIN"));
+    let max = || Expr::Ident(format!("{I64}::MAX"));
+    let literal = |n| Expr::Unary {
+        op: "rust-integer-literal-i64".into(),
+        expr: Box::new(Expr::IntLit(n)),
+    };
+    let binary = |op: &str, a, b| Expr::Binary {
+        op: op.into(),
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+    };
+    let choose = |cond, yes, no| Expr::Conditional {
+        cond: Box::new(cond),
+        then_expr: Box::new(yes),
+        else_expr: Box::new(no),
+    };
+    let (fits, answer) = match method {
+        CheckedI64::Neg => checked_negation(I64, lhs()),
+        CheckedI64::Add | CheckedI64::Sub => {
+            // Shift only the bound that stays representable. Never negate MIN.
+            let (sign, shift, op) = if matches!(method, CheckedI64::Add) {
+                (">=", "-", "+")
+            } else {
+                ("<", "+", "-")
+            };
+            let fits = choose(
+                binary(sign, rhs(), literal(0)),
+                binary("<=", lhs(), binary(shift, max(), rhs())),
+                binary(">=", lhs(), binary(shift, min(), rhs())),
+            );
+            (fits, binary(op, lhs(), rhs()))
+        }
+        CheckedI64::Mul => {
+            // Divide MIN only by a positive factor. With two negatives, MAX / rhs
+            // truncates toward zero to the smallest permissible left factor.
+            let positive_rhs = choose(
+                binary(">", lhs(), literal(0)),
+                binary("<=", lhs(), binary("/", max(), rhs())),
+                binary(">=", lhs(), binary("/", min(), rhs())),
+            );
+            let negative_rhs = choose(
+                binary(">", lhs(), literal(0)),
+                binary(">=", rhs(), binary("/", min(), lhs())),
+                binary(">=", lhs(), binary("/", max(), rhs())),
+            );
+            let fits = choose(
+                binary(">", rhs(), literal(0)),
+                positive_rhs,
+                choose(
+                    binary("<", rhs(), literal(0)),
+                    negative_rhs,
+                    Expr::BoolLit(true),
+                ),
+            );
+            (fits, binary("*", lhs(), rhs()))
+        }
+        CheckedI64::Div | CheckedI64::Rem => {
+            // Rust rejects MIN % -1 just like MIN / -1, even though the remainder is zero.
+            let fits = binary(
+                "&&",
+                binary("!=", rhs(), literal(0)),
+                binary(
+                    "||",
+                    binary("!=", lhs(), min()),
+                    binary("!=", rhs(), literal(-1)),
+                ),
+            );
+            let op = if matches!(method, CheckedI64::Div) {
+                "/"
+            } else {
+                "%"
+            };
+            (fits, binary(op, lhs(), rhs()))
+        }
+    };
+    *expr = Expr::Block {
+        body,
+        result: Some(Box::new(choose(
+            fits,
+            value(result.clone(), true, answer),
+            value(result.clone(), false, literal(0)),
+        ))),
+    };
+    Some(Typ::Named(result))
+}
+
 /// Stage the receiver once and keep the callback inside the live branch.
 pub(crate) fn and_then(
     receiver: &str,
-    item: &super::rust_callables::Item,
-    result: &str,
-    args: &mut Vec<Expr>,
-) -> Option<Expr> {
-    let signature = &item.signature;
+    source: &mut Expr,
+    callback: &str,
+    callback_type: Option<&Typ>,
+    declared_result: Option<&Typ>,
+) -> Option<(Expr, Typ)> {
     let input = payload(receiver)?;
-    let output = payload(result)?;
-    // The callable records the source constructor separately from its tagged layout.
-    if !signature.ordinary_rust_form()
-        || signature.parameters != std::slice::from_ref(&input)
-        || signature.result != source_option(output.clone())
-        || !matches!(input, Typ::Named(ref name) if super::rust_integer_type_name(name).is_some())
-        || !matches!(output, Typ::Named(ref name) if super::rust_integer_type_name(name).is_some())
-    {
+    let Typ::Named(owner) = &input else {
         return None;
-    }
-    let inactive = zero(&output, &|_| None, &mut Default::default())?;
+    };
+    let kind = super::rust_integer_type_name(owner)?;
     let local = "#option-and-then";
-    Some(Expr::Block {
-        body: vec![super::Stmt::Let(
+    let mut present = field(local, "tag");
+    let argument = field(local, "value");
+    let (result, output, applied) = match (callback_type, declared_result) {
+        (Some(Typ::Named(encoded)), Some(Typ::Named(result))) => {
+            let item = super::rust_callables::decode_item(encoded)?;
+            let signature = &item.signature;
+            let output = payload(result)?;
+            // The callable records the source constructor separately from its tagged layout.
+            if item.identity != callback
+                || !signature.ordinary_rust_form()
+                || signature.parameters != std::slice::from_ref(&input)
+                || signature.result != source_option(output.clone())
+                || !matches!(output, Typ::Named(ref name) if super::rust_integer_type_name(name).is_some())
+            {
+                return None;
+            }
+            let call = Expr::Call {
+                callee: Box::new(Expr::Ident(item.identity)),
+                args: vec![argument],
+            };
+            (result.as_str(), output, call)
+        }
+        // The private primitive item has signature fn(I) -> Option<I>. Keep
+        // the source owner for MIN so isize uses the target's word width.
+        (None, None)
+            if kind.starts_with('i')
+                && callback.strip_suffix("::checked_neg") == Some(owner.as_str()) =>
+        {
+            let (fits, negated) = checked_negation(owner, argument);
+            present = Expr::Binary {
+                op: "&&".into(),
+                lhs: Box::new(present),
+                rhs: Box::new(fits),
+            };
+            (receiver, input, value(receiver.into(), true, negated))
+        }
+        _ => return None,
+    };
+    let inactive = zero(&output, &|_| None, &mut Default::default())?;
+    let block = Expr::Block {
+        body: vec![Stmt::Let(
             local.into(),
             Some(Typ::Named(receiver.into())),
-            args.remove(0),
+            std::mem::replace(source, Expr::UnitLit),
         )],
         result: Some(Box::new(Expr::Conditional {
-            cond: Box::new(field(local, "tag")),
-            then_expr: Box::new(Expr::Call {
-                callee: Box::new(Expr::Ident(item.identity.clone())),
-                args: vec![field(local, "value")],
-            }),
+            cond: Box::new(present),
+            then_expr: Box::new(applied),
             else_expr: Box::new(value(result.into(), false, inactive)),
         })),
-    })
+    };
+    Some((block, Typ::Named(result.into())))
 }
 
 // A catch binding or unsupported pattern has no concrete source type. Keep

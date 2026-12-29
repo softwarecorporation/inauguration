@@ -1926,6 +1926,307 @@ fn rust_option_and_then_checks_function_items_and_short_circuits() {
 }
 
 #[test]
+fn rust_option_and_then_checked_neg_requires_the_exact_signed_item() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"static mut CALLS:i64=0;
+            fn read(x:i64)->Option<i64>{unsafe{CALLS+=1;}Some(x)}
+            fn fold(x:i64)->Option<i64>{read(x).and_then(i64::checked_neg)}
+            fn main()->i64{
+                let Some(v)=fold(-42)else{return 1;};
+                let Some(zero)=fold(0)else{return 2;};
+                if fold(i64::MIN).is_some(){return 3;}
+                if unsafe{CALLS}!=3{return 4;}
+                v+zero
+            }"#,
+        ),
+        (
+            true,
+            "static mut CALLS:i64=0;fn read()->Option<i64>{unsafe{CALLS+=1;}None}fn main()->i64{if read().and_then(i64::checked_neg).is_none(){41+unsafe{CALLS}}else{9}}",
+        ),
+        (
+            true,
+            "type Word=core::primitive::i8;fn fold(x:Option<Word>)->Option<i8>{x.and_then(Word::checked_neg)}fn main()->i64{let Some(v)=fold(Some(-127))else{return 1;};if fold(Some(-128)).is_none(){v as i64-85}else{9}}",
+        ),
+        (
+            true,
+            "fn main()->i64{let x:Option<i16>=Some(300);let y:Option<i32>=Some(-342);let Some(a)=x.and_then(i16::checked_neg)else{return 1;};let Some(b)=y.and_then(i32::checked_neg)else{return 2;};a as i64+b as i64}",
+        ),
+        (
+            true,
+            "fn main()->i64{let x:Option<isize>=Some(isize::MIN);if x.and_then(core::primitive::isize::checked_neg).is_none(){42}else{9}}",
+        ),
+        (
+            true,
+            "mod custom{pub fn checked_neg(x:i64)->Option<i64>{Some(x+2)}}fn main()->i64{let x:Option<i64>=Some(40);let Some(v)=x.and_then(custom::checked_neg)else{return 9;};v}",
+        ),
+        (
+            false,
+            "fn main()->i64{let x:Option<i64>=None;let _=x.and_then(i32::checked_neg);42}",
+        ),
+        (
+            false,
+            "fn main()->i64{let x:Option<i64>=None;let _=x.and_then(i64::wrapping_neg);42}",
+        ),
+        (
+            false,
+            "fn main()->i64{let x:Option<i64>=Some(-42);let _=x.and_then(isize::checked_neg);42}",
+        ),
+        (
+            false,
+            "fn main()->i64{let x:Option<u64>=Some(42);let _=x.and_then(i64::checked_neg);42}",
+        ),
+        (
+            false,
+            "fn main()->i64{let x:Option<i64>=None;let y:Option<i32>=x.and_then(i64::checked_neg);42}",
+        ),
+        (
+            false,
+            "type Wrapped=Result<i64,i64>;fn main()->i64{let x:Option<i64>=None;let _=x.and_then(Wrapped::checked_neg);42}",
+        ),
+        (
+            false,
+            "mod core{pub mod primitive{pub struct i64;}}fn main()->i64{let x:Option<i64>=None;let _=x.and_then(core::primitive::i64::checked_neg);42}",
+        ),
+        (
+            false,
+            "struct Row{tag:bool,value:i64}fn main()->i64{let x=Row{tag:true,value:-42};let _=x.and_then(i64::checked_neg);42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_checked_i64_methods_guard_arithmetic_and_propagate_none() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"#[derive(Clone, Copy)] struct Word { reject: i64 }
+               impl Word {
+                   fn normalize_word(self, x: i64) -> Option<i64> {
+                       if x == self.reject { None } else { Some(x) }
+                   }
+                   fn fold(self, a: i64, b: i64, add: bool) -> Option<i64> {
+                       let left = self.normalize_word(a)?;
+                       let right = self.normalize_word(b)?;
+                       let value = if add { left.checked_add(right)? } else { left.checked_neg()? };
+                       Some(value)
+                   }
+               }
+               fn main() -> i64 {
+                   let word = Word { reject: 17 };
+                   if word.fold(17, 1, true).is_some() || word.fold(1, 17, true).is_some() { return 1; }
+                   if word.fold(i64::MAX, 1, true).is_some() || word.fold(i64::MIN, 1, false).is_some() { return 2; }
+                   let Some(sum) = word.fold(i64::MIN, i64::MAX, true) else { return 3; };
+                   let Some(neg) = word.fold(-43, i64::MIN, false) else { return 4; };
+                   sum + neg
+               }"#,
+        ),
+        (
+            true,
+            r#"fn sum(a: i64, b: i64) -> Option<i64> { let x = a.checked_add(b)?; Some(x) }
+               fn equals(a: i64, b: i64, expected: i64) -> bool {
+                   let Some(v) = sum(a, b) else { return false; }; v == expected
+               }
+               fn main() -> i64 {
+                   if sum(i64::MAX, 1).is_some() || sum(i64::MIN, -1).is_some() { return 1; }
+                   if sum(1, i64::MAX).is_some() || sum(-1, i64::MIN).is_some() { return 2; }
+                   if !equals(i64::MAX - 1, 1, i64::MAX) || !equals(i64::MIN + 1, -1, i64::MIN) { return 3; }
+                   if !equals(0, i64::MIN, i64::MIN) || !equals(i64::MAX, i64::MIN, -1) { return 4; }
+                   if !equals(i64::MAX, 0, i64::MAX) || !equals(i64::MIN, 0, i64::MIN) { return 5; }
+                   42
+               }"#,
+        ),
+        (
+            true,
+            r#"static mut TRACE: i64 = 0;
+               fn mark(d: i64, x: i64) -> i64 { unsafe { TRACE = TRACE * 10 + d; } x }
+               fn fold(a: Option<i64>, b: i64) -> Option<i64> {
+                   let left = a?;
+                   let sum = mark(1, left).checked_add(mark(2, b))?;
+                   let neg = mark(3, sum).checked_neg()?;
+                   Some(mark(4, neg))
+               }
+               fn main() -> i64 {
+                   if fold(None, 1).is_some() || fold(Some(i64::MAX), 1).is_some() { return 1; }
+                   if fold(Some(i64::MIN), 0).is_some() { return 2; }
+                   let Some(v) = fold(Some(-40), -2) else { return 3; };
+                   if unsafe { TRACE } == 121231234 { v } else { 4 }
+               }"#,
+        ),
+        (
+            true,
+            r#"type Signed = core::primitive::i64;
+               fn neg(value: Signed) -> Option<Signed> { Some(value.checked_neg()?) }
+               fn add(value: Signed) -> Option<Signed> { value.checked_add(2) }
+               fn main() -> i64 {
+                   if i64::MIN.checked_neg().is_some() || i64::MAX.checked_add(1).is_some() { return 1; }
+                   let Some(lo) = neg(i64::MAX) else { return 2; };
+                   let Some(zero) = neg(0) else { return 3; };
+                   if lo != i64::MIN + 1 || zero != 0 { return 4; }
+                   let Some(answer) = add(40) else { return 5; }; answer
+               }"#,
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn checked_neg(self)->Option<i64>{Some(self.n+2)}}fn main()->i64{let r=Row{n:40};let Some(v)=r.checked_neg()else{return 9;};v}",
+        ),
+        (
+            false,
+            "fn f(x:i64,y:u64)->Option<i64>{Some(x.checked_add(y)?)}fn main()->i64{let _=f(20,22);42}",
+        ),
+        (
+            false,
+            "fn f(x:i64)->Option<i64>{Some(x.checked_add(1isize)?)}fn main()->i64{let _=f(41);42}",
+        ),
+        (
+            false,
+            "fn f(x:i32)->Option<i64>{Some(x.checked_neg()?)}fn main()->i64{let _=f(-42);42}",
+        ),
+        (
+            false,
+            "fn f(x:u64)->Option<i64>{Some(x.checked_add(1i64)?)}fn main()->i64{let _=f(41);42}",
+        ),
+        (
+            false,
+            "fn f(x:i64)->Option<i32>{x.checked_neg()}fn main()->i64{let _=f(-42);42}",
+        ),
+        (
+            false,
+            "fn read()->Result<i64,u8>{Ok(-42)}fn f()->Option<i64>{Some(read().checked_neg()?)}fn main()->i64{let _=f();42}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}fn f(x:i64)->Option<i64>{let x=Row{n:x};Some(x.checked_add(2)?)}fn main()->i64{let _=f(40);42}",
+        ),
+        (
+            false,
+            "fn f(x:i64)->Option<i64>{Some(x.checked_add()?)}fn main()->i64{let _=f(42);42}",
+        ),
+        (
+            false,
+            "fn f(x:i64)->Option<i64>{Some(x.checked_neg::<i64>()?)}fn main()->i64{let _=f(-42);42}",
+        ),
+        (false, "fn main()->i64{let x:i64=-42;x.checked_neg()?}"),
+    ]);
+}
+
+#[test]
+fn rust_checked_i64_binary_methods_guard_bounds_and_divisors() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"#[derive(Clone, Copy)] struct Word { reject: i64 }
+               impl Word {
+                   fn normalize_word(self, x: i64) -> Option<i64> {
+                       if x == self.reject { None } else { Some(x) }
+                   }
+                   fn fold(self, op: i64, a: i64, b: i64) -> Option<i64> {
+                       let left = self.normalize_word(a)?;
+                       let right = self.normalize_word(b)?;
+                       let value = match op {
+                           0 => left.checked_sub(right)?,
+                           1 => left.checked_mul(right)?,
+                           2 => left.checked_div(right)?,
+                           _ => left.checked_rem(right)?,
+                       };
+                       Some(value)
+                   }
+               }
+               fn main() -> i64 {
+                   let w = Word { reject: 17 };
+                   if w.fold(0, 0, i64::MIN).is_some() || w.fold(0, i64::MAX, -1).is_some() { return 1; }
+                   if w.fold(0, i64::MIN, 1).is_some() || w.fold(1, 0, 17).is_some() { return 2; }
+                   let Some(hi) = w.fold(0, -1, i64::MIN) else { return 3; };
+                   let Some(lo) = w.fold(0, -1, i64::MAX) else { return 4; };
+                   if hi != i64::MAX || lo != i64::MIN { return 5; }
+                   let Some(q) = w.fold(2, -87, 2) else { return 6; };
+                   let Some(r) = w.fold(3, -87, 2) else { return 7; };
+                   if q != -43 || r != -1 { return 8; }
+                   let Some(product) = w.fold(1, 7, 6) else { return 9; }; product
+               }"#,
+        ),
+        (
+            true,
+            r#"fn product(a: i64, b: i64) -> Option<i64> { a.checked_mul(b) }
+               fn equals(a: i64, b: i64, expected: i64) -> bool {
+                   let Some(v) = product(a, b) else { return false; }; v == expected
+               }
+               fn main() -> i64 {
+                   if product(i64::MIN, -1).is_some() || product(-1, i64::MIN).is_some() { return 1; }
+                   if product(3074457345618258603, 3).is_some() || product(-3074457345618258603, -3).is_some() { return 2; }
+                   if product(-4611686018427387905, 2).is_some() || product(2, -4611686018427387905).is_some() { return 3; }
+                   if !equals(-4611686018427387904, 2, i64::MIN) || !equals(2, -4611686018427387904, i64::MIN) { return 4; }
+                   if !equals(-3074457345618258602, -3, i64::MAX - 1) || !equals(i64::MAX, 1, i64::MAX) { return 5; }
+                   if !equals(i64::MIN, 0, 0) || !equals(0, i64::MIN, 0) || !equals(0, 0, 0) { return 6; }
+                   42
+               }"#,
+        ),
+        (
+            true,
+            r#"fn pair(a: i64, b: i64, quotient: i64, remainder: i64) -> bool {
+                   let Some(q) = a.checked_div(b) else { return false; };
+                   let Some(r) = a.checked_rem(b) else { return false; };
+                   q == quotient && r == remainder
+               }
+               fn main() -> i64 {
+                   if i64::MIN.checked_div(-1).is_some() || i64::MIN.checked_rem(-1).is_some() { return 1; }
+                   if 7i64.checked_div(0).is_some() || 7i64.checked_rem(0).is_some() { return 2; }
+                   if !pair(-7, 3, -2, -1) || !pair(7, -3, -2, 1) || !pair(-7, -3, 2, -1) { return 3; }
+                   if !pair(i64::MIN, 1, i64::MIN, 0) || !pair(i64::MIN, i64::MIN, 1, 0) { return 4; }
+                   if !pair(i64::MAX, i64::MIN, 0, i64::MAX) || !pair(1, -1, -1, 0) { return 5; }
+                   42
+               }"#,
+        ),
+        (
+            true,
+            r#"static mut TRACE: i64 = 0;
+               fn mark(d: i64, x: i64) -> i64 { unsafe { TRACE = TRACE * 10 + d; } x }
+               fn trace() -> i64 { let n = unsafe { TRACE }; unsafe { TRACE = 0; } n }
+               fn fold(a: i64, b: i64, d: i64, r: i64) -> Option<i64> {
+                   let diff = mark(1, a).checked_sub(mark(2, b))?;
+                   let product = mark(3, diff).checked_mul(mark(4, 2))?;
+                   let q = mark(5, product).checked_div(mark(6, d))?;
+                   let rem = mark(7, q).checked_rem(mark(8, r))?;
+                   Some(mark(9, rem))
+               }
+               fn main() -> i64 {
+                   if fold(i64::MIN, 1, 0, 0).is_some() || trace() != 12 { return 1; }
+                   if fold(i64::MAX, 0, 0, 0).is_some() || trace() != 1234 { return 2; }
+                   if fold(1, 1, 0, 0).is_some() || trace() != 123456 { return 3; }
+                   if fold(-4611686018427387904, 0, 1, -1).is_some() || trace() != 12345678 { return 4; }
+                   let Some(v) = fold(68, 4, 3, 64) else { return 5; };
+                   if trace() == 123456789 { v } else { 6 }
+               }"#,
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn checked_div(self,x:i64)->Option<i64>{Some(self.n+x)}}fn main()->i64{let r=Row{n:42};let Some(v)=r.checked_div(0)else{return 9;};v}",
+        ),
+        (
+            false,
+            "fn f(x:i64)->Option<i64>{x.checked_sub(1isize)}fn main()->i64{let _=f(43);42}",
+        ),
+        (
+            false,
+            "fn f(x:i64,y:u64)->Option<i64>{Some(x.checked_mul(y)?)}fn main()->i64{let _=f(6,7);42}",
+        ),
+        (
+            false,
+            "fn f(x:i64)->Option<i64>{Some(x.checked_div()?)}fn main()->i64{let _=f(42);42}",
+        ),
+        (
+            false,
+            "fn f(x:i32)->Option<i64>{x.checked_rem(3i64)}fn main()->i64{let _=f(43);42}",
+        ),
+        (
+            false,
+            "fn read()->Result<i64,u8>{Ok(2)}fn f(x:i64)->Option<i64>{Some(x.checked_div(read())?)}fn main()->i64{let _=f(84);42}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     check_rust_execution_cases(&[
         (

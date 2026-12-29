@@ -2924,10 +2924,10 @@ impl TypeChecker {
                     _ => {}
                 }
             }
-            if let Some(typ) = resolved_arguments
-                .as_deref()
-                .and_then(|args| rust_options::string_method(expr, args))
-            {
+            if let Some(typ) = resolved_arguments.as_deref().and_then(|args| {
+                rust_options::checked_i64_method(expr, args)
+                    .or_else(|| rust_options::string_method(expr, args))
+            }) {
                 if context.destination()
                     && let Some(failure) =
                         rust_generics::proven_operator_result_failure(&typ, expected)
@@ -3027,17 +3027,19 @@ impl TypeChecker {
             if let Expr::Call { callee, args } = expr
                 && let Expr::Ident(name) = callee.as_ref()
                 && crate::core_ir::receiver_name(name) == Some("and_then")
-                && let [_, Expr::Ident(callback)] = args.as_slice()
+                && let [source, Expr::Ident(callback)] = args.as_mut_slice()
                 && !env.contains_key(callback)
-                && let Some([Some(Typ::Named(receiver)), Some(Typ::Named(item))]) =
-                    resolved_arguments.as_deref()
-                && let Some(item) = crate::core_ir::rust_callables::decode_item(item)
-                && item.identity == *callback
-                && let Some((_, Typ::Named(result))) = facts.functions.get(callback)
-                && let Some(value) = rust_options::and_then(receiver, &item, result, args)
+                && let Some([Some(Typ::Named(receiver)), item]) = resolved_arguments.as_deref()
+                && let Some((value, result)) = rust_options::and_then(
+                    receiver,
+                    source,
+                    callback,
+                    item.as_ref(),
+                    facts.functions.get(callback).map(|(_, result)| result),
+                )
             {
                 *expr = value;
-                typ = Some(Typ::Named(result.clone()));
+                typ = Some(result);
             }
             // Forwarded aggregates bypass their constructors. Inferred locals
             // need the live branches even when their ordinary join failed.
