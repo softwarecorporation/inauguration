@@ -4,6 +4,7 @@ mod rust_callables;
 mod rust_floats;
 mod rust_generics;
 pub(crate) mod rust_integers;
+mod rust_option_views;
 mod rust_trait_methods;
 mod type_proofs;
 #[path = "typecheck/vector_inference.rs"]
@@ -289,27 +290,13 @@ impl Facts {
             else {
                 return;
             };
-            // A by-value trait method could win before Option's shared borrow.
-            if params.len() != args.len()
-                || source.result != sink.result
-                || self.functions.iter().any(|(name, (parameters, _))| {
-                    name.ends_with("::as_deref")
-                        && parameters.first().is_some_and(|(name, _)| name == "self")
-                })
-            {
-                return;
-            }
             // An elided borrow can flow back through the result. Inspect the
             // source type, including both Result arms, before ABI projection.
-            match &sink.result {
-                Typ::Void | Typ::Bool => {}
-                Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() => {}
-                Typ::Named(name)
-                    if matches!(crate::core_ir::tuples::fields(name).as_deref(),
-                    Some([(_, Typ::Named(result)), (_, Typ::Void), (_, Typ::Named(error))])
-                    if result == "#rust-source-signature:std:result:Result"
-                        && crate::core_ir::source_types::nominal_identity(error).is_some()) => {}
-                _ => return,
+            if params.len() != args.len()
+                || source.result != sink.result
+                || !rust_option_views::consuming_result(&sink.result)
+            {
+                return;
             }
             let Some(input) = inputs.iter().position(|(name, _)| name == owner) else {
                 continue;
@@ -720,6 +707,28 @@ impl TypeChecker {
         crate::core_bindings::normalize_decls(&mut module.decls);
         crate::core_ir::tuples::register(module);
         let mut facts = self.collect_facts(module);
+        // A by-value trait method could win before Option's shared borrow.
+        // Keep the direct final-call proof first, then check remaining chains.
+        if policy == ResolvePolicy::RustGenericArguments
+            && !facts.functions.iter().any(|(name, (parameters, _))| {
+                name.ends_with("::as_deref")
+                    && parameters.first().is_some_and(|(name, _)| name == "self")
+            })
+        {
+            for decl in &mut module.decls {
+                if let Decl::Function {
+                    name,
+                    body,
+                    type_params,
+                    ..
+                } = decl
+                    && type_params.is_empty()
+                {
+                    facts.borrow_option_arguments(name, body);
+                }
+            }
+            rust_option_views::prepare(&mut module.decls, &facts);
+        }
         facts.unary_methods = unary_methods.cloned();
         if let Some(closures) = closures {
             facts.closures = closures.clone();
@@ -757,9 +766,6 @@ impl TypeChecker {
                             && !type_params.is_empty()
                         {
                             continue;
-                        }
-                        if policy == ResolvePolicy::RustGenericArguments {
-                            facts.borrow_option_arguments(name, body);
                         }
                         let mut env = function_environment(&globals, params, body);
                         if policy.floats() {
@@ -1846,6 +1852,27 @@ impl TypeChecker {
                     context: operand,
                 },
             );
+            // Core IR compares string carriers by contents. In Rust a borrowed
+            // String compares with &str, but not with an owned String.
+            if policy == ResolvePolicy::RustGenericArguments
+                && matches!(op.as_str(), "==" | "!=")
+                && !matches!(lhs.as_ref(), Expr::StringLit(_))
+                && !matches!(rhs.as_ref(), Expr::StringLit(_))
+                && let (Some(Typ::Named(view)), Some(Typ::String))
+                | (Some(Typ::String), Some(Typ::Named(view))) = (&left.typ, &right.typ)
+                && crate::core_ir::rust_references::decode(view)
+                    .is_some_and(|r| r.referent == Typ::String)
+            {
+                let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                    "cannot compare a borrowed String with an owned String".into(),
+                );
+                *expr = Expr::Ident(failure.symbol());
+                return ResolvedValue {
+                    typ: Some(failure.typ()),
+                    c_kind: None,
+                    values: None,
+                };
+            }
             c_operands = [left.c_kind, right.c_kind];
             resolved_operands = Some(vec![left.typ, right.typ]);
             if !policy.arrays() {
@@ -2461,7 +2488,7 @@ impl TypeChecker {
                 }
             } else if let Some(
                 method @ ("starts_with" | "ends_with" | "contains" | "strip_prefix"
-                | "strip_suffix"),
+                | "strip_suffix" | "split_once" | "rsplit_once"),
             ) = core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
@@ -2474,6 +2501,22 @@ impl TypeChecker {
                         "Rust str::{method} requires one borrowed string or character literal"
                     ))
                     .symbol();
+                } else if matches!(method, "split_once" | "rsplit_once") {
+                    let typ = rust_options::typ(rust_options::split_pair());
+                    if context.destination()
+                        && let Some(failure) =
+                            rust_generics::proven_operator_result_failure(&typ, expected)
+                    {
+                        *name = failure.symbol();
+                    } else {
+                        args.push(Expr::BoolLit(method == "rsplit_once"));
+                        *name = crate::compiler::rust_front::integer_parse::SPLIT_ONCE.into();
+                    }
+                    return ResolvedValue {
+                        typ: Some(typ),
+                        c_kind,
+                        values: None,
+                    };
                 } else if matches!(method, "strip_prefix" | "strip_suffix") {
                     let (stripped, typ) = rust_options::strip_str(
                         method == "strip_prefix",
@@ -2587,9 +2630,13 @@ impl TypeChecker {
                     *expr = Expr::Ident(failure.symbol());
                     return Some(failure.typ());
                 }
-                rust_options::constructor(expr, expected, arguments, &|name| {
-                    facts.structs.get(name).cloned()
-                })
+                rust_options::constructor(
+                    expr,
+                    expected,
+                    arguments,
+                    policy == ResolvePolicy::RustGenericArguments,
+                    &|name| facts.structs.get(name).cloned(),
+                )
             })
         }) {
             return ResolvedValue {
@@ -2740,6 +2787,36 @@ impl TypeChecker {
                     _ => {}
                 }
             }
+            if let Some(typ) = resolved_arguments
+                .as_deref()
+                .and_then(|args| rust_options::string_method(expr, args))
+            {
+                if context.destination()
+                    && let Some(failure) =
+                        rust_generics::proven_operator_result_failure(&typ, expected)
+                {
+                    *expr = Expr::Ident(failure.symbol());
+                    return ResolvedValue {
+                        typ: Some(failure.typ()),
+                        c_kind,
+                        values: None,
+                    };
+                }
+                return ResolvedValue {
+                    typ: Some(typ),
+                    c_kind,
+                    values: None,
+                };
+            }
+            // A borrowed method result may be known only in this scoped pass.
+            // Keep the call intact for the ordinary owned string copy below.
+            if let Expr::Call { callee, .. } = expr
+                && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("to_string"))
+                && let Some([Some(receiver)]) = resolved_arguments.as_deref()
+                && crate::core_ir::string_view(receiver)
+            {
+                scoped_result = Some(Some(Typ::String));
+            }
             let inferred = resolved_arguments.as_deref_mut().and_then(|arguments| {
                 if let Some(result) = rust_generics::bind_method(expr, arguments, facts) {
                     scoped_result = Some(Some(result));
@@ -2793,6 +2870,12 @@ impl TypeChecker {
                 let failure = crate::core_ir::type_proofs::ResolutionFailure::Invalid(
                     "shared Rust str cannot supply an owned String or a different borrow".into(),
                 );
+                *expr = Expr::Ident(failure.symbol());
+                typ = Some(failure.typ());
+            } else if context.destination()
+                && let (Some(dest), Some(src)) = (expected, &typ)
+                && let Some(failure) = rust_options::destination_failure(dest, src, expr)
+            {
                 *expr = Expr::Ident(failure.symbol());
                 typ = Some(failure.typ());
             }
@@ -3118,6 +3201,8 @@ impl TypeChecker {
             let copy_str = method == "to_string"
                 && crate::core_ir::rust_references::shared_view(&receiver)
                 && crate::core_ir::string_view(&receiver);
+            let string_method = matches!(method, "len" | "is_empty" | "to_string")
+                && crate::core_ir::string_view(&receiver);
             let receiver = receiver.canonical();
             let sequence_method = matches!(method, "iter" | "count" | "to_vec")
                 && matches!(receiver, Typ::Array(_) | Typ::Vector(_));
@@ -3203,6 +3288,7 @@ impl TypeChecker {
                 });
             } else if matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
                 && !sequence_method
+                && !string_method
                 && !matches!(
                     method,
                     "starts_with"
@@ -3212,6 +3298,8 @@ impl TypeChecker {
                         | "trim"
                         | "strip_prefix"
                         | "strip_suffix"
+                        | "split_once"
+                        | "rsplit_once"
                 )
                 && facts.functions.get(method).is_some_and(|(params, _)| {
                     params.len() == args.len()
@@ -3784,7 +3872,8 @@ impl TypeChecker {
         {
             vector_inference::infer(self, body, facts, env, return_type);
         }
-        for stmt in body {
+        let mut statements = body.iter_mut().peekable();
+        while let Some(stmt) = statements.next() {
             match stmt {
                 Stmt::Declare(name, typ) => {
                     if policy.floats() {
@@ -3797,14 +3886,23 @@ impl TypeChecker {
                 }
                 Stmt::Let(name, typ, expr) => {
                     if policy == ResolvePolicy::RustGenericArguments || policy.callables() {
+                        // A `?` binding takes the success payload, not the
+                        // Result returned before the following error check.
+                        let propagate = matches!(statements.peek(), Some(Stmt::Propagate));
                         let inferred = self.resolve_typed_value(
                             expr,
-                            typ.as_ref(),
+                            typ.as_ref().filter(|t| !propagate || **t != Typ::String),
                             facts,
                             env,
                             policy,
                             return_type,
                         );
+                        if typ.is_none()
+                            && propagate
+                            && matches!(&inferred, Some(Typ::Named(name)) if name == crate::core_ir::rust_references::STRING_RESULT)
+                        {
+                            *typ = Some(Typ::String);
+                        }
                         // A local annotation cannot borrow an owned record.
                         // Dot-call receivers, in contrast, can borrow implicitly.
                         if typ
@@ -5817,6 +5915,12 @@ impl TypeChecker {
                 crate::core_ir::rust_floats::inferred_type(op)
             }
             Expr::Unary { op, expr, .. } => match op.as_str() {
+                crate::core_ir::rust_references::STRING_SUCCESS => Some(Typ::String),
+                // Preserve the complement diagnostic instead of mistaking
+                // an invalid operand for the source of a borrowed string.
+                "complement" => self
+                    .expr_type(expr, facts, env)
+                    .filter(|typ| matches!(typ.canonical(), Typ::Int | Typ::Bool)),
                 "rust-integer-literal-magnitude" => Some(Typ::Int),
                 op if op
                     .strip_prefix("rust-integer-literal-")

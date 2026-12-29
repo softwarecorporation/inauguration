@@ -9,6 +9,10 @@ const ADDRESS_PREFIX: &str = "#rust-reference-address:";
 pub(crate) const NEGATE_VALUE: &str = "#rust-negate";
 pub(crate) const COPY_ENUM: &str = "#rust-copy-enum";
 pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
+// A direct Result call uses an error slot. Its text carrier is not an owned
+// String until `?` propagates the error or a handler selects the success arm.
+pub(crate) const STRING_RESULT: &str = "#rust-string-result";
+pub(crate) const STRING_SUCCESS: &str = "#rust-string-success";
 pub(crate) const SHARED_VALUE: &str = "#rust-reference-shared";
 pub(crate) const MUTABLE_VALUE: &str = "#rust-reference-mutable";
 pub(crate) const ITER_SHARED: &str = "#rust-iterate-shared";
@@ -239,10 +243,18 @@ pub(crate) fn has_reference_proof(typ: &Typ) -> bool {
     matches!(typ, Typ::Named(name) if decode(name).is_some())
 }
 
+pub(crate) fn uses_string_storage(name: &str) -> bool {
+    name == STRING_RESULT || super::source_types::uses_string_storage(name)
+}
+
+pub(crate) fn preserves_view_identity(typ: &Typ) -> bool {
+    matches!(typ, Typ::Named(name) if uses_string_storage(name) || decode(name).is_some())
+}
+
 pub(crate) fn erase_type(value: Typ) -> Typ {
     match value {
         Typ::Named(name) => {
-            if super::source_types::uses_string_storage(&name) {
+            if uses_string_storage(&name) {
                 return Typ::String;
             }
             if let Some(reference) = decode(&name) {
@@ -254,6 +266,9 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
                     });
                 }
                 return erase_type(reference.runtime);
+            }
+            if let Some(payload) = super::rust_options::payload(&name) {
+                return super::rust_options::typ(erase_type(payload));
             }
             if let Some(fields) = super::tuples::fields(&name) {
                 return super::tuples::typ(
@@ -273,7 +288,7 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
 
 pub(crate) fn erase_value(value: &mut Expr) {
     if let Expr::Unary { op, expr } = value {
-        if op == VIEW_READ {
+        if matches!(op.as_str(), VIEW_READ | STRING_SUCCESS) {
             *value = std::mem::replace(expr.as_mut(), Expr::UnitLit);
             return;
         }
@@ -324,7 +339,7 @@ pub(crate) fn qualify_receiver_identity(
 pub(crate) fn erase_declarations(decls: &mut Vec<super::Decl>) {
     super::tuples::project_declarations(decls, |decls| {
         crate::core_bindings::rewrite_named_types(decls, &|name| {
-            (super::source_types::uses_string_storage(name) || decode(name).is_some())
+            (uses_string_storage(name) || decode(name).is_some())
                 .then(|| erase_type(Typ::Named(name.into())))
         });
         crate::core_opt::map_decl_exprs_mut(decls, &mut erase_value);

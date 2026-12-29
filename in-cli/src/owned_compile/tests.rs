@@ -1489,6 +1489,39 @@ fn rust_option_reborrows_keep_record_addresses_without_moving_the_record() {
             true,
             r#"struct Row { value: i64 }
                fn main() -> i64 {
+                   let mut row = Row { value: 19 }; let r = &mut row;
+                   let v: Option<&mut Row> = Some(r);
+                   let old = match v { Some(t) => t.value, None => 9 };
+                   r.value += 4;
+                   old + r.value
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Row { value: i64 }
+               fn main() -> i64 {
+                   let mut row = Row { value: 19 }; let r = &mut row;
+                   let old = { let v = Some(r); match v { Some(t) => t.value, None => 9 } };
+                   r.value += 4;
+                   old + r.value
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Row { value: i64 }
+               fn view(r: &mut Row) -> Option<&Row> { Some(r) }
+               fn main() -> i64 {
+                   let mut row = Row { value: 19 }; let r = &mut row;
+                   let v = view(r); let alias = v;
+                   let old = match v { Some(t) => t.value, None => 9 };
+                   r.value += 4;
+                   match alias { Some(t) => old + t.value, None => 7 }
+               }"#,
+        ),
+        (
+            true,
+            r#"struct Row { value: i64 }
+               fn main() -> i64 {
                    let mut row = Row { value: 21 }; let r = &mut row;
                    let v: Option<&Row> = Some(&*r);
                    match v { Some(t) => t.value * 2, None => 9 }
@@ -2356,6 +2389,232 @@ fn rust_result_let_else_rejects_unproven_calls_and_patterns() {
 }
 
 #[test]
+fn rust_option_string_as_deref_preserves_borrows_and_eager_fallbacks() {
+    if !super::jit::host_supports_jit() || !native_backend::native_subset_host_available() {
+        return;
+    }
+    let accepted = [
+        r#"fn score(entry:Option<&str>)->i64{let Some(s)=entry else{return 4;};s.len() as i64}
+           fn main()->i64{let a:Option<String>=None;let b:Option<String>=Some("λ".to_string());
+               score(a.as_deref())*10+score(b.as_deref())}"#,
+        r#"struct Identity{module:Option<String>,package:Option<String>}
+           struct UnifiedModule{identity:Identity}
+           const DEFAULT_MODULE:&str="App";
+           impl UnifiedModule{fn effective_module_id<'a>(&'a self,requested:&'a str)->&'a str{
+               if requested!="App"{return requested;}
+               self.identity.module.as_deref().or(self.identity.package.as_deref()).unwrap_or(requested)}}
+           fn main()->i64{let a=UnifiedModule{identity:Identity{module:None,package:Some("pkg".to_string())}};
+               let b=UnifiedModule{identity:Identity{module:None,package:None}};
+               let c=UnifiedModule{identity:Identity{module:Some("mod".to_string()),package:Some("pkg".to_string())}};
+               let owned:String=c.effective_module_id("App").to_string();
+               if a.effective_module_id("App")=="pkg" && b.effective_module_id(DEFAULT_MODULE)=="App"
+                   && owned=="mod" && a.effective_module_id("other")=="other"{42}else{9}}"#,
+        r#"static mut TRACE:i64=0;
+           fn step(x:&Option<String>,digit:i64)->&Option<String>{unsafe{TRACE=TRACE*10+digit;}x}
+           fn fallback()->&'static str{unsafe{TRACE=TRACE*10+3;}"fallback"}
+           fn main()->i64{let x:Option<String>=Some("first".to_string());let y:Option<String>=Some("second".to_string());
+               if step(&x,1).as_deref().or(step(&y,2).as_deref()).unwrap_or(fallback())=="first"
+                   && unsafe{TRACE==123} && x.is_some(){42}else{9}}"#,
+        r#"type Text=std::string::String;type Maybe=Option<Text>;type Slice=str;
+           fn read(bias:i64,s:Option<&Slice>,tail:i64)->i64{let Some(text)=s else{return 3;};bias+text.len()as i64+tail}
+           fn pass(value:Maybe)->i64{let bias=30;read(bias,value.as_deref(),5)}
+           fn main()->i64{pass(Some("rust".to_string()))+pass(None)}"#,
+        r#"fn check(x:&mut Option<String>)->i64{if x.as_deref().unwrap_or("missing")==""{42}else{9}}
+           fn main()->i64{let mut x:Option<String>=Some("".to_string());check(&mut x)}"#,
+        r#"struct InError;type Result<T>=std::result::Result<T,InError>;static mut SCORE:i64=0;
+           const DEFAULT_BENCH_METRICS:&str=".brisk/hotreload/metrics/latest.ndjson";
+           fn cmd_bench(root:&str,metrics:&str)->Result<()>{
+               if root=="root" && metrics==".brisk/hotreload/metrics/latest.ndjson"{unsafe{SCORE=42;}}Ok(())}
+           struct Bench{metrics:Option<String>,compare:bool}
+           impl Bench{fn execute(self)->Result<()>{match self{Bench{metrics,compare}=>{
+               if compare && metrics.is_some(){return Ok(());}let root:String="root".to_string();
+               cmd_bench(&root,metrics.as_deref().unwrap_or(DEFAULT_BENCH_METRICS))}}}}
+           fn main()->i64{let b=Bench{metrics:None,compare:false};let _=b.execute();unsafe{SCORE}}"#,
+        r#"type Name=std::string::String;type Maybe=std::option::Option<Name>;
+           fn get()->Maybe{Some("ab".to_string())}
+           fn main()->i64{let other:Option<std::path::PathBuf>=None;
+               let Some(name)=get() else{return 8;};
+               if name=="ab" && "different"!=name && other.is_none(){
+                   get().as_deref().unwrap_or("missing").len() as i64+40}else{9}}"#,
+        r#"fn check(x:&Option<String>)->bool{x.as_deref().unwrap_or("missing")=="left" && x.is_some()}
+           fn main()->i64{let s:String="ok".to_string();let original:Option<&String>=Some(&s);
+               let text:Option<&str>=Some(&s);let x:Option<String>=Some("left".to_string());
+               let Some(owner)=&x else{return 8;};let borrowed:Option<&String>=Some(owner);
+               if owner=="left" && "right"!=owner && original.is_some() && text.is_some()
+                   && borrowed.is_some() && check(&x){42}else{9}}"#,
+        r#"struct Option{tag:bool,value:i64}impl Option{fn as_deref(&self)->i64{self.value+1}}
+           fn main()->i64{let x=Option{tag:false,value:41};x.as_deref()}"#,
+        r#"fn len(_: &str)->usize{9}fn is_empty(_: &str)->bool{false}fn to_string(_: &str)->i64{9}
+           fn main()->i64{let x:Option<String>=None;let t:String=x.as_deref().unwrap_or("ab").to_string();
+               if t=="ab" && x.as_deref().unwrap_or("").is_empty(){
+                   x.as_deref().unwrap_or("ab").len()as i64+40}else{9}}"#,
+        r#"struct A{v:Option<String>}impl A{fn pick(&self)->&str{self.v.as_deref().unwrap_or("a")}}
+           struct B{v:Option<String>}impl B{fn pick(self)->i64{42}}
+           fn main()->i64{let a=A{v:None};let b=B{v:None};if a.pick()=="a"{b.pick()}else{9}}"#,
+        r#"struct A{}impl A{fn get(&self)->String{"ok".to_string()}}
+           fn read(x:Option<String>)->i64{if x.as_deref().unwrap_or("bad")=="ok"{42}else{9}}
+           fn main()->i64{let a=A{};let y=a.get();let x=Some(y);read(x)}"#,
+        r#"fn main()->i64{let a=Some("owned".to_string());let b=Some("other".to_string());
+               let alias=&b;if a.as_deref().or(alias.as_deref()).unwrap_or("bad")=="owned" && b.is_some(){42}else{9}}"#,
+        r#"fn main()->i64{let s:String="ok".to_string();let fallback:&str=&s;let x:Option<String>=None;
+               if x.as_deref().unwrap_or(fallback)=="ok"{42}else{9}}"#,
+        r#"fn float_pass()->f64{1.0f64}fn id<T>(x:T)->T{x}fn take<T>(x:&str,n:T)->T{n}
+           fn main()->i64{let x:Option<String>=Some(id::<String>("ok".to_string()));
+               let Some(v)=x else{return 7;};let s:String=id(v);let result=take(&s,42i64);
+               let y=Some(s);if y.as_deref().unwrap_or("bad")=="ok"{result}else{9}}"#,
+        r#"fn get(ok:bool)->Result<String,i64>{if ok{Ok("yes".to_string())}else{Err(3)}}
+           fn main()->i64{let Ok(s)=get(true) else{return 7;};let a=Some(s);
+               let b=get(false).ok();let c=get(true).ok();
+               if a.as_deref().unwrap_or("bad")=="yes" && b.as_deref().is_none()
+                   && c.as_deref().unwrap_or("bad")=="yes"{42}else{9}}"#,
+    ];
+    let refused = [
+        r#"fn main()->i64{let x:Option<u32>=Some(2u32);if x.as_deref().is_some(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<Vec<u8>>=None;if x.as_deref().is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<Box<i64>>=None;if x.as_deref().is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<std::path::PathBuf>=None;if x.as_deref().is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<std::path::PathBuf>=None;let Some(p)=x else{return 42;};
+               let y=Some(p);if y.as_deref().unwrap_or("bad")=="bad"{9}else{10}}"#,
+        r#"fn main()->i64{let x:Option<std::path::PathBuf>=None;let Some(p)=x else{return 42;};
+               let y:Option<String>=Some(p);if y.as_deref().unwrap_or("bad")=="bad"{9}else{10}}"#,
+        r#"fn convert(p:std::path::PathBuf)->i64{let y:Option<String>=Some(p);if y.as_deref().is_some(){42}else{9}}
+           fn main()->i64{let x:Option<std::path::PathBuf>=None;let Some(p)=x else{return 42;};convert(p)}"#,
+        r#"fn main()->i64{let x:Option<Result<String,u8>>=None;if x.as_deref().is_none(){42}else{9}}"#,
+        r#"fn unused(_: [i64;1])->f64{1.0f64}fn get()->Result<String,i64>{Ok("ok".to_string())}
+           fn main()->i64{let x:Option<String>=Some(get());if x.as_deref().is_some(){42}else{9}}"#,
+        r#"fn get()->Result<String,i64>{Ok("ok".to_string())}
+           fn main()->i64{let x:Option<String>=Some(if true{get()}else{get()});if x.as_deref().is_some(){42}else{9}}"#,
+        r#"fn get()->Result<String,i64>{Ok("ok".to_string())}
+           fn main()->i64{let s:String=get();let x=Some(s);if x.as_deref().is_some(){42}else{9}}"#,
+        r#"fn main()->i64{let s:String="borrowed";let x=Some(s);if x.as_deref().is_some(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=Some("ok".to_string());let Some(s)=&x else{return 7;};
+               let owned:String="ok".to_string();if s==owned{42}else{9}}"#,
+        r#"struct String{value:i64}fn main()->i64{let x:Option<String>=None;if x.as_deref().is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=Some("borrowed");if x.as_deref().is_some(){42}else{9}}"#,
+        r#"fn read(x:Option<String>)->i64{if x.as_deref().is_some(){42}else{9}}
+           fn main()->i64{let x=Some("borrowed");read(x)}"#,
+        r#"struct A{}impl A{fn get(&self)->&str{"ok"}}
+           fn main()->i64{let a=A{};let y=a.get();let x:Option<String>=Some(y);
+               if x.as_deref().unwrap_or("bad")=="ok"{42}else{9}}"#,
+        r#"fn read(x:Option<String>)->i64{if x.as_deref().is_none(){42}else{9}}
+           fn main()->i64{let x:Option<std::path::PathBuf>=None;read(x)}"#,
+        r#"struct A{v:Option<String>}fn main()->i64{let x:Option<&str>=Some("ok");
+               let a=A{v:x};if a.v.as_deref().is_some(){42}else{9}}"#,
+        r#"fn view(x:&Option<String>)->&str{x.as_deref().unwrap_or("ok")}
+           fn main()->i64{let x:Option<String>=None;if view(x)=="ok"{42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;if x.as_deref()==42{9}else{42}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;if x.as_deref()=="bad"{9}else{42}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;if x.as_deref(1).is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;x.as_deref().unwrap_or(42u32) as i64}"#,
+        r#"fn main()->i64{let x:Option<String>=None;let y:Option<u32>=None;if x.as_deref().or(y).is_some(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;let v=x.as_deref();let y:Option<String>=v;if y.is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;let y:Option<&String>=x.as_deref();if y.is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;let y:Option<&mut str>=x.as_deref();if y.is_none(){42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;let v=x.as_deref().unwrap_or("no");let y:String=v;y.len()as i64+40}"#,
+        r#"fn view(x:&Option<String>)->&'static str{x.as_deref().unwrap_or("no").to_string()}
+           fn main()->i64{let x:Option<String>=None;view(&x).len()as i64+40}"#,
+        r#"struct A{v:Option<String>}impl A{fn view(&self)->&str{self.v.as_deref().unwrap_or("ok")}}
+           fn main()->i64{let a=A{v:None};let y:&'static str=a.view().to_string();if y=="ok"{42}else{9}}"#,
+        r#"fn f(x:&Option<String>)->&String{x.as_deref().unwrap_or("no")}fn main()->i64{let x:Option<String>=None;f(&x).len()as i64+40}"#,
+        r#"type Text=String;fn read(v:Option<&Text>)->i64{42}fn main()->i64{let x:Option<String>=None;read(x.as_deref())}"#,
+        r#"fn take<T>(x:Option<&str>,n:T)->T{n}
+           fn main()->i64{let x:String="ok".to_string();let v:Option<&String>=Some(&x);take::<i64>(v,42i64)}"#,
+        r#"fn main()->i64{let x:Option<String>=None;let y:Option<&str>=Some("bad".to_string());if x.as_deref().or(y).is_some(){42}else{9}}"#,
+        r#"fn read(x:&Option<String>)->i64{if x.as_deref().is_some(){42}else{9}}
+           fn main()->i64{let x:Option<&str>=Some("ok");read(&x)}"#,
+        r#"fn get(x:&Option<String>,n:u32)->i64{if x.as_deref().is_none(){n as i64}else{9}}fn main()->i64{let x:Option<String>=None;get(&x,42u64)}"#,
+        r#"fn read(v:Option<&'static str>)->i64{42}fn main()->i64{let x:Option<String>=None;read(x.as_deref())}"#,
+        r#"fn echo(v:Option<&str>)->Option<&str>{v}fn pass(x:Option<String>,other:&str)->Option<&str>{echo(x.as_deref())}
+           fn main()->i64{let _=pass(None,"");42}"#,
+        r#"fn get()->Option<String>{None}fn main()->i64{let view=get().as_deref();if view.is_none(){42}else{9}}"#,
+        r#"fn read(v:Option<&str>)->i64{42}fn pass(x:Option<String>)->i64{let moved=x;read(x.as_deref())}fn main()->i64{pass(None)}"#,
+        r#"fn read(v:Option<&str>,other:Option<String>)->i64{42}fn pass(x:Option<String>)->i64{read(x.as_deref(),x)}fn main()->i64{pass(None)}"#,
+        r#"fn read(v:Option<&str>,other:Option<String>)->i64{42}fn id(x:&Option<String>)->&Option<String>{x}
+           fn pass(x:Option<String>)->i64{read(id(&x).as_deref(),x)}fn main()->i64{pass(None)}"#,
+        r#"fn main()->i64{let x=Some("ok".to_string());let a=&x;let nested=a;let moved=x;
+               if nested.as_deref().unwrap_or("bad")=="ok"{42}else{9}}"#,
+        r#"fn main()->i64{let x:Option<String>=None;if true{let alias=&x;let moved=x;
+               if alias.as_deref().is_none(){return 42;}}9}"#,
+        r#"fn main()->i64{let mut x:Option<String>=Some("ok".to_string());let a=&x;x=None;
+               if a.as_deref().unwrap_or("bad")=="ok"{42}else{9}}"#,
+        r#"struct Bench{metrics:Option<String>}fn execute(b:Bench)->i64{match b{Bench{metrics}=>{
+               let moved=metrics;if metrics.as_deref().is_none(){42}else{9}}}}
+           fn main()->i64{execute(Bench{metrics:None})}"#,
+        r#"struct Bench{metrics:Option<String>}fn execute(b:Bench)->i64{let moved=b;match b{Bench{metrics}=>{
+               if metrics.as_deref().is_none(){42}else{9}}}}
+           fn main()->i64{execute(Bench{metrics:None})}"#,
+        r#"fn view(x:&Option<String>)->Option<&str>{x.as_deref()}fn read(v:Option<&'static str>)->i64{42}
+           fn main()->i64{let x:Option<String>=None;read(view(&x))}"#,
+        r#"fn view(x:&Option<String>)->&str{x.as_deref().unwrap_or("hi")}fn read(v:&'static str)->i64{42}
+           fn main()->i64{let x:Option<String>=None;read(view(&x))}"#,
+        r#"fn view(x:&Option<String>)->&str{x.as_deref().unwrap_or("hi")}fn read(s:&str,x:Option<String>)->i64{42}
+           fn main()->i64{let x:Option<String>=None;read(view(&x),x)}"#,
+        r#"struct T{a:Option<String>}impl T{fn pick<'a>(&'a self,d:&'a str)->&'a str{self.a.as_deref().unwrap_or(d)}}
+           fn read(s:&'static str)->i64{42}fn main()->i64{let t=T{a:None};read(t.pick("hi"))}"#,
+        r#"struct T{a:Option<String>}impl T{fn is_some(self)->bool{true}}
+           fn main()->i64{let t=T{a:None};let _=t.is_some();if t.a.as_deref().is_none(){42}else{9}}"#,
+        r#"struct A{v:Option<String>}impl A{fn pick(&self)->&str{self.v.as_deref().unwrap_or("a")}}
+           struct B{v:Option<String>}impl B{fn pick(self)->i64{42}}
+           fn main()->i64{let a=A{v:None};let b=B{v:None};if a.pick()=="a"&&b.pick()==42&&b.v.as_deref().is_none(){42}else{9}}"#,
+        r#"fn read(v:Option<&str>)->i64{42}fn main()->i64{let x:Option<String>=None;read(x.as_deref::<u8>())}"#,
+        r#"fn leak(x:&Option<String>)->&'static str{x.as_deref().unwrap_or("hi")}
+           fn main()->i64{let x:Option<String>=None;leak(&x).len()as i64+40}"#,
+        r#"fn leak(x:&Option<String>)->&str{let y:Option<String>=None;x.as_deref().or(y.as_deref()).unwrap_or("hi")}
+           fn main()->i64{let x:Option<String>=None;leak(&x).len()as i64+40}"#,
+        r#"fn leak(x:&Option<String>)->&str{let t="abc".to_string();if x.is_some(){return &t;}
+               x.as_deref().unwrap_or("ok")}
+           fn main()->i64{let x:Option<String>=None;if leak(&x)=="ok"{42}else{9}}"#,
+        r#"fn main()->i64{let s="ab".to_string();let moved=s;let x=Some(s);
+               if x.as_deref().unwrap_or("bad")=="ab"{42}else{9}}"#,
+        r#"fn leak<'a>(x:&'a Option<String>,mut other:&'a str)->&'a str{
+               let s:String="ok".to_string();other=&s;x.as_deref().unwrap_or(other)}
+           fn main()->i64{let x:Option<String>=None;if leak(&x,"bad")=="ok"{42}else{9}}"#,
+        r#"fn main()->i64{let s="ok".to_string();let fallback:&str=&s;let moved=s;let x=Some("x".to_string());
+               if x.as_deref().unwrap_or(fallback)=="x"{42}else{9}}"#,
+        r#"fn main()->i64{let mut x:Option<String>=None;let view=x.as_deref().unwrap_or("hi");x=None;view.len()as i64+40}"#,
+    ];
+    let path = temp_path("option-string.rs");
+    let out = temp_path("option-string-native");
+    for (source, valid) in accepted
+        .into_iter()
+        .map(|s| (s, true))
+        .chain(refused.map(|s| (s, false)))
+    {
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            if !valid {
+                assert!(
+                    !report.success && !report.execution_started && !out.exists(),
+                    "{source}: {report:?}"
+                );
+                continue;
+            }
+            assert!(
+                report.success && report.degradations.is_empty(),
+                "{source}: {report:?}"
+            );
+            if target == CompileTarget::Jit {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(42),
+                    "{source}"
+                );
+                fs::remove_file(&out).unwrap();
+            }
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn rust_ordered_map_aliases_construct_owned_empty_storage() {
     if !super::jit::host_supports_jit() {
         return;
@@ -2997,6 +3256,14 @@ fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
         ),
         (
             "use core::result::Result as Outcome;type Result<T,E>=Outcome<T,E>;fn value()->Result<i64,bool>{Ok(42)}fn main()->Result<i64,bool>{value()}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            r#"fn unused(_: [i64;1])->f64{1.0f64}
+               type R<T>=std::result::Result<T,i64>;fn get()->R<String>{Ok("ok".to_string())}
+               fn main()->R<i64>{let s=get()?;if s!="ok"{return Ok(7);}
+                   let x:Option<String>=Some(get()?);
+                   if x.as_deref().unwrap_or("missing")=="ok"{Ok(42)}else{Ok(9)}}"#,
             Some(EvalValue::Int(42)),
         ),
         (

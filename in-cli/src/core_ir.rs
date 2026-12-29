@@ -227,7 +227,7 @@ impl Typ {
             return Typ::Array(Box::new(array.element.canonical()));
         }
         match self {
-            Typ::Named(name) if source_types::uses_string_storage(name) => Typ::String,
+            Typ::Named(name) if rust_references::uses_string_storage(name) => Typ::String,
             Typ::Named(name) if rust_floats::is_proof(name) => Typ::Float,
             Typ::Named(name)
                 if integer_type_name(name).is_some() || rust_integer_type_name(name).is_some() =>
@@ -254,7 +254,7 @@ impl Typ {
         match self {
             Typ::Named(name)
                 if rust_integer_type_name(name).is_some()
-                    || source_types::uses_string_storage(name)
+                    || rust_references::uses_string_storage(name)
                     || rust_floats::is_proof(name)
                     || rust_references::decode(name).is_some()
                     || rust_boxes::address_payload(name).is_some()
@@ -522,8 +522,8 @@ pub(crate) fn conditional_type(
         return then_type;
     }
     let (then_type, else_type) = (then_type?, else_type?);
-    if rust_references::has_reference_proof(&then_type)
-        || rust_references::has_reference_proof(&else_type)
+    if rust_references::preserves_view_identity(&then_type)
+        || rust_references::preserves_view_identity(&else_type)
     {
         return rust_references::same_source_type(&then_type, &else_type).then_some(then_type);
     }
@@ -563,7 +563,7 @@ pub(crate) fn match_value_type(
     Some(
         result
             .map(|(_, typ)| {
-                if rust_references::has_reference_proof(&typ) {
+                if rust_references::preserves_view_identity(&typ) {
                     typ
                 } else {
                     typ.canonical()

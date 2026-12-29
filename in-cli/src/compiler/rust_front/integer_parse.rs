@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) const U64_PARSE: &str = "#rust-parse-u64";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
+pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
 
 pub(super) fn unmaterialized_result() -> Expr {
     Expr::Ident(
@@ -15,9 +16,44 @@ pub(super) fn unmaterialized_result() -> Expr {
 
 pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut needed = false;
+    let mut split = false;
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
-        needed |= matches!(expr, Expr::Ident(name) if name == U64_PARSE);
+        if let Expr::Ident(name) = expr {
+            needed |= name == U64_PARSE;
+            split |= matches!(
+                crate::core_ir::receiver_name(name)
+                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
+                Some("split_once" | "rsplit_once")
+            );
+        }
     });
+    if split {
+        // Only a complete UTF-8 match proves that both slice boundaries are
+        // valid. Search one byte at a time to retain overlapping candidates.
+        add_helper(
+            module,
+            SPLIT_ONCE,
+            r#"
+        fn split<'a>(text: &'a str, pattern: &str, reverse: bool) -> Option<(&'a str, &'a str)> {
+            let width = pattern.len();
+            if width > text.len() { return None; }
+            let last = text.len() - width;
+            let mut offset: usize = 0;
+            while offset <= last {
+                let start = if reverse { last - offset } else { offset };
+                let mut i: usize = 0;
+                while i < width {
+                    if __in_str_byte(text, start+i) != __in_str_byte(pattern, i) { break; }
+                    i += 1;
+                }
+                if i == width { return Some((&text[..start], &text[start+width..])); }
+                offset += 1;
+            }
+            None
+        }
+        "#,
+        )?;
+    }
     if !needed {
         return Ok(());
     }
@@ -26,7 +62,9 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     // they can be propagated or mapped without inventing a foreign ABI.
     // The callers still carry source types. Erasing the helper's `&str` here
     // would make the type checker demand an owned String from those callers.
-    let mut helper = parse_rust_artifact_source(
+    add_helper(
+        module,
+        U64_PARSE,
         r#"
         fn parse_u64(text: &str, radix: u32) -> Result<u64, i64> {
             if radix < 2 || radix > 36 { __in_parse_panic(); }
@@ -52,12 +90,14 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
             Ok(value)
         }
         "#,
-        U64_PARSE,
-    )?
-    .semantic;
+    )
+}
+
+fn add_helper(module: &mut UnifiedModule, target: &str, source: &str) -> Result<(), String> {
+    let mut helper = parse_rust_artifact_source(source, target)?.semantic;
     for declaration in &mut helper.decls {
         if let Decl::Function { name, .. } = declaration {
-            *name = U64_PARSE.into();
+            *name = target.into();
         }
     }
     crate::core_opt::map_decl_exprs_mut(&mut helper.decls, &mut |expr| {

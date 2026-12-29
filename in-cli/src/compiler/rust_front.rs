@@ -2467,6 +2467,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 local_types.insert(pname.clone(), type_to_string(pty));
             }
             let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
+            mark_option_reborrow(&f.sig, &params, &ret, &mut body);
             if i.trait_.is_none()
                 && i.generics.params.is_empty()
                 && i.generics.where_clause.is_none()
@@ -2687,6 +2688,63 @@ fn binding_type(ty: &syn::Type) -> Typ {
     runtime
 }
 
+// Keep the lifetime proof for a direct return before map_type erases it.
+// A guard may also return a tied input, but not a local or a different call.
+fn mark_option_reborrow(
+    sig: &syn::Signature,
+    params: &[(String, Typ)],
+    ret: &Typ,
+    body: &mut [Stmt],
+) {
+    let Some((Stmt::Return(Some(Expr::Call { callee, args })), guards)) = body.split_last_mut()
+    else {
+        return;
+    };
+    let Expr::Ident(name) = callee.as_mut() else {
+        return;
+    };
+    if crate::core_ir::receiver_name(name) != Some("unwrap_or")
+        || *ret != crate::core_ir::rust_references::shared_str()
+        || !matches!(args.first(), Some(Expr::Call { callee, .. })
+            if matches!(callee.as_ref(), Expr::Ident(name)
+                if matches!(crate::core_ir::receiver_name(name), Some("as_deref" | "or"))))
+    {
+        return;
+    }
+    for guard in guards {
+        if !matches!(guard, Stmt::If { then_body, else_body, .. }
+            if else_body.is_empty() && matches!(then_body.as_slice(), [Stmt::Return(Some(Expr::Ident(id)))]
+                if params.iter().any(|(param, typ)| param == id && typ == ret)))
+        {
+            return;
+        }
+    }
+    let syn::ReturnType::Type(_, output) = &sig.output else {
+        return;
+    };
+    let syn::Type::Reference(output) = output.as_ref() else {
+        return;
+    };
+    let lifetime = output.lifetime.as_ref().map(|l| &l.ident);
+    if lifetime.is_none() && sig.inputs.len() != 1
+        || lifetime.is_some_and(|l| !sig.generics.lifetimes().any(|p| p.lifetime.ident == *l))
+    {
+        return;
+    }
+    for arg in &sig.inputs {
+        let syn::Type::Reference(input) = (match arg {
+            syn::FnArg::Receiver(r) => r.ty.as_ref(),
+            syn::FnArg::Typed(t) => t.ty.as_ref(),
+        }) else {
+            return;
+        };
+        if input.mutability.is_some() || input.lifetime.as_ref().map(|l| &l.ident) != lifetime {
+            return;
+        }
+    }
+    name.push_str(crate::core_ir::rust_options::REBORROW);
+}
+
 fn declared_type_parameters(generics: &syn::Generics) -> Vec<String> {
     generics
         .type_params()
@@ -2764,6 +2822,7 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
             )),
         );
     }
+    mark_option_reborrow(&f.sig, &params, &ret, &mut body);
     match signature {
         Ok(signature) => body.insert(
             0,
@@ -4268,8 +4327,11 @@ fn resolve_result_patterns(
                 return None;
             }
             let (payload, _) = source_result(&signature.result)?;
-            (collections::storage(&payload).as_ref() == Some(ret))
-                .then(|| (name.clone(), ret.clone()))
+            let success = collections::storage(&payload)?;
+            (success == *ret
+                || (success == Typ::String
+                    && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
+                .then(|| (name.clone(), success))
         })
         .collect();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
@@ -4336,6 +4398,13 @@ fn catch_result_call(mut call: Expr, payload: Typ, otherwise: Option<Expr>) -> E
         let name = format!("#rust-let-ok-arg-{index}");
         let value = std::mem::replace(argument, Expr::Ident(name.clone()));
         body.push(Stmt::Let(name, None, value));
+    }
+    // Only this Try's success arm can pass the text to a binding or Some.
+    if payload == Typ::String {
+        call = Expr::Unary {
+            op: crate::core_ir::rust_references::STRING_SUCCESS.into(),
+            expr: Box::new(call),
+        };
     }
     let (value, typ, success, failure) = if let Some(otherwise) = otherwise {
         ("#rust-let-ok-value", payload, call, Stmt::Expr(otherwise))
@@ -5812,7 +5881,9 @@ fn lower_expr_with_types_inner(
                 || m.method == "ends_with"
                 || m.method == "contains"
                 || m.method == "strip_prefix"
-                || m.method == "strip_suffix";
+                || m.method == "strip_suffix"
+                || m.method == "split_once"
+                || m.method == "rsplit_once";
             let shared = m.method == "len"
                 || m.method == "is_empty"
                 || m.method == "join"

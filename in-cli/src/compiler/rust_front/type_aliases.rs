@@ -2034,7 +2034,8 @@ fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
 /// scalar storage for a vector annotation or constructor.
 pub(super) fn checked_vector_element(source: &syn::Type, mapped: Typ) -> Result<Typ, Failure> {
     if (mapped == Typ::String
-        || matches!(&mapped, Typ::Named(name) if name == crate::core_ir::source_types::STR)
+        || matches!(&mapped, Typ::Named(name) if matches!(name.as_str(),
+            crate::core_ir::source_types::STR | crate::core_ir::rust_references::STRING_RESULT))
         || vector_numeric_or_bool(&mapped))
         && let Some(frame) = current()
     {
@@ -2179,6 +2180,10 @@ fn runtime_enum(
             crate::core_ir::rust_options::typ(typ)
         } else if name == "Box" {
             crate::core_ir::rust_boxes::typ(typ)
+        } else if name == "Result" && typ == Typ::String {
+            // Keep the source distinction through aliases and enclosing Option
+            // records. Only handling the error slot yields the String owner.
+            Typ::Named(crate::core_ir::rust_references::STRING_RESULT.into())
         } else {
             typ
         })

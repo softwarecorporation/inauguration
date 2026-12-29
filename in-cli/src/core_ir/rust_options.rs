@@ -1,6 +1,6 @@
 //! Owned Option values retain a tag even when the payload itself is zero.
 use super::{
-    Expr, MatchPattern, Typ, tuples,
+    Expr, MatchPattern, Stmt, Typ, rust_references, tuples,
     type_proofs::{self, ResolutionFailure},
 };
 
@@ -9,6 +9,8 @@ pub(crate) const NONE: &str = "#rust-option-none";
 pub(crate) const OWNER: &str = "in-rust-option";
 pub(crate) const SOME_PATTERN: &str = "in-rust-option-some";
 pub(crate) const NONE_PATTERN: &str = "in-rust-option-none";
+pub(crate) const REBORROW: &str = "#rust-option-reborrow";
+pub(crate) const PERMITTED: &str = "#rust-option-consumed";
 const PREFIX: &str = "in-rust-option-";
 
 pub(crate) fn typ(payload: Typ) -> Typ {
@@ -59,7 +61,7 @@ pub(crate) fn resolve_none_tail(
                     .all(|arm| resolve_none_tail(&mut arm.value, expected, schema))
         }
         Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == NONE) => {
-            constructor(expr, Some(expected), &[], schema).is_some()
+            constructor(expr, Some(expected), &[], true, schema).is_some()
         }
         _ => false,
     }
@@ -100,7 +102,7 @@ fn zero(
         if super::rust_boxes::address_payload(name).is_some() {
             return Some(Expr::IntLit(0));
         }
-        if super::source_types::is_path(name) {
+        if super::source_types::is_path(name) || name == rust_references::STRING_RESULT {
             return Some(Expr::StringLit(String::new()));
         }
         if let Some(kind) = super::rust_integer_type_name(name) {
@@ -175,11 +177,67 @@ fn source_option(payload: Typ) -> Typ {
     ])
 }
 
+pub(crate) fn source_string_option() -> Typ {
+    source_option(Typ::Named(
+        "#rust-source-signature:std:string:String".into(),
+    ))
+}
+
+pub(crate) fn owned_string() -> Typ {
+    typ(Typ::String)
+}
+
+fn reference(typ: &Typ) -> Option<rust_references::ReferenceType> {
+    let Typ::Named(name) = typ else { return None };
+    rust_references::decode(name)
+}
+
+fn is_str_ref(typ: &Typ) -> bool {
+    reference(typ).is_some_and(|view| {
+        !view.mutable
+            && view.runtime == Typ::String
+            && matches!(view.referent, Typ::Named(name) if name == super::source_types::STR)
+    })
+}
+
+pub(crate) fn is_string_view(typ: &Typ) -> bool {
+    is_str_ref(typ)
+        || matches!(typ, Typ::Named(name) if payload(name).as_ref().is_some_and(is_str_ref))
+}
+
+pub(crate) fn text_option(typ: &Typ) -> bool {
+    let borrowed = reference(typ);
+    let typ = borrowed.as_ref().map_or(typ, |r| &r.referent);
+    let Typ::Named(name) = typ else { return false };
+    payload(name).is_some_and(|typ| typ.canonical() == Typ::String)
+}
+
+// An elided &str or Option<&str> can accept this borrow. The storage type
+// alone cannot distinguish those from a static lifetime or a different owner.
+pub(crate) fn accepts_view(source: &Typ, storage: &Typ) -> bool {
+    let slice = tuples::typ(&[
+        Typ::Named("#rust-source-signature:ref".into()),
+        Typ::Named(super::source_types::STR.into()),
+    ]);
+    if is_str_ref(storage) {
+        *source == slice
+    } else {
+        *source == source_option(slice) && *storage == typ(rust_references::shared_str())
+    }
+}
+
 fn field(local: &str, name: &str) -> Expr {
     Expr::Field {
         base: Box::new(Expr::Ident(local.into())),
         name: name.into(),
     }
+}
+
+pub(crate) fn split_pair() -> Typ {
+    tuples::typ(&[
+        super::rust_references::shared_str(),
+        super::rust_references::shared_str(),
+    ])
 }
 
 /// Stage both arguments in source order. Only a matching pattern proves the
@@ -242,33 +300,107 @@ pub(crate) fn as_deref_str(
     (source, receiver): (&Typ, &Typ),
     (destination, result): (&Typ, &Typ),
 ) -> Option<Expr> {
-    use super::rust_references::{SHARED_VALUE, shared_str};
-    let string = Typ::Named("#rust-source-signature:std:string:String".into());
-    let slice = tuples::typ(&[
-        Typ::Named("#rust-source-signature:ref".into()),
-        Typ::Named(super::source_types::STR.into()),
-    ]);
-    let view = shared_str();
-    let Typ::Named(name) = result else {
-        return None;
-    };
-    if *receiver != typ(Typ::String)
-        || *result != typ(view.clone())
-        || *source != source_option(string)
-        || *destination != source_option(slice)
+    if *receiver != owned_string()
+        || *source != source_string_option()
+        || *result != typ(rust_references::shared_str())
+        || !accepts_view(destination, result)
     {
         return None;
     }
+    deref_value(owner, result)
+}
+
+fn deref_value(owner: &str, result: &Typ) -> Option<Expr> {
+    let Typ::Named(name) = result else {
+        return None;
+    };
     let borrowed = Expr::Unary {
-        op: SHARED_VALUE.into(),
+        op: rust_references::SHARED_VALUE.into(),
         expr: Box::new(field(owner, "value")),
     };
-    let inactive = zero(&view, &|_| None, &mut Default::default())?;
+    let inactive = zero(
+        &rust_references::shared_str(),
+        &|_| None,
+        &mut Default::default(),
+    )?;
     Some(Expr::Conditional {
         cond: Box::new(field(owner, "tag")),
         then_expr: Box::new(value(name.clone(), true, borrowed)),
         else_expr: Box::new(value(name.clone(), false, inactive)),
     })
+}
+
+/// Only the chain consumed by a proven use may borrow. Preserve the tag and
+/// stage both eager arguments once, in source order, even when Some wins.
+pub(crate) fn string_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Option<Typ> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let Expr::Ident(name) = callee.as_mut() else {
+        return None;
+    };
+    // Restore ordinary lookup even for an unrelated same-named method.
+    let original = name.strip_suffix(PERMITTED)?;
+    name.truncate(original.len());
+    let method = super::receiver_name(name)?;
+    let receiver = arguments.first()?.as_ref()?;
+    let local = "#option-receiver";
+    let mut body = Vec::new();
+    let (result, output) = match (method, arguments) {
+        ("as_deref", [_]) => {
+            let owned = owned_string();
+            let source = if receiver == &owned {
+                Expr::Unary {
+                    op: rust_references::SHARED_VALUE.into(),
+                    expr: Box::new(args.remove(0)),
+                }
+            } else if reference(receiver).is_some_and(|r| {
+                r.referent == owned && r.runtime == rust_references::erase_type(owned.clone())
+            }) {
+                args.remove(0)
+            } else {
+                return None;
+            };
+            body.push(Stmt::Let(local.into(), None, source));
+            let borrowed = typ(rust_references::shared_str());
+            (deref_value(local, &borrowed)?, borrowed)
+        }
+        ("or" | "unwrap_or", [_, Some(fallback)]) => {
+            let Typ::Named(name) = receiver else {
+                return None;
+            };
+            let view = payload(name).filter(is_str_ref)?;
+            let (present, output) = if method == "or" {
+                (Expr::Ident(local.into()), receiver.clone())
+            } else {
+                (field(local, "value"), view)
+            };
+            if fallback != &output {
+                return None;
+            }
+            body.push(Stmt::Let(local.into(), None, args.remove(0)));
+            // Folding a named &str constant can leave a bare text literal.
+            body.push(Stmt::Let(
+                "#option-fallback".into(),
+                Some(output.clone()),
+                args.remove(0),
+            ));
+            (
+                Expr::Conditional {
+                    cond: Box::new(field(local, "tag")),
+                    then_expr: Box::new(present),
+                    else_expr: Box::new(Expr::Ident("#option-fallback".into())),
+                },
+                output,
+            )
+        }
+        _ => return None,
+    };
+    *expr = Expr::Block {
+        body,
+        result: Some(Box::new(result)),
+    };
+    Some(output)
 }
 
 /// Stage the receiver once and keep the callback inside the live branch.
@@ -309,11 +441,60 @@ pub(crate) fn and_then(
     })
 }
 
+// A catch binding or unsupported pattern has no concrete source type. Keep
+// the existing proof rather than invent an invalid program in unrelated code.
+fn disagreement(expected: &Typ, actual: &Typ, message: &str) -> ResolutionFailure {
+    if let Some(failure) = type_proofs::prefer_failure(
+        type_proofs::failure_in_type(expected),
+        type_proofs::failure_in_type(actual),
+    ) {
+        return failure;
+    }
+    if actual.is_any() || matches!(actual, Typ::Generic(_)) {
+        return ResolutionFailure::Unsupported("unresolved Rust Option payload type".into());
+    }
+    ResolutionFailure::Invalid(message.into())
+}
+
+// Forwarding an existing aggregate must not add a borrow or replace its
+// owner. A scalar &String can coerce to &str, but Option<&String> cannot.
+pub(crate) fn destination_failure(
+    expected: &Typ,
+    actual: &Typ,
+    value: &Expr,
+) -> Option<ResolutionFailure> {
+    if expected == actual {
+        return None;
+    }
+    let conflict = if expected == &Typ::String {
+        matches!(actual, Typ::Named(name) if rust_references::uses_string_storage(name))
+            || reference(actual).is_some_and(|r| r.runtime == Typ::String)
+    } else if is_str_ref(expected) {
+        actual == &Typ::String && !matches!(value, Expr::StringLit(_))
+    } else {
+        text_option(expected)
+            && reference(expected).is_none_or(|dst| {
+                reference(actual).is_none_or(|src| {
+                    dst.mutable && !src.mutable
+                        || !rust_references::same_source_type(&dst.referent, &src.referent)
+                })
+            })
+    };
+    conflict.then(|| {
+        disagreement(
+            expected,
+            actual,
+            "text value disagrees with its source destination",
+        )
+    })
+}
+
 /// Use the destination's source payload before integer widths are erased.
 pub(crate) fn constructor(
     expr: &mut Expr,
     expected: Option<&Typ>,
     arguments: &[Option<Typ>],
+    resolve_source: bool,
     schema: &impl Fn(&str) -> Option<Vec<(String, Typ)>>,
 ) -> Option<Typ> {
     let Expr::Call { callee, args } = expr else {
@@ -333,14 +514,28 @@ pub(crate) fn constructor(
     });
     let payload_type =
         destination.or_else(|| some.then(|| arguments.first().cloned().flatten()).flatten())?;
+    // Preliminary float and array checks need the shape but cannot resolve
+    // text methods, inferred T or the success value of `?`. Do not freeze
+    // that provisional payload into a record before source resolution.
+    if some && !resolve_source && matches!(payload_type.canonical(), Typ::String | Typ::Generic(_))
+    {
+        return Some(typ(payload_type));
+    }
+    if some
+        && matches!(arguments, [None])
+        && (is_str_ref(&payload_type) || payload_type == Typ::String)
+    {
+        let failure = ResolutionFailure::Unsupported(
+            "Option text payload requires a proven source type".into(),
+        );
+        *expr = Expr::Ident(failure.symbol());
+        return Some(failure.typ());
+    }
     if some && let Some(actual) = arguments.first().and_then(Option::as_ref) {
         use super::source_types::{PATH, PATH_BUF, STR, is_path};
-        let reference = |typ: &Typ| match typ {
-            Typ::Named(name) => super::rust_references::decode(name),
-            _ => None,
-        };
         let path = |typ: &Typ| matches!(typ, Typ::Named(name) if is_path(name));
         let agrees = match (reference(&payload_type), reference(actual)) {
+            _ if payload_type == Typ::String => actual == &Typ::String,
             (Some(expected), Some(actual)) => {
                 // A destination can dereference a borrow, but cannot add a
                 // borrow or move its pointee just because storage is shared.
@@ -363,6 +558,12 @@ pub(crate) fn constructor(
         };
         let failure = if agrees {
             vector_payload_failure(&payload_type, actual)
+        } else if payload_type.canonical() == Typ::String {
+            Some(disagreement(
+                &payload_type,
+                actual,
+                "Option payload reference disagrees with its source destination",
+            ))
         } else {
             Some(ResolutionFailure::Invalid(
                 "Option payload reference disagrees with its source destination".into(),

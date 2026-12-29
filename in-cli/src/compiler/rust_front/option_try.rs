@@ -231,9 +231,10 @@ impl Lowering<'_> {
     fn expression(&mut self, expr: &mut Expr, locals: &Locals) -> Carrier {
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
-            && let Some(method @ ("strip_prefix" | "strip_suffix" | "trim")) =
-                crate::core_ir::receiver_name(name)
-                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN))
+            && let Some(
+                method @ ("strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "trim"),
+            ) = crate::core_ir::receiver_name(name)
+                .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN))
             && let [receiver, rest @ ..] = args.as_mut_slice()
         {
             let owner = self.expression(receiver, locals);
@@ -244,6 +245,9 @@ impl Lowering<'_> {
             // The typed method resolver checks the pattern and the arity.
             return match (owner, method) {
                 (Carrier::Text, "trim") => Carrier::Text,
+                (Carrier::Text, "split_once" | "rsplit_once") => {
+                    Carrier::Owned(Some(rust_options::split_pair()))
+                }
                 (Carrier::Text, _) => Carrier::Owned(Some(rust_references::shared_str())),
                 _ => Carrier::Other,
             };

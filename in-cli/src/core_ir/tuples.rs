@@ -38,8 +38,7 @@ enum Shape {
 impl Shape {
     fn from_type(typ: &Typ) -> Self {
         // Keep source identities until the owning pass projects their storage.
-        if super::rust_references::has_reference_proof(typ)
-            || matches!(typ, Typ::Named(name) if super::source_types::uses_string_storage(name))
+        if super::rust_references::preserves_view_identity(typ)
             || matches!(typ, Typ::Named(name) if super::rust_arrays::decode(name).is_some())
             || matches!(typ, Typ::Named(name) if super::rust_integer_type_name(name).is_some() || super::rust_floats::is_proof(name))
         {

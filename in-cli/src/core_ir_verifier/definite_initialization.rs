@@ -3,14 +3,89 @@
 use super::*;
 use crate::core_ir::{MatchPattern, rust_options, rust_references};
 
-#[derive(Clone)]
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct Loan {
+    source: String,
+    holder: String,
+    exclusive: bool,
+}
+
+#[derive(Clone, Default)]
 struct State<'a> {
     types: HashMap<String, Typ>,
     unreadable: HashSet<String>,
     moving_calls: Option<&'a HashSet<&'a str>>,
+    loans: HashSet<Loan>,
 }
 
 impl State<'_> {
+    // A write is legal after the last use. Invalidate the old views now and
+    // report a conflict only on a subsequent read, including through a copy.
+    fn access(&mut self, source: &str, write: bool) {
+        for loan in &self.loans {
+            if loan.source == source && (write || loan.exclusive) {
+                self.unreadable.insert(loan.holder.clone());
+            }
+        }
+    }
+
+    fn bind_option(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
+        let Typ::Named(option) = typ else { return };
+        let Some(Typ::Named(payload)) = rust_options::payload(option) else {
+            return;
+        };
+        let Some(view) = rust_references::decode(&payload) else {
+            return;
+        };
+        let source = match value {
+            Expr::Ident(alias) => {
+                let copies: Vec<_> = self
+                    .loans
+                    .iter()
+                    .filter(|loan| loan.holder == *alias)
+                    .map(|loan| Loan {
+                        holder: holder.into(),
+                        ..loan.clone()
+                    })
+                    .collect();
+                self.loans.extend(copies);
+                return;
+            }
+            Expr::StructInit { name, fields } if name == option => {
+                let [(_, Expr::BoolLit(true)), (_, inner)] = fields.as_slice() else {
+                    return;
+                };
+                // Without a destination there is no coercion site. Some(r)
+                // moves an &mut, whereas Some(&mut *r) explicitly reborrows.
+                if inferred
+                    && view.mutable
+                    && let Expr::Ident(id) = inner
+                {
+                    self.access(id, true);
+                    self.unreadable.insert(id.clone());
+                    return;
+                }
+                inner
+            }
+            Expr::Call { args, .. } if args.len() == 1 => &args[0],
+            _ => return,
+        };
+        let Some(root) = crate::core_opt::place_root(source) else {
+            return;
+        };
+        if !matches!(self.types.get(root), Some(Typ::Named(ty))
+            if rust_references::decode(ty).is_some_and(|r| r.mutable))
+        {
+            return;
+        }
+        self.access(root, view.mutable);
+        self.loans.insert(Loan {
+            source: root.into(),
+            holder: holder.into(),
+            exclusive: view.mutable,
+        });
+    }
+
     fn condition(&self, expr: &Expr) -> Option<bool> {
         // Rust checks moves before folding constant branches. Preserve the
         // verifier's existing constant reasoning for ordinary declarations.
@@ -102,6 +177,12 @@ fn join(state: &mut State, normal: &[State]) -> bool {
         })
         .cloned()
         .collect();
+    state.loans = normal
+        .iter()
+        .flat_map(|branch| &branch.loans)
+        .filter(|loan| state.types.contains_key(&loan.holder))
+        .cloned()
+        .collect();
     true
 }
 fn unsupported(owner: &str, feature: &str) -> String {
@@ -132,6 +213,7 @@ fn expression(
     match value {
         Expr::Ident(name) => {
             read(name, state, owner)?;
+            state.access(name, false);
         }
         Expr::Call { callee, args }
             if let Expr::Ident(name) = callee.as_ref()
@@ -357,6 +439,9 @@ fn statement(
                 .clone()
                 .or_else(|| expr_type(value, context.facts, &state.types))
             {
+                if state.moving_calls.is_some() {
+                    state.bind_option(name, &typ, value, annotation.is_none());
+                }
                 state.types.insert(name.clone(), typ);
             }
             state.unreadable.remove(name);
@@ -365,6 +450,14 @@ fn statement(
         Stmt::Assign(name, value) => {
             if !expression(value, state, context, owner)? {
                 return Ok(false);
+            }
+            if state.moving_calls.is_some() && !matches!(value, Expr::Ident(src) if src == name) {
+                state
+                    .loans
+                    .retain(|loan| loan.holder != *name && loan.source != *name);
+                if let Some(typ) = state.types.get(name).cloned() {
+                    state.bind_option(name, &typ, value, false);
+                }
             }
             state.unreadable.remove(name);
             Ok(true)
@@ -428,13 +521,20 @@ fn statement(
             if !expression(base, state, context, owner)? {
                 return Ok(false);
             }
-            expression(value, state, context, owner)
+            let normal = expression(value, state, context, owner)?;
+            if let Some(root) = crate::core_opt::place_root(base) {
+                state.access(root, true);
+            }
+            Ok(normal)
         }
         Stmt::IndexAssign { base, index, value } => {
             for value in [base, index, value] {
                 if !expression(value, state, context, owner)? {
                     return Ok(false);
                 }
+            }
+            if let Some(root) = crate::core_opt::place_root(base) {
+                state.access(root, true);
             }
             Ok(true)
         }
@@ -540,7 +640,11 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
 /// providers are still present. A move cancels initialization until assignment.
 pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
     use crate::core_ir::type_proofs::ResolutionFailure;
-    if !module.decls.iter().any(|decl| {
+    let option_views = module.decls.iter().any(|decl| {
+        matches!(decl, Decl::Struct { name, .. } if rust_options::payload(name)
+            .is_some_and(|typ| rust_references::has_reference_proof(&typ)))
+    });
+    if !option_views && !module.decls.iter().any(|decl| {
         matches!(decl, Decl::Struct { fields, .. }
         if matches!(fields.as_slice(), [(field, Typ::Int)] if field == "__discriminant"))
             || matches!(decl, Decl::Function { ret: Typ::Named(name), .. } if rust_options::payload(name).is_some())
@@ -570,16 +674,25 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         };
         let mut used = HashSet::new();
         crate::core_bindings::reserve_body(body, &mut used);
-        if !used
-            .iter()
-            .any(|name| name.starts_with("#option-try-") || moving_calls.contains(name.as_str()))
+        let may_reborrow = option_views
+            && (params
+                .iter()
+                .any(|(_, typ)| rust_references::has_reference_proof(typ))
+                || body.iter().any(|stmt| {
+                    matches!(stmt, Stmt::Let(_, _, Expr::Unary { op, .. })
+                if rust_references::value_kind(op) == Some(true))
+                }));
+        if !may_reborrow
+            && !used.iter().any(|name| {
+                name.starts_with("#option-try-") || moving_calls.contains(name.as_str())
+            })
         {
             continue;
         }
         let mut state = State {
             types: params.iter().cloned().collect(),
-            unreadable: HashSet::new(),
             moving_calls: Some(&moving_calls),
+            ..State::default()
         };
         if let Err(reason) = statements(body, &mut state, &context, name) {
             failures.push((index, ResolutionFailure::Unsupported(reason).symbol()));
@@ -661,8 +774,7 @@ fn errors_in_declarations(decls: &[Decl]) -> (HashMap<String, String>, HashMap<S
             } if body_has_declaration(body) => {
                 let mut state = State {
                     types: global_types.clone(),
-                    unreadable: HashSet::new(),
-                    moving_calls: None,
+                    ..State::default()
                 };
                 state.types.extend(params.iter().cloned());
                 statements(body, &mut state, &context, name)
@@ -676,8 +788,7 @@ fn errors_in_declarations(decls: &[Decl]) -> (HashMap<String, String>, HashMap<S
             } if expression_has_declaration(value) => {
                 let mut state = State {
                     types: global_types.clone(),
-                    unreadable: HashSet::new(),
-                    moving_calls: None,
+                    ..State::default()
                 };
                 expression(value, &mut state, &context, &format!("global {name}"))
                     .err()

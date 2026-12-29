@@ -340,9 +340,19 @@ impl Lower {
             {
                 self.stage_receiver_place(expr, out);
             }
-            Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) => {
+            Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW) =>
+            {
                 if let [value] = args.as_mut_slice() {
-                    self.stage_receiver_place(value, out);
+                    // A range of a string is str, not String. Stage the borrow
+                    // as one value, not a fresh String followed by &String.
+                    if matches!(value, Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(op) if crate::core_ir::rust_arrays::slice_arity(op).is_some()))
+                        && self.expr_type(value) == Some(Typ::String)
+                    {
+                        self.expr(value, out);
+                    } else {
+                        self.stage_receiver_place(value, out);
+                    }
                 }
             }
             _ => {
