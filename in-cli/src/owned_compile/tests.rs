@@ -13783,6 +13783,18 @@ fn rust_explicit_placeholders_infer_only_the_missing_type_arguments() {
             true,
             "struct Row{n:i64}impl Row{fn pick<A,B>(&self,_a:A,b:B)->B{b}}fn main()->i64{let r=Row{n:3};r.pick::<u8,_>(7,17i64)+Row::pick::<_,i64>(&r,true,25i64)}",
         ),
+        (
+            true,
+            "fn empty<A,B>(_a:A)->Option<B>{None}fn main()->i64{let x:Option<u16>=empty::<u8,_>(9u8);match x{None=>42,Some(_)=>7}}",
+        ),
+        (
+            false,
+            "fn empty<T>()->Option<T>{None}fn main()->i64{let x=empty::<_>();42}",
+        ),
+        (
+            false,
+            "fn bad<T>()->Option<T>{Some(9u8)}fn main()->i64{let x:Option<u8>=bad::<_>();42}",
+        ),
         (false, "fn keep<A,B>(x:B)->B{x}fn main()->i64{keep(42i64)}"),
         (
             false,

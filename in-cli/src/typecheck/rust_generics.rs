@@ -1219,6 +1219,18 @@ fn validate_template(
     strip_template_marker(&mut rigid);
     let mut audit = UnifiedModule::new(vec![rigid]);
     let needed = requested_templates(&audit, templates);
+    // None needs padding, not a value of T. Give each opaque parameter its
+    // own fieldless shape only in the audit; concrete instances use real T.
+    for argument in &arguments {
+        let Typ::Named(name) = argument else {
+            unreachable!()
+        };
+        audit.decls.push(Decl::Struct {
+            name: name.clone(),
+            fields: vec![],
+            type_params: vec![],
+        });
+    }
     audit.decls.extend(
         needed
             .iter()
