@@ -74,7 +74,7 @@ pub(super) fn bind_call(
     let Expr::Ident(name) = callee.as_ref() else {
         return None;
     };
-    let (name, _) = crate::core_ir::receiver_method(name)?;
+    let name = crate::core_ir::receiver_name(name)?;
     let arguments = arguments?;
     let receiver = arguments.first()?.as_ref()?;
     let reference = match receiver {

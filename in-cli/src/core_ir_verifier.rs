@@ -3129,18 +3129,27 @@ mod tests {
 
     #[test]
     fn private_unreachable_is_a_reserved_zero_argument_terminator() {
-        let module = crate::in_lang_parse::parse_in_source(
+        let valid = crate::in_lang_parse::parse_in_source(
             "fn __inrt_unsupported_trap()->Void{return;}fn main()->Int{#unreachable();}",
         )
         .unwrap();
-        assert!(verify_for_entry(&module, "main").ok);
-        for source in [
-            "fn main()->Int{#unreachable(42);}",
-            "fn #unreachable()->Void{return;}fn main()->Int{return 42;}",
-        ] {
-            let module = crate::in_lang_parse::parse_in_source(source).unwrap();
-            assert!(!verify_for_entry(&module, "main").ok, "{source}");
-        }
+        assert!(verify_for_entry(&valid, "main").ok);
+        let wrong_arity =
+            crate::in_lang_parse::parse_in_source("fn main()->Int{#unreachable(42);}").unwrap();
+        assert!(!verify_for_entry(&wrong_arity, "main").ok);
+
+        // The source parser rejects private names. Imported IR still needs this check.
+        let shadow = module(vec![
+            function(
+                crate::core_ir::COMPILER_UNREACHABLE,
+                vec![Stmt::Return(None)],
+            ),
+            function("main", vec![Stmt::Return(None)]),
+        ]);
+        assert_eq!(
+            verify_for_entry(&shadow, "main").reason_code.as_deref(),
+            Some("reserved-intrinsic-name")
+        );
     }
 
     #[test]

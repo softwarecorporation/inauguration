@@ -1,8 +1,56 @@
 //! Instantiate source type arguments before source integer kinds are erased.
 use crate::core_ir::{
-    Decl, Expr, Typ, UnifiedModule, rust_generics, type_proofs::ResolutionFailure,
+    Decl, Expr, Typ, UnifiedModule, rust_generics, rust_references, type_proofs::ResolutionFailure,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Bind a generic dot call before specialization. Project an ordinary
+/// inherent result for chained calls, without bypassing later dispatch.
+pub(super) fn bind_method(
+    expr: &mut Expr,
+    arguments: &mut [Option<Typ>],
+    facts: &super::Facts,
+) -> Option<Typ> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let target = match callee.as_mut() {
+        Expr::Unary { op, expr } if rust_generics::decode_arguments(op).is_some() => expr.as_mut(),
+        other => other,
+    };
+    let Expr::Ident(name) = target else {
+        return None;
+    };
+    let method = crate::core_ir::receiver_name(name)?;
+    let receiver = arguments.first_mut()?.as_mut()?;
+    let owner = rust_references::receiver_identity(receiver)?;
+    let owner = rust_references::receiver_nominal_identity(&owner)?;
+    let candidate = format!("{owner}::{method}");
+    let (params, result) = facts.function_signature(&candidate)?;
+    if facts.value_receiver_index(&candidate) != Some(0) || params.len() != args.len() {
+        return None;
+    }
+    let declared = &params[0].1;
+    let borrow = !rust_references::same_source_type(declared, receiver);
+    if borrow
+        && !matches!(declared, Typ::Named(ty) if rust_references::decode(ty)
+        .is_some_and(|view| !view.mutable && rust_references::same_source_type(&view.referent, receiver)))
+    {
+        return None;
+    }
+    if facts.generic_parameters.get(&candidate)?.is_empty() {
+        return Some(result.clone());
+    }
+    if borrow {
+        args[0] = Expr::Unary {
+            op: rust_references::SHARED_VALUE.into(),
+            expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+        };
+        *receiver = declared.clone();
+    }
+    *name = candidate;
+    None
+}
 
 /// Infer only complete source-owned substitutions. An absent result means the
 /// existing unresolved call remains unchanged; no runtime carrier invents a
@@ -18,11 +66,8 @@ pub(super) fn infer_call(
         return None;
     };
     let expected = context.expected();
-    if let Some(failure) = explicit_call_failure(callee, args, arguments, context, facts, env) {
-        return Some(Err(failure));
-    }
     let Expr::Ident(target) = callee.as_ref() else {
-        return None;
+        return explicit_call(callee, args, arguments, context, facts, env);
     };
     if env.contains_key(target) {
         return None;
@@ -66,7 +111,13 @@ pub(super) fn infer_call(
     let types = parameters
         .iter()
         .map(|name| bindings.get(name).cloned())
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>();
+    if types.is_none() && signature.first().is_some_and(|(name, _)| name == "self") {
+        return Some(Err(ResolutionFailure::Unsupported(format!(
+            "cannot infer type arguments for Rust method `{target}`"
+        ))));
+    }
+    let types = types?;
     // Every actual must agree with the inferred substitution. Unknown evidence
     // cannot be silently coerced just because another argument owns a width.
     if arguments
@@ -168,14 +219,14 @@ fn shared_array_argument(
 
 // Explicit arguments remain authoritative. Check source arguments and the
 // result destination before erasure, without replacing explicit substitutions.
-fn explicit_call_failure(
+fn explicit_call(
     callee: &Expr,
     args: &[Expr],
     actuals: &[Option<Typ>],
     context: super::ValueContext<'_>,
     facts: &super::Facts,
     env: &HashMap<String, Typ>,
-) -> Option<ResolutionFailure> {
+) -> Option<Result<(Vec<Typ>, Typ), ResolutionFailure>> {
     let Expr::Unary { op, expr } = callee else {
         return None;
     };
@@ -191,7 +242,16 @@ fn explicit_call_failure(
         return None;
     }
     let (signature, result) = facts.function_signature(target)?;
-    let bindings = parameters.iter().cloned().zip(arguments).collect();
+    if signature.len() != actuals.len() {
+        return Some(Err(ResolutionFailure::Invalid(format!(
+            "generic call `{target}` has incompatible argument count"
+        ))));
+    }
+    let bindings = parameters
+        .iter()
+        .cloned()
+        .zip(arguments.iter().cloned())
+        .collect();
     let mut projected = Decl::Function {
         name: "#explicit-call".into(),
         params: signature.to_vec(),
@@ -230,7 +290,10 @@ fn explicit_call_failure(
             )),
         );
     }
-    failure
+    Some(match failure {
+        Some(failure) => Err(failure),
+        None => Ok((arguments, ret)),
+    })
 }
 
 // Only proven operator, trait and callable signature types use this check.

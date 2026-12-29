@@ -2194,12 +2194,12 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
             "fn main()->i64{let a=[9u8,32,8];let mut n=0i64;let b:Vec<u8>=a[{n+=1;1}..2].to_vec();n*10+b[0] as i64}",
             r#"fn to_vec(_: &[i64]) -> Vec<i64> { vec![99] }
                struct Score { value:i64 }
-               impl Score { fn to_vec(&self, n:i64) -> i64 { self.value+n } }
+               impl Score { fn to_vec<T>(&self, n:i64) -> i64 { self.value+n } }
                fn copy(s:&[i64]) -> Vec<i64> { s.to_vec() }
                fn main() -> i64 {
                    let a=[1,20,30]; let score=Score{value:18};
                    let mut b=copy(&a[1..]); b[0]=2;
-                   if a[3..].to_vec().is_empty() { a[1]+score.to_vec(b[0])+a.to_vec()[0]*2 } else { 0 }
+                   if a[3..].to_vec().is_empty() { a[1]+score.to_vec::<u8>(b[0])+a.to_vec()[0]*2 } else { 0 }
                }"#,
             "fn sum(s:&[i64])->i64{let mut n=0;for x in s[1..].iter(){n+=*x;}n}fn main()->i64{sum(&[9,17,25])}",
             "fn sum(s:&[i64])->i64{let mut n=0;for x in (&s[1..]).iter(){n+=*x;}n}fn main()->i64{sum(&[9,17,25])}",
@@ -13569,6 +13569,8 @@ fn rust_private_module_function_calls_refuse_after_root_binding() {
 #[test]
 fn rust_explicit_generic_calls_preserve_concrete_kinds_and_scopes() {
     for source in [
+        "struct Row{n:i64}impl Row{fn pick<T>(&self,v:T)->T{v}}fn main()->i64{let r=Row{n:7};r.pick::<u8>(20u8) as i64+r.pick(22i64)}",
+        "struct Row{n:i64}impl Row{fn read<T>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:21};Row::read::<bool>(&r)+r.read::<u8>()}",
         "type Byte=u8;fn choose<Byte>(value:Byte)->Byte{value}fn main()->i64{if choose::<u16>(65535u16)==65535u16 && Byte::MAX==255u8{42}else{7}}",
         "fn choose<T>(value:T)->T{value}fn main()->i64{if choose::<bool>(true){choose::<i64>(42)}else{7}}",
         "fn choose<T>(value:T)->T{value}fn outer<T>(value:T)->T{choose::<T>(value)}fn main()->i64{outer::<i64>(42)}",
@@ -13614,6 +13616,11 @@ fn rust_explicit_generic_calls_preserve_concrete_kinds_and_scopes() {
 #[test]
 fn rust_explicit_generic_type_errors_cannot_disappear_in_cold_branches() {
     for source in [
+        "struct Row{n:i64}impl Row{fn pick<T>(&self,v:T)->i64{self.n}}fn main()->i64{let r=Row{n:42};r.pick::<u8>(9i64)}",
+        "struct Row{n:i64}impl Row{fn read<T>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:42};r.read::<u8,bool>()}",
+        "struct Row{n:i64}impl Row{fn read<T>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:42};r.read()}",
+        "struct Row{n:i64}impl Row{fn read<T>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:42};Row::read::<u8>(r)}",
+        "trait Good{}struct Row{n:i64}impl Row{fn read<T:Good>(&self)->i64{self.n}}fn main()->i64{let r=Row{n:42};r.read::<u8>()}",
         "fn choose<T>(value:T)->T{value}fn main()->i64{choose::<u8>(65535u16) as i64}",
         "fn choose<T>(value:T)->T{value}fn main()->i64{if false{choose::<u8>(65535u16);}42}",
         "fn choose<T>(value:T)->T{value}fn main()->i64{choose::<u8,u16>(42u8) as i64}",
@@ -14661,6 +14668,7 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
         "fn iter(_a:Vec<i64>)->Vec<i64>{vec![9]}fn count(_a:Vec<i64>)->usize{99usize}fn main()->i64{let a:Vec<i64>=vec![1,2];40+a.iter().count() as i64}",
         "fn main()->i64{40+vec![1,2].iter::<>().count::<>() as i64}",
         "struct Rows{n:i64}impl Rows{fn iter(&self)->Rows{Rows{n:self.n+2}}fn count(&self)->i64{self.n}}fn main()->i64{let rows=Rows{n:40};rows.iter().count()}",
+        "struct Rows{n:i64}struct Cursor{n:i64}impl Rows{fn iter(&self)->Cursor{Cursor{n:self.n+2}}}impl Cursor{fn count<T>(self)->i64{self.n*2}}fn main()->i64{let rows=Rows{n:19};rows.iter().count::<u8>()}",
         "struct Rows{n:i64}impl Rows{fn iter<T>(self)->Rows{Rows{n:self.n+2}}fn count<U>(self)->i64{self.n}}fn main()->i64{let rows=Rows{n:40};rows.iter::<u8>().count::<u8>()}",
     ] {
         let path = temp_path("iter-count.rs");

@@ -2478,12 +2478,17 @@ impl TypeChecker {
             {
                 **callee = Expr::Ident("array-len".into());
             }
-            let inferred = resolved_arguments.as_deref().and_then(|arguments| {
+            let inferred = resolved_arguments.as_deref_mut().and_then(|arguments| {
+                if let Some(result) = rust_generics::bind_method(expr, arguments, facts) {
+                    scoped_result = Some(Some(result));
+                }
                 rust_generics::infer_call(expr, arguments, context, facts, env)
             });
             let mut typ = match inferred {
                 Some(Ok((arguments, result))) => {
-                    if let Expr::Call { callee, .. } = expr {
+                    if let Expr::Call { callee, .. } = expr
+                        && matches!(callee.as_ref(), Expr::Ident(_))
+                    {
                         **callee = Expr::Unary {
                             op: crate::core_ir::rust_generics::inferred_arguments(&arguments),
                             expr: Box::new(std::mem::replace(callee.as_mut(), Expr::UnitLit)),
@@ -2806,7 +2811,7 @@ impl TypeChecker {
         if let Expr::Call { callee, args } = expr
             && facts.unary_methods.is_none()
             && let Expr::Ident(name) = callee.as_ref()
-            && let Some((method, has_generic_args)) = crate::core_ir::receiver_method(name)
+            && let Some(method) = crate::core_ir::receiver_name(name)
             && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
         {
             let target = if let Typ::Named(owner) = &receiver {
@@ -2841,13 +2846,6 @@ impl TypeChecker {
                 }
             } else if let Some(target) = target {
                 **callee = Expr::Ident(target);
-            } else if sequence_method && has_generic_args {
-                **callee = Expr::Ident(
-                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
-                        "Rust sequence method `{method}` takes no generic arguments"
-                    ))
-                    .symbol(),
-                );
             } else if direct_iter_count
                 && let [Expr::Unary { op, expr: source }] = args.as_slice()
                 && op == crate::core_ir::rust_references::ITER_SHARED
@@ -3030,7 +3028,7 @@ impl TypeChecker {
         if let Expr::Call { callee, args } = expr
             && facts.unary_methods.is_none()
             && let Expr::Ident(name) = callee.as_mut()
-            && let Some((method, _)) = crate::core_ir::receiver_method(name)
+            && let Some(method) = crate::core_ir::receiver_name(name)
             && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
             && let Some(owner) = crate::core_ir::rust_references::receiver_identity(&receiver)
             && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)

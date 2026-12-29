@@ -2437,6 +2437,13 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 local_types.insert(pname.clone(), type_to_string(pty));
             }
             let mut body = lower_block_with_types(&f.block, &mut local_types);
+            if i.trait_.is_none()
+                && i.generics.params.is_empty()
+                && i.generics.where_clause.is_none()
+                && !f.sig.generics.params.is_empty()
+            {
+                mark_generic_template(&mut body, &f.sig.generics);
+            }
             if let Some((_, trait_path, _)) = &i.trait_
                 && let Some(failure) = type_aliases::trait_path_failure(trait_path)
             {
@@ -2680,7 +2687,20 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
         }
         Err(_) => {} // No source callable proof is preferable to a guessed ABI.
     }
-    if !f.sig.generics.params.is_empty() {
+    mark_generic_template(&mut body, &f.sig.generics);
+    let mut declaration = Decl::Function {
+        name,
+        params,
+        ret,
+        body,
+        type_params: vec![],
+    };
+    retain_generic_scope(&mut declaration, declared_type_parameters(&f.sig.generics));
+    declaration
+}
+
+fn mark_generic_template(body: &mut Vec<Stmt>, generics: &syn::Generics) {
+    if !generics.params.is_empty() {
         body.insert(
             0,
             Stmt::Expr(Expr::Unary {
@@ -2689,21 +2709,17 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
             }),
         );
     }
-    if f.sig.generics.where_clause.is_some()
-        || f.sig
-            .generics
-            .params
-            .iter()
-            .any(|parameter| match parameter {
-                syn::GenericParam::Type(parameter) => {
-                    !parameter.bounds.is_empty() || parameter.default.is_some()
-                }
-                _ => true,
-            })
+    if generics.where_clause.is_some()
+        || generics.params.iter().any(|parameter| match parameter {
+            syn::GenericParam::Type(parameter) => {
+                !parameter.bounds.is_empty() || parameter.default.is_some()
+            }
+            _ => true,
+        })
     {
         body.insert(
             0,
-            Stmt::Expr(if f.sig.generics.params.is_empty() {
+            Stmt::Expr(if generics.params.is_empty() {
                 Expr::Ident(
                     crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                         "concrete where-clause obligations require constraint resolution".into(),
@@ -2718,15 +2734,6 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
             }),
         );
     }
-    let mut declaration = Decl::Function {
-        name,
-        params,
-        ret,
-        body,
-        type_params: vec![],
-    };
-    retain_generic_scope(&mut declaration, declared_type_parameters(&f.sig.generics));
-    declaration
 }
 
 fn params_fallback_idx(pat: &syn::Pat) -> usize {
@@ -2786,6 +2793,27 @@ fn nominal_path_name(path: &syn::Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("::")
+}
+
+fn explicit_generic_target(name: String, arguments: &syn::AngleBracketedGenericArguments) -> Expr {
+    let types = arguments
+        .args
+        .iter()
+        .map(|argument| match argument {
+            syn::GenericArgument::Type(typ) => generic_argument_type(typ),
+            _ => Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "explicit lifetime and const arguments require generic constraint resolution"
+                    .into(),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>();
+    match types {
+        Ok(types) => Expr::Unary {
+            op: crate::core_ir::rust_generics::arguments(&types),
+            expr: Box::new(Expr::Ident(name)),
+        },
+        Err(failure) => Expr::Ident(failure.symbol()),
+    }
 }
 
 fn generic_argument_type(
@@ -5146,22 +5174,9 @@ fn lower_expr_with_types_inner(
                 && let Some(last) = scoped_path.segments.last()
                 && let syn::PathArguments::AngleBracketed(arguments) = &last.arguments
             {
-                let types = arguments.args.iter().map(|argument| match argument {
-                    syn::GenericArgument::Type(typ) => generic_argument_type(typ),
-                    _ => Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                        "explicit lifetime and const arguments require generic constraint resolution".into(),
-                    )),
-                }).collect::<Result<Vec<_>, _>>();
-                let types = match types {
-                    Ok(types) => types,
-                    Err(failure) => return Expr::Ident(failure.symbol()),
-                };
                 let mut owner = scoped_path.clone();
                 owner.segments.last_mut().unwrap().arguments = syn::PathArguments::None;
-                return Expr::Unary {
-                    op: crate::core_ir::rust_generics::arguments(&types),
-                    expr: Box::new(Expr::Ident(compact_rust_tokens(&owner))),
-                };
+                return explicit_generic_target(compact_rust_tokens(&owner), arguments);
             }
             let path = compact_rust_tokens(&scoped_path);
             Expr::Ident(if let Some(receiver) = &p.qself {
@@ -5502,39 +5517,28 @@ fn lower_expr_with_types_inner(
                 );
                 crate::core_ir::METHOD_PREFIX
             };
-            let method_name = if (pattern || m.method == "join") && m.turbofish.is_some() {
-                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
-                    "explicit Rust type for `{}` requires source proof",
-                    m.method
-                ))
-                .symbol()
-            } else {
-                let mut name = format!("{prefix}{}", m.method);
-                // Keep nominal methods distinct from the non-generic built-ins.
-                // Rust permits a late-bound lifetime on slice::iter with a warning.
-                if let Some(generics) = &m.turbofish
-                    && generics.args.iter().any(|arg| {
-                        m.method == "count"
-                            || m.method == "to_vec"
-                            || m.method == "as_deref"
-                            || (m.method == "iter"
-                                && !matches!(arg, syn::GenericArgument::Lifetime(_)))
-                    })
+            let mut name = format!("{prefix}{}", m.method);
+            if prefix == crate::core_ir::METHOD_PREFIX
+                && let Some(root) = crate::core_opt::place_root(&args[0])
+                && local_types
+                    .get(&format!("{LENGTH_LOCAL}{root}"))
+                    .is_some_and(|mode| mode == "mut")
+            {
+                name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
+            }
+            // Rust accepts an empty turbofish and a late-bound lifetime on slice::iter.
+            let callee = match &m.turbofish {
+                Some(arguments)
+                    if arguments.args.iter().any(|arg| {
+                        m.method != "iter" || !matches!(arg, syn::GenericArgument::Lifetime(_))
+                    }) =>
                 {
-                    name.push_str(crate::core_ir::METHOD_GENERIC_ARGS);
+                    explicit_generic_target(name, arguments)
                 }
-                if prefix == crate::core_ir::METHOD_PREFIX
-                    && let Some(root) = crate::core_opt::place_root(&args[0])
-                    && local_types
-                        .get(&format!("{LENGTH_LOCAL}{root}"))
-                        .is_some_and(|mode| mode == "mut")
-                {
-                    name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
-                }
-                name
+                _ => Expr::Ident(name),
             };
             Expr::Call {
-                callee: Box::new(Expr::Ident(method_name)),
+                callee: Box::new(callee),
                 args,
             }
         }
