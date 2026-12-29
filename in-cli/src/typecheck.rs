@@ -2637,13 +2637,27 @@ impl TypeChecker {
             });
             let mut typ = match inferred {
                 Some(Ok((arguments, result))) => {
-                    if let Expr::Call { callee, .. } = expr
-                        && matches!(callee.as_ref(), Expr::Ident(_))
-                    {
-                        **callee = Expr::Unary {
-                            op: crate::core_ir::rust_generics::inferred_arguments(&arguments),
-                            expr: Box::new(std::mem::replace(callee.as_mut(), Expr::UnitLit)),
-                        };
+                    if let Expr::Call { callee, .. } = expr {
+                        match callee.as_mut() {
+                            Expr::Ident(_) => {
+                                **callee = Expr::Unary {
+                                    op: crate::core_ir::rust_generics::inferred_arguments(
+                                        &arguments,
+                                    ),
+                                    expr: Box::new(std::mem::replace(
+                                        callee.as_mut(),
+                                        Expr::UnitLit,
+                                    )),
+                                };
+                            }
+                            Expr::Unary { op, .. }
+                                if !crate::core_ir::rust_generics::is_inferred(op) =>
+                            {
+                                // Completed placeholders still count toward explicit arity.
+                                *op = crate::core_ir::rust_generics::arguments(&arguments);
+                            }
+                            _ => {}
+                        }
                     }
                     Some(result)
                 }

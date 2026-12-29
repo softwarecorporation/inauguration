@@ -2801,6 +2801,7 @@ fn explicit_generic_target(name: String, arguments: &syn::AngleBracketedGenericA
         .args
         .iter()
         .map(|argument| match argument {
+            syn::GenericArgument::Type(syn::Type::Infer(_)) => Ok(Typ::Generic("_".into())),
             syn::GenericArgument::Type(typ) => generic_argument_type(typ),
             _ => Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                 "explicit lifetime and const arguments require generic constraint resolution"

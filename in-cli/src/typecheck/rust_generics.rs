@@ -66,16 +66,42 @@ pub(super) fn infer_call(
         return None;
     };
     let expected = context.expected();
-    let Expr::Ident(target) = callee.as_ref() else {
-        return explicit_call(callee, args, arguments, context, facts, env);
+    let (target, explicit) = match callee.as_ref() {
+        Expr::Ident(target) => (target, None),
+        Expr::Unary { op, expr } => {
+            let Expr::Ident(target) = expr.as_ref() else {
+                return None;
+            };
+            (target, Some(rust_generics::decode_arguments(op)?))
+        }
+        _ => return None,
     };
     if env.contains_key(target) {
         return None;
     }
-    let parameters = facts
-        .generic_parameters
-        .get(target)
-        .filter(|p| !p.is_empty())?;
+    let parameters = facts.generic_parameters.get(target)?;
+    let mut bindings = HashMap::new();
+    if let Some(types) = explicit {
+        if parameters.len() != types.len() {
+            return None;
+        }
+        // `_` leaves just this slot open. Supplied types must agree with
+        // every use, even when a different slot still needs inference.
+        for (name, typ) in parameters.iter().zip(&types) {
+            if matches!(typ, Typ::Generic(hole) if hole == "_") {
+                continue;
+            }
+            if !owned_type(typ, 0) {
+                return None;
+            }
+            bindings.insert(name.clone(), typ.clone());
+        }
+        if bindings.len() == types.len() {
+            return explicit_call(target, types, bindings, args, arguments, context, facts);
+        }
+    } else if parameters.is_empty() {
+        return None;
+    }
     let (signature, result) = facts.function_signature(target)?;
     if signature.len() != arguments.len() {
         return Some(Err(ResolutionFailure::Invalid(format!(
@@ -83,7 +109,6 @@ pub(super) fn infer_call(
         ))));
     }
     let names = parameters.iter().cloned().collect::<HashSet<_>>();
-    let mut bindings = HashMap::new();
     let mut failures = None;
     if let Some(expected) = expected {
         failures = crate::core_ir::type_proofs::prefer_failure(
@@ -108,24 +133,6 @@ pub(super) fn infer_call(
     if let Some(failure) = failures {
         return Some(Err(failure));
     }
-    let types = parameters
-        .iter()
-        .map(|name| bindings.get(name).cloned())
-        .collect::<Option<Vec<_>>>();
-    if types.is_none() && signature.first().is_some_and(|(name, _)| name == "self") {
-        return Some(Err(ResolutionFailure::Unsupported(format!(
-            "cannot infer type arguments for Rust method `{target}`"
-        ))));
-    }
-    let types = types?;
-    // Every actual must agree with the inferred substitution. Unknown evidence
-    // cannot be silently coerced just because another argument owns a width.
-    if arguments
-        .iter()
-        .any(|typ| typ.as_ref().is_none_or(|typ| !owned_type(typ, 0)))
-    {
-        return None;
-    }
     let mut projected = Decl::Function {
         name: "#inferred-result".into(),
         params: signature.to_vec(),
@@ -138,19 +145,40 @@ pub(super) fn infer_call(
     let Decl::Function { params, ret, .. } = projected else {
         unreachable!()
     };
+    let types = parameters
+        .iter()
+        .map(|name| bindings.get(name).cloned())
+        .collect::<Option<Vec<_>>>();
+    // If the signature is already concrete, a remaining parameter occurs
+    // nowhere that could infer it. Never let inlining drop that obligation.
+    if types.is_none()
+        && (signature.first().is_some_and(|(name, _)| name == "self")
+            || (owned_type(&ret, 0) && params.iter().all(|(_, t)| owned_type(t, 0))))
+    {
+        return Some(Err(ResolutionFailure::Unsupported(format!(
+            "cannot infer type arguments for Rust call `{target}`"
+        ))));
+    }
+    let types = types?;
     for (((_, declared), actual), arg) in params.iter().zip(arguments).zip(args) {
         if !owned_type(declared, 0) {
             return None;
         }
-        if let Some(actual) = actual {
-            let view = shared_call_argument(declared, actual, arg, &ret, context);
-            if !source_argument_agrees(declared, view.as_ref().unwrap_or(actual)) {
-                return Some(Err(source_conflict(
-                    declared,
-                    actual,
-                    "incompatible inferred Rust generic argument types".into(),
-                )));
-            }
+        // A literal can take a width from this specialization. A canonical
+        // integer carrier by itself is not evidence of an unsuffixed literal.
+        if matches!(arg, Expr::Unary { op, .. } if op == "rust-integer-literal")
+            && matches!(declared, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
+        {
+            continue;
+        }
+        let actual = actual.as_ref().filter(|typ| owned_type(typ, 0))?;
+        let view = shared_call_argument(declared, actual, arg, &ret, context);
+        if !source_argument_agrees(declared, view.as_ref().unwrap_or(actual)) {
+            return Some(Err(source_conflict(
+                declared,
+                actual,
+                "incompatible inferred Rust generic argument types".into(),
+            )));
         }
     }
     Some(Ok((types, ret)))
@@ -234,38 +262,20 @@ fn shared_call_argument(
 // Explicit arguments remain authoritative. Check source arguments and the
 // result destination before erasure, without replacing explicit substitutions.
 fn explicit_call(
-    callee: &Expr,
+    target: &str,
+    arguments: Vec<Typ>,
+    bindings: HashMap<String, Typ>,
     args: &[Expr],
     actuals: &[Option<Typ>],
     context: super::ValueContext<'_>,
     facts: &super::Facts,
-    env: &HashMap<String, Typ>,
 ) -> Option<Result<(Vec<Typ>, Typ), ResolutionFailure>> {
-    let Expr::Unary { op, expr } = callee else {
-        return None;
-    };
-    let arguments = rust_generics::decode_arguments(op)?;
-    let Expr::Ident(target) = expr.as_ref() else {
-        return None;
-    };
-    if env.contains_key(target) {
-        return None;
-    }
-    let parameters = facts.generic_parameters.get(target)?;
-    if parameters.len() != arguments.len() || arguments.iter().any(|typ| !owned_type(typ, 0)) {
-        return None;
-    }
     let (signature, result) = facts.function_signature(target)?;
     if signature.len() != actuals.len() {
         return Some(Err(ResolutionFailure::Invalid(format!(
             "generic call `{target}` has incompatible argument count"
         ))));
     }
-    let bindings = parameters
-        .iter()
-        .cloned()
-        .zip(arguments.iter().cloned())
-        .collect();
     let mut projected = Decl::Function {
         name: "#explicit-call".into(),
         params: signature.to_vec(),

@@ -13739,6 +13739,33 @@ fn rust_private_module_function_calls_refuse_after_root_binding() {
 }
 
 #[test]
+fn rust_explicit_placeholders_infer_only_the_missing_type_arguments() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn first<T>(x:T,_y:T)->T{x}fn keep<A,B>(x:B)->B{x}fn main()->i64{let n:u8=first::<_>(17,5u8);keep::<bool,_>(25i64)+n as i64}",
+        ),
+        (
+            true,
+            "struct Row{n:i64}impl Row{fn pick<A,B>(&self,_a:A,b:B)->B{b}}fn main()->i64{let r=Row{n:3};r.pick::<u8,_>(7,17i64)+Row::pick::<_,i64>(&r,true,25i64)}",
+        ),
+        (false, "fn keep<A,B>(x:B)->B{x}fn main()->i64{keep(42i64)}"),
+        (
+            false,
+            "fn keep<A,B>(x:B)->B{x}fn main()->i64{keep::<_,i64>(42i64)}",
+        ),
+        (
+            false,
+            "fn first<T>(x:T,_y:T)->T{x}fn main()->i64{first::<_>(256,3u8) as i64}",
+        ),
+        (
+            false,
+            "struct Row{n:i64}impl Row{fn pick<A,B>(&self,_a:A,b:B)->B{b}}fn main()->i64{let r=Row{n:3};if false{(&r).pick::<u8,_>(7u16,42i64);}42}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_explicit_generic_calls_preserve_concrete_kinds_and_scopes() {
     for source in [
         r#"fn size<T>(s:&str,n:T)->i64{s.len() as i64}fn main()->i64{let text="abc".to_string();let alias=&text;size::<u8>(&text,7u8)*10+size(alias,4i64)*4}"#,
