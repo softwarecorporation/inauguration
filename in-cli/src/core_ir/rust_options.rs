@@ -441,9 +441,14 @@ fn deref_value(owner: &str, result: &Typ) -> Option<Expr> {
     })
 }
 
-/// Only the chain consumed by a proven use may borrow. Preserve the tag and
-/// stage both eager arguments once, in source order, even when Some wins.
-pub(crate) fn string_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Option<Typ> {
+pub(crate) fn copy_scalar(typ: &Typ) -> bool {
+    matches!(typ, Typ::Bool)
+        || matches!(typ, Typ::Named(name) if super::rust_integer_type_name(name).is_some())
+}
+
+/// The caller proves a scalar Option or a non-escaping view. Stage both
+/// eager arguments once, in source order, even when Some wins.
+pub(crate) fn permitted_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Option<Typ> {
     let Expr::Call { callee, args } = expr else {
         return None;
     };
@@ -480,17 +485,20 @@ pub(crate) fn string_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Optio
             let Typ::Named(name) = receiver else {
                 return None;
             };
-            let view = payload(name).filter(is_str_ref)?;
+            let item = payload(name).filter(|item| is_str_ref(item) || copy_scalar(item))?;
             let (present, output) = if method == "or" {
                 (Expr::Ident(local.into()), receiver.clone())
             } else {
-                (field(local, "value"), view)
+                (field(local, "value"), item)
             };
-            if fallback != &output {
+            if fallback != &output
+                && !(matches!(&output, Typ::Named(kind) if super::rust_integer_type_name(kind).is_some())
+                    && unsuffixed_integer_literal(&args[1]))
+            {
                 return None;
             }
             body.push(Stmt::Let(local.into(), None, args.remove(0)));
-            // Folding a named &str constant can leave a bare text literal.
+            // Keep the destination for unsuffixed integers and folded text literals.
             body.push(Stmt::Let(
                 "#option-fallback".into(),
                 Some(output.clone()),
@@ -514,16 +522,47 @@ pub(crate) fn string_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Optio
     Some(output)
 }
 
-pub(crate) fn i64_bound(expr: &Expr) -> bool {
-    matches!(expr, Expr::Ident(name) if matches!(name.rsplit_once("::"), Some((I64, "MIN" | "MAX"))))
+/// `bool::then_some` evaluates its argument even for a false receiver. Store
+/// both expressions in order; only Copy scalars need no drop on that path.
+pub(crate) fn then_some(expr: &mut Expr, arguments: &[Option<Typ>]) -> Option<Typ> {
+    let [Some(Typ::Bool), Some(item)] = arguments else {
+        return None;
+    };
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let Expr::Ident(name) = callee.as_ref() else {
+        return None;
+    };
+    if super::receiver_name(name) != Some("then_some") || args.len() != 2 || !copy_scalar(item) {
+        return None;
+    }
+    let Typ::Named(owner) = typ(item.clone()) else {
+        return None;
+    };
+    *expr = Expr::StructInit {
+        name: owner.clone(),
+        fields: vec![
+            ("tag".into(), args.remove(0)),
+            ("value".into(), args.remove(0)),
+        ],
+    };
+    Some(Typ::Named(owner))
 }
 
-// Only an unsuffixed literal can acquire i64 from a proven destination.
-pub(crate) fn contextual_i64_literal(expr: &Expr) -> bool {
+pub(crate) fn integer_bound(expr: &Expr) -> Option<&str> {
+    let Expr::Ident(name) = expr else { return None };
+    let (owner, "MIN" | "MAX") = name.rsplit_once("::")? else {
+        return None;
+    };
+    super::rust_integer_type_name(owner).map(|_| owner)
+}
+
+pub(crate) fn unsuffixed_integer_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Unary { op, .. } if op == "rust-integer-literal")
 }
 
-pub(crate) enum CheckedI64 {
+pub(crate) enum CheckedInteger {
     Neg,
     Add,
     Sub,
@@ -532,7 +571,7 @@ pub(crate) enum CheckedI64 {
     Rem,
 }
 
-impl CheckedI64 {
+impl CheckedInteger {
     pub(crate) fn parse(method: &str) -> Option<Self> {
         Some(match method {
             "checked_neg" => Self::Neg,
@@ -565,44 +604,48 @@ fn checked_negation(owner: &str, operand: Expr) -> (Expr, Expr) {
 
 /// The frontend proves the primitive owner before Result storage is erased.
 /// Check the scoped operand widths as well, before replacing the call.
-pub(crate) fn checked_i64_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Option<Typ> {
+pub(crate) fn checked_integer_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Option<Typ> {
     let Expr::Call { callee, args } = expr else {
         return None;
     };
     let Expr::Ident(target) = callee.as_ref() else {
         return None;
     };
-    let (I64, method) = target.rsplit_once("::")? else {
-        return None;
-    };
-    let method = CheckedI64::parse(method)?;
+    let (owner, method) = target.rsplit_once("::")?;
+    let kind = super::rust_integer_type_name(owner)?;
+    let unsigned = kind.starts_with('u');
+    let method = CheckedInteger::parse(method)?;
     if args.len() != 1 + method.rhs_count() || arguments.len() != args.len() {
         return None;
     }
-    let signed = Typ::Named(I64.into());
+    let operand = Typ::Named(owner.into());
     for (index, (arg, actual)) in args.iter().zip(arguments).enumerate() {
-        if actual.as_ref() != Some(&signed)
-            && !i64_bound(arg)
-            && !(index == 1 && contextual_i64_literal(arg))
+        if actual.as_ref() != Some(&operand)
+            && integer_bound(arg) != Some(owner)
+            && !(index == 1 && unsuffixed_integer_literal(arg))
         {
             return None;
         }
     }
-    let Typ::Named(result) = typ(signed.clone()) else {
+    let Typ::Named(result) = typ(operand.clone()) else {
         return None;
     };
     let left = "#checked-left";
     let right = "#checked-right";
-    let mut body = vec![Stmt::Let(left.into(), Some(signed.clone()), args.remove(0))];
-    if let Some(operand) = args.pop() {
-        body.push(Stmt::Let(right.into(), Some(signed), operand));
+    let mut body = vec![Stmt::Let(
+        left.into(),
+        Some(operand.clone()),
+        args.remove(0),
+    )];
+    if let Some(rhs) = args.pop() {
+        body.push(Stmt::Let(right.into(), Some(operand), rhs));
     }
     let lhs = || Expr::Ident(left.into());
     let rhs = || Expr::Ident(right.into());
-    let min = || Expr::Ident(format!("{I64}::MIN"));
-    let max = || Expr::Ident(format!("{I64}::MAX"));
+    let min = || Expr::Ident(format!("{owner}::MIN"));
+    let max = || Expr::Ident(format!("{owner}::MAX"));
     let literal = |n| Expr::Unary {
-        op: "rust-integer-literal-i64".into(),
+        op: format!("rust-integer-literal-{kind}"),
         expr: Box::new(Expr::IntLit(n)),
     };
     let binary = |op: &str, a, b| Expr::Binary {
@@ -616,10 +659,16 @@ pub(crate) fn checked_i64_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> 
         else_expr: Box::new(no),
     };
     let (fits, answer) = match method {
-        CheckedI64::Neg => checked_negation(I64, lhs()),
-        CheckedI64::Add | CheckedI64::Sub => {
+        CheckedInteger::Neg if unsigned => (binary("==", lhs(), literal(0)), literal(0)),
+        CheckedInteger::Neg => checked_negation(owner, lhs()),
+        CheckedInteger::Add if unsigned => (
+            binary("<=", lhs(), binary("-", max(), rhs())),
+            binary("+", lhs(), rhs()),
+        ),
+        CheckedInteger::Sub if unsigned => (binary(">=", lhs(), rhs()), binary("-", lhs(), rhs())),
+        CheckedInteger::Add | CheckedInteger::Sub => {
             // Shift only the bound that stays representable. Never negate MIN.
-            let (sign, shift, op) = if matches!(method, CheckedI64::Add) {
+            let (sign, shift, op) = if matches!(method, CheckedInteger::Add) {
                 (">=", "-", "+")
             } else {
                 ("<", "+", "-")
@@ -631,7 +680,15 @@ pub(crate) fn checked_i64_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> 
             );
             (fits, binary(op, lhs(), rhs()))
         }
-        CheckedI64::Mul => {
+        CheckedInteger::Mul if unsigned => (
+            binary(
+                "||",
+                binary("==", rhs(), literal(0)),
+                binary("<=", lhs(), binary("/", max(), rhs())),
+            ),
+            binary("*", lhs(), rhs()),
+        ),
+        CheckedInteger::Mul => {
             // Divide MIN only by a positive factor. With two negatives, MAX / rhs
             // truncates toward zero to the smallest permissible left factor.
             let positive_rhs = choose(
@@ -655,18 +712,21 @@ pub(crate) fn checked_i64_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> 
             );
             (fits, binary("*", lhs(), rhs()))
         }
-        CheckedI64::Div | CheckedI64::Rem => {
+        CheckedInteger::Div | CheckedInteger::Rem => {
             // Rust rejects MIN % -1 just like MIN / -1, even though the remainder is zero.
-            let fits = binary(
-                "&&",
-                binary("!=", rhs(), literal(0)),
-                binary(
-                    "||",
-                    binary("!=", lhs(), min()),
-                    binary("!=", rhs(), literal(-1)),
-                ),
-            );
-            let op = if matches!(method, CheckedI64::Div) {
+            let mut fits = binary("!=", rhs(), literal(0));
+            if !unsigned {
+                fits = binary(
+                    "&&",
+                    fits,
+                    binary(
+                        "||",
+                        binary("!=", lhs(), min()),
+                        binary("!=", rhs(), literal(-1)),
+                    ),
+                );
+            }
+            let op = if matches!(method, CheckedInteger::Div) {
                 "/"
             } else {
                 "%"

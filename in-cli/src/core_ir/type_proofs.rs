@@ -208,6 +208,13 @@ pub(crate) fn metadata_present(decls: &[super::Decl], mode: MetadataKind) -> boo
             {
                 return true;
             }
+            Expr::Ident(name)
+                if mode == MetadataKind::RustFixedArrays
+                    && (super::rust_arrays::is_byte_copy(name)
+                        || super::receiver_name(name) == Some("to_le_bytes")) =>
+            {
+                return true;
+            }
             Expr::Unary { op, .. }
                 if mode == MetadataKind::RustFixedArrays
                     && (super::rust_arrays::value_length(op).is_some()

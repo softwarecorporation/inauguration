@@ -2071,6 +2071,199 @@ fn rust_option_and_then_checked_neg_requires_the_exact_signed_item() {
 }
 
 #[test]
+fn rust_vector_word_appends_evaluate_once_and_grow_the_callers_header() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "static mut CALLS:i64=0;
+             fn word()->i32{unsafe{CALLS+=1;}-128}
+             fn emit(dst:&mut Vec<u8>, value:u16){dst.extend_from_slice(&value.to_le_bytes());}
+             fn bytes()->Vec<u8>{let mut code=Vec::with_capacity(1);code.push(13);
+                 emit(&mut code,0x2a00);code.extend_from_slice(&word().to_le_bytes());code}
+             fn main()->i64{let v=bytes();if v.len()==7 && v[0]==13 && v[1]==0 && v[3]==128
+                 && v[6]==255 && unsafe{CALLS}==1 {v[2]as i64}else{0}}",
+        ),
+        (
+            true,
+            "struct Buffer { bytes: Vec<u8> }
+             impl Buffer {fn emit(&mut self,n:u32){self.bytes.extend_from_slice(&n.to_le_bytes());}}
+             fn main()->i64{let mut b=Buffer{bytes:Vec::with_capacity(1)};
+                 b.emit(0x80012a03);b.emit(0x04050607);
+                 if b.bytes.len()==8 && b.bytes[3]==128 && b.bytes[4]==7 && b.bytes[7]==4
+                 {b.bytes[1]as i64}else{0}}",
+        ),
+        (
+            false,
+            "struct Buffer{bytes:Vec<u8>}
+             impl Buffer{fn emit(&self,n:u32){self.bytes.extend_from_slice(&n.to_le_bytes());}}
+             fn main()->i64{let b=Buffer{bytes:Vec::new()};b.emit(1);42}",
+        ),
+        (
+            false,
+            "struct Buffer{bytes:Vec<u8>}
+             impl Buffer{fn emit(&mut self,n:u32){self.bytes.extend_from_slice(&n.to_le_bytes());}}
+             fn main()->i64{let mut b=Buffer{bytes:vec![42u8]};let first=&b.bytes[0];
+                 b.emit(1);*first as i64}",
+        ),
+        (
+            false,
+            "struct Buffer{bytes:Vec<u8>}
+             fn main()->i64{let mut b=Buffer{bytes:vec![42u8]};let first=&b.bytes[0];
+                 b.bytes.push(7);*first as i64}",
+        ),
+        (
+            false,
+            "struct Buffer{bytes:Vec<u8>}
+             fn main()->i64{let mut b=Buffer{bytes:vec![42u8]};let first=&b.bytes[0];
+                 b.bytes[0]=23;*first as i64}",
+        ),
+        (
+            true,
+            "struct Buffer{bytes:Vec<u8>,extra:Vec<u8>}
+             fn main()->i64{let mut b=Buffer{bytes:vec![42u8],extra:vec![21u8]};
+                 let first=&b.bytes[0];b.extra.push(7);let n=*first;b.bytes[0]=23;n as i64}",
+        ),
+        (
+            false,
+            "fn main()->i64{let v:Vec<u8>=Vec::new();v.extend_from_slice(&1u32.to_le_bytes());42}",
+        ),
+        (
+            false,
+            "fn main()->i64{let mut v:Vec<i8>=Vec::new();v.extend_from_slice(&1u32.to_le_bytes());42}",
+        ),
+        (
+            false,
+            "fn main()->i64{let mut v=vec![42u8];let x=&v[0];v.extend_from_slice(&1u32.to_le_bytes());*x as i64}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_slice_extension_preserves_the_source_and_updates_the_owner() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Emitter{bytes:Vec<u8>}
+             impl Emitter{fn emit(&mut self,bytes:&[u8]){self.bytes.extend_from_slice(bytes);}}
+             fn main()->i64{let mut e=Emitter{bytes:vec![97u8]};let bytes=[0u8,255,2,3,4,5,6,7,8,42];
+                  let empty:[u8;0]=[];e.emit(&bytes);e.emit(&[]);e.emit(&empty);e.emit(&bytes);
+                  if e.bytes.len()==21 && e.bytes[0]==97 && e.bytes[2]==255 && e.bytes[11]==0
+                     && bytes[9]==42 {e.bytes[20] as i64}else{0}}",
+        ),
+        (
+            false,
+            "struct Emitter{bytes:Vec<u8>}
+             impl Emitter{fn emit(&mut self,bytes:&[u8]){self.bytes.extend_from_slice(bytes);}}
+             fn main()->i64{let mut e=Emitter{bytes:Vec::new()};e.emit(&[1i16]);42}",
+        ),
+        (
+            false,
+            "struct Emitter{bytes:Vec<u8>}
+             impl Emitter{fn emit(&mut self,bytes:&[u8]){self.bytes.extend_from_slice(bytes);}}
+             fn main()->i64{let mut e=Emitter{bytes:Vec::new()};e.emit([1u8]);42}",
+        ),
+        (
+            false,
+            "struct Emitter{bytes:Vec<u8>}
+             impl Emitter{fn emit(&mut self,bytes:&[i8]){self.bytes.extend_from_slice(bytes);}}
+             fn main()->i64{let mut e=Emitter{bytes:Vec::new()};e.emit(&[2i8]);42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_vector_byte_patches_preserve_adjacent_values_and_check_source_types() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Buffer { bytes: Vec<u8> }
+             impl Buffer {
+                 fn patch(&mut self, off:u32, value:u32) {
+                     let data=value.to_le_bytes();
+                     self.bytes[off as usize..off as usize+4].copy_from_slice(&data);
+                 }
+                 fn tag(&mut self, i:usize, value:i16) {
+                     self.bytes[i..i+2].copy_from_slice(&value.to_le_bytes());
+                 }
+             }
+             fn main()->i64{let mut b=Buffer{bytes:vec![13u8,12,11,10,9,8,7,6]};
+                 b.patch(1,0x812a0304);b.tag(5,-2);
+                 if b.bytes.len()==8 && b.bytes[0]==13 && b.bytes[1]==4 && b.bytes[2]==3
+                     && b.bytes[4]==129 && b.bytes[5]==254 && b.bytes[6]==255 && b.bytes[7]==6
+                 {b.bytes[3]as i64}else{0}}",
+        ),
+        (
+            false,
+            "struct Buffer{bytes:Vec<u8>}
+             impl Buffer{fn patch(&self,x:u16){self.bytes[0..2].copy_from_slice(&x.to_le_bytes());}}
+             fn main()->i64{let b=Buffer{bytes:vec![0u8,1]};b.patch(4);42}",
+        ),
+        (
+            false,
+            "struct Buffer{bytes:Vec<u8>}
+             impl Buffer{fn patch(&mut self,i:u32,x:u16){self.bytes[i..i+2].copy_from_slice(&x.to_le_bytes());}}
+             fn main()->i64{let mut b=Buffer{bytes:vec![0u8,1]};b.patch(0,4);42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_scalar_option_fallback_checks_width_and_runs_after_the_receiver() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "static mut TRACE:i64=0;
+             fn sib(base:u8)->Option<u8>{unsafe{TRACE=TRACE*10+4;}if base==4{Some(0x24)}else{None}}
+             fn other()->u8{unsafe{TRACE=TRACE*10+2;}6}
+             fn main()->i64{let b=sib(4).unwrap_or(other());let c=sib(1).unwrap_or(6);
+                 if unsafe{TRACE}==424 {b as i64+c as i64}else{1}}",
+        ),
+        (
+            false,
+            "fn f(n:Option<u8>)->u8{n.unwrap_or(42u16)}fn main()->i64{f(Some(42))as i64}",
+        ),
+        (
+            false,
+            "fn f(n:Option<u8>)->u8{n.unwrap_or(256)}fn main()->i64{f(Some(42))as i64}",
+        ),
+        (
+            false,
+            "fn f()->Result<Option<u8>,i64>{Ok(Some(42))}fn main()->i64{f().unwrap_or(7)as i64}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_checked_offsets_use_the_source_width_and_signedness() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn end(base: usize, count: usize) -> Option<usize> {
+                   let bytes = count.checked_mul(8)?;
+                   base.checked_add(bytes)
+               }
+               fn main() -> i64 {
+                   if end(1, usize::MAX).is_some() || end(usize::MAX, 1).is_some() { return 1; }
+                   if 0usize.checked_sub(1).is_some() || u8::MAX.checked_add(1).is_some() { return 2; }
+                   if i16::MIN.checked_rem(-1).is_some() || i8::MIN.checked_neg().is_some() { return 3; }
+                   let Some(max) = end(usize::MAX, 0) else { return 4; };
+                   let Some(q) = u64::MAX.checked_div(2) else { return 5; };
+                   if max != usize::MAX || q != 9223372036854775807u64 { return 6; }
+                   let Some(offset) = end(2, 5) else { return 7; }; offset as i64
+               }"#,
+        ),
+        (
+            false,
+            "fn end(base:usize,n:u64)->Option<usize>{base.checked_add(n)}fn main()->i64{let _=end(41,1);42}",
+        ),
+        (
+            false,
+            "fn f()->Result<usize,u8>{Ok(42)}fn main()->i64{let _=f().checked_sub(1);42}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_checked_i64_methods_guard_arithmetic_and_propagate_none() {
     check_rust_execution_cases(&[
         (
@@ -3262,6 +3455,47 @@ fn rust_borrowed_text_consumers_require_the_source_result_destination() {
             "fn plan(h:Option<&str>)->Result<i64,i64>{Ok(42)}
              fn pass(h:Option<String>)->Result<i64,i64>{let moved=h;plan(h.as_deref())}
              fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_index_parsing_retains_the_target_width_and_eager_option_argument() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn length(op:&str)->Option<usize>{
+                   let digits=op.strip_prefix("array:")?;
+                   let n:usize=digits.parse().ok()?;
+                   (digits==n.to_string()).then_some(n)
+               }
+               fn score(op:&str)->i64{match length(op){Some(n)=>n as i64,None=>3}}
+               fn main()->i64{score("array:36")+score("array:036")+score("array:+1")+score("array:0")}"#,
+        ),
+        (
+            true,
+            r#"fn read(s:&str)->Option<usize>{s.parse::<usize>().ok()}
+               fn main()->i64{
+                   let a=match read("+42"){Some(n)=>n as i64,None=>1};
+                   match read("18446744073709551616"){Some(_)=>7,None=>a}
+               }"#,
+        ),
+        (
+            true,
+            r#"static mut TRACE:i64=0;
+               fn flag()->bool{unsafe{TRACE=TRACE*10+4;}false}
+               fn arg()->i64{unsafe{TRACE=TRACE*10+2;}7}
+               fn main()->i64{match flag().then_some(arg()){Some(_)=>9,None=>unsafe{TRACE}}}"#,
+        ),
+        (
+            false,
+            r#"fn read(s:&str)->Option<u64>{s.parse::<usize>().ok()}
+               fn main()->i64{let n=read("42");42}"#,
+        ),
+        (
+            false,
+            r#"fn invalid(n:usize)->Option<u64>{true.then_some(n)}
+               fn main()->i64{let v=invalid(3);42}"#,
         ),
     ]);
 }
@@ -9976,6 +10210,34 @@ fn owned_rust_compile_time_constants_copy_values_at_use() {
         assert!(report.success, "{source}: {report:?}");
         assert_eq!(report.eval_result, Some(expected), "{source}");
     }
+}
+
+#[test]
+fn rust_tuple_source_types_do_not_depend_on_other_float_functions() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn score(t:&str)->f64{
+                   match t.split_once(':'){
+                       Some(p)=>if p.0=="π" && p.1=="x"{32.5}else{0.0},
+                       None=>9.5
+                   }
+               }
+               fn main()->i64{(score("π:x") + score("π")) as i64}"#,
+        ),
+        (
+            true,
+            "fn pair()->(u8,i32){(40u8,2)} fn main()->i64{let p=pair();p.0 as i64+p.1 as i64}",
+        ),
+        (
+            false,
+            "fn pair()->(u8,i32){(40u8,2u32)} fn main()->i64{let p=pair();p.0 as i64+p.1 as i64}",
+        ),
+        (
+            false,
+            "fn pair()->(f32,i32){(40.0,2u32)} fn main()->i64{let p=pair();p.0 as i64+p.1 as i64}",
+        ),
+    ]);
 }
 
 #[test]

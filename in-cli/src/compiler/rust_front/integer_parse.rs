@@ -2,6 +2,8 @@
 use super::*;
 
 pub(super) const U64_PARSE: &str = "#rust-parse-u64";
+pub(super) const USIZE_OPTION: &str = "#rust-parse-usize-option";
+pub(super) const USIZE_TEXT: &str = "#rust-format-usize";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
 pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
 pub(crate) const REPLACE: &str = "#rust-str-replace";
@@ -28,6 +30,39 @@ pub(crate) fn first_line_source(expr: &mut Expr) -> Option<&mut Expr> {
     Some(call)
 }
 
+/// Only a typed destination of `?` can supply an omitted parse argument here.
+pub(super) fn usize_source(expr: &mut Expr, inferred: bool) -> Option<&mut Expr> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let Expr::Ident(ok) = callee.as_ref() else {
+        return None;
+    };
+    if crate::core_ir::receiver_name(ok) != Some("ok") {
+        return None;
+    }
+    let [Expr::Call { callee, args }] = args.as_mut_slice() else {
+        return None;
+    };
+    let method = match callee.as_ref() {
+        Expr::Ident(name) if inferred => name,
+        Expr::Unary { op, expr }
+            if matches!(crate::core_ir::rust_generics::decode_arguments(op)?.as_slice(),
+                [Typ::Named(name)] if name == "#rust-integer-usize") =>
+        {
+            let Expr::Ident(name) = expr.as_ref() else {
+                return None;
+            };
+            name
+        }
+        _ => return None,
+    };
+    let [text] = args.as_mut_slice() else {
+        return None;
+    };
+    (crate::core_ir::receiver_name(method) == Some("parse")).then_some(text)
+}
+
 pub(super) fn unmaterialized_result() -> Expr {
     Expr::Ident(
         crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
@@ -39,6 +74,8 @@ pub(super) fn unmaterialized_result() -> Expr {
 
 pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut needed = false;
+    let mut parse_index = false;
+    let mut format_index = false;
     let mut split = false;
     let mut replace = false;
     let mut first_line = false;
@@ -46,6 +83,8 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
         first_line = first_line || first_line_source(expr).is_some();
         if let Expr::Ident(name) = expr {
             needed |= name == U64_PARSE;
+            parse_index |= name == USIZE_OPTION;
+            format_index |= name == USIZE_TEXT;
             replace |= crate::core_ir::receiver_name(name) == Some("replace");
             split |= matches!(
                 crate::core_ir::receiver_name(name)
@@ -145,6 +184,47 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
         "#,
         )?;
     }
+    if parse_index {
+        // Keep the target's usize bound even when the compiler runs on a wider host.
+        add_helper(
+            module,
+            USIZE_OPTION,
+            r#"
+        fn parse_index(text: &str) -> Option<usize> {
+            let length = text.len();
+            if length == 0 { return None; }
+            let mut i: usize = 0;
+            if __in_str_byte(text, 0) == 43 { i = 1; }
+            if i == length { return None; }
+            let mut value: usize = 0;
+            while i < length {
+                let byte = __in_str_byte(text, i);
+                if byte < 48 || byte > 57 { return None; }
+                let digit = (byte - 48) as usize;
+                if value > (usize::MAX - digit) / 10 { return None; }
+                value = value * 10 + digit;
+                i += 1;
+            }
+            Some(value)
+        }
+        "#,
+        )?;
+    }
+    if format_index {
+        // The native formatter is signed. For the high half, format the
+        // quotient (which fits) and append its one remaining decimal digit.
+        add_helper(
+            module,
+            USIZE_TEXT,
+            r#"
+        fn format_index(value: usize) -> String {
+            if value <= isize::MAX as usize { return __in_format_signed(value as isize); }
+            __in_str_concat(__in_format_signed((value / 10) as isize),
+                            __in_format_signed((value % 10) as isize))
+        }
+        "#,
+        )?;
+    }
     if !needed {
         return Ok(());
     }
@@ -196,6 +276,7 @@ fn add_helper(module: &mut UnifiedModule, target: &str, source: &str) -> Result<
             match name.as_str() {
                 "__in_str_byte" => *name = STR_BYTE.into(),
                 "__in_str_concat" => *name = "str-concat".into(),
+                "__in_format_signed" => *name = "to-string".into(),
                 "__in_parse_panic" => *name = crate::core_ir::COMPILER_UNREACHABLE.into(),
                 _ => {}
             }

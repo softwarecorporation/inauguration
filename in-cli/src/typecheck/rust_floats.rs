@@ -1203,9 +1203,11 @@ pub(super) fn finish_value_with_actual(
         .filter(|typ| structural_source(typ))
     {
         constrain_result(checker, expr, context, facts, env);
-    }
-    if let Some(tuple) = finish_tuple(checker, expr, expected, facts, env, policy, &resolved) {
-        return Some(tuple);
+        // A float elsewhere in the module must not reinterpret non-float
+        // tuple fields, such as the storage behind a borrowed string view.
+        if let Some(tuple) = finish_tuple(checker, expr, expected, facts, env, policy, &resolved) {
+            return Some(tuple);
+        }
     }
     if let Some(aggregate) =
         finish_aggregate(checker, expr, expected, facts, env, policy, &resolved)

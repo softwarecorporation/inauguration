@@ -6,6 +6,7 @@ use crate::core_ir::{MatchPattern, rust_options, rust_references};
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Loan {
     source: String,
+    field: Option<String>,
     holder: String,
     exclusive: bool,
 }
@@ -78,12 +79,53 @@ fn array_borrow(typ: &Typ) -> Option<bool> {
     matches!(view.referent, Typ::Array(_)).then_some(view.mutable)
 }
 
+fn mutable_record(typ: &Typ) -> bool {
+    matches!(typ, Typ::Named(name) if rust_references::decode(name)
+        .is_some_and(|r| r.mutable && matches!(r.referent, Typ::Named(_))))
+}
+
+fn mutates_place(name: &str) -> bool {
+    matches!(
+        name,
+        "vector-push"
+            | "vector-extend"
+            | "vector-clear"
+            | crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
+            | crate::core_ir::INDEX_MODIFY_VALUE_FIRST
+            | crate::core_ir::INDEX_MODIFY_PLACE_FIRST
+            | crate::core_ir::FIELD_MODIFY_VALUE_FIRST
+            | crate::core_ir::FIELD_MODIFY_PLACE_FIRST
+    )
+}
+
+// Sibling fields are disjoint, but an index can alias any other index.
+fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
+    match expr {
+        Expr::Ident(name) => Some((name, None)),
+        Expr::Field { base, name } => {
+            let (root, field) = borrowed_place(base)?;
+            Some((root, field.or(Some(name))))
+        }
+        Expr::Unary { expr, .. } | Expr::Index { base: expr, .. } => borrowed_place(expr),
+        Expr::Call { callee, args }
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+                && let [place] = args.as_slice() =>
+        {
+            borrowed_place(place)
+        }
+        _ => None,
+    }
+}
+
 impl State<'_> {
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
-    fn access(&mut self, source: &str, write: bool) {
+    fn access(&mut self, source: &str, field: Option<&str>, write: bool) {
         for loan in &self.flow.loans {
-            if loan.source == source && (write || loan.exclusive) {
+            if loan.source == source
+                && (write || loan.exclusive)
+                && !matches!((field, loan.field.as_deref()), (Some(a), Some(b)) if a != b)
+            {
                 self.flow.unreadable.insert(loan.holder.clone());
             }
         }
@@ -122,7 +164,7 @@ impl State<'_> {
                     .get(source)
                     .is_some_and(|t| consumes_value(t, facts)) =>
             {
-                self.access(source, true);
+                self.access(source, None, true);
                 self.flow.unreadable.insert(source.clone());
             }
             _ => {
@@ -184,7 +226,7 @@ impl State<'_> {
                     && mutable
                     && let Expr::Ident(id) = inner
                 {
-                    self.access(id, true);
+                    self.access(id, None, true);
                     self.flow.unreadable.insert(id.clone());
                     return;
                 }
@@ -193,19 +235,21 @@ impl State<'_> {
             Expr::Call { args, .. } if args.len() == 1 => &args[0],
             _ => return,
         };
-        let Some(root) = crate::core_opt::place_root(source) else {
+        let Some((root, field)) = borrowed_place(source) else {
             return;
         };
         if array.is_none()
+            && field.is_none()
             && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
             && !matches!(self.types.get(root), Some(Typ::Named(ty))
             if rust_references::decode(ty).is_some_and(|r| r.mutable))
         {
             return;
         }
-        self.access(root, mutable);
+        self.access(root, field, mutable);
         self.flow.loans.insert(Loan {
             source: root.into(),
+            field: field.map(str::to_owned),
             holder: holder.into(),
             exclusive: mutable,
         });
@@ -326,7 +370,7 @@ fn expression(
     match value {
         Expr::Ident(name) => {
             read(name, state, owner)?;
-            state.access(name, false);
+            state.access(name, None, false);
         }
         Expr::Call { callee, args }
             if let Expr::Ident(name) = callee.as_ref()
@@ -363,9 +407,9 @@ fn expression(
                     continue;
                 };
                 if let Some(mutable) = array_borrow(typ)
-                    && let Some(root) = crate::core_opt::place_root(arg)
+                    && let Some((root, field)) = borrowed_place(arg)
                 {
-                    state.access(root, mutable);
+                    state.access(root, field, mutable);
                     // A branch join can leave several possible source places.
                     let sources = state
                         .flow
@@ -391,8 +435,17 @@ fn expression(
                     && state.types.get(binding) == Some(typ)
                     && consumes_value(typ, context.facts)
                 {
-                    state.access(binding, true);
+                    state.access(binding, None, true);
                     state.flow.unreadable.insert(binding.clone());
+                }
+            }
+            // An implicit mutable receiver is activated after its arguments.
+            // A final read in `writer.emit(*byte)` may precede reallocation.
+            for ((_, typ), arg) in signature.params.iter().zip(args) {
+                if mutable_record(typ)
+                    && let Some((root, field)) = borrowed_place(arg)
+                {
+                    state.access(root, field, true);
                 }
             }
         }
@@ -578,20 +631,10 @@ fn expression(
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
                 && let Expr::Ident(name) = callee.as_ref()
-                && matches!(
-                    name.as_str(),
-                    "vector-push"
-                        | "vector-extend"
-                        | "vector-clear"
-                        | crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
-                        | crate::core_ir::INDEX_MODIFY_VALUE_FIRST
-                        | crate::core_ir::INDEX_MODIFY_PLACE_FIRST
-                        | crate::core_ir::FIELD_MODIFY_VALUE_FIRST
-                        | crate::core_ir::FIELD_MODIFY_PLACE_FIRST
-                )
-                && let Some(root) = args.first().and_then(crate::core_opt::place_root)
+                && mutates_place(name)
+                && let Some((root, field)) = args.first().and_then(borrowed_place)
             {
-                state.access(root, true);
+                state.access(root, field, true);
             }
         }
     }
@@ -733,7 +776,7 @@ fn statement(
                 ));
             }
             if state.moving_calls.is_some() && !matches!(value, Expr::Ident(src) if src == name) {
-                state.access(name, true);
+                state.access(name, None, true);
                 state
                     .flow
                     .loans
@@ -846,7 +889,7 @@ fn statement(
             }
             Ok(join(state, &normal))
         }
-        Stmt::FieldAssign { base, value, .. } => {
+        Stmt::FieldAssign { base, name, value } => {
             if !expression(
                 base,
                 state,
@@ -858,8 +901,8 @@ fn statement(
                 return Ok(false);
             }
             let normal = expression(value, state, context, owner, loop_control, memo)?;
-            if let Some(root) = crate::core_opt::place_root(base) {
-                state.access(root, true);
+            if let Some((root, field)) = borrowed_place(base) {
+                state.access(root, field.or(Some(name)), true);
             }
             Ok(normal)
         }
@@ -876,8 +919,8 @@ fn statement(
                     return Ok(false);
                 }
             }
-            if let Some(root) = crate::core_opt::place_root(base) {
-                state.access(root, true);
+            if let Some((root, field)) = borrowed_place(base) {
+                state.access(root, field, true);
             }
             Ok(true)
         }
@@ -1122,7 +1165,11 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             signature
                 .params
                 .iter()
-                .any(|(_, typ)| consumes_value(typ, &facts) || array_borrow(typ) == Some(true))
+                .any(|(_, typ)| {
+                    consumes_value(typ, &facts)
+                        || array_borrow(typ) == Some(true)
+                        || mutable_record(typ)
+                })
                 .then_some(name)
         })
         .collect();
@@ -1160,6 +1207,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             && !used.iter().any(|name| {
                 name.starts_with("#option-try-")
                     || moving_calls.contains(name.as_str())
+                    || mutates_place(name)
                     || matches!(
                         name.as_str(),
                         crate::core_ir::rust_arrays::SLICE_FROM

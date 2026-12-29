@@ -2,7 +2,8 @@
 //! aggregate address ABI. Leave ordinary by-value vectors in their usual slots.
 use super::{Decl, Expr, HashMap, HashSet, Stmt, Typ, type_aliases};
 use crate::core_ir::{
-    self, rust_callables, rust_references as refs, tuples, type_proofs::ResolutionFailure,
+    self, rust_arrays::EXTEND_LE_BYTES, rust_callables, rust_references as refs, tuples,
+    type_proofs::ResolutionFailure,
 };
 use crate::{core_bindings, core_opt};
 
@@ -197,7 +198,7 @@ fn project_place(
             if let Expr::Call { callee, args } = inner
                 && let Expr::Ident(op) = callee.as_ref()
             {
-                let target = if op == "vector-push" {
+                let target = if matches!(op.as_str(), "vector-push" | EXTEND_LE_BYTES) {
                     args.first()
                 } else {
                     helpers.get(op).and_then(|helper| args.get(helper.index))
@@ -219,9 +220,7 @@ fn project_place(
 pub(super) fn lower(decls: &mut [Decl], constructors: &[Decl], root: Option<&syn::File>) {
     if let Some(file) = root {
         let helpers: HashMap<_, _> = decls.iter().filter_map(|d| helper(d, file)).collect();
-        if !helpers.is_empty() {
-            project(decls, constructors, &helpers);
-        }
+        project(decls, constructors, &helpers);
     }
     core_opt::map_decl_exprs_mut(decls, &mut |value| {
         if let Expr::Unary { op, expr } = value
@@ -247,7 +246,10 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
         };
         let mut used = HashSet::new();
         core_bindings::reserve_body(body, &mut used);
-        if !helpers.contains_key(name) && !used.iter().any(|n| helpers.contains_key(n)) {
+        if !used.contains(EXTEND_LE_BYTES)
+            && !helpers.contains_key(name)
+            && !used.iter().any(|n| helpers.contains_key(n))
+        {
             continue;
         }
         core_bindings::normalize_function(params, body, &names);
@@ -258,6 +260,14 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                     && let Some(id) = local(arg)
                 {
                     owners.insert(id.to_owned(), expected.clone());
+                } else if let Expr::Call { callee, args } = expr
+                    && matches!(callee.as_ref(), Expr::Ident(op) if op == EXTEND_LE_BYTES)
+                    && let [Expr::Ident(id), _] = args.as_slice()
+                {
+                    owners.insert(
+                        id.clone(),
+                        Typ::Vector(Box::new(Typ::Named("#rust-integer-u8".into()))),
+                    );
                 }
             });
         }
@@ -350,6 +360,11 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                     let Some((receiver, rest)) = args.split_first_mut() else {
                         return;
                     };
+                    if method == EXTEND_LE_BYTES {
+                        valid &= matches!(receiver, Expr::Field { .. })
+                            || project_place(receiver, rest.first_mut(), &places, helpers);
+                        return;
+                    }
                     // A free function with the same spelling takes a by-value copy.
                     let intrinsic = match (core_ir::receiver_name(method), rest.len()) {
                         (Some("push"), 1) => "vector-push",

@@ -1,5 +1,6 @@
 //! Rust assignment produces Unit; tuple assignees stage all values before stores.
 use super::*;
+use syn::{ext::IdentExt, visit::Visit};
 
 fn ungroup(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
@@ -43,6 +44,20 @@ fn byte_offset(expr: &syn::Expr) -> Option<i64> {
     lit.base10_parse::<u32>().ok().map(i64::from)
 }
 
+fn little_endian_word(expr: &syn::Expr) -> Option<&syn::Expr> {
+    let syn::Expr::Reference(source) = ungroup(expr) else {
+        return None;
+    };
+    let syn::Expr::MethodCall(bytes) = ungroup(&source.expr) else {
+        return None;
+    };
+    (source.mutability.is_none()
+        && bytes.method == "to_le_bytes"
+        && bytes.turbofish.is_none()
+        && bytes.args.is_empty())
+    .then_some(&bytes.receiver)
+}
+
 fn byte_copy_parts(call: &syn::ExprMethodCall) -> Option<(&syn::Ident, i64, i64, Bytes<'_>)> {
     if call.method != "copy_from_slice" || call.turbofish.is_some() || call.args.len() != 1 {
         return None;
@@ -58,17 +73,7 @@ fn byte_copy_parts(call: &syn::ExprMethodCall) -> Option<(&syn::Ident, i64, i64,
             lit: syn::Lit::ByteStr(lit),
             ..
         }) if lit.suffix().is_empty() => Bytes::Literal(lit),
-        syn::Expr::Reference(source) if source.mutability.is_none() => {
-            let syn::Expr::MethodCall(bytes) = ungroup(&source.expr) else {
-                return None;
-            };
-            if bytes.method != "to_le_bytes" || bytes.turbofish.is_some() || !bytes.args.is_empty()
-            {
-                return None;
-            }
-            Bytes::LittleEndian(&bytes.receiver)
-        }
-        _ => return None,
+        input => Bytes::LittleEndian(little_endian_word(input)?),
     };
     Some((
         base,
@@ -78,6 +83,69 @@ fn byte_copy_parts(call: &syn::ExprMethodCall) -> Option<(&syn::Ident, i64, i64,
     ))
 }
 
+struct Uses {
+    name: syn::Ident,
+    count: usize,
+    stores: usize,
+    opaque: bool,
+}
+impl<'ast> Visit<'ast> for Uses {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.count += usize::from(ident.unraw() == self.name);
+    }
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if byte_copy_parts(call).is_some_and(|(base, ..)| base.unraw() == self.name) {
+            self.stores += 1;
+        }
+        syn::visit::visit_expr_method_call(self, call);
+    }
+    fn visit_expr_assign(&mut self, assign: &'ast syn::ExprAssign) {
+        if indexed_local(&assign.left).is_some_and(|(base, _)| base.unraw() == self.name) {
+            self.stores += 1;
+        }
+        syn::visit::visit_expr_assign(self, assign);
+    }
+    fn visit_macro(&mut self, _: &'ast syn::Macro) {
+        self.opaque = true;
+    }
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
+        self.opaque = true;
+    }
+}
+
+/// A direct field in an exclusive method already has an addressable header.
+/// Reject any other use of self that could hold a loan across this write.
+fn writable_field(
+    place: &syn::Expr,
+    call: &syn::ExprMethodCall,
+    prefix: &[syn::Stmt],
+    types: &HashMap<String, String>,
+) -> bool {
+    let syn::Expr::Field(field) = ungroup(place) else {
+        return false;
+    };
+    let syn::Expr::Path(base) = ungroup(&field.base) else {
+        return false;
+    };
+    if BLOCK_DEPTH.get() != 1
+        || !types.contains_key("#rust-mut-self")
+        || !base.path.is_ident("self")
+    {
+        return false;
+    }
+    let mut uses = Uses {
+        name: base.path.segments[0].ident.clone(),
+        count: 0,
+        stores: 0,
+        opaque: false,
+    };
+    uses.visit_expr_method_call(call);
+    for stmt in prefix {
+        uses.visit_stmt(stmt);
+    }
+    !uses.opaque && uses.count == 1
+}
+
 /// Core lets do not retain `mut`. Only pass the proof through statements
 /// that cannot rebind the destination or keep a borrow alive.
 fn writable_array(
@@ -85,36 +153,6 @@ fn writable_array(
     prefix: &[syn::Stmt],
     types: &HashMap<String, String>,
 ) -> Option<String> {
-    use syn::{ext::IdentExt, visit::Visit};
-    struct Uses {
-        name: syn::Ident,
-        count: usize,
-        stores: usize,
-        opaque: bool,
-    }
-    impl<'ast> Visit<'ast> for Uses {
-        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-            self.count += usize::from(ident.unraw() == self.name);
-        }
-        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            if byte_copy_parts(call).is_some_and(|(base, ..)| base.unraw() == self.name) {
-                self.stores += 1;
-            }
-            syn::visit::visit_expr_method_call(self, call);
-        }
-        fn visit_expr_assign(&mut self, assign: &'ast syn::ExprAssign) {
-            if indexed_local(&assign.left).is_some_and(|(base, _)| base.unraw() == self.name) {
-                self.stores += 1;
-            }
-            syn::visit::visit_expr_assign(self, assign);
-        }
-        fn visit_macro(&mut self, _: &'ast syn::Macro) {
-            self.opaque = true;
-        }
-        fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
-            self.opaque = true;
-        }
-    }
     let (name, ..) = byte_copy_parts(call)?;
     let depth = BLOCK_DEPTH.get();
     let mut writable = types.contains_key(&format!("#rust-array:{depth}:{name}"));
@@ -220,6 +258,54 @@ pub(super) fn byte_copy(
     prefix: &[syn::Stmt],
     types: &mut HashMap<String, String>,
 ) -> Option<Expr> {
+    if call.turbofish.is_some() || call.args.len() != 1 {
+        return None;
+    }
+    if call.method == "copy_from_slice"
+        && let syn::Expr::Index(index) = ungroup(&call.receiver)
+        && let syn::Expr::Range(range) = ungroup(&index.index)
+        && matches!(range.limits, syn::RangeLimits::HalfOpen(_))
+        && let syn::Expr::Reference(source) = ungroup(&call.args[0])
+        && source.mutability.is_none()
+        && (matches!(ungroup(&source.expr), syn::Expr::Path(_))
+            || little_endian_word(&call.args[0]).is_some_and(|word| {
+                matches!(ungroup(word), syn::Expr::Path(_) | syn::Expr::Lit(_))
+            }))
+        && writable_field(&index.expr, call, prefix, types)
+    {
+        return Some(Expr::Call {
+            callee: Box::new(Expr::Ident(crate::core_ir::rust_arrays::PATCH_BYTES.into())),
+            args: vec![
+                lower_expr_with_types(&index.expr, types),
+                lower_expr_with_types(range.start.as_deref()?, types),
+                lower_expr_with_types(range.end.as_deref()?, types),
+                lower_expr_with_types(&source.expr, types),
+            ],
+        });
+    }
+    if call.method == "extend_from_slice" {
+        use crate::core_ir::rust_arrays::{EXTEND_LE_BYTES, EXTEND_SLICE};
+        let (operation, source) = if let Some(word) = little_endian_word(&call.args[0]) {
+            (EXTEND_LE_BYTES, word)
+        } else if matches!(ungroup(&call.args[0]), syn::Expr::Path(_)) {
+            (EXTEND_SLICE, &call.args[0])
+        } else {
+            return None;
+        };
+        let destination = match ungroup(&call.receiver) {
+            syn::Expr::Path(place) if operation == EXTEND_LE_BYTES && place.qself.is_none() => {
+                Expr::Ident(place.path.get_ident()?.to_string())
+            }
+            place if writable_field(place, call, prefix, types) => {
+                lower_expr_with_types(&call.receiver, types)
+            }
+            _ => return None,
+        };
+        return Some(Expr::Call {
+            callee: Box::new(Expr::Ident(operation.into())),
+            args: vec![destination, lower_expr_with_types(source, types)],
+        });
+    }
     let name = writable_array(call, prefix, types)?;
     let (_, lo, hi, source) = byte_copy_parts(call)?;
     use crate::core_ir::rust_arrays::{COPY_BYTE_STRING, COPY_LE_BYTES};

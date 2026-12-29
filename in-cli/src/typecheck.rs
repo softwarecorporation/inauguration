@@ -172,7 +172,7 @@ impl ResolvePolicy {
 
 // Weak integer literals can take the kind of another branch or a destination.
 // Unrelated fields still use the ordinary join, but cannot mask a contradiction.
-fn join_vector_kinds(
+fn join_aggregate_kinds(
     left: &Typ,
     right: &Typ,
 ) -> Result<Option<Typ>, crate::core_ir::type_proofs::ResolutionFailure> {
@@ -181,6 +181,21 @@ fn join_vector_kinds(
         return Ok(Some(left.clone()));
     }
     match (left, right) {
+        _ if crate::core_ir::rust_arrays::scalar(left)
+            && crate::core_ir::rust_arrays::scalar(right) =>
+        {
+            rust_arrays::merge_element(left, right, 1)
+                .map(Some)
+                .map_err(|proof| {
+                    if proof.is_invalid() {
+                        type_proofs::ResolutionFailure::Invalid(
+                            "tuple fields have different source types".into(),
+                        )
+                    } else {
+                        proof
+                    }
+                })
+        }
         (Typ::Vector(a), Typ::Vector(b)) => {
             if let Some(failure) = type_proofs::prefer_failure(
                 type_proofs::failure_in_type(a),
@@ -202,7 +217,7 @@ fn join_vector_kinds(
             };
             let mut fields = Vec::with_capacity(a.len());
             for ((_, left), (_, right)) in a.iter().zip(&b) {
-                if let Some(field) = join_vector_kinds(left, right)? {
+                if let Some(field) = join_aggregate_kinds(left, right)? {
                     fields.push(field);
                 }
             }
@@ -2577,6 +2592,15 @@ impl TypeChecker {
         }
         if policy == ResolvePolicy::RustFixedArrays
             && let Expr::Call { callee, args } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("to_le_bytes"))
+            && let [word] = args.as_mut_slice()
+            && let Some([source]) = resolved_arguments.as_deref()
+            && let Some(bytes) = rust_arrays::little_endian_array(word, source)
+        {
+            *expr = bytes;
+        }
+        if policy == ResolvePolicy::RustFixedArrays
+            && let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
             && crate::core_ir::rust_arrays::is_byte_copy(name)
         {
@@ -3070,8 +3094,9 @@ impl TypeChecker {
                 }
             }
             if let Some(typ) = resolved_arguments.as_deref().and_then(|args| {
-                rust_options::checked_i64_method(expr, args)
-                    .or_else(|| rust_options::string_method(expr, args))
+                rust_options::checked_integer_method(expr, args)
+                    .or_else(|| rust_options::then_some(expr, args))
+                    .or_else(|| rust_options::permitted_method(expr, args))
             }) {
                 if context.destination()
                     && let Some(failure) =
@@ -3199,7 +3224,7 @@ impl TypeChecker {
                     if left == source {
                         return None;
                     }
-                    match join_vector_kinds(left, source) {
+                    match join_aggregate_kinds(left, source) {
                         Err(failure) => return Some(failure),
                         Ok(Some(joined)) => {
                             joined_tuple = Some(joined);
@@ -4256,7 +4281,7 @@ impl TypeChecker {
                                 rust_options::vector_payload_failure(expected, actual)
                         {
                             if policy == ResolvePolicy::RustGenericArguments
-                                && let Ok(Some(joined)) = join_vector_kinds(expected, actual)
+                                && let Ok(Some(joined)) = join_aggregate_kinds(expected, actual)
                             {
                                 Some(joined)
                             } else {
@@ -4326,7 +4351,9 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
-                        if let Some(inferred) = inferred {
+                        // An allocation may not infer its own element type yet.
+                        // Its annotated owner still supplies the field schema.
+                        if let Some(inferred) = inferred.or(expected) {
                             facts.array_constraints.borrow_mut().bind(name, &inferred);
                             let explicit_other_type = typ.as_ref().filter(|typ| {
                                 !matches!(typ, Typ::Named(name) if crate::core_ir::rust_arrays::decode(name).is_some())

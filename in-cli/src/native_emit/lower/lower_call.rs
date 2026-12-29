@@ -138,11 +138,12 @@ pub(crate) fn lower_call(
         let slots = ctx.acquire_call_arg_slots(fn_name, 2)?;
         let ptr = ctx.call_arg_temps[slots];
         let len = ctx.call_arg_temps[slots + 1];
-        lower_slice_array(
+        lower_array_call_arg(
             emitter,
             ctx,
             slice,
             &Typ::String,
+            0,
             functions,
             pending_calls,
             fn_name,
@@ -206,11 +207,12 @@ pub(crate) fn lower_call(
                 emitter.emit_u32(aarch64::add_imm64(0, 0, 8));
             }
             Typ::Array(elem) => {
-                lower_slice_array(
+                lower_array_call_arg(
                     emitter,
                     ctx,
                     &args[0],
                     elem,
+                    0,
                     functions,
                     pending_calls,
                     fn_name,
@@ -1572,36 +1574,6 @@ pub(crate) fn lower_struct_ptr_arg(
     Ok(reg + 1)
 }
 
-fn lower_slice_array(
-    emitter: &mut CodeEmitter,
-    ctx: &mut LowerCtx<'_>,
-    source: &Expr,
-    elem: &Typ,
-    functions: &HashMap<String, FunctionInfo>,
-    pending_calls: &mut Vec<PendingCall>,
-    fn_name: &str,
-) -> Result<(), String> {
-    if let Expr::Ident(name) = source
-        && let Some(LocalSlot::Array { offsets, .. }) = ctx.locals.get(name)
-        && offsets.is_empty()
-    {
-        emitter.emit_u32(aarch64::mov_zero64(0));
-        emitter.emit_u32(aarch64::mov_zero64(1));
-    } else {
-        lower_array_call_arg(
-            emitter,
-            ctx,
-            source,
-            elem,
-            0,
-            functions,
-            pending_calls,
-            fn_name,
-        )?;
-    }
-    Ok(())
-}
-
 pub(crate) fn lower_array_call_arg(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -1732,12 +1704,11 @@ pub(crate) fn lower_array_call_arg(
                     "native-lower: array argument type mismatch in `{fn_name}`"
                 ));
             }
-            if offsets.is_empty() {
-                return Err(format!(
-                    "native-lower: unsupported empty array argument in `{fn_name}`"
-                ));
+            if let Some(&first) = offsets.first() {
+                emitter.emit_u32(aarch64::add_imm64(reg, aarch64::REG_SP, first as u16));
+            } else {
+                emitter.emit_u32(aarch64::mov_zero64(reg));
             }
-            emitter.emit_u32(aarch64::add_imm64(reg, aarch64::REG_SP, offsets[0] as u16));
             emitter.emit_insns(&aarch64::load_i64(reg + 1, offsets.len() as i64));
             Ok(reg + 2)
         }

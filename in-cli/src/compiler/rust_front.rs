@@ -3599,6 +3599,9 @@ fn signature_length_locals(signature: &syn::Signature) -> HashMap<String, String
                 locals
             }
             syn::FnArg::Receiver(receiver) => {
+                if receiver.reference.is_some() && receiver.mutability.is_some() {
+                    locals.insert("#rust-mut-self".into(), String::new());
+                }
                 let mutable = receiver.reference.is_none() && receiver.mutability.is_some();
                 locals.insert(
                     format!("{LENGTH_LOCAL}self"),

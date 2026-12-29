@@ -18,8 +18,7 @@ enum Carrier {
     StoredResult(Typ, Typ),
     ResultCall(Typ),
     SharedSlice(Typ),
-    Index,
-    I64,
+    Integer(String),
     Text(Typ),
     Other,
 }
@@ -40,10 +39,8 @@ impl Carrier {
         let Typ::Named(name) = typ else {
             return Self::Other;
         };
-        if crate::core_ir::rust_integer_type_name(name) == Some("usize") {
-            Self::Index
-        } else if name == rust_options::I64 {
-            Self::I64
+        if crate::core_ir::rust_integer_type_name(name).is_some() {
+            Self::Integer(name.clone())
         } else if let Some(payload) = rust_options::payload(name) {
             Self::Owned(Some(payload))
         } else if let Some((success, error)) = stored_results::payloads(typ) {
@@ -77,7 +74,7 @@ type Locals = HashMap<String, Carrier>;
 
 fn checked_method(name: &str) -> bool {
     crate::core_ir::receiver_name(name)
-        .and_then(rust_options::CheckedI64::parse)
+        .and_then(rust_options::CheckedInteger::parse)
         .is_some()
 }
 
@@ -113,7 +110,16 @@ pub(super) fn lower(
                     checked_method(name)
                         || matches!(
                             crate::core_ir::receiver_name(name),
-                            Some("find_map" | "filter" | "or_else" | "map" | "find")
+                            Some(
+                                "find_map"
+                                    | "filter"
+                                    | "or_else"
+                                    | "unwrap_or"
+                                    | "map"
+                                    | "find"
+                                    | "ok"
+                                    | "to_string"
+                            )
                         )
                 }))
             .then_some(index)
@@ -430,7 +436,7 @@ fn nonempty_text(expr: &Expr, locals: &Locals) -> Option<Expr> {
         return None;
     };
     let (iter, start) = match method_args(source, "skip") {
-        Some([iter, start @ Expr::Ident(id)]) if locals.get(id) == Some(&Carrier::Index) => {
+        Some([iter, start @ Expr::Ident(id)]) if matches!(locals.get(id), Some(Carrier::Integer(name)) if name == "#rust-integer-usize") => {
             (iter, start.clone())
         }
         None => (source, Expr::IntLit(0)),
@@ -590,14 +596,12 @@ fn filter_method_deref(callee: &str, payload: &Typ) -> bool {
             ),
         };
     }
-    matches!(payload, Typ::Named(name) if name == rust_options::I64)
-        && crate::core_ir::receiver_name(callee)
-            .and_then(rust_options::CheckedI64::parse)
-            .is_some()
+    matches!(payload, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
+        && checked_method(callee)
 }
 
 // Keep the filter parameter's borrow depth (&T) while auto-dereferencing only
-// the immediate receiver of supported str / checked i64 methods.
+// the immediate receiver of supported str / checked integer methods.
 fn deref_filter_methods(expr: &mut Expr, binding: &str, payload: &Typ) {
     crate::core_opt::map_expr_mut(expr, &mut |node| {
         if let Expr::Call { callee, args } = node
@@ -711,7 +715,36 @@ impl Lowering<'_> {
         })
     }
 
+    fn parse_index(&mut self, expr: &mut Expr, locals: &Locals, inferred: bool) -> Option<Carrier> {
+        let text = integer_parse::usize_source(expr, inferred)?;
+        if self.expression(text, locals) != Carrier::Text(rust_references::shared_str()) {
+            return Some(Carrier::Other);
+        }
+        *expr = Expr::Call {
+            callee: Box::new(Expr::Ident(integer_parse::USIZE_OPTION.into())),
+            args: vec![std::mem::replace(text, Expr::UnitLit)],
+        };
+        Some(Carrier::Owned(Some(Typ::Named(
+            "#rust-integer-usize".into(),
+        ))))
+    }
+
     fn expression(&mut self, expr: &mut Expr, locals: &Locals) -> Carrier {
+        if let Some(index) = self.parse_index(expr, locals, false) {
+            return index;
+        }
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && crate::core_ir::receiver_name(name) == Some("to_string")
+            && let [receiver] = args.as_mut_slice()
+        {
+            if matches!(self.expression(receiver, locals), Carrier::Integer(kind) if kind == "#rust-integer-usize")
+            {
+                *name = integer_parse::USIZE_TEXT.into();
+                return Carrier::Text(Typ::String);
+            }
+            return Carrier::Other;
+        }
         if let Some(search) = strip_search(expr, locals).or_else(|| nonempty_text(expr, locals)) {
             *expr = search;
             return Carrier::Owned(Some(rust_references::shared_str()));
@@ -790,6 +823,23 @@ impl Lowering<'_> {
             return Carrier::Owned(Some(result));
         }
         if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && crate::core_ir::receiver_name(name) == Some("unwrap_or")
+            && let [receiver, fallback] = args.as_mut_slice()
+        {
+            let owner = self.expression(receiver, locals);
+            self.expression(fallback, locals);
+            // Result<Option<T>, E> shares this storage. Require the original
+            // Option before the scoped pass verifies both argument types.
+            if let Carrier::Owned(Some(payload)) = owner
+                && rust_options::copy_scalar(&payload)
+            {
+                name.push_str(rust_options::PERMITTED);
+                return Carrier::from_type(&payload);
+            }
+            return Carrier::Other;
+        }
+        if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
             && let Some(method @ ("filter" | "or_else")) = crate::core_ir::receiver_name(name)
             && let [receiver, callback] = args.as_mut_slice()
@@ -819,21 +869,28 @@ impl Lowering<'_> {
                 && self.self_i64_sources.contains(method)
                 && rest.len() == 1;
             if own_source
-                || rust_options::CheckedI64::parse(method)
+                || rust_options::CheckedInteger::parse(method)
                     .is_some_and(|op| op.rhs_count() == rest.len())
             {
-                let mut signed = own_source || self.expression(receiver, locals) == Carrier::I64;
+                let owner = if own_source {
+                    Carrier::Integer(rust_options::I64.into())
+                } else {
+                    self.expression(receiver, locals)
+                };
                 for arg in rest {
-                    signed &= self.expression(arg, locals) == Carrier::I64
-                        || rust_options::contextual_i64_literal(arg);
-                }
-                if signed {
-                    if !own_source {
-                        // Keep Result<i64, E> and nominal methods out of primitive dispatch
-                        // even when their return storage happens to be a machine word.
-                        *name = format!("{}::{method}", rust_options::I64);
+                    if self.expression(arg, locals) != owner
+                        && !rust_options::unsuffixed_integer_literal(arg)
+                    {
+                        return Carrier::Other;
                     }
-                    return Carrier::Owned(Some(Typ::Named(rust_options::I64.into())));
+                }
+                if let Carrier::Integer(kind) = owner {
+                    if !own_source {
+                        // A projected Result and a primitive can share storage.
+                        // Only a proven source integer reaches primitive dispatch.
+                        *name = format!("{kind}::{method}");
+                    }
+                    return Carrier::Owned(Some(Typ::Named(kind)));
                 }
                 return Carrier::Other;
             }
@@ -865,20 +922,20 @@ impl Lowering<'_> {
                 _ => Carrier::Other,
             };
         }
-        if rust_options::i64_bound(expr) {
-            return Carrier::I64;
+        if let Some(owner) = rust_options::integer_bound(expr) {
+            return Carrier::Integer(owner.into());
+        }
+        if let Expr::Unary { op, expr: operand } = expr
+            && let Some(kind) = op
+                .strip_prefix("rust-integer-literal-")
+                .or_else(|| op.strip_prefix("rust-integer-value-"))
+            && (crate::core_ir::integer_spec(kind).is_some() || matches!(kind, "isize" | "usize"))
+        {
+            self.expression(operand, locals);
+            return Carrier::Integer(format!("#rust-integer-{kind}"));
         }
         match expr {
             Expr::Ident(name) => return locals.get(name).cloned().unwrap_or(Carrier::Other),
-            Expr::Unary { op, expr }
-                if matches!(
-                    op.as_str(),
-                    "rust-integer-literal-i64" | "rust-integer-value-i64"
-                ) =>
-            {
-                self.expression(expr, locals);
-                return Carrier::I64;
-            }
             Expr::Unary { op, expr }
                 if op == rust_references::SHARED_VALUE
                     && matches!(expr.as_ref(), Expr::StringLit(_)) =>
@@ -966,9 +1023,18 @@ impl Lowering<'_> {
     fn statements(&mut self, body: &mut Vec<Stmt>, locals: &mut Locals) {
         let mut statements = std::mem::take(body).into_iter().peekable();
         while let Some(mut stmt) = statements.next() {
+            let index_destination = matches!(&stmt, Stmt::Let(_, Some(Typ::Named(name)), _)
+                if name == "#rust-integer-usize")
+                && matches!(statements.peek(), Some(Stmt::Propagate));
             match &mut stmt {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
-                    let mut carrier = self.expression(value, locals);
+                    let mut carrier = if index_destination
+                        && let Some(index) = self.parse_index(value, locals, true)
+                    {
+                        index
+                    } else {
+                        self.expression(value, locals)
+                    };
                     if matches!(statements.peek(), Some(Stmt::Propagate))
                         && let Carrier::StoredResult(success, error) = &carrier
                     {
@@ -1082,10 +1148,11 @@ impl Lowering<'_> {
                             && let owned @ Carrier::Owned(Some(_)) = Carrier::from_type(typ)
                         {
                             carrier = owned;
-                        } else if matches!(annotation, Some(Typ::Named(name)) if name == rust_options::I64)
-                            && rust_options::contextual_i64_literal(value)
+                        } else if rust_options::unsuffixed_integer_literal(value)
+                            && let Some(typ) = annotation
+                            && let integer @ Carrier::Integer(_) = Carrier::from_type(typ)
                         {
-                            carrier = Carrier::I64;
+                            carrier = integer;
                         }
                         locals.insert(local.clone(), carrier);
                     }

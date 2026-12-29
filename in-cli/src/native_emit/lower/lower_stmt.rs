@@ -1001,12 +1001,38 @@ pub(crate) fn lower_index_assign(
             len_offset,
         }
     } else if matches!(base, Expr::Index { .. } | Expr::Field { .. }) {
-        let Some(Typ::Array(elem)) = lower_expr::native_expr_type(base, ctx, functions) else {
-            return Err("native-lower: indexed store base must be an array".into());
-        };
         let ptr_offset = ctx.acquire_binop_temp(fn_name)?;
         let len_offset = ctx.acquire_binop_temp(fn_name)?;
-        lower_array_expr_into_regs(emitter, ctx, base, &elem, functions, pending_calls, fn_name)?;
+        let elem = match lower_expr::native_expr_type(base, ctx, functions) {
+            Some(Typ::Array(elem)) => {
+                lower_array_expr_into_regs(
+                    emitter,
+                    ctx,
+                    base,
+                    &elem,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+                elem
+            }
+            Some(Typ::Vector(elem))
+                if matches!(elem.canonical(), Typ::Int | Typ::Bool | Typ::Float) =>
+            {
+                super::lower_call::lower_vector_call_arg(
+                    emitter,
+                    ctx,
+                    base,
+                    &elem,
+                    0,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+                elem
+            }
+            _ => return Err("native-lower: indexed store needs an array or scalar vector".into()),
+        };
         emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, ptr_offset));
         emitter.emit_u32(aarch64::str64(1, aarch64::REG_SP, len_offset));
         global_temps = true;
