@@ -5233,6 +5233,19 @@ fn owned_compile_rejects_unknown_field_write_before_execution() {
 }
 
 #[test]
+fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
+    check_rust_execution_cases(&[
+        (true, "fn emit(n:i64,out:&mut Vec<i64>,base:i64){if n>0{emit(n-1,out,base);}out.push(base+n);}
+                fn main()->i64{let mut v=Vec::new();emit(2,&mut v,13);if v.len()==3&&v[0]==13&&v[1]==14&&v[2]==15{42}else{7}}"),
+        (true, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn relay(x:u8,v:&mut Vec<u8>){put(v,x);}
+                fn bytes()->Vec<u8>{let mut v=Vec::with_capacity(1);relay(19,&mut v);relay(23,&mut v);v}
+                fn main()->i64{let v=bytes();(v[0]+v[1])as i64}"),
+        (false, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn main()->i64{let mut v=Vec::<u16>::new();put(&mut v,12);42}"),
+        (false, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn main()->i64{let mut v=vec![1u8];put(&mut v,v[0]);42}"),
+    ]);
+}
+
+#[test]
 #[cfg(any(
     all(
         target_os = "macos",

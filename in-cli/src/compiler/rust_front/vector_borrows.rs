@@ -1,4 +1,4 @@
-//! A private unary helper can borrow the caller's vector header through the
+//! A private helper can borrow one vector header alongside scalar arguments through the
 //! aggregate address ABI. Leave ordinary by-value vectors in their usual slots.
 use super::{Decl, Expr, HashMap, HashSet, Stmt, Typ, type_aliases};
 use crate::core_ir::{
@@ -51,7 +51,13 @@ pub(super) fn mark_local(pat: &syn::Pat, typ: Option<&Typ>, value: Expr) -> Expr
     }
 }
 
-fn helper(decl: &Decl, file: &syn::File) -> Option<(String, Typ)> {
+struct VectorParam {
+    index: usize,
+    arity: usize,
+    vector: Typ,
+}
+
+fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     let Decl::Function {
         name,
         params,
@@ -62,19 +68,27 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, Typ)> {
     else {
         return None;
     };
-    let [(_, typ)] = params.as_slice() else {
+    if !type_params.is_empty() {
         return None;
-    };
-    if !type_params.is_empty() || *typ != unsupported().typ() {
+    }
+    let index = params
+        .iter()
+        .position(|(_, t)| !core_ir::rust_arrays::scalar(t))?;
+    if params[index].1 != unsupported().typ()
+        || !params[index + 1..]
+            .iter()
+            .all(|(_, t)| core_ir::rust_arrays::scalar(t))
+    {
         return None;
     }
     let Stmt::Expr(Expr::Unary { op, .. }) = body.first()? else {
         return None;
     };
     let signature = rust_callables::decode_declaration(op)?;
-    let [input] = signature.parameters.as_slice() else {
+    if signature.parameters.len() != params.len() {
         return None;
-    };
+    }
+    let input = &signature.parameters[index];
     let vector = payload(input, "#rust-source-signature:ref-mut")?;
     let element = payload(&vector, VECTOR)?;
     if !signature.ordinary_rust_form()
@@ -94,32 +108,54 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, Typ)> {
         }
         _ => None,
     })?;
-    let syn::FnArg::Typed(arg) = f.sig.inputs.first()? else {
+    let syn::FnArg::Typed(arg) = f.sig.inputs.get(index)? else {
         return None;
     };
     (matches!(f.vis, syn::Visibility::Inherited)
         && f.sig.constness.is_none()
         && matches!(&*arg.pat, syn::Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none()))
-    .then(|| (name.clone(), Typ::Vector(Box::new(element))))
+    .then(|| {
+        (
+            name.clone(),
+            VectorParam {
+                index,
+                arity: params.len(),
+                vector: Typ::Vector(Box::new(element)),
+            },
+        )
+    })
 }
 
 fn argument<'a>(
-    stmt: &'a mut Stmt,
-    helpers: &'a HashMap<String, Typ>,
+    expr: &'a mut Expr,
+    helpers: &'a HashMap<String, VectorParam>,
 ) -> Option<(&'a mut Expr, &'a Typ)> {
-    let (Stmt::Expr(expr) | Stmt::Return(Some(expr))) = stmt else {
-        return None;
-    };
     let Expr::Call { callee, args } = expr else {
         return None;
     };
     let Expr::Ident(name) = &**callee else {
         return None;
     };
-    let [arg] = args.as_mut_slice() else {
+    let helper = helpers.get(name)?;
+    if args.len() != helper.arity {
         return None;
-    };
-    Some((arg, helpers.get(name)?))
+    }
+    let (arg, later) = args[helper.index..].split_first_mut()?;
+    // The exclusive borrow starts at this argument. Earlier reads are fine.
+    if !later.is_empty() {
+        let id = match arg {
+            Expr::Ident(id) => id.as_str(),
+            _ => local(arg)?,
+        };
+        let mut names = HashSet::new();
+        for operand in later {
+            core_bindings::reserve_expr(operand, &mut names);
+        }
+        if names.contains(id) || names.contains(&header(id)) {
+            return None;
+        }
+    }
+    Some((arg, &helper.vector))
 }
 
 fn local(arg: &Expr) -> Option<&str> {
@@ -190,11 +226,15 @@ pub(super) fn lower(decls: &mut [Decl], constructors: &[Decl], root: Option<&syn
     });
 }
 
-fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, Typ>) {
+fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, VectorParam>) {
     let names = core_bindings::module_names(decls);
     for decl in decls {
         let Decl::Function {
-            name, params, body, ..
+            name,
+            params,
+            body,
+            ret,
+            ..
         } = decl
         else {
             continue;
@@ -205,18 +245,21 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
             continue;
         }
         core_bindings::normalize_function(params, body, &names);
-        let mut owners: HashMap<_, _> = body
-            .iter_mut()
-            .filter_map(|stmt| {
-                let (arg, expected) = argument(stmt, helpers)?;
-                Some((local(arg)?.to_owned(), expected.clone()))
-            })
-            .collect();
+        let mut owners = HashMap::new();
+        for stmt in &mut *body {
+            core_opt::map_stmt_exprs_mut(stmt, &mut |expr| {
+                if let Some((arg, expected)) = argument(expr, helpers)
+                    && let Some(id) = local(arg)
+                {
+                    owners.insert(id.to_owned(), expected.clone());
+                }
+            });
+        }
         let mut places = HashSet::new();
         let mut forwarded = None;
-        if let Some(vector) = helpers.get(name)
-            && let [(param, typ)] = params.as_mut_slice()
-        {
+        if let Some(helper) = helpers.get(name) {
+            let (param, typ) = &mut params[helper.index];
+            let vector = &helper.vector;
             let storage = tuples::typ(std::slice::from_ref(vector));
             *typ = refs::value_type(refs::MUTABLE_VALUE, storage).unwrap();
             // A forwarded reference is already the address, never a fresh owner.
@@ -226,27 +269,8 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
             *param = header(param);
         }
         let mut valid = true;
+        let mut unmatched = 0usize;
         for stmt in &mut *body {
-            if let Some((arg, expected)) = argument(stmt, helpers) {
-                if let Some(id) = local(arg)
-                    && places.contains(id)
-                    && owners.get(id) == Some(expected)
-                {
-                    *arg = Expr::Unary {
-                        op: refs::MUTABLE_VALUE.into(),
-                        expr: Box::new(Expr::Ident(header(id))),
-                    };
-                } else if let Expr::Ident(id) = arg
-                    && forwarded
-                        .as_ref()
-                        .is_some_and(|(p, t)| id == p && *t == expected)
-                {
-                    *id = header(id);
-                } else {
-                    valid = false;
-                }
-                continue;
-            }
             if let Stmt::Let(id, typ, init) = stmt
                 && let Some(expected) = owners.get(id)
             {
@@ -287,6 +311,32 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                 Expr::Index { base, index } => {
                     project_place(base, Some(index), &places);
                 }
+                Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(n) if helpers.contains_key(n)) =>
+                {
+                    // Postorder saw the function name even when this call is
+                    // inside a branch. Only a proved direct call discharges it.
+                    let Some((arg, expected)) = argument(expr, helpers) else {
+                        return;
+                    };
+                    if let Some(id) = local(arg)
+                        && places.contains(id)
+                        && owners.get(id) == Some(expected)
+                    {
+                        *arg = Expr::Unary {
+                            op: refs::MUTABLE_VALUE.into(),
+                            expr: Box::new(Expr::Ident(header(id))),
+                        };
+                    } else if let Expr::Ident(id) = arg
+                        && forwarded
+                            .as_ref()
+                            .is_some_and(|(p, t)| id == p && *t == expected)
+                    {
+                        *id = header(id);
+                    } else {
+                        return;
+                    }
+                    unmatched -= 1;
+                }
                 Expr::Call { callee, args } => {
                     let Expr::Ident(method) = &mut **callee else {
                         return;
@@ -305,7 +355,7 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                         *method = intrinsic.into();
                     }
                 }
-                Expr::Ident(n) if helpers.contains_key(n) => valid = false,
+                Expr::Ident(n) if helpers.contains_key(n) => unmatched += 1,
                 _ if matches!(expr, Expr::Closure { .. })
                     || matches!(expr, Expr::Unary { op, .. } if refs::value_kind(op).is_some()) =>
                 {
@@ -316,11 +366,23 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                 _ => {}
             });
         }
+        // At the final return the caller takes ownership. A borrowed parameter
+        // has no entry in owners, and Result<Vec<_>, _> has a different signature.
+        if let Some(Stmt::Expr(Expr::Unary { op, .. })) = body.first()
+            && let Some(sig) = rust_callables::decode_declaration(op)
+            && let Some(item) = payload(&sig.result, VECTOR)
+            && *ret == Typ::Vector(Box::new(item))
+            && let Some(Stmt::Return(Some(value))) = body.last_mut()
+            && let Expr::Ident(id) = value
+            && owners.get(id) == Some(ret)
+        {
+            project_place(value, None, &places);
+        }
         // Only proven operations move to the new storage. Any old name left
         // behind is an escape, assignment, or other unowned use of the vector.
         used.clear();
         core_bindings::reserve_body(body, &mut used);
-        if !valid || !places.is_disjoint(&used) {
+        if !valid || unmatched != 0 || !places.is_disjoint(&used) {
             body.insert(0, Stmt::Expr(Expr::Ident(unsupported().symbol())));
         }
     }
