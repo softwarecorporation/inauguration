@@ -2610,16 +2610,24 @@ impl TypeChecker {
                 }
             }
             // The rigid template audit runs before ordinary method resolution.
-            // A slice owns its length even when its element is still symbolic.
+            // Length is known for str and slices even with symbolic elements.
             if let Expr::Call { callee, .. } = expr
                 && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("len"))
                 && let Some([Some(Typ::Named(name))]) = resolved_arguments.as_deref()
                 && let Some(reference) = crate::core_ir::rust_references::decode(name)
                 && !reference.mutable
-                && let Typ::Array(element) = reference.referent
-                && crate::core_ir::rust_generics::is_rigid_type(&element)
             {
-                **callee = Expr::Ident("array-len".into());
+                match reference.referent {
+                    Typ::Named(name) if name == crate::core_ir::source_types::STR => {
+                        **callee = Expr::Ident("str-len".into());
+                    }
+                    Typ::Array(element)
+                        if crate::core_ir::rust_generics::is_rigid_type(&element) =>
+                    {
+                        **callee = Expr::Ident("array-len".into());
+                    }
+                    _ => {}
+                }
             }
             let inferred = resolved_arguments.as_deref_mut().and_then(|arguments| {
                 if let Some(result) = rust_generics::bind_method(expr, arguments, facts) {
