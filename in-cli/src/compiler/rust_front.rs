@@ -2666,15 +2666,16 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
         })
         .collect();
-    let ret = match &f.sig.output {
-        syn::ReturnType::Default => Typ::Void,
-        syn::ReturnType::Type(_, ty) => {
-            let _inputs = type_aliases::return_inputs(&f.sig, &params);
-            map_type(ty)
-        }
+    let (ret, signature) = {
+        let _inputs = type_aliases::return_inputs(&f.sig, &params);
+        let ret = match &f.sig.output {
+            syn::ReturnType::Default => Typ::Void,
+            syn::ReturnType::Type(_, ty) => map_type(ty),
+        };
+        (ret, type_aliases::source_callable_signature(&f.sig))
     };
     let mut body = lower_block_with_types(&f.block, local_types);
-    match type_aliases::source_callable_signature(&f.sig) {
+    match signature {
         Ok(signature) => body.insert(
             0,
             Stmt::Expr(Expr::Unary {

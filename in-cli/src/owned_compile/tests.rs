@@ -2583,6 +2583,25 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
             Some(EvalValue::Int(42)),
         ),
         (
+            r#"struct Info<'a>{text:&'a str,suffix:Option<u8>}
+               fn suffix()->Option<Option<u8>>{Some(Some(40u8))}
+               fn read(text:&str)->Option<Info<'_>>{let suffix=suffix()?;Some(Info{text,suffix})}
+               fn main()->i64{match read("ab"){Some(x)=>match x.suffix{Some(n)=>n as i64+x.text.len() as i64,None=>8},None=>7}}"#,
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            r#"struct Info<'a>{text:&'a str}
+               fn read(a:&str,b:&str)->Option<Info<'_>>{Some(Info{text:a})}
+               fn main()->i64{let x=read("ab","c");42}"#,
+            None,
+        ),
+        (
+            r#"struct Info<'a>{text:&'a str}
+               fn read(a:&str)->Option<Info<'static>>{Some(Info{text:a})}
+               fn main()->i64{let x=read("ab");42}"#,
+            None,
+        ),
+        (
             "fn get()->Result<Option<usize>,i64>{Ok(Some(42usize))}fn read()->Result<Option<usize>,i64>{let v=get()?;Ok(v)}fn main()->i64{let value=read();42}",
             Some(EvalValue::Int(42)),
         ),

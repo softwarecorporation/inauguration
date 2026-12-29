@@ -261,6 +261,7 @@ enum Binding {
 struct Scope {
     aliases: Vec<syn::Ident>,
     input_owners: Vec<Typ>,
+    elided_output: bool,
     parameters: bool,
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
@@ -789,6 +790,31 @@ pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
 /// Give the existing output lookup the signature's input owners. The guard
 /// restores the original generic frame before any body annotations resolve.
 pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]) -> Option<Guard> {
+    // A single, non-generic borrowed input supplies the lifetime of an
+    // anonymous nominal result. A second borrow (even inside an alias) may
+    // make that choice ambiguous, so require a proven plain referent.
+    if let syn::ReturnType::Type(_, output) = &signature.output
+        && let syn::Type::Path(path) = output.as_ref()
+        && path.qself.is_none()
+        && path
+            .path
+            .segments
+            .last()
+            .is_some_and(|part| part.ident == "Option")
+        && signature.generics.params.is_empty()
+        && signature.inputs.len() == 1
+        && let syn::FnArg::Typed(input) = signature.inputs.first()?
+        && attrs_presence(&input.attrs) == Presence::Active
+        && let syn::Type::Reference(input) = input.ty.as_ref()
+        && input.lifetime.is_none()
+        && let Some(mut frame) = current()
+        && let Ok(Typ::Named(owner)) = source_signatures::source_type(&input.elem, &frame)
+        && (owner == crate::core_ir::source_types::STR
+            || crate::core_ir::source_types::nominal_identity(&owner).is_some())
+    {
+        Rc::make_mut(frame.locals.last_mut()?).elided_output = true;
+        return Some(frame.enter());
+    }
     if let syn::ReturnType::Type(_, output) = &signature.output
         && let syn::Type::Path(path) = output.as_ref()
         && path.qself.is_none()
@@ -1654,6 +1680,32 @@ fn resolve_parts(
                 "type parameter requires zero generic arguments".into(),
             )),
             Binding::Generic => Err(unsupported("generic type owner requires monomorphization")),
+            Binding::Nominal(generics)
+                if parts.len() == 1
+                    && depth == 0
+                    && generics.where_clause.is_none()
+                    && generics.params.len() == 1
+                    && matches!(generics.params.first(), Some(syn::GenericParam::Lifetime(p))
+                        if p.bounds.is_empty() && attrs_presence(&p.attrs) == Presence::Active)
+                    && context.arguments.is_some_and(|(args, caller)| {
+                        caller.locals.last().is_some_and(|scope| scope.elided_output)
+                            && match args {
+                                syn::PathArguments::None => true,
+                                syn::PathArguments::AngleBracketed(args) => args.args.len() == 1
+                                    && matches!(args.args.first(), Some(syn::GenericArgument::Lifetime(lifetime)) if lifetime.ident == "_"),
+                                _ => false,
+                            }
+                    }) =>
+            {
+                let mut identity = frame.module.clone();
+                identity.push(first.clone());
+                let identity = identity.join("::");
+                Ok(Resolved::Type(if source_signatures::active() {
+                    crate::core_ir::source_types::nominal(&identity)
+                } else {
+                    Typ::Named(identity)
+                }))
+            }
             Binding::Nominal(generics) if parts.len() == 1 && source_signatures::active() => {
                 source_signatures::nominal(
                     (depth == 0).then(|| {
@@ -2232,7 +2284,6 @@ pub(super) fn source_callable_signature(
             "async function item requires an owned future ABI",
         ));
     }
-    let _scope = generic_scope(&signature.generics);
     let frame = current().ok_or_else(|| unsupported("source callable catalog is not active"))?;
     source_signatures::declaration(signature, &frame)
 }
