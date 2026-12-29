@@ -2,7 +2,7 @@ use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
 use crate::native_backend;
 use crate::native_emit::lower::LoweringDegradation;
 use crate::native_emit::{self, NativeLinkage, antidecomp};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -305,14 +305,10 @@ fn normalize_name(name: &str) -> String {
     name.chars().filter(|&c| c != ' ').collect()
 }
 
-fn collect_expr_calls(expr: &Expr, out: &mut HashSet<String>) {
+fn collect_expr_calls(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Call { callee, args, .. } => {
-            if let Expr::Ident(name) = callee.as_ref() {
-                out.insert(normalize_name(name));
-            } else {
-                collect_expr_calls(callee, out);
-            }
+            collect_expr_calls(callee, out);
             for arg in args {
                 collect_expr_calls(arg, out);
             }
@@ -365,7 +361,7 @@ fn collect_expr_calls(expr: &Expr, out: &mut HashSet<String>) {
         Expr::Ident(name) => {
             // Also track function names used as values (address references)
             // The caller will filter these against module function names.
-            out.insert(normalize_name(name));
+            out.push(normalize_name(name));
         }
         Expr::UnitLit
         | Expr::IntLit(_)
@@ -375,7 +371,7 @@ fn collect_expr_calls(expr: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-fn collect_stmt_calls(stmts: &[Stmt], out: &mut HashSet<String>) {
+fn collect_stmt_calls(stmts: &[Stmt], out: &mut Vec<String>) {
     for stmt in stmts {
         match stmt {
             Stmt::Declare(_, _) => {}
@@ -446,39 +442,43 @@ pub fn native_entry_module(module: &UnifiedModule, entry: &str) -> UnifiedModule
     } else {
         module
     };
-    let mut reachable = HashSet::from([entry.to_string()]);
-    loop {
-        let mut next = reachable.clone();
-        for decl in &module.decls {
-            let Decl::Function { name, body, .. } = decl else {
-                continue;
-            };
-            if reachable.contains(name)
-                || reachable.iter().any(|r| r.ends_with(&format!("::{name}")))
-            {
-                collect_stmt_calls(body, &mut next);
+    // Keep all bodies for a name: duplicate declarations must still reach
+    // their callees and reach the verifier. Removing them breaks cycles.
+    let mut unvisited: HashMap<&str, Vec<&[Stmt]>> = HashMap::new();
+    for decl in &module.decls {
+        if let Decl::Function { name, body, .. } = decl {
+            unvisited.entry(name).or_default().push(body);
+        }
+    }
+    let mut pending = vec![entry.to_owned()];
+    while let Some(call) = pending.pop() {
+        // A fully qualified reference also selects every declared :: suffix.
+        let suffixes = call
+            .match_indices(':')
+            .filter_map(|(at, _)| call[at..].strip_prefix("::"));
+        for candidate in std::iter::once(call.as_str()).chain(suffixes) {
+            if let Some(bodies) = unvisited.remove(candidate) {
+                for body in bodies {
+                    collect_stmt_calls(body, &mut pending);
+                }
             }
         }
-        if next.len() == reachable.len() {
-            break;
-        }
-        reachable = next;
     }
-    let mut retained = module.clone();
-    retained.decls = module
+    let mut decls = module
         .decls
         .iter()
         .filter(|decl| match decl {
-            Decl::Function { name, .. } => {
-                reachable.contains(name)
-                    || reachable.iter().any(|r| r.ends_with(&format!("::{name}")))
-            }
+            Decl::Function { name, .. } => !unvisited.contains_key(name.as_str()),
             _ => true,
         })
         .cloned()
         .collect();
-    crate::core_opt::remove_unused_constants(&mut retained.decls);
-    retained
+    crate::core_opt::remove_unused_constants(&mut decls);
+    UnifiedModule {
+        identity: module.identity.clone(),
+        regions: module.regions.clone(),
+        decls,
+    }
 }
 
 pub fn emit_macos_app_bundle(
@@ -555,6 +555,32 @@ pub fn set_native_artifact_permissions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_entry_keeps_qualified_addresses_and_all_matching_bodies_in_source_order() {
+        let function = |name: &str, address: &str| Decl::Function {
+            name: name.into(),
+            params: vec![],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::Ident(address.into())))],
+            type_params: vec![],
+        };
+        let module = UnifiedModule::new(vec![
+            function("load", "main"),
+            function("main", "pkg :: io :: load"),
+            function("other::load", "unused"),
+            function("pkg::io::load", "main"),
+            function("io::load", "first"),
+            function("io::load", "second"),
+            function("first", "main"),
+            function("unused", "unused"),
+            function("second", "load"),
+        ]);
+        let mut expected = module.clone();
+        expected.decls.remove(7);
+        expected.decls.remove(2);
+        assert_eq!(native_entry_module(&module, "main"), expected);
+    }
 
     #[test]
     fn native_exit_metadata_does_not_execute_nonconstant_entries() {

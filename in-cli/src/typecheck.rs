@@ -494,6 +494,24 @@ pub(super) struct ResolvedInputs<'a> {
 #[cfg(test)]
 thread_local! {static TYPED_BODY_VISITS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 
+/// Branches copy this environment. Keep only globals the body can name,
+/// including assignment targets, captures and names used in nested scopes.
+fn function_environment(
+    globals: &HashMap<String, Typ>,
+    params: &[(String, Typ)],
+    body: &[Stmt],
+) -> HashMap<String, Typ> {
+    let mut names = HashSet::new();
+    if !globals.is_empty() {
+        crate::core_bindings::reserve_body(body, &mut names);
+    }
+    names
+        .into_iter()
+        .filter_map(|name| globals.get(&name).map(|typ| (name, typ.clone())))
+        .chain(params.iter().cloned())
+        .collect()
+}
+
 impl TypeChecker {
     pub fn new() -> Self {
         Self
@@ -551,8 +569,7 @@ impl TypeChecker {
             ..
         } = decl
         {
-            let mut env = globals.clone();
-            env.extend(params.iter().cloned());
+            let mut env = function_environment(globals, params, body);
             self.check_stmts(name, ret, body, facts, &mut env, &mut errors);
         }
         errors
@@ -588,8 +605,7 @@ impl TypeChecker {
                 if initialization_errors.contains_key(name) {
                     return None;
                 }
-                let mut env = globals.clone();
-                env.extend(params.iter().cloned());
+                let mut env = function_environment(&globals, params, body);
                 let mut errors = Vec::new();
                 self.check_stmts(name, ret, body, &facts, &mut env, &mut errors);
                 errors.is_empty().then(|| name.clone())
@@ -745,12 +761,10 @@ impl TypeChecker {
                         if policy == ResolvePolicy::RustGenericArguments {
                             facts.borrow_option_arguments(name, body);
                         }
-                        let mut env = globals.clone();
-                        env.extend(params.iter().cloned());
-                        let initial = env.clone();
+                        let mut env = function_environment(&globals, params, body);
                         if policy.floats() {
                             *facts.float_constraints.borrow_mut() = Default::default();
-                            for (name, typ) in &initial {
+                            for (name, typ) in &env {
                                 facts.float_constraints.borrow_mut().bind(name, typ);
                             }
                             loop {
@@ -758,7 +772,7 @@ impl TypeChecker {
                                 self.resolve_typed_body(
                                     body,
                                     &facts,
-                                    &mut initial.clone(),
+                                    &mut env.clone(),
                                     Some(ret),
                                     ResolvePolicy::RustFloatInference,
                                 );
@@ -769,7 +783,7 @@ impl TypeChecker {
                         }
                         if policy.arrays() {
                             *facts.array_constraints.borrow_mut() = Default::default();
-                            for (name, typ) in &initial {
+                            for (name, typ) in &env {
                                 facts.array_constraints.borrow_mut().bind(name, typ);
                             }
                             loop {
@@ -777,7 +791,7 @@ impl TypeChecker {
                                 self.resolve_typed_body(
                                     body,
                                     &facts,
-                                    &mut initial.clone(),
+                                    &mut env.clone(),
                                     Some(ret),
                                     ResolvePolicy::RustArrayInference,
                                 );
@@ -786,6 +800,7 @@ impl TypeChecker {
                                 }
                             }
                         }
+                        let initial = closure_phase.then(|| env.clone());
                         self.resolve_typed_body(body, &facts, &mut env, Some(ret), policy);
                         if policy.floats()
                             && let Some(proof) =
@@ -814,7 +829,7 @@ impl TypeChecker {
                                 body.insert(0, Stmt::Expr(Expr::Ident(proof.symbol())));
                             }
                         }
-                        if closure_phase {
+                        if let Some(initial) = initial {
                             let snapshot = facts.closures.inferred.contains(name);
                             let unknown = matches!(ret, Typ::Generic(name) if name == "_");
                             if !policy.arrays()

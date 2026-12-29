@@ -842,7 +842,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
 
     report.semantic_level = "typed-subset".to_string();
     report.typed_function_count = report.parsed_function_count;
-    report.call_edge_count = count_call_edges(&module, &request.module_id);
 
     // Profile-aware IR optimize before lowering (default/lean/harden).
     // Static-lib objects keep every function: assembly capsules and sibling
@@ -882,8 +881,11 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             report.reason_code = Some("rust-unary-resolution-failed".into());
             report.reason = Some(error.clone());
             report.error = Some(error);
+            report.call_edge_count = count_call_edges(&module, &request.module_id);
             return finalize_report(report, started, &cwd, &frontend_hash);
         }
+        // Counting edges lowers the full module. Only the retained graph is
+        // reported, so never lower a second graph just to overwrite its count.
         report.typed_function_count = count_functions(&module);
         report.call_edge_count = count_call_edges(&module, &request.module_id);
     }
