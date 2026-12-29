@@ -217,7 +217,7 @@ pub(crate) fn parse_crate_root_artifact(
     role: CrateRoot,
 ) -> Result<CompileArtifact, String> {
     let Some(metadata) = get_cargo_metadata(project_dir) else {
-        return rust_front::parse_rust_artifact(path);
+        return rust_front::parse_rust_crate_without_metadata(path, role);
     };
     let root = metadata["resolve"]["root"].as_str().unwrap_or("");
     let nodes = metadata["resolve"]["nodes"]
@@ -225,17 +225,24 @@ pub(crate) fn parse_crate_root_artifact(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let source = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let binary = root_targets(&metadata).iter().any(|target| {
-        target["kind"][0] == "bin"
-            && target["src_path"]
-                .as_str()
-                .is_some_and(|p| Path::new(p) == source)
+    let mut targets = root_targets(&metadata).iter().filter(|target| {
+        target["src_path"]
+            .as_str()
+            .is_some_and(|p| Path::new(p) == source)
     });
+    let binary = targets.clone().any(|target| target["kind"][0] == "bin");
+    // Targets can override their package's edition. A shared source must not
+    // borrow the prelude of a different target.
+    let edition = targets
+        .next()
+        .and_then(|target| target["edition"].as_str())
+        .filter(|_| targets.next().is_none());
     rust_front::parse_rust_artifact_with_cargo_cfg(
         path,
         &resolved_features(nodes, root),
         rust_target_cfg(target).as_deref(),
         role,
+        edition,
         (role == CrateRoot::Primary && binary)
             .then(|| library_target(&metadata))
             .flatten(),
@@ -408,6 +415,7 @@ fn compile_resolved_dependencies(
                                 &features,
                                 target_cfg,
                                 CrateRoot::Linked,
+                                None,
                                 None,
                             )?;
                             crate::core_bindings::qualify_module_artifact(

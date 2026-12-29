@@ -7,6 +7,7 @@ use crate::boundary_ir::{
     BoundaryTransfer, CompileArtifact, IN_ABI_VERSION,
 };
 use crate::boundary_verify::boundary_ir_verify;
+use crate::cargo_linker::CrateRoot;
 use crate::core_ir::{CatchArm, Expr, LoopKind, MatchArm, MatchValueArm, Stmt, Typ};
 use crate::core_ir::{Decl, UnifiedModule};
 use quote::ToTokens;
@@ -22,6 +23,7 @@ mod enums;
 mod function_access;
 mod imports;
 pub(crate) mod integer_parse;
+mod integer_try;
 mod item_macros;
 mod option_try;
 mod scalar_borrows;
@@ -39,14 +41,22 @@ pub fn parse_rust_artifact(path: &Path) -> Result<CompileArtifact, String> {
     parse_rust_path_artifact(path, true, None)
 }
 
+pub(crate) fn parse_rust_crate_without_metadata(
+    path: &Path,
+    role: CrateRoot,
+) -> Result<CompileArtifact, String> {
+    type_aliases::with_cargo_cfg(None, None, role, None, || parse_rust_artifact(path))
+}
+
 pub(crate) fn parse_rust_artifact_with_cargo_cfg(
     path: &Path,
     features: &[String],
     target_cfg: Option<&[String]>,
-    role: crate::cargo_linker::CrateRoot,
+    role: CrateRoot,
+    edition: Option<&str>,
     library: Option<(&str, &Path)>,
 ) -> Result<CompileArtifact, String> {
-    type_aliases::with_cargo_cfg(features, target_cfg, role, || {
+    type_aliases::with_cargo_cfg(Some(features), target_cfg, role, edition, || {
         parse_rust_path_artifact(path, true, library)
     })
 }
@@ -292,6 +302,7 @@ fn lower_file_items_at(
     rewrite_global_references(&mut module.decls, &references, file);
     let function_names = crate::core_bindings::module_names(&module.decls);
     let mut result_patterns = HashSet::new();
+    let mut checked_callers = HashMap::new();
     for declaration in &mut module.decls {
         let caller = match declaration {
             Decl::Function { name, .. } | Decl::Global { name, .. } => name.clone(),
@@ -306,6 +317,9 @@ fn lower_file_items_at(
                 init: Some(init), ..
             } => crate::core_bindings::reserve_expr(init, &mut referenced),
             _ => {}
+        }
+        if referenced.iter().any(|name| integer_try::is_consumer(name)) {
+            checked_callers.insert(caller.clone(), 0);
         }
         let failures = referenced
             .iter()
@@ -383,7 +397,16 @@ fn lower_file_items_at(
     if !result_patterns.is_empty() {
         resolve_result_patterns(module, &access, &result_patterns);
     }
-    option_try::lower(&mut module.decls);
+    option_try::lower(&mut module.decls, &mut checked_callers);
+    if !checked_callers.is_empty() {
+        integer_try::resolve(
+            file,
+            &mut module.decls,
+            checked_callers,
+            &function_names,
+            owns_crate_root && !type_aliases::linked_crate(),
+        );
+    }
     if owns_crate_root {
         let private_root_fns: HashSet<String> = file
             .items
@@ -2625,6 +2648,45 @@ fn lower_fn(f: syn::ItemFn) -> Decl {
     lower_fn_with_types(f, &mut HashMap::new())
 }
 
+fn source_signature(body: &[Stmt]) -> Option<crate::core_ir::rust_callables::Signature> {
+    let Stmt::Expr(Expr::Unary { op, expr }) = body.first()? else {
+        return None;
+    };
+    if !matches!(expr.as_ref(), Expr::UnitLit) {
+        return None;
+    }
+    crate::core_ir::rust_callables::decode_declaration(op)
+}
+
+fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
+    let Typ::Named(name) = source else {
+        return None;
+    };
+    let fields = crate::core_ir::tuples::fields(name)?;
+    let [(_, Typ::Named(owner)), (_, ok), (_, error)] = fields.as_slice() else {
+        return None;
+    };
+    (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
+}
+
+// The error slot belongs to a returning call. A local or parameter holding
+// Result<T, E> needs its own tag and payload, even if T itself is an Option.
+fn binding_type(ty: &syn::Type) -> Typ {
+    let runtime = map_type(ty);
+    if matches!(ty, syn::Type::Path(_))
+        && let Ok(source) = type_aliases::source_signature_type(ty)
+        && source_result(&source).is_some()
+    {
+        return collections::storage(&source).unwrap_or_else(|| {
+            crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "stored Result requires both payload layouts".into(),
+            )
+            .typ()
+        });
+    }
+    runtime
+}
+
 fn declared_type_parameters(generics: &syn::Generics) -> Vec<String> {
     generics
         .type_params()
@@ -2666,7 +2728,7 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
                 let pname = pattern_name(&pat_ty.pat)
                     .unwrap_or_else(|| format!("arg_{}", params_fallback_idx(&pat_ty.pat)));
                 // Track parameter types for method dispatch
-                let ty = map_type(&pat_ty.ty);
+                let ty = binding_type(&pat_ty.ty);
                 local_types.insert(pname.clone(), type_to_string(&ty));
                 (pname, ty)
             }
@@ -2681,7 +2743,27 @@ fn lower_fn_with_types(f: syn::ItemFn, local_types: &mut HashMap<String, String>
         };
         (ret, type_aliases::source_callable_signature(&f.sig))
     };
+    if signature
+        .as_ref()
+        .is_ok_and(|s| source_result(&s.result).is_none())
+    {
+        local_types.insert(NON_RESULT_RETURN.into(), String::new());
+    }
     let mut body = lower_block_with_types(&f.block, local_types, Some(&ret));
+    if f.sig.inputs.iter().any(|arg| {
+        matches!(arg, syn::FnArg::Typed(pat)
+        if matches!(pat.pat.as_ref(), syn::Pat::Ident(id) if id.by_ref.is_some()))
+    }) {
+        body.insert(
+            0,
+            Stmt::Expr(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "a ref parameter pattern borrows the incoming value".into(),
+                )
+                .symbol(),
+            )),
+        );
+    }
     match signature {
         Ok(signature) => body.insert(
             0,
@@ -3817,6 +3899,7 @@ fn block_import_references(block: &syn::Block) -> HashMap<String, String> {
 }
 
 const MUTABLE_RESULT: &str = "#rust-mutable-result";
+const NON_RESULT_RETURN: &str = "#rust-non-result-return";
 
 fn lower_block_with_types(
     block: &syn::Block,
@@ -3825,6 +3908,9 @@ fn lower_block_with_types(
 ) -> Vec<Stmt> {
     // Closures and async blocks introduce a new return target. Ordinary
     // blocks, match arms and early returns inherit the callable's target.
+    if result.is_none() {
+        local_types.remove(NON_RESULT_RETURN);
+    }
     if let Some(Typ::Named(name)) = result
         && crate::core_ir::rust_references::decode(name).is_some_and(|r| r.mutable)
     {
@@ -3989,7 +4075,7 @@ fn tuple_bindings_supported(pattern: &syn::Pat) -> bool {
 }
 fn simple_local_pattern(pattern: &syn::Pat) -> bool {
     match pattern {
-        syn::Pat::Ident(value) => value.subpat.is_none(),
+        syn::Pat::Ident(value) => value.by_ref.is_none() && value.subpat.is_none(),
         syn::Pat::Type(value) => simple_local_pattern(&value.pat),
         syn::Pat::Paren(value) => simple_local_pattern(&value.pat),
         syn::Pat::Reference(value) => simple_local_pattern(&value.pat),
@@ -4177,23 +4263,13 @@ fn resolve_result_patterns(
             {
                 return None;
             }
-            let Stmt::Expr(Expr::Unary { op, expr }) = body.first()? else {
-                return None;
-            };
-            let signature = crate::core_ir::rust_callables::decode_declaration(op)?;
-            if !matches!(expr.as_ref(), Expr::UnitLit) || !signature.ordinary_rust_form() {
+            let signature = source_signature(body)?;
+            if !signature.ordinary_rust_form() {
                 return None;
             }
-            let Typ::Named(result) = signature.result else {
-                return None;
-            };
-            let fields = crate::core_ir::tuples::fields(&result)?;
-            let [(_, Typ::Named(owner)), (_, payload), _] = fields.as_slice() else {
-                return None;
-            };
-            (owner == "#rust-source-signature:std:result:Result"
-                && collections::storage(payload).as_ref() == Some(ret))
-            .then(|| (name.clone(), ret.clone()))
+            let (payload, _) = source_result(&signature.result)?;
+            (collections::storage(&payload).as_ref() == Some(ret))
+                .then(|| (name.clone(), ret.clone()))
         })
         .collect();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
@@ -5100,8 +5176,8 @@ fn lower_return_expr(
         out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types))));
         return;
     };
-    if let syn::Expr::Path(path) = call.func.as_ref()
-        && type_aliases::enum_variant(&path.path).is_some()
+    if local_types.contains_key(NON_RESULT_RETURN)
+        || matches!(call.func.as_ref(), syn::Expr::Path(path) if type_aliases::enum_variant(&path.path).is_some())
     {
         out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types))));
         return;
@@ -5178,7 +5254,7 @@ fn assign_lhs_name(lhs: &syn::Expr) -> Option<String> {
 fn local_decl_type(pat: &syn::Pat, locals: &HashMap<String, String>) -> Option<Typ> {
     let _length_shadows = LengthShadowScope::new(locals);
     match pat {
-        syn::Pat::Type(pt) => Some(map_type(&pt.ty)),
+        syn::Pat::Type(pt) => Some(binding_type(&pt.ty)),
         syn::Pat::Ident(_) => None,
         syn::Pat::Reference(r) => local_decl_type(&r.pat, locals),
         _ => None,
@@ -5667,6 +5743,9 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::MethodCall(m) => {
+            if let Some(value) = integer_try::consumer(m, local_types) {
+                return value;
+            }
             if let Some(call) = integer_parse::decimal_call(m, local_types)
                 .or_else(|| integer_parse::map_error(m, local_types))
             {

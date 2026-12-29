@@ -111,6 +111,47 @@ impl Kind {
             (0..(1i64 << self.bits)).contains(&value)
         }
     }
+
+    // Compare the original staged value before casting it. Unsigned words with
+    // the high bit set look negative in the native signed carrier.
+    fn fits(self, source: Self, value: &Expr, semantics: IntegerSemantics) -> Option<Expr> {
+        if !source.source || !source.supported(semantics) || !self.supported(semantics) {
+            return None;
+        }
+        let magnitude = self.bits - u8::from(self.signed);
+        let narrower = magnitude < source.bits - u8::from(source.signed);
+        let max = (u64::MAX >> (64 - magnitude)) as i64;
+        let compare = |op: &str, bound| Expr::Binary {
+            op: op.into(),
+            lhs: Box::new(value.clone()),
+            rhs: Box::new(Expr::IntLit(bound)),
+        };
+        if !source.signed {
+            return if narrower {
+                core_ir::unsigned_compare_expr(
+                    "<=",
+                    value.clone(),
+                    Expr::IntLit(max),
+                    u32::from(source.bits),
+                    semantics,
+                )
+            } else {
+                Some(Expr::BoolLit(true))
+            };
+        }
+        if !narrower {
+            return Some(if self.signed {
+                Expr::BoolLit(true)
+            } else {
+                compare(">=", 0)
+            });
+        }
+        Some(Expr::Binary {
+            op: "&&".into(),
+            lhs: Box::new(compare(">=", if self.signed { -max - 1 } else { 0 })),
+            rhs: Box::new(compare("<=", max)),
+        })
+    }
 }
 fn same_kinds(left: Option<Kind>, right: Option<Kind>) -> bool {
     left.zip(right)
@@ -1205,6 +1246,23 @@ impl Pass<'_> {
                     }
                     self.inferred.get(name).copied().or(known)
                 }
+            }
+            Expr::Unary { op, expr: value } if op.starts_with("rust-integer-fits-") => {
+                let source = self.expression(value, None, env, ret);
+                if self.rewrite {
+                    let target = Kind::parse(&op["rust-integer-fits-".len()..], self.semantics);
+                    if let Some(test) = target
+                        .zip(source)
+                        .and_then(|(target, source)| target.fits(source, value, self.semantics))
+                    {
+                        *expr = test;
+                    } else {
+                        mismatch = Some(core_ir::type_proofs::ResolutionFailure::Unsupported(
+                            "primitive TryFrom requires proven integer widths supported by the target".into(),
+                        ));
+                    }
+                }
+                None
             }
             Expr::Unary { op, expr: value } if op == COPY_SHARED_ITEM => {
                 let element = self.checker.expr_type(value, self.facts, env);
@@ -2899,6 +2957,53 @@ mod tests {
             proofs.values().all(|proof| !proof.is_invalid()),
             "{proofs:?}"
         );
+    }
+
+    #[test]
+    fn direct_primitive_try_from_uses_target_word_size_in_both_directions() {
+        for (source, word32, word64) in [
+            (
+                "fn main()->isize{isize::try_from(2147483648u32).unwrap_or(42)}",
+                42,
+                2147483648,
+            ),
+            (
+                "fn main()->i32{i32::try_from(isize::MIN).unwrap_or(41)}",
+                -2147483648,
+                41,
+            ),
+        ] {
+            let raw = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+            for (semantics, expected) in [
+                (IntegerSemantics::Word32, word32),
+                (IntegerSemantics::Word64, word64),
+            ] {
+                let module = super::super::normalize_module_with_semantics(
+                    crate::parser_registry::ParserId::Rust,
+                    &raw,
+                    semantics,
+                );
+                assert_eq!(
+                    crate::lower_core::evaluate_pure_constant(return_value(&module), semantics),
+                    Ok(Some(Expr::IntLit(expected))),
+                    "{source} on {semantics:?}: {module:?}",
+                );
+            }
+        }
+        for source in [
+            "fn main()->u32{u32::try_from(42u64).unwrap_or(27)}",
+            "fn main()->u32{u64::try_from(42u32).unwrap_or(27) as u32}",
+        ] {
+            let module = resolved(source, IntegerSemantics::Word32);
+            let proofs = TypeChecker.typed_proof_nodes(&module.decls);
+            assert!(
+                matches!(
+                    proofs.get("main"),
+                    Some(core_ir::type_proofs::ResolutionFailure::Unsupported(_))
+                ),
+                "{source}: {module:?}"
+            );
+        }
     }
 
     #[test]

@@ -18,18 +18,20 @@ pub(super) fn validate_declarations(
 }
 
 struct SourceCfg {
-    features: HashSet<String>,
+    features: Option<HashSet<String>>,
     target: Option<HashSet<String>>,
     role: crate::cargo_linker::CrateRoot,
+    try_from_prelude: bool,
 }
 thread_local! {
     static SOURCE_CFG: RefCell<Option<SourceCfg>> = const { RefCell::new(None) };
 }
 
 pub(super) fn with_cargo_cfg<R>(
-    features: &[String],
+    features: Option<&[String]>,
     target: Option<&[String]>,
     role: crate::cargo_linker::CrateRoot,
+    edition: Option<&str>,
     parse: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Option<SourceCfg>);
@@ -40,9 +42,10 @@ pub(super) fn with_cargo_cfg<R>(
     }
     let _restore = Restore(SOURCE_CFG.with(|current| {
         current.replace(Some(SourceCfg {
-            features: features.iter().cloned().collect(),
+            features: features.map(|features| features.iter().cloned().collect()),
             target: target.map(|cfg| cfg.iter().cloned().collect()),
             role,
+            try_from_prelude: matches!(edition, Some("2021" | "2024")),
         }))
     }));
     parse()
@@ -90,10 +93,16 @@ pub(super) fn cfg_predicate(meta: &syn::Meta) -> Presence {
         && let syn::Expr::Lit(literal) = &value.value
         && let syn::Lit::Str(feature) = &literal.lit
     {
-        return SOURCE_CFG.with(|current| match current.borrow().as_ref() {
-            Some(cfg) if cfg.features.contains(&feature.value()) => Presence::Active,
-            Some(_) => Presence::Inactive,
-            None => Presence::Conditional,
+        return SOURCE_CFG.with(|current| {
+            match current
+                .borrow()
+                .as_ref()
+                .and_then(|cfg| cfg.features.as_ref())
+            {
+                Some(features) if features.contains(&feature.value()) => Presence::Active,
+                Some(_) => Presence::Inactive,
+                None => Presence::Conditional,
+            }
         });
     }
     if let Some(key) = meta.path().get_ident().map(ToString::to_string)
@@ -274,6 +283,8 @@ struct Scope {
     glob_sources: Vec<(Vec<String>, bool, Presence, syn::Visibility)>,
     conditional: bool,
     no_implicit_prelude: bool,
+    may_shadow_try_from: bool,
+    imports_try_from: bool,
 }
 impl Scope {
     fn glob_sources(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
@@ -351,10 +362,24 @@ impl Scope {
                     item.ident.to_string(),
                     Binding::Nominal(item.generics.clone()),
                 )),
-                syn::Item::Trait(item) => Some((
-                    item.ident.to_string(),
-                    Binding::Nominal(item.generics.clone()),
-                )),
+                syn::Item::Trait(item) => {
+                    scope.may_shadow_try_from |= item.items.iter().any(|member| {
+                        use syn::ext::IdentExt;
+                        let (name, attrs) = match member {
+                            syn::TraitItem::Fn(item) => (&item.sig.ident, &item.attrs),
+                            syn::TraitItem::Const(item) => (&item.ident, &item.attrs),
+                            syn::TraitItem::Macro(item) => {
+                                return attrs_presence(&item.attrs) != Presence::Inactive;
+                            }
+                            _ => return false,
+                        };
+                        name.unraw() == "try_from" && attrs_presence(attrs) != Presence::Inactive
+                    });
+                    Some((
+                        item.ident.to_string(),
+                        Binding::Nominal(item.generics.clone()),
+                    ))
+                }
                 syn::Item::TraitAlias(item) => Some((
                     item.ident.to_string(),
                     Binding::Nominal(item.generics.clone()),
@@ -384,6 +409,15 @@ impl Scope {
                         )
                     }));
                     for (name, target) in leaves {
+                        // Conditional imports lose their path below. A standard
+                        // import cannot introduce a competing trait in either arm
+                        // provided the standard roots are unshadowed at the call.
+                        scope.may_shadow_try_from |= !matches!(
+                            &target, Some((path, _))
+                                if matches!(path.first().map(String::as_str), Some("std" | "core"))
+                        );
+                        scope.imports_try_from |= presence == Presence::Active
+                            && matches!(&target, Some((path, _)) if path == &["std", "convert", "TryFrom"]);
                         let binding = target.map_or(Binding::UnknownImport, |(path, absolute)| {
                             Binding::Import(path, absolute)
                         });
@@ -610,6 +644,36 @@ impl Frame {
             && !bound(name)
             && !bound(&format!("r#{name}"))
     }
+    // An unrelated trait can provide a competing associated function even when
+    // its name is not TryFrom. Do not guess what an unresolved import exports.
+    pub(super) fn primitive_try_from_in_scope(&self) -> bool {
+        if !self.source_is_active() || !self.implicit_prelude() {
+            return false;
+        }
+        // Standalone sources use the modern prelude. Cargo targets require
+        // a known 2021+ edition or an active import of the standard trait.
+        let mut available =
+            SOURCE_CFG.with(|cfg| cfg.borrow().as_ref().is_none_or(|cfg| cfg.try_from_prelude));
+        for scope in self
+            .locals
+            .iter()
+            .chain(self.catalog.modules.get(&self.module))
+        {
+            if scope.glob
+                || scope.may_shadow_try_from
+                || scope.bindings.contains_key("TryFrom")
+                || scope
+                    .bindings
+                    .keys()
+                    .chain(scope.imports.keys())
+                    .any(|name| name.starts_with("r#") || matches!(name.as_str(), "std" | "core"))
+            {
+                return false;
+            }
+            available |= scope.imports_try_from;
+        }
+        available
+    }
     pub(super) fn module(&self, name: &str) -> Self {
         let mut module = self.module.clone();
         module.push(name.into());
@@ -693,12 +757,16 @@ pub(super) fn current() -> Option<Frame> {
     CURRENT.with(|value| value.borrow().clone())
 }
 
-pub(super) fn nested_in_linked_crate() -> bool {
+pub(super) fn linked_crate() -> bool {
     SOURCE_CFG.with(|cfg| {
         cfg.borrow()
             .as_ref()
             .is_some_and(|cfg| cfg.role == crate::cargo_linker::CrateRoot::Linked)
-    }) && current().is_some_and(|frame| !frame.module.is_empty())
+    })
+}
+
+pub(super) fn nested_in_linked_crate() -> bool {
+    linked_crate() && current().is_some_and(|frame| !frame.module.is_empty())
 }
 
 /// Look up a resolved identity, keeping the declaration scope for its field types.

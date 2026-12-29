@@ -1,8 +1,6 @@
 //! Resolve `?` at its evaluation point before private source signatures are discarded.
 use super::*;
-use crate::core_ir::{
-    rust_callables, rust_options, rust_references, type_proofs::ResolutionFailure,
-};
+use crate::core_ir::{rust_options, rust_references, type_proofs::ResolutionFailure};
 
 #[derive(Clone, PartialEq)]
 enum Carrier {
@@ -54,7 +52,7 @@ fn pattern_scope(locals: &Locals, pattern: &str) -> Locals {
     scope
 }
 
-pub(super) fn lower(decls: &mut [Decl]) {
+pub(super) fn lower(decls: &mut [Decl], checked_callers: &mut HashMap<String, usize>) {
     let fallible: Vec<_> = decls
         .iter()
         .enumerate()
@@ -81,14 +79,8 @@ pub(super) fn lower(decls: &mut [Decl]) {
             else {
                 return None;
             };
-            let Stmt::Expr(Expr::Unary { op, expr }) = body.first()? else {
-                return None;
-            };
-            let signature = rust_callables::decode_declaration(op)?;
-            if !type_params.is_empty()
-                || !matches!(expr.as_ref(), Expr::UnitLit)
-                || !signature.ordinary_rust_form()
-            {
+            let signature = source_signature(body)?;
+            if !type_params.is_empty() || !signature.ordinary_rust_form() {
                 return None;
             }
             Some((
@@ -120,6 +112,7 @@ pub(super) fn lower(decls: &mut [Decl]) {
             receiver_fields: HashMap::new(),
             shared_fields: HashMap::new(),
             returns_option: matches!(result, Carrier::Owned(_)),
+            propagated: checked_callers.get_mut(name),
         }
         .statements(body, &mut locals);
     }
@@ -221,6 +214,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         receiver_fields,
         shared_fields,
         returns_option: true,
+        propagated: None,
     }
     .statements(body, &mut locals);
 }
@@ -230,10 +224,11 @@ struct Lowering<'a> {
     receiver_fields: HashMap<String, Typ>,
     shared_fields: HashMap<String, Typ>,
     returns_option: bool,
+    propagated: Option<&'a mut usize>,
 }
 
 impl Lowering<'_> {
-    fn expression(&self, expr: &mut Expr, locals: &Locals) -> Carrier {
+    fn expression(&mut self, expr: &mut Expr, locals: &Locals) -> Carrier {
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
             && let Some(method @ ("strip_prefix" | "strip_suffix" | "trim")) =
@@ -319,7 +314,9 @@ impl Lowering<'_> {
         if let Expr::Call { callee, .. } = expr
             && let Expr::Ident(name) = callee.as_ref()
         {
-            if matches!(name.as_str(), rust_options::SOME | rust_options::NONE) {
+            if matches!(name.as_str(), rust_options::SOME | rust_options::NONE)
+                || integer_try::produces_option(name)
+            {
                 return Carrier::Owned(None);
             }
             if !locals.contains_key(name)
@@ -331,7 +328,7 @@ impl Lowering<'_> {
         Carrier::Other
     }
 
-    fn statements(&self, body: &mut Vec<Stmt>, locals: &mut Locals) {
+    fn statements(&mut self, body: &mut Vec<Stmt>, locals: &mut Locals) {
         let mut statements = std::mem::take(body).into_iter().peekable();
         while let Some(mut stmt) = statements.next() {
             match &mut stmt {
@@ -359,6 +356,9 @@ impl Lowering<'_> {
                         if let Carrier::Owned(payload) = carrier
                             && self.returns_option
                         {
+                            if let Some(count) = self.propagated.as_deref_mut() {
+                                *count += 1;
+                            }
                             let temp = format!("#option-try-{}", body.len());
                             let field = |name: &str| Expr::Field {
                                 base: Box::new(

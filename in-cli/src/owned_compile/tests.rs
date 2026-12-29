@@ -3214,6 +3214,22 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
             None,
         ),
         (
+            "fn read(x:Option<i64>)->Option<i64>{let a=x?;let b=x?;Some(a+b)}fn main()->i64{match read(Some(21)){Some(v)=>v,None=>7}}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "fn read(x:Option<String>)->Option<i64>{let a=x?;let b=x?;Some(42)}fn main(){let v=read(None);}",
+            None,
+        ),
+        (
+            "fn read(x:Option<&mut i64>)->Option<i64>{let a=x?;let b=x?;Some(42)}fn main(){let v=read(None);}",
+            None,
+        ),
+        (
+            "fn read()->Option<i64>{let x=Some(Box::new(42i64));let a=x?;let b=x?;Some(42)}fn main(){let v=read();}",
+            None,
+        ),
+        (
             "fn get()->Result<Option<usize>,i64>{Ok(Some(42usize))}fn read()->Result<Option<usize>,i64>{let v=get()?;Ok(v)}fn main()->i64{let value=read();42}",
             Some(EvalValue::Int(42)),
         ),
@@ -3223,6 +3239,30 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
         ),
         (
             "fn read(x:&Option<usize>)->Option<usize>{let v=x?;Some(v)}fn main(){let v=read(&Some(42usize));}",
+            None,
+        ),
+        (
+            "fn read(ref x:Option<usize>)->Option<usize>{let v=x?;Some(v)}fn main(){let v=read(Some(42usize));}",
+            None,
+        ),
+        (
+            "fn read(x:Option<usize>)->Option<usize>{let ref y=x;let v=y?;Some(v)}fn main(){let v=read(Some(42usize));}",
+            None,
+        ),
+        (
+            "fn get()->Result<Option<i64>,u8>{Ok(Some(1i64))}fn read()->Option<i64>{let mut x=Some(42i64);x=get();let v=x?;Some(v)}fn main(){let v=read();}",
+            None,
+        ),
+        (
+            "fn get()->Option<i64>{Ok(Some(42i64))}fn read()->Option<i64>{let v=get()?;Some(v)}fn main(){let v=read();}",
+            None,
+        ),
+        (
+            "fn take(x:Result<i64,u8>)->i64{42}fn read(x:Option<i64>)->Option<i64>{let v=x?;Some(take(v))}fn main(){let v=read(Some(42i64));}",
+            None,
+        ),
+        (
+            "fn read(x:Option<i64>)->Option<i64>{let n=x?;Some(n)}fn main(){let v:Result<Option<i64>,u8>=read(None);}",
             None,
         ),
         (
@@ -9798,12 +9838,7 @@ fn owned_c_numeric_casts_refuse_pointer_object_and_extended_types() {
 
 #[test]
 fn rust_primitive_from_executes_only_proven_conversions() {
-    if !super::jit::host_supports_jit() || !native_backend::native_subset_host_available() {
-        return;
-    }
-    let path = temp_path("primitive-from.rs");
-    let out = temp_path("primitive-from-native");
-    for (source, expected) in [
+    assert_primitive_conversions(&[
         (
             "fn hash(data:&[u8])->u64{let mut n=0u64;for &byte in data{n^=u64::from(byte);}n}fn main()->i64{hash(&[255u8,213u8]) as i64}",
             Some(42),
@@ -9840,7 +9875,281 @@ fn rust_primitive_from_executes_only_proven_conversions() {
         ("fn main()->u8{u8::from(1.0)}", None),
         ("fn main()->u8{u8::from()}", None),
         ("fn main()->u8{u8::from(true,false)}", None),
+    ]);
+}
+
+#[test]
+fn rust_primitive_try_from_checks_before_casting_and_requires_source_identity() {
+    assert_primitive_conversions(&[
+        (
+            r#"
+            #[cfg(unix)]
+            use std::os::unix::ffi::OsStrExt;
+            static mut TRACE: i64 = 0;
+            static mut READS: i64 = 0;
+            fn next(value: i64) -> i64 {
+                unsafe { TRACE = TRACE * 10 + 1; }
+                value
+            }
+            fn fallback() -> i32 {
+                unsafe { TRACE = TRACE * 10 + 2; }
+                17i32
+            }
+            fn read(matches: i64) -> Option<usize> {
+                let index = usize::try_from(matches).ok()?;
+                unsafe { READS = READS + 1; }
+                Some(index)
+            }
+            mod exit {
+                type Status = i32;
+                pub fn code(status: i64) -> Status { Status::try_from(status).unwrap_or(2) }
+            }
+            fn index_at(index: i64) -> usize { usize::try_from(index).unwrap_or(usize::MAX) }
+            fn wide(x: u64) -> i64 { i64::try_from(x).unwrap_or(-3i64) }
+            fn narrow(x: u64) -> u8 { u8::try_from(x).unwrap_or(19u8) }
+            fn byte(x: i64) -> u8 { u8::try_from(x).unwrap_or(19u8) }
+            fn from_size(x: usize) -> u64 { u64::try_from(x).unwrap_or(7u64) }
+            fn main() -> i64 {
+                match read(-1) { Some(_) => return 1, None => {} }
+                match read(0) { Some(v) => if v != 0usize { return 2; }, None => return 3 }
+                if unsafe { READS } != 1 { return 12; }
+                if index_at(-1) != usize::MAX || index_at(3) != 3usize { return 4; }
+                if exit::code(-2147483649) != 2 || exit::code(2147483648) != 2 { return 5; }
+                if exit::code(-2147483648) != i32::MIN || exit::code(2147483647) != i32::MAX { return 6; }
+                if wide(9223372036854775807u64) != i64::MAX || wide(9223372036854775808u64) != -3 || wide(u64::MAX) != -3 { return 7; }
+                if narrow(255) != 255 || narrow(256) != 19 || narrow(u64::MAX) != 19 { return 8; }
+                if byte(-1) != 19 || byte(0) != 0 || byte(255) != 255 || byte(256) != 19 { return 9; }
+                if from_size(usize::MAX) != u64::MAX { return 10; }
+                let ok = i32::try_from(next(32)).unwrap_or(fallback());
+                let bad = i32::try_from(next(i64::MIN)).unwrap_or(fallback());
+                if ok != 32 || bad != 17 || unsafe { TRACE } != 1212 { return 11; }
+                let x = 42u8;
+                let high: u64 = 9223372036854775808;
+                let value = i64::try_from(x).unwrap_or(8);
+                if i64::try_from(high).unwrap_or(9) != 9 { return 13; }
+                value
+            }
+            "#,
+            Some(42),
+        ),
+        (
+            "fn main()->usize{usize::try_from(&1i64).unwrap_or(2)}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->i64{i64::try_from(x).unwrap_or(3)}fn main()->i64{let v=42;read(&v)}",
+            None,
+        ),
+        ("fn main()->usize{usize::try_from(1.0).unwrap_or(2)}", None),
+        (
+            "fn main()->usize{usize::try_from(3i64,4).unwrap_or(2)}",
+            None,
+        ),
+        ("fn main()->i32{i32::try_from(1i64).unwrap_or(2u32)}", None),
+        (
+            "fn read(x:i64)->Option<u64>{usize::try_from(x).ok()}fn main(){let v=read(3);}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->Result<usize,i64>{let v=usize::try_from(x).ok()?;Ok(v)}fn main(){let v=read(3);}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->Result<usize,u8>{usize::try_from(x).unwrap_or(2)}fn main(){let v=read(1);}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->Result<Option<usize>,u8>{usize::try_from(x).ok()}fn main(){let v=read(1);}",
+            None,
+        ),
+        (
+            "type R=Result<i64,u8>;fn main(){let v=i64::try_from(42u64).unwrap_or(3);let x:R=v;}",
+            None,
+        ),
+        (
+            "fn take(x:Result<i64,u8>){}fn main(){take(i64::try_from(42u64).unwrap_or(3))}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->i64{i64::try_from(x).unwrap_or(0)}fn wrap(x:i64)->i64{read(x)}fn main(){let n:Result<i64,u8>=wrap(42);}",
+            None,
+        ),
+        (
+            "fn get()->Result<i64,u8>{Ok(42i64)}fn read(x:i64)->i32{i32::try_from(x).unwrap_or(2)}fn main()->i32{read(get())}",
+            None,
+        ),
+        (
+            "fn get()->Result<i64,u8>{Ok(42i64)}fn read()->i64{get()}fn main()->i64{i64::try_from(read()).unwrap_or(2)}",
+            None,
+        ),
+        (
+            "fn fallback()->i64{Ok(42i64)}fn main()->i64{i64::try_from(u64::MAX).unwrap_or(fallback())}",
+            None,
+        ),
+        (
+            "static mut R:Result<i64,u8>=3i64;fn main(){unsafe{R=i64::try_from(42u8).unwrap_or(0);}}",
+            None,
+        ),
+        (
+            "mod m{pub static mut X:i64=42;}fn read(x:i64)->i64{i64::try_from(x).unwrap_or(3)}fn main()->i64{read(m::X)}",
+            None,
+        ),
+        (
+            "static mut X:i64=42;fn read(x:i64)->i64{i64::try_from(x).unwrap_or(3)}fn main()->i64{read(self::X)}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->i64{x=42i64;i64::try_from(x).unwrap_or(0)}fn main()->i64{read(2)}",
+            None,
+        ),
+        (
+            "struct Row{n:Result<i64,u8>}fn main(){let row=Row{n:i64::try_from(42u64).unwrap_or(3)};}",
+            None,
+        ),
+        (
+            "type N=Result<i64,u8>;fn main()->i64{i64::try_from(N::MAX).unwrap_or(3)}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->usize{let x=&x;usize::try_from(x).unwrap_or(2)}fn main()->usize{read(3)}",
+            None,
+        ),
+        (
+            "fn read(ref x:i64)->i64{i64::try_from(x).unwrap_or(3)}fn main()->i64{read(42)}",
+            None,
+        ),
+        (
+            "fn read(x:i64)->i64{const x:&i64=&1;i64::try_from(x).unwrap_or(0)}fn main()->i64{read(42)}",
+            None,
+        ),
+        (
+            "fn read(_:i64)->i64{i64::try_from(arg_1).unwrap_or(1)}fn main()->i64{read(42)}",
+            None,
+        ),
+        ("fn main()->i64{Ok(i64::try_from(42u8).unwrap_or(2))}", None),
+        (
+            "fn main()->i64{let x=i64::try_from(42u8).unwrap_or(2);let v=x?;v}",
+            None,
+        ),
+        (
+            "const fn read(x:i64)->i64{i64::try_from(x).unwrap_or(2)}fn main()->i64{read(42)}",
+            None,
+        ),
+        (
+            "fn get()->Result<i32,i32>{Ok(3)}fn main()->usize{usize::try_from(get()).unwrap_or(2)}",
+            None,
+        ),
+        (
+            "fn read(x:Result<i64,i32>)->usize{usize::try_from(x).unwrap_or(2)}fn main()->usize{read(Ok(3))}",
+            None,
+        ),
+        (
+            "fn fallback()->Result<i32,i64>{Ok(0)}fn main()->i32{i32::try_from(3i64).unwrap_or(fallback())}",
+            None,
+        ),
+        (
+            "type Number=Result<i32,i32>;fn main()->i32{Number::try_from(1i64).unwrap_or(2)}",
+            None,
+        ),
+        (
+            "mod std{pub mod primitive{}}fn main()->usize{std::primitive::usize::try_from(1i64).unwrap_or(2)}",
+            None,
+        ),
+        (
+            "mod std{pub trait Other{fn try_from(n:i64)->Result<i64,i64>;}impl Other for i64{fn try_from(_:i64)->Result<i64,i64>{Ok(1)}}}fn main()->i64{use std::Other;i64::try_from(42i64).unwrap_or(3)}",
+            None,
+        ),
+        (
+            "trait Other{fn try_from(n:i64)->Result<i32,i64>;}impl Other for i32{fn try_from(_:i64)->Result<i32,i64>{Ok(91)}}fn main()->i32{i32::try_from(3i64).unwrap_or(2)}",
+            None,
+        ),
+        (
+            "trait Other{const r#try_from:fn(u8)->Result<i64,u8>;}impl Other for i64{const r#try_from:fn(u8)->Result<i64,u8>=|_|Ok(91);}fn main()->i64{i64::try_from(42u8).unwrap_or(0)}",
+            None,
+        ),
+        (
+            "mod m{type N=i64;impl N{fn try_from(x:u8)->Result<i64,u8>{Ok(7i64)}}}fn main()->i64{i64::try_from(42u8).unwrap_or(3)}",
+            None,
+        ),
+        (
+            "impl std::convert::TryFrom<u8> for i64{type Error=u8;fn try_from(x:u8)->Result<i64,u8>{Ok(7)}}fn main()->i64{i64::try_from(42u8).unwrap_or(3)}",
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_primitive_try_from_requires_one_source_unit_for_caller_and_producer() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("cargo-checked");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "use std::convert::TryFrom;
+         pub fn checked(x:i64)->i64{i64::try_from(x).unwrap_or(3)}
+         pub fn source()->Result<i64,u8>{Ok(42)}
+         pub fn plain(x:i64)->i64{x}",
+    )
+    .unwrap();
+    let entry = src.join("main.rs");
+    let request = default_request(entry.clone(), CompileTarget::Jit, Some("answer"), None);
+    // An unavailable Cargo graph must not turn the sibling into a primary root.
+    for (edition, dependencies, prelude) in [
+        ("2024", "", true),
+        ("2018", "", false),
+        ("2024", "[dependencies]\nmissing = {path='absent'}", false),
     ] {
+        fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "sample"
+version = "0.1.0"
+edition = "{edition}"
+[workspace]
+{dependencies}
+"#
+            ),
+        )
+        .unwrap();
+        for (body, expected) in [
+            ("sample::plain(42)", Some(EvalValue::Int(42))),
+            ("local(42)", Some(EvalValue::Int(42))),
+            (
+                "i64::try_from(42u8).unwrap_or(0)",
+                prelude.then_some(EvalValue::Int(42)),
+            ),
+            ("let x:Result<i64,u8>=sample::checked(42);42", None),
+            ("local(sample::source())", None),
+        ] {
+            fs::write(
+                &entry,
+                format!("fn local(x:i64)->i64{{use std::convert::TryFrom as _;i64::try_from(x).unwrap_or(3)}}fn answer()->i64{{{body}}}fn main(){{let _x=answer();}}"),
+            )
+            .unwrap();
+            let report = compile_owned(&request);
+            assert_eq!(
+                report.success,
+                expected.is_some(),
+                "edition {edition} prelude={prelude} {body}: {report:?}"
+            );
+            assert_eq!(report.execution_started, expected.is_some(), "{body}");
+            assert_eq!(report.eval_result, expected, "{body}");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn assert_primitive_conversions(cases: &[(&str, Option<i64>)]) {
+    if !super::jit::host_supports_jit() || !native_backend::native_subset_host_available() {
+        return;
+    }
+    let path = temp_path("primitive-from.rs");
+    let out = temp_path("primitive-from-native");
+    for &(source, expected) in cases {
         fs::write(&path, source).unwrap();
         for target in [CompileTarget::Jit, CompileTarget::Native] {
             let report = compile_owned(&default_request(

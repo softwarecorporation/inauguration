@@ -1,7 +1,7 @@
 //! Source-local initialization proof for explicit declarations and Rust moves.
 //! This is separate from type inference and from MIR register definition checks.
 use super::*;
-use crate::core_ir::MatchPattern;
+use crate::core_ir::{MatchPattern, rust_options, rust_references};
 
 #[derive(Clone)]
 struct State<'a> {
@@ -149,7 +149,7 @@ fn expression(
                 if let Expr::Ident(binding) = arg
                     && let Some((_, typ)) = signature.params.get(index)
                     && state.types.get(binding) == Some(typ)
-                    && consumes_enum(typ, context.facts)
+                    && consumes_value(typ, context.facts)
                 {
                     state.unreadable.insert(binding.clone());
                 }
@@ -344,6 +344,15 @@ fn statement(
             if !expression(value, state, context, owner)? {
                 return Ok(false);
             }
+            // `?` stages its operand in a local before testing the tag. Moving
+            // into that local has the same ownership effect as an explicit let.
+            if state.moving_calls.is_some()
+                && let Expr::Ident(source) = value
+                && let Some(typ) = state.types.get(source)
+                && consumes_value(typ, context.facts)
+            {
+                state.unreadable.insert(source.clone());
+            }
             if let Some(typ) = annotation
                 .clone()
                 .or_else(|| expr_type(value, context.facts, &state.types))
@@ -500,12 +509,31 @@ fn statement(
     }
 }
 
-fn consumes_enum(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
+fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
+    fn copy_payload(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
+        match typ {
+            Typ::Int | Typ::Bool | Typ::Float | Typ::Void => true,
+            Typ::Named(name) => {
+                crate::core_ir::rust_integer_type_name(name).is_some()
+                    || crate::core_ir::rust_floats::kind(typ).is_some()
+                    || rust_references::shared_view(typ)
+                    || rust_options::payload(name).is_some_and(|inner| copy_payload(&inner, facts))
+                    || crate::core_ir::tuples::fields(name).is_some_and(|fields| {
+                        fields.iter().all(|(_, field)| copy_payload(field, facts))
+                    })
+                    || facts
+                        .declared_functions
+                        .contains(format!("{name}::{}", rust_references::COPY_ENUM).as_str())
+            }
+            _ => false,
+        }
+    }
     let Typ::Named(name) = typ else { return false };
+    if let Some(payload) = rust_options::payload(name) {
+        return !copy_payload(&payload, facts);
+    }
     matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
-        && !facts
-            .declared_functions
-            .contains(format!("{name}::{}", crate::core_ir::rust_references::COPY_ENUM).as_str())
+        && !copy_payload(typ, facts)
 }
 
 /// Run after Rust method lookup, while both source parameter types and Copy
@@ -515,6 +543,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
     if !module.decls.iter().any(|decl| {
         matches!(decl, Decl::Struct { fields, .. }
         if matches!(fields.as_slice(), [(field, Typ::Int)] if field == "__discriminant"))
+            || matches!(decl, Decl::Function { ret: Typ::Named(name), .. } if rust_options::payload(name).is_some())
     }) {
         return;
     }
@@ -526,13 +555,10 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             signature
                 .params
                 .iter()
-                .any(|(_, typ)| consumes_enum(typ, &facts))
+                .any(|(_, typ)| consumes_value(typ, &facts))
                 .then_some(name)
         })
         .collect();
-    if moving_calls.is_empty() {
-        return;
-    }
     let context = CompletionContext::new(module, &facts);
     let mut failures = Vec::new();
     for (index, decl) in module.decls.iter().enumerate() {
@@ -544,7 +570,10 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         };
         let mut used = HashSet::new();
         crate::core_bindings::reserve_body(body, &mut used);
-        if !used.iter().any(|name| moving_calls.contains(name.as_str())) {
+        if !used
+            .iter()
+            .any(|name| name.starts_with("#option-try-") || moving_calls.contains(name.as_str()))
+        {
             continue;
         }
         let mut state = State {
