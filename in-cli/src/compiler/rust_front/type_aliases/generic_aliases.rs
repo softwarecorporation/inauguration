@@ -536,6 +536,9 @@ pub(super) fn rhs_type(
                             structural_failure(value.clone()),
                         );
                         let field = concrete(&value).or_else(|| match value.visibility().0 {
+                            Resolved::VectorElement(element) => {
+                                Some(Typ::Vector(Box::new(element)))
+                            }
                             Resolved::Nominal(obligations) => nominal_runtime_type(&obligations),
                             _ => None,
                         });
@@ -684,6 +687,27 @@ mod tests {
             resolved(frame, path),
             Ok(Some(Typ::Named(format!("#rust-integer-{kind}"))))
         );
+    }
+    #[test]
+    fn tuple_aliases_preserve_checked_vector_fields() {
+        let root = frame(
+            "type Key = (Vec<String>, usize, String); type Words = Vec<String>;
+             type Borrowed = (Vec<&i64>, usize); type Nested = (Vec<Vec<u8>>, usize);",
+        );
+        assert_eq!(
+            resolved(&root, "Key"),
+            Ok(Some(crate::core_ir::tuples::typ(&[
+                Typ::Vector(Box::new(Typ::String)),
+                Typ::Named("#rust-integer-usize".into()),
+                Typ::String,
+            ])))
+        );
+        for path in ["Words", "Borrowed", "Nested"] {
+            assert!(
+                matches!(resolved(&root, path), Err(Failure::Unsupported(_))),
+                "{path}"
+            );
+        }
     }
     #[test]
     fn generic_alias_declarations_keep_independent_source_errors() {

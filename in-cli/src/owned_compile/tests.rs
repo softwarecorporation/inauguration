@@ -13968,6 +13968,7 @@ fn rust_generic_alias_applications_execute_with_source_type_semantics() {
         "type Identity<U>=U;type Alias<#[cfg(feature=\"x\")] T=Identity<u8,u16>>=u8;fn main()->i64{42}",
         "type Id<T=Id<u8>>=T;fn main()->i64{let value:Id=255;if value.wrapping_add(43)==42{42}else{7}}",
         "fn main()->i64{let pair:(u8,u8)=(255,43);if pair.0.wrapping_add(pair.1)==42{42}else{7}}",
+        "type Pair=(Vec<i64>,i64);fn main()->i64{let items:Vec<i64>=vec![13,19];let pair:Pair=(items,23);pair.0[1]+pair.1}",
         "type Identity<T>=T;fn main()->i64{let value:Identity<bool>=true;if value{42}else{7}}",
         "type Identity<T>=T;fn main()->i64{let value:Identity<f64>=20.5;if value+21.5==42.0{42}else{7}}",
         "type Identity<T>=T;fn main()->i64{let value:Identity<Identity<u8>>=255;if value.wrapping_add(43)==42{42}else{7}}",

@@ -128,8 +128,8 @@ impl ResolvePolicy {
             Self::RustFixedArrays | Self::RustArrayInference | Self::RustArrayValidate
         )
     }
-    // Keep source elements in the scoped result of a Rust branch. A local may
-    // carry it to Some later, after the ordinary join would have erased it.
+    // A local may carry the source elements of a branch to an aggregate later,
+    // after the ordinary join would have erased them.
     fn vector_join(self, live: &[Option<Typ>]) -> Option<Typ> {
         use crate::core_ir::type_proofs;
         if !self.destinations() {
@@ -165,6 +165,48 @@ impl ResolvePolicy {
             Some(failure) => Typ::Vector(Box::new(failure.typ())),
             None => vector,
         })
+    }
+}
+
+// Weak integer literals can take the kind of another branch or a destination.
+// Unrelated fields still use the ordinary join, but cannot mask a contradiction.
+fn join_vector_kinds(
+    left: &Typ,
+    right: &Typ,
+) -> Result<Option<Typ>, crate::core_ir::type_proofs::ResolutionFailure> {
+    use crate::core_ir::{tuples, type_proofs};
+    if left == right {
+        return Ok(Some(left.clone()));
+    }
+    match (left, right) {
+        (Typ::Vector(a), Typ::Vector(b)) => {
+            if let Some(failure) = type_proofs::prefer_failure(
+                type_proofs::failure_in_type(a),
+                type_proofs::failure_in_type(b),
+            ) {
+                return Err(failure);
+            }
+            match rust_arrays::merge_element(a, b, 0) {
+                Ok(element) => Ok(Some(Typ::Vector(Box::new(element)))),
+                Err(proof) if proof.is_invalid() => Err(type_proofs::ResolutionFailure::Invalid(
+                    "tuple vector elements have different source types".into(),
+                )),
+                Err(_) => Ok(None),
+            }
+        }
+        (Typ::Named(a), Typ::Named(b)) => {
+            let (Some(a), Some(b)) = (tuples::fields(a), tuples::fields(b)) else {
+                return Ok(None);
+            };
+            let mut fields = Vec::with_capacity(a.len());
+            for ((_, left), (_, right)) in a.iter().zip(&b) {
+                if let Some(field) = join_vector_kinds(left, right)? {
+                    fields.push(field);
+                }
+            }
+            Ok((fields.len() == a.len() && fields.len() == b.len()).then(|| tuples::typ(&fields)))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -2319,16 +2361,26 @@ impl TypeChecker {
                 *expr = value;
                 typ = Some(Typ::Named(result.clone()));
             }
-            // Forwarded Options bypass Some. An inferred local has no destination,
-            // so compare the live branches even when their ordinary join failed.
+            // Forwarded aggregates bypass their constructors. Inferred locals
+            // need the live branches even when their ordinary join failed.
+            let mut joined_tuple = None;
             let mut sources = live.iter().flatten().chain(&typ);
-            if let Some(Typ::Named(dest)) = expected
+            if let Some(destination @ Typ::Named(dest)) = expected
                 .filter(|_| context.destination())
                 .or_else(|| sources.next())
-                && let Some(failure) = sources.find_map(|src| {
-                    let Typ::Named(src) = src else { return None };
-                    if dest == src {
+                && let Some(failure) = sources.find_map(|source| {
+                    let Typ::Named(src) = source else { return None };
+                    let left = joined_tuple.as_ref().unwrap_or(destination);
+                    if left == source {
                         return None;
+                    }
+                    match join_vector_kinds(left, source) {
+                        Err(failure) => return Some(failure),
+                        Ok(Some(joined)) => {
+                            joined_tuple = Some(joined);
+                            return None;
+                        }
+                        Ok(None) => {}
                     }
                     let expected = rust_options::payload(dest)?;
                     let actual = rust_options::payload(src)?;
@@ -2356,6 +2408,8 @@ impl TypeChecker {
             {
                 *expr = Expr::Ident(failure.symbol());
                 typ = Some(failure.typ());
+            } else if typ.is_none() && live.iter().all(Option::is_some) {
+                typ = joined_tuple;
             }
             return ResolvedValue {
                 typ,
@@ -3182,7 +3236,7 @@ impl TypeChecker {
                             return_type,
                         );
                         // A local annotation cannot repair contradictory source
-                        // elements. Keep that proof until the Option consumes it.
+                        // elements. Keep that proof until the aggregate consumes it.
                         let selected = if matches!(typ, Some(Typ::Vector(item)) if matches!(item.as_ref(), Typ::Generic(name) if name == "_"))
                             && matches!(inferred, Some(Typ::Vector(_)))
                         {
@@ -3197,7 +3251,13 @@ impl TypeChecker {
                             && let Some(failure) =
                                 rust_options::vector_payload_failure(expected, actual)
                         {
-                            Some(Typ::Vector(Box::new(failure.typ())))
+                            if policy == ResolvePolicy::RustGenericArguments
+                                && let Ok(Some(joined)) = join_vector_kinds(expected, actual)
+                            {
+                                Some(joined)
+                            } else {
+                                Some(Typ::Vector(Box::new(failure.typ())))
+                            }
                         } else {
                             typ.clone().or(inferred)
                         };

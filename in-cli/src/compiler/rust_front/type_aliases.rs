@@ -905,7 +905,7 @@ enum Resolved {
     Dependencies(Box<Resolved>, generic_aliases::Dependencies),
     Visible(Box<Resolved>, Extent),
     Type(Typ),
-    // Only Option currently checks a vector's source element before ABI erasure.
+    // Only Option payloads and tuple fields consume this checked element.
     VectorElement(Typ),
     Module(Vec<String>),
     Nominal(Vec<NominalObligation>),
@@ -2032,7 +2032,9 @@ fn runtime_enum(
         let value = value.visibility().0;
         if let Resolved::VectorElement(element) = value {
             if name != "Option" || (parts.len() == 1 && !frame.implicit_prelude()) {
-                return Err(unsupported("vector aliases require an Option payload"));
+                return Err(unsupported(
+                    "vector aliases require an Option payload or tuple field",
+                ));
             }
             payload = Some(Typ::Vector(Box::new(element)));
         } else if index == 0 {
@@ -2144,7 +2146,9 @@ pub(super) fn resolve_in(frame: &Frame, path: &syn::Path) -> Result<Option<Typ>,
         .0
     {
         Resolved::Type(typ) => Ok(Some(typ)),
-        Resolved::VectorElement(_) => Err(unsupported("vector aliases require an Option payload")),
+        Resolved::VectorElement(_) => Err(unsupported(
+            "vector aliases require an Option payload or tuple field",
+        )),
         Resolved::Nominal(obligations) => {
             let failure = obligations
                 .iter()
@@ -2967,6 +2971,77 @@ mod tests {
                 matches!(query(&frame(source), "Bad"), Err(Failure::Invalid(_))),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn tuple_vectors_require_matching_source_integer_kinds_before_erasure() {
+        for (aliases, bytes, words) in [
+            ("", "(Vec<u8>, i64)", "(Vec<u16>, i64)"),
+            (
+                "type Bytes = (Vec<u8>, i64); type Words = (Vec<u16>, i64);",
+                "Bytes",
+                "Words",
+            ),
+        ] {
+            let source = format!(
+                "{aliases}
+                fn make(items: Vec<u8>) -> {bytes} {{ (items, 1) }}
+                fn take(pair: {bytes}) -> i64 {{ pair.1 }}
+                fn same(pair: {bytes}) -> i64 {{ take(pair) }}
+                fn weak() -> i64 {{ let items = vec![1, 19]; take((items, 23)) }}
+                fn weak_local() -> i64 {{
+                    let items = vec![19]; let v: Vec<u8> = items; take((v, 23))
+                }}
+                fn weak_branch(p: bool, bytes: Vec<u8>) -> i64 {{
+                    let items = vec![19]; let v = if p {{ items }} else {{ bytes }}; take((v, 23))
+                }}
+                fn wrong_branch(p: bool, words: Vec<u16>) -> i64 {{
+                    let items = vec![19]; let v = if p {{ words }} else {{ items }}; take((v, 23))
+                }}
+                fn wrong_tuple_branch(p: bool, words: Vec<u16>) -> i64 {{
+                    let items = vec![19];
+                    let pair = if p {{ (items, 23) }} else {{ (words, 23) }};
+                    take(pair)
+                }}
+                fn inferred() -> i64 {{ let items = vec![1, 300u16]; take((items, 23)) }}
+                fn construct(items: Vec<u16>) -> {bytes} {{ (items, 1) }}
+                fn signed(items: Vec<i8>) -> {bytes} {{ (items, 1) }}
+                fn forward(pair: {words}) -> i64 {{ take(pair) }}
+                fn local(pair: {words}) -> i64 {{ let other: {bytes} = pair; 42 }}
+                fn hidden(v: Vec<u16>) -> i64 {{ let items: Vec<u8> = v; take((items, 1)) }}
+                fn join(p: bool, a: {bytes}, b: {words}) -> i64 {{
+                    let pair = if p {{ a }} else {{ b }};
+                    take(pair)
+                }}
+                fn nested(pair: (bool, {words})) -> (bool, {bytes}) {{ pair }}"
+            );
+            let parsed = super::super::parse_rust_artifact_source(&source, "tuples").unwrap();
+            let normalized = crate::typecheck::normalize_module(
+                crate::parser_registry::ParserId::Rust,
+                &parsed.semantic,
+            );
+            let proofs =
+                crate::typecheck::TypeChecker::new().typed_proof_functions(&normalized.decls);
+            let invalid = [
+                "construct",
+                "signed",
+                "forward",
+                "local",
+                "join",
+                "nested",
+                "inferred",
+                "hidden",
+                "wrong_branch",
+                "wrong_tuple_branch",
+            ];
+            assert_eq!(proofs.len(), invalid.len(), "{source}: {proofs:?}");
+            for name in invalid {
+                assert!(
+                    proofs.get(name).is_some_and(Failure::is_invalid),
+                    "{name}: {source}: {proofs:?}"
+                );
+            }
         }
     }
 
