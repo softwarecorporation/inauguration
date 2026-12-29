@@ -6448,6 +6448,7 @@ pub fn normalize_module_with_semantics(
         crate::lower_core::lower_value_spills(&mut normalized.decls);
         TypeChecker::new().resolve_complements(&mut normalized);
         crate::lower_core::lower_closures(&mut normalized);
+        crate::core_ir_verifier::retain_rust_move_proofs(&mut normalized);
         TypeChecker::new().resolve_rust_floats(&mut normalized, ResolvePolicy::RustFloatLower);
         erase_rust_float_metadata(&mut normalized);
         rust_integers::normalize(&TypeChecker::new(), &mut normalized, semantics);

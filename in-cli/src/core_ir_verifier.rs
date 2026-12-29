@@ -1,7 +1,7 @@
 mod definite_initialization;
 pub(crate) use definite_initialization::{
     check_definite_initialization, check_definite_initialization_of,
-    initialization_errors_by_function, initialization_errors_by_global,
+    initialization_errors_by_function, initialization_errors_by_global, retain_rust_move_proofs,
 };
 
 use crate::core_ir::{Decl, UnifiedModule};

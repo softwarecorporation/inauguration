@@ -178,11 +178,27 @@ fn pure_field_base(expr: &syn::Expr) -> bool {
     }
 }
 
+fn store_local(name: String, value: Expr, types: &mut HashMap<String, String>) -> Stmt {
+    if let Some(mode) = types.get_mut(&format!("{LENGTH_LOCAL}{name}")) {
+        if mode.is_empty() {
+            return Stmt::Expr(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                    "cannot assign to immutable binding `{name}`"
+                ))
+                .symbol(),
+            ));
+        }
+        if mode == "late" {
+            mode.clear();
+        }
+    }
+    Stmt::Assign(name, value)
+}
+
 fn store(target: &syn::Expr, value: Expr, types: &mut HashMap<String, String>) -> Option<Stmt> {
     match ungroup(target) {
-        syn::Expr::Path(path) => {
-            assign_lhs_name(&syn::Expr::Path(path.clone())).map(|name| Stmt::Assign(name, value))
-        }
+        syn::Expr::Path(path) => assign_lhs_name(&syn::Expr::Path(path.clone()))
+            .map(|name| store_local(name, value, types)),
         syn::Expr::Field(field) => Some(Stmt::FieldAssign {
             base: lower_expr_with_types(&field.base, types),
             name: field_name(&field.member),
@@ -368,13 +384,14 @@ pub(super) fn lower_compound(
                         None,
                         lower_expr_with_types(&assign.right, types),
                     ),
-                    Stmt::Assign(
+                    store_local(
                         name.clone(),
                         Expr::Binary {
                             op: op.into(),
                             lhs: Box::new(Expr::Ident(name)),
                             rhs: Box::new(Expr::Ident(rhs.into())),
                         },
+                        types,
                     ),
                 ],
                 result: Some(Box::new(Expr::UnitLit)),

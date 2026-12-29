@@ -330,6 +330,45 @@ fn rust_borrowed_enum_calls_copy_only_proven_values_after_receiver_lookup() {
 }
 
 #[test]
+fn rust_enum_arguments_move_once_per_reachable_path() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            r#"enum Flag { On, Off }
+               impl Flag { fn take(self) -> i64 { 21 } fn twice(self) -> i64 { self.take() + self.take() } }
+               fn main() -> i64 { Flag::Off.twice() }"#,
+        ),
+        (
+            false,
+            r#"enum Flag { On, Off }
+               fn take(f: Flag) -> i64 { 21 }
+               fn main() -> i64 { let f = Flag::On; let a = take(f); f = Flag::Off; a + take(f) }"#,
+        ),
+        (
+            false,
+            r#"enum Flag { On, Off }
+               fn take(f: Flag) -> i64 { 21 }
+               fn main() -> i64 {
+                   let mut f = Flag::On; let a = take(f);
+                   if true { f = Flag::Off; }
+                   a + take(f)
+               }"#,
+        ),
+        (
+            true,
+            r#"enum Flag { On, Off }
+               impl Flag { fn take(self) -> i64 { match self { Flag::On => 13, _ => 29 } } }
+               fn choose(mut flag: Flag, b: bool) -> i64 {
+                   let n = if b { flag.take() } else { Flag::take(flag) };
+                   { flag = Flag::Off; }
+                   n + flag.take()
+               }
+               fn main() -> i64 { choose(Flag::On, true) }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proof() {
     if !super::jit::host_supports_jit() {
         return;

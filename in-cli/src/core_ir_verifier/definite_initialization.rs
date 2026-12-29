@@ -1,12 +1,25 @@
-//! Source-local initialization proof for explicit declarations without values.
+//! Source-local initialization proof for explicit declarations and Rust moves.
 //! This is separate from type inference and from MIR register definition checks.
 use super::*;
 use crate::core_ir::MatchPattern;
 
 #[derive(Clone)]
-struct State {
+struct State<'a> {
     types: HashMap<String, Typ>,
     unreadable: HashSet<String>,
+    moving_calls: Option<&'a HashSet<&'a str>>,
+}
+
+impl State<'_> {
+    fn condition(&self, expr: &Expr) -> Option<bool> {
+        // Rust checks moves before folding constant branches. Preserve the
+        // verifier's existing constant reasoning for ordinary declarations.
+        if self.moving_calls.is_some() {
+            None
+        } else {
+            known_boolean(expr)
+        }
+    }
 }
 
 fn expression_has_declaration(value: &Expr) -> bool {
@@ -98,6 +111,11 @@ fn unsupported(owner: &str, feature: &str) -> String {
 }
 fn read(name: &str, state: &State, owner: &str) -> Result<(), String> {
     if state.unreadable.contains(name) {
+        if state.moving_calls.is_some() {
+            return Err(format!(
+                "use of moved or uninitialized `{name}` in `{owner}`"
+            ));
+        }
         Err(format!(
             "definite-initialization: read of `{name}` before assignment in `{owner}`"
         ))
@@ -114,6 +132,28 @@ fn expression(
     match value {
         Expr::Ident(name) => {
             read(name, state, owner)?;
+        }
+        Expr::Call { callee, args }
+            if let Expr::Ident(name) = callee.as_ref()
+                && state
+                    .moving_calls
+                    .is_some_and(|calls| calls.contains(name.as_str())) =>
+        {
+            let signature = context.facts.functions[name.as_str()];
+            for (index, arg) in args.iter().enumerate() {
+                if !expression(arg, state, context, owner)? {
+                    return Ok(false);
+                }
+                // A by-value argument moves at its evaluation point. Later
+                // arguments in the same call see the updated binding state.
+                if let Expr::Ident(binding) = arg
+                    && let Some((_, typ)) = signature.params.get(index)
+                    && state.types.get(binding) == Some(typ)
+                    && consumes_enum(typ, context.facts)
+                {
+                    state.unreadable.insert(binding.clone());
+                }
+            }
         }
         Expr::Closure { .. } => return Err(unsupported(owner, "an unlifted closure")),
         Expr::Block { body, result } => {
@@ -141,10 +181,10 @@ fn expression(
             let left_normal = expression(then_expr, &mut left, context, owner)?;
             let right_normal = expression(else_expr, &mut right, context, owner)?;
             let mut normal = Vec::new();
-            if left_normal && known_boolean(cond) != Some(false) {
+            if left_normal && state.condition(cond) != Some(false) {
                 normal.push(left);
             }
-            if right_normal && known_boolean(cond) != Some(true) {
+            if right_normal && state.condition(cond) != Some(true) {
                 normal.push(right);
             }
             return Ok(join(state, &normal));
@@ -156,8 +196,8 @@ fn expression(
             let mut right = state.clone();
             let normal_right = expression(rhs, &mut right, context, owner)?;
             let is_and = matches!(op.trim(), "&&" | "and");
-            let must_right = known_boolean(lhs) == Some(is_and);
-            let skips_right = known_boolean(lhs) == Some(!is_and);
+            let must_right = state.condition(lhs) == Some(is_and);
+            let skips_right = state.condition(lhs) == Some(!is_and);
             let mut normal = Vec::new();
             if !must_right {
                 normal.push(state.clone());
@@ -179,7 +219,7 @@ fn expression(
                 {
                     continue;
                 }
-                if arm.guard.as_ref().and_then(known_boolean) != Some(false)
+                if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
                     && expression(&arm.value, &mut branch, context, owner)?
                 {
                     normal.push(branch);
@@ -220,13 +260,13 @@ fn expression(
 /// the match itself. Its type comes from the scrutinee when the engine knows
 /// that type and the pattern fits it. Otherwise the binding has an unknown
 /// type: a type the engine cannot derive is not a fault in the program.
-fn pattern_state(
+fn pattern_state<'a>(
     pattern: &str,
     scrutinee: &Expr,
-    state: &State,
+    state: &State<'a>,
     context: &CompletionContext<'_, '_>,
     owner: &str,
-) -> Result<State, String> {
+) -> Result<State<'a>, String> {
     let pattern = MatchPattern::parse(pattern).map_err(|error| {
         format!("definite-initialization-unsupported: match pattern in `{owner}`: {error}")
     })?;
@@ -402,10 +442,10 @@ fn statement(
             let left_normal = statements(then_body, &mut left, context, owner)?;
             let right_normal = statements(else_body, &mut right, context, owner)?;
             let mut normal = Vec::new();
-            if left_normal && known_boolean(cond) != Some(false) {
+            if left_normal && state.condition(cond) != Some(false) {
                 normal.push(left);
             }
-            if right_normal && known_boolean(cond) != Some(true) {
+            if right_normal && state.condition(cond) != Some(true) {
                 normal.push(right);
             }
             Ok(join(state, &normal))
@@ -434,7 +474,7 @@ fn statement(
                 {
                     continue;
                 }
-                if arm.guard.as_ref().and_then(known_boolean) != Some(false)
+                if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
                     && statements(&arm.body, &mut branch, context, owner)?
                 {
                     normal.push(branch);
@@ -456,6 +496,69 @@ fn statement(
                 normal.push(state.clone());
             }
             Ok(join(state, &normal))
+        }
+    }
+}
+
+fn consumes_enum(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
+    let Typ::Named(name) = typ else { return false };
+    matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
+        && !facts
+            .declared_functions
+            .contains(format!("{name}::{}", crate::core_ir::rust_references::COPY_ENUM).as_str())
+}
+
+/// Run after Rust method lookup, while both source parameter types and Copy
+/// providers are still present. A move cancels initialization until assignment.
+pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
+    use crate::core_ir::type_proofs::ResolutionFailure;
+    if !module.decls.iter().any(|decl| {
+        matches!(decl, Decl::Struct { fields, .. }
+        if matches!(fields.as_slice(), [(field, Typ::Int)] if field == "__discriminant"))
+    }) {
+        return;
+    }
+    let facts = module_type_facts(module);
+    let moving_calls: HashSet<_> = facts
+        .functions
+        .iter()
+        .filter_map(|(&name, signature)| {
+            signature
+                .params
+                .iter()
+                .any(|(_, typ)| consumes_enum(typ, &facts))
+                .then_some(name)
+        })
+        .collect();
+    if moving_calls.is_empty() {
+        return;
+    }
+    let context = CompletionContext::new(module, &facts);
+    let mut failures = Vec::new();
+    for (index, decl) in module.decls.iter().enumerate() {
+        let Decl::Function {
+            name, params, body, ..
+        } = decl
+        else {
+            continue;
+        };
+        let mut used = HashSet::new();
+        crate::core_bindings::reserve_body(body, &mut used);
+        if !used.iter().any(|name| moving_calls.contains(name.as_str())) {
+            continue;
+        }
+        let mut state = State {
+            types: params.iter().cloned().collect(),
+            unreadable: HashSet::new(),
+            moving_calls: Some(&moving_calls),
+        };
+        if let Err(reason) = statements(body, &mut state, &context, name) {
+            failures.push((index, ResolutionFailure::Unsupported(reason).symbol()));
+        }
+    }
+    for (index, failure) in failures {
+        if let Decl::Function { body, .. } = &mut module.decls[index] {
+            body.insert(0, Stmt::Expr(Expr::Ident(failure)));
         }
     }
 }
@@ -530,6 +633,7 @@ fn errors_in_declarations(decls: &[Decl]) -> (HashMap<String, String>, HashMap<S
                 let mut state = State {
                     types: global_types.clone(),
                     unreadable: HashSet::new(),
+                    moving_calls: None,
                 };
                 state.types.extend(params.iter().cloned());
                 statements(body, &mut state, &context, name)
@@ -544,6 +648,7 @@ fn errors_in_declarations(decls: &[Decl]) -> (HashMap<String, String>, HashMap<S
                 let mut state = State {
                     types: global_types.clone(),
                     unreadable: HashSet::new(),
+                    moving_calls: None,
                 };
                 expression(value, &mut state, &context, &format!("global {name}"))
                     .err()

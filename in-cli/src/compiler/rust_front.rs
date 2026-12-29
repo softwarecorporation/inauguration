@@ -3830,15 +3830,12 @@ fn lower_scoped_block(
     out: &mut Vec<Stmt>,
     local_types: &HashMap<String, String>,
 ) {
-    out.push(Stmt::If {
-        cond: Expr::BoolLit(true),
-        then_body: lower_block_inner_with_types(
-            block,
-            wrap_implicit_return,
-            &mut local_types.clone(),
-        ),
-        else_body: vec![],
-    });
+    // Rust's move checker must distinguish an unconditional scope from
+    // `if true`, which still has two source control-flow edges.
+    out.push(Stmt::Expr(Expr::Block {
+        body: lower_block_inner_with_types(block, wrap_implicit_return, &mut local_types.clone()),
+        result: None,
+    }));
 }
 
 thread_local! {
@@ -4499,7 +4496,12 @@ fn lower_block_inner_with_types_go(
                     let _length_shadows = LengthShadowScope::new(local_types);
                     let typ = map_type(&typed.ty);
                     local_types.insert(name.clone(), type_to_string(&typ));
-                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
+                    let mode = if binding.mutability.is_some() {
+                        "mut"
+                    } else {
+                        "late"
+                    };
+                    local_types.insert(format!("{LENGTH_LOCAL}{name}"), mode.into());
                     out.push(Stmt::Declare(name, typ));
                 } else {
                     out.push(Stmt::Expr(Expr::Call {
@@ -4561,11 +4563,7 @@ fn all_paths_return(stmts: &[Stmt]) -> bool {
 fn stmt_ensures_return(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Return(_) | Stmt::Throw(_) => true,
-        Stmt::If {
-            cond: Expr::BoolLit(true),
-            then_body,
-            else_body,
-        } if else_body.is_empty() => all_paths_return(then_body),
+        Stmt::Expr(Expr::Block { body, .. }) => all_paths_return(body),
         Stmt::If {
             then_body,
             else_body,
