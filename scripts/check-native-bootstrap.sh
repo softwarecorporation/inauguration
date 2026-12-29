@@ -4,6 +4,10 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=${IN_BIN:-$root/in-cli/target/release/in}
 source_file=$root/apps/in-compiler-bootstrap/native.in
+if [[ $# -ne 0 && ( $# -ne 2 || $1 != --out || -z ${2:-} ) ]]; then
+  echo 'usage: check-native-bootstrap.sh [--out compiler]' >&2
+  exit 2
+fi
 if [[ $(uname -sm) != 'Darwin arm64' ]]; then
   echo 'native bootstrap requires macOS arm64' >&2
   exit 1
@@ -121,6 +125,36 @@ fn main() -> Int {
 }
 IN
 
+program shadow 102 '' <<'IN'
+fn main() -> Int {
+  let x = 9;
+  let y = 0;
+  if true { let x: Int = x + 3; y = x; }
+  return 10 * x + y;
+}
+IN
+
+program compounds 42 '' <<'IN'
+fn main() -> Int {
+  var enabled: Bool = false;
+  enabled |= true; enabled &= true; enabled ^= false;
+  var n = 13;
+  n -= 3; n *= 9; n /= 2; n %= 39;
+  n <<= 4; n >>= 1; n |= 3; n &= 47; n ^= 9;
+  if enabled { return n; }
+  return 0;
+}
+IN
+
+# Feed repository examples to each compiler without rewriting their source.
+for example in antidecomp_sample:20 collatz:111 even_odd:1 factorial:120 fib:109 gcd:6 primes:10 sum:186; do
+  program "${example%:*}" "${example#*:}" '' <"$root/examples/compile/${example%:*}.in"
+done
+for example in nested-range-jumps:6 range-bound-effects:15 range-inclusive:20 range-open-effects:8 \
+               continue-compound:5 in-shift-precedence:42; do
+  program "${example%:*}" "${example#*:}" '' <"$root/conformance/control-flow/${example%:*}.in"
+done
+
 reject() {
   local status=0
   printf '%s\n' "$1" | env -i PATH=/no-toolchain "$work/3/compiler" >"$work/bad.s" 2>"$work/error" || status=$?
@@ -135,6 +169,15 @@ reject 'fn main() -> Int { return false; }' 'type mismatch'
 reject 'fn main() -> Int { return missing(1); }' 'unknown function'
 reject 'fn main() -> Int { let true = false; if true { return 1; } return 2; }' 'expected identifier'
 reject 'fn test(false: Bool) -> Bool { return false; } fn main() -> Int { return 0; }' 'expected identifier'
+reject 'fn test(x: Int, x: Int) -> Int { return x; } fn main() -> Int { return 0; }' 'duplicate parameter'
+reject 'package a.; fn main() -> Int { return 0; }' 'expected identifier'
+reject 'module a; module b; fn main() -> Int { return 0; }' 'duplicate module'
+reject 'fn main() -> Int { var flag = true; flag += false; return 1; }' 'type mismatch'
+reject 'fn main() -> Int { for i in 1..= { break; } return 1; }' 'missing range end'
+reject 'fn main() -> Int { for i in 0..true {} return 1; }' 'type mismatch'
+reject 'fn main() -> Int { for i in 0..3 {} return i; }' 'unknown variable'
+reject 'fn main() -> Int { while true { break; } continue; return 0; }' 'outside loop'
+reject 'fn main() -> Int { break; return 0; }' 'outside loop'
 reject 'fn main() -> Int { if true { let x = 4; } return x; }' 'unknown variable'
 reject 'fn main() -> Int { return 9223372036854775808; }' 'integer out of range'
 reject 'fn main() -> Int { print("unterminated); }' 'unterminated string'
@@ -149,4 +192,8 @@ compile "$work/changed" "$work/add.in" "$work/mutated"
 : >"$work/expected"
 run "$work/original" 90
 run "$work/mutated" 64
+if [[ $# -eq 2 ]]; then
+  cp "$work/3/compiler" "$2"
+  cmp "$work/3/compiler" "$2"
+fi
 echo 'native .in bootstrap: identical compilers, program parity, rejections and source change verified'

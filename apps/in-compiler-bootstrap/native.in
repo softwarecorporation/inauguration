@@ -71,7 +71,7 @@ fn digit(c: Int) -> Bool {
 fn pair(a: Int, b: Int) -> Bool {
   if b == 61 { return a == 33 || a == 60 || a == 61 || a == 62; }
   if a == 45 && b == 62 { return true; }
-  return a == b && (a == 38 || a == 124 || a == 60 || a == 62);
+  return a == b && (a == 38 || a == 124 || a == 60 || a == 62 || a == 46);
 }
 
 fn escape(c: Int) -> Int {
@@ -123,7 +123,7 @@ fn lex(input: Int, size: Int) -> Int {
         } else {
           if letter(c) {
             kind = 1;
-            while letter(load8(input + i)) || digit(load8(input + i)) || load8(input + i) == 45 {
+            while letter(load8(input + i)) || digit(load8(input + i)) || (load8(input + i) == 45 && load8(input + i + 1) != 61) {
               i = i + 1;
             }
           } else {
@@ -224,6 +224,8 @@ var top: Int = 0;
 var result-type: Int = 0;
 var labels: Int = 0;
 var depth: Int = 0;
+var break-label: Int = 0;
+var continue-label: Int = 0;
 
 fn fresh() -> Int {
   labels = labels + 1;
@@ -252,7 +254,6 @@ fn local(name: Int) -> Int {
 
 fn bind-local(name: Int, typ: Int) -> void {
   if top - locals >= 512 { fail("too many live locals"); }
-  if local(name) != 0 { fail("duplicate local"); }
   store64(top, name);
   store64(top + 8, typ);
   top = top + 16;
@@ -340,7 +341,7 @@ fn declare() -> void {
   let typ = 4;
   if !take("void") { typ = value-type(); }
   store64(p + 16, typ);
-  if p == entry && (arity != 0 || typ != 1) { fail("expected main() -> Int"); }
+  if p == entry && (arity != 0 || (typ != 1 && typ != 2)) { fail("expected main() -> Int or Bool"); }
   if category == 2 {
     expect(";");
     return;
@@ -584,6 +585,54 @@ fn epilogue() -> void {
   emit("mov sp, x29\nldp x29, x30, [sp], #16\nret\n");
 }
 
+fn loop-body(again: Int, end: Int) -> void {
+  let outer-break = break-label;
+  let outer-continue = continue-label;
+  break-label = end;
+  continue-label = again;
+  block();
+  break-label = outer-break;
+  continue-label = outer-continue;
+}
+
+fn range-loop() -> void {
+  let name = identifier();
+  expect("in");
+  // Evaluate both bounds in the outer scope. The stack holds a private
+  // cursor and limit, independent of assignments to the visible binding.
+  check(expression(1), 1);
+  expect("..");
+  emit("str x0, [sp, #-16]!\n");
+  let inclusive = take("=");
+  let bounded = !at("{");
+  if inclusive && !bounded { fail("missing range end"); }
+  if bounded {
+    check(expression(1), 1);
+    emit("str x0, [sp, #8]\n");
+  }
+  let start = fresh();
+  let step = fresh();
+  let end = fresh();
+  indexed("Lbranch", start, ":\nldr x0, [sp]\n");
+  if bounded {
+    emit("ldr x1, [sp, #8]\ncmp x0, x1\n");
+    if inclusive { emit("b.gt"); } else { emit("b.ge"); }
+    indexed(" Lbranch", end, "\n");
+  }
+  let base = top;
+  bind-local(name, 1);
+  variable(name, true);
+  loop-body(step, end);
+  top = base;
+  indexed("Lbranch", step, ":\nldr x0, [sp]\n");
+  if inclusive {
+    // Even a continue at Int::MAX must stop before incrementing.
+    indexed("ldr x1, [sp, #8]\ncmp x0, x1\nb.eq Lbranch", end, "\n");
+  }
+  indexed("add x0, x0, #1\nstr x0, [sp]\nb Lbranch", start, "\n");
+  indexed("Lbranch", end, ":\nadd sp, sp, #16\n");
+}
+
 // Each statement reports whether every path through it returns a value.
 fn statement() -> Bool {
   if take("return") {
@@ -592,7 +641,7 @@ fn statement() -> Bool {
     epilogue();
     return true;
   }
-  if take("let") {
+  if take("let") || take("var") {
     let name = identifier();
     let annotation = 0;
     if take(":") { annotation = value-type(); }
@@ -627,12 +676,38 @@ fn statement() -> Bool {
     indexed("Lbranch", start, ":\n");
     check(expression(1), 2);
     indexed("cbz x0, Lbranch", end, "\n");
-    block();
+    loop-body(start, end);
     indexed("b Lbranch", start, "\n");
     indexed("Lbranch", end, ":\n");
     return false;
   }
+  if take("for") { range-loop(); return false; }
+  if at("break") || at("continue") {
+    let target = break-label;
+    if at("continue") { target = continue-label; }
+    if target == 0 { fail("jump outside loop"); }
+    advance();
+    expect(";");
+    indexed("b Lbranch", target, "\n");
+    return false;
+  }
   let name = identifier();
+  let rank = precedence();
+  if rank >= 8 || (rank >= 3 && rank <= 5) {
+    let op = token;
+    advance();
+    if position != load64(op - 16) + load64(op) { fail("expected compound assignment"); }
+    expect("=");
+    let typ = variable(name, false);
+    if typ != 2 || rank > 5 { check(typ, 1); }
+    emit("str x0, [sp, #-16]!\n");
+    check(expression(1), typ);
+    emit("ldr x1, [sp], #16\n");
+    binary(op);
+    variable(name, true);
+    expect(";");
+    return false;
+  }
   if take("=") {
     let typ = expression(1);
     check(typ, variable(name, true));
@@ -696,6 +771,21 @@ fn main() -> Int {
   declarations = allocate(168 * 512);
   end-decls = declarations;
   locals = allocate(512);
+  let has-package = false;
+  let has-module = false;
+  while at("package") || at("module") {
+    if take("package") {
+      if has-package { fail("duplicate package"); }
+      has-package = true;
+    } else {
+      expect("module");
+      if has-module { fail("duplicate module"); }
+      has-module = true;
+    }
+    identifier();
+    while take(".") { identifier(); }
+    expect(";");
+  }
   while kind() != 0 { declare(); }
   if entry == 0 { fail("missing main"); }
   emit(".text\n.p2align 2\n.globl _main\n");
