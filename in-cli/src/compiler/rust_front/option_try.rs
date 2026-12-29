@@ -9,14 +9,23 @@ enum Carrier {
     Borrowed(Typ),
     StoredResult(Typ, Typ),
     ResultCall(Typ),
-    Text,
+    SharedSlice(Typ),
+    Text(Typ),
     Other,
 }
 
 impl Carrier {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Self::Owned(_), Self::Owned(_)) => Self::Owned(None),
+            _ => Self::Other,
+        }
+    }
+
     fn from_type(typ: &Typ) -> Self {
         if crate::core_ir::string_view(typ) {
-            return Self::Text;
+            return Self::Text(typ.clone());
         }
         let Typ::Named(name) = typ else {
             return Self::Other;
@@ -25,6 +34,8 @@ impl Carrier {
             Self::Owned(Some(payload))
         } else if let Some((success, error)) = stored_results::payloads(typ) {
             Self::StoredResult(success, error)
+        } else if let Some(item) = rust_options::slice_view(typ) {
+            Self::SharedSlice(item)
         } else if let Some(reference) = rust_references::decode(name)
             && let Typ::Named(owner) = reference.referent
             && let Some(payload) = rust_options::payload(&owner)
@@ -61,17 +72,25 @@ pub(super) fn lower(
     checked_callers: &mut HashMap<String, usize>,
     captured: &HashSet<String>,
 ) {
-    let fallible: Vec<_> = decls
+    let consumers: Vec<_> = decls
         .iter()
         .enumerate()
         .filter_map(|(index, decl)| {
             let Decl::Function { body, .. } = decl else {
                 return None;
             };
-            crate::core_effects::scan_body(body, &mut HashSet::new(), false).then_some(index)
+            let mut calls = HashSet::new();
+            (crate::core_effects::scan_body(body, &mut calls, false)
+                || calls.iter().any(|name| {
+                    matches!(
+                        crate::core_ir::receiver_name(name),
+                        Some("find_map" | "filter" | "or_else")
+                    )
+                }))
+            .then_some(index)
         })
         .collect();
-    if fallible.is_empty() {
+    if consumers.is_empty() {
         return;
     }
     let signatures: HashMap<_, _> = decls
@@ -101,7 +120,7 @@ pub(super) fn lower(
             Some((name.clone(), (result, signature.parameters)))
         })
         .collect();
-    for index in fallible {
+    for index in consumers {
         let Decl::Function {
             name, params, body, ..
         } = &mut decls[index]
@@ -245,12 +264,244 @@ struct Lowering<'a> {
     propagated: Option<&'a mut usize>,
 }
 
+fn method_args<'a>(expr: &'a Expr, method: &str) -> Option<&'a [Expr]> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    let Expr::Ident(name) = callee.as_ref() else {
+        return None;
+    };
+    (crate::core_ir::receiver_name(name) == Some(method)).then_some(args)
+}
+
+// Fuse the read-only closure while its binder and captured &str are distinct.
+// The first matching pattern wins, even when it leaves an empty string.
+fn strip_search(expr: &Expr, locals: &Locals) -> Option<Expr> {
+    let [
+        iterator,
+        Expr::Closure {
+            params, ret, body, ..
+        },
+    ] = method_args(expr, "find_map")?
+    else {
+        return None;
+    };
+    let (iterator, reverse) = match method_args(iterator, "rev") {
+        Some([iter]) => (iter, true),
+        _ => (iterator, false),
+    };
+    let [Expr::Ident(slice)] = method_args(iterator, "iter")? else {
+        return None;
+    };
+    let Carrier::SharedSlice(item) = locals.get(slice)? else {
+        return None;
+    };
+    let [(param, annotation)] = params.as_slice() else {
+        return None;
+    };
+    let text = rust_references::shared_str();
+    let option = rust_options::typ(text.clone());
+    let inferred = Typ::Generic("_".into());
+    if rust_references::view_read_type(item).as_ref() != Some(&text)
+        || annotation != &inferred && annotation != item
+        || ret != &inferred && ret != &option
+    {
+        return None;
+    }
+    let [Stmt::Return(Some(call))] = body.as_slice() else {
+        return None;
+    };
+    let (prefix, args) = method_args(call, "strip_prefix")
+        .map(|args| (true, args))
+        .or_else(|| method_args(call, "strip_suffix").map(|args| (false, args)))?;
+    let [Expr::Ident(input), pattern] = args else {
+        return None;
+    };
+    let pattern = match pattern {
+        Expr::Unary { op, expr } if op == "*" => expr.as_ref(),
+        other => other,
+    };
+    if input == param
+        || locals.get(input) != Some(&Carrier::Text(text))
+        || !matches!(pattern, Expr::Ident(id) if id == param)
+    {
+        return None;
+    }
+
+    // Indexing a slice of &str reads exactly the shared reference that
+    // dereferencing the iterator's &&str would give the pattern matcher.
+    let found = "#find-map-result";
+    let index = "#find-map-index";
+    let length = "#find-map-length";
+    let id = |name: &str| Expr::Ident(name.into());
+    let binary = |op: &str, lhs, rhs| Expr::Binary {
+        op: op.into(),
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    };
+    let at = if reverse {
+        binary("-", binary("-", id(length), Expr::IntLit(1)), id(index))
+    } else {
+        id(index)
+    };
+    let pattern = Expr::Index {
+        base: Box::new(id(slice)),
+        index: Box::new(at),
+    };
+    let (mapped, _) = rust_options::strip_str(prefix, id(input), pattern);
+    let word = Typ::Named("#rust-integer-usize".into());
+    Some(Expr::Block {
+        body: vec![
+            Stmt::Let(
+                found.into(),
+                Some(option),
+                Expr::Call {
+                    callee: Box::new(id(rust_options::NONE)),
+                    args: vec![],
+                },
+            ),
+            Stmt::Let(
+                length.into(),
+                Some(word.clone()),
+                Expr::Unary {
+                    op: "rust-integer-value-usize".into(),
+                    expr: Box::new(Expr::Call {
+                        callee: Box::new(id("array-len")),
+                        args: vec![id(slice)],
+                    }),
+                },
+            ),
+            Stmt::Let(index.into(), Some(word), Expr::IntLit(0)),
+            Stmt::Loop {
+                kind: LoopKind::While,
+                cond: Some(binary("<", id(index), id(length))),
+                body: vec![
+                    Stmt::Assign(found.into(), mapped),
+                    Stmt::If {
+                        cond: Expr::Field {
+                            base: Box::new(id(found)),
+                            name: "tag".into(),
+                        },
+                        then_body: vec![Stmt::Break],
+                        else_body: vec![],
+                    },
+                    Stmt::Assign(index.into(), binary("+", id(index), Expr::IntLit(1))),
+                ],
+            },
+        ],
+        result: Some(Box::new(id(found))),
+    })
+}
+
+// Only inline a closure whose return target cannot be confused with the
+// surrounding function. A block with a return or `?` needs its own frame.
+fn lazy_option(method: &str, receiver: &mut Expr, payload: &Typ, callback: &Expr) -> Option<Expr> {
+    let Expr::Closure {
+        params, ret, body, ..
+    } = callback
+    else {
+        return None;
+    };
+    let [Stmt::Return(Some(value))] = body.as_slice() else {
+        return None;
+    };
+    fn expression_only(expr: &Expr) -> bool {
+        if matches!(
+            expr,
+            Expr::Block { .. } | Expr::Closure { .. } | Expr::MatchValue { .. }
+        ) {
+            return false;
+        }
+        let mut valid = true;
+        crate::core_ir::for_each_expr_child(expr, &mut |child| valid &= expression_only(child));
+        valid
+    }
+    if !expression_only(value) {
+        return None;
+    }
+    let option = rust_options::typ(payload.clone());
+    let inferred = Typ::Generic("_".into());
+    let local = "#lazy-option";
+    let field = |name: &str| Expr::Field {
+        base: Box::new(Expr::Ident(local.into())),
+        name: name.into(),
+    };
+    let (cond, fallback) = match (method, params.as_slice()) {
+        ("or_else", []) if ret == &inferred || ret == &option => (field("tag"), value.clone()),
+        ("filter", [(binding, annotation)]) if ret == &inferred || ret == &Typ::Bool => {
+            let view = rust_references::value_type(rust_references::SHARED_VALUE, payload.clone())?;
+            if annotation != &inferred && annotation != &view {
+                return None;
+            }
+            let borrow = Expr::Unary {
+                op: rust_references::SHARED_VALUE.into(),
+                expr: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
+                    args: vec![field("value")],
+                }),
+            };
+            let predicate = Expr::Block {
+                body: vec![Stmt::Let(binding.clone(), Some(view), borrow)],
+                result: Some(Box::new(value.clone())),
+            };
+            (
+                Expr::Binary {
+                    op: "&&".into(),
+                    lhs: Box::new(field("tag")),
+                    rhs: Box::new(predicate),
+                },
+                Expr::Call {
+                    callee: Box::new(Expr::Ident(rust_options::NONE.into())),
+                    args: vec![],
+                },
+            )
+        }
+        _ => return None,
+    };
+    Some(Expr::Block {
+        body: vec![Stmt::Let(
+            local.into(),
+            Some(option),
+            std::mem::replace(receiver, Expr::UnitLit),
+        )],
+        result: Some(Box::new(Expr::Conditional {
+            cond: Box::new(cond),
+            then_expr: Box::new(Expr::Ident(local.into())),
+            else_expr: Box::new(fallback),
+        })),
+    })
+}
+
 impl Lowering<'_> {
     fn expression(&mut self, expr: &mut Expr, locals: &Locals) -> Carrier {
+        if let Some(search) = strip_search(expr, locals) {
+            *expr = search;
+            return Carrier::Owned(Some(rust_references::shared_str()));
+        }
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_ref()
+            && let Some(method @ ("filter" | "or_else")) = crate::core_ir::receiver_name(name)
+            && let [receiver, callback] = args.as_mut_slice()
+        {
+            if let Carrier::Owned(Some(payload)) = self.expression(receiver, locals)
+                && let Some(lowered) = lazy_option(method, receiver, &payload, callback)
+            {
+                *expr = lowered;
+                return Carrier::Owned(Some(payload));
+            }
+            return Carrier::Other;
+        }
+        if let Some(text) = integer_parse::first_line_source(expr) {
+            return match self.expression(text, locals) {
+                Carrier::Text(_) => Carrier::Owned(Some(rust_references::shared_str())),
+                _ => Carrier::Other,
+            };
+        }
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
             && let Some(
-                method @ ("strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "trim"),
+                method @ ("strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "trim"
+                | "get"),
             ) = crate::core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN))
             && let [receiver, rest @ ..] = args.as_mut_slice()
@@ -262,11 +513,14 @@ impl Lowering<'_> {
             // Method spelling alone is not proof of an Option result.
             // The typed method resolver checks the pattern and the arity.
             return match (owner, method) {
-                (Carrier::Text, "trim") => Carrier::Text,
-                (Carrier::Text, "split_once" | "rsplit_once") => {
+                (Carrier::SharedSlice(item), "get") => Carrier::Owned(Some(item)),
+                (Carrier::Text(_), "trim") => Carrier::Text(rust_references::shared_str()),
+                (Carrier::Text(_), "split_once" | "rsplit_once") => {
                     Carrier::Owned(Some(rust_options::split_pair()))
                 }
-                (Carrier::Text, _) => Carrier::Owned(Some(rust_references::shared_str())),
+                (Carrier::Text(_), "strip_prefix" | "strip_suffix") => {
+                    Carrier::Owned(Some(rust_references::shared_str()))
+                }
                 _ => Carrier::Other,
             };
         }
@@ -276,7 +530,7 @@ impl Lowering<'_> {
                 if op == rust_references::SHARED_VALUE
                     && matches!(expr.as_ref(), Expr::StringLit(_)) =>
             {
-                return Carrier::Text;
+                return Carrier::Text(rust_references::shared_str());
             }
             Expr::Field { base, name } if matches!(base.as_ref(), Expr::Ident(id) if id == "self") =>
             {
@@ -302,22 +556,22 @@ impl Lowering<'_> {
                 self.expression(cond, locals);
                 let left = self.expression(then_expr, locals);
                 let right = self.expression(else_expr, locals);
-                return match (left, right) {
-                    (a, b) if a == b => a,
-                    (Carrier::Owned(_), Carrier::Owned(_)) => Carrier::Owned(None),
-                    _ => Carrier::Other,
-                };
+                return left.join(right);
             }
             Expr::MatchValue { scrutinee, arms } => {
                 self.expression(scrutinee, locals);
-                for arm in arms {
-                    let scope = pattern_scope(locals, &arm.pattern);
-                    if let Some(guard) = &mut arm.guard {
-                        self.expression(guard, &scope);
-                    }
-                    self.expression(&mut arm.value, &scope);
-                }
-                return Carrier::Other;
+                return arms
+                    .iter_mut()
+                    .filter_map(|arm| {
+                        let scope = pattern_scope(locals, &arm.pattern);
+                        if let Some(guard) = &mut arm.guard {
+                            self.expression(guard, &scope);
+                        }
+                        let result = self.expression(&mut arm.value, &scope);
+                        (!crate::core_ir::expr_diverges(&arm.value)).then_some(result)
+                    })
+                    .reduce(Carrier::join)
+                    .unwrap_or(Carrier::Other);
             }
             Expr::Unary { op, expr } if op == "*" => {
                 // The typed resolver still has to prove that the payload is Copy.
@@ -437,9 +691,11 @@ impl Lowering<'_> {
                                     }),
                                 };
                             } else {
+                                // Method lookup runs after source argument checks. Keep the
+                                // proven payload on the temporary so `?` cannot lose a borrow.
                                 body.push(Stmt::Let(
                                     temp.clone(),
-                                    None,
+                                    payload.clone().map(rust_options::typ),
                                     std::mem::replace(value, field("value")),
                                 ));
                             }

@@ -383,22 +383,30 @@ pub(super) fn lower_compound(
                 Expr::StringLit(op.into()),
             ],
         }),
-        syn::Expr::Path(_) => {
-            let Some(name) = assign_lhs_name(target) else {
+        syn::Expr::Path(_) | syn::Expr::Unary(_) => {
+            let read = if let Some(name) = assign_lhs_name(target) {
+                Expr::Ident(name)
+            } else if let syn::Expr::Unary(unary) = target
+                && matches!(unary.op, syn::UnOp::Deref(_))
+                && matches!(ungroup(&unary.expr), syn::Expr::Path(_))
+            {
+                lower_expr_with_types(target, types)
+            } else {
                 out.push(unsupported(true));
                 return;
             };
             let rhs = lower_expr_with_types(&assign.right, types);
             let update = |value| {
-                store_local(
-                    name.clone(),
+                store(
+                    target,
                     Expr::Binary {
                         op: op.into(),
-                        lhs: Box::new(Expr::Ident(name)),
+                        lhs: Box::new(read),
                         rhs: Box::new(value),
                     },
                     types,
                 )
+                .unwrap_or_else(|| unsupported(true))
             };
             // Integer literals need no staging. An expression like
             // `x += { x = 35; 7 }` must still run before reading x.

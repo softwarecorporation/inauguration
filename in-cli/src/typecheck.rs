@@ -1481,6 +1481,42 @@ impl TypeChecker {
         } = scope;
         let mut value_type = None;
         let expected = context.expected();
+        if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+            && let Some(text) = crate::compiler::rust_front::integer_parse::first_line_source(expr)
+            && self.expr_type(text, facts, env)
+                == Some(crate::core_ir::rust_references::shared_str())
+        {
+            *expr = Expr::Call {
+                callee: Box::new(Expr::Ident(
+                    crate::compiler::rust_front::integer_parse::FIRST_LINE.into(),
+                )),
+                args: vec![std::mem::replace(text, Expr::UnitLit)],
+            };
+        }
+        // An empty slice has no first element to infer from. Materialize its
+        // destination type before place lowering spills the borrowed literal.
+        if policy == ResolvePolicy::RustFixedArrays
+            && let Some(Typ::Named(destination)) = expected
+            && let Some(reference) = crate::core_ir::rust_references::decode(destination)
+            && !reference.mutable
+            && matches!(reference.referent, Typ::Array(_))
+            && let Expr::Unary { op, expr: place } = expr
+            && op == crate::core_ir::rust_references::SHARED_VALUE
+            && let Expr::Call { callee, args } = place.as_ref()
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+            && let [Expr::Unary { op, expr: literal }] = args.as_slice()
+            && crate::core_ir::rust_arrays::value_length(op) == Some(0)
+            && matches!(literal.as_ref(), Expr::ArrayLit(items) if items.is_empty())
+        {
+            **place = Expr::Block {
+                body: vec![Stmt::Let(
+                    "#empty-slice".into(),
+                    Some(reference.referent),
+                    Expr::ArrayLit(vec![]),
+                )],
+                result: Some(Box::new(Expr::Ident("#empty-slice".into()))),
+            };
+        }
         // Keep the dereference visible so place lowering stages a temporary
         // Box once, before reading its allocation address.
         let borrow_box = |receiver| Expr::Unary {
@@ -2429,14 +2465,25 @@ impl TypeChecker {
             ResolvePolicy::RustGenericArguments | ResolvePolicy::RustCallables { lower: false, .. }
         ) && let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
-            && crate::core_ir::receiver_name(name) == Some("trim")
+            && let Some(method @ ("trim" | "clone")) = crate::core_ir::receiver_name(name)
             && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
             && crate::core_ir::string_view(receiver)
         {
             use crate::core_ir::{rust_arrays, rust_references, type_proofs::ResolutionFailure};
             let range = matches!(&args[0], Expr::Call { callee, .. }
                 if matches!(callee.as_ref(), Expr::Ident(op) if rust_arrays::slice_arity(op).is_some()));
-            if args.len() == 1 && (rust_references::shared_view(receiver) || range) {
+            if method == "clone" {
+                // String::clone through &String produces an owned copy. Cloning
+                // &str instead would only duplicate its reference.
+                if args.len() == 1
+                    && (*receiver == Typ::String
+                        || matches!(receiver, Typ::Named(source) if rust_references::decode(source)
+                            .is_some_and(|r| r.referent == Typ::String)))
+                {
+                    *name = rust_arrays::SLICE_FROM.into();
+                    args.push(Expr::IntLit(0));
+                }
+            } else if args.len() == 1 && (rust_references::shared_view(receiver) || range) {
                 *name = rust_arrays::TRIM.into();
                 *expr = Expr::Unary {
                     op: rust_references::SHARED_VALUE.into(),
@@ -2461,7 +2508,24 @@ impl TypeChecker {
                 matches!(patterns, [Some(pattern)]
                     if rust_references::shared_view(pattern) && core_ir::string_view(pattern))
             };
-            if core_ir::receiver_name(name) == Some("join")
+            if core_ir::receiver_name(name) == Some("get")
+                && let Some([Some(receiver), _]) = resolved_arguments.as_deref()
+                && let Some((lookup, typ)) = rust_options::slice_get(receiver, args)
+            {
+                *expr = if context.destination()
+                    && let Some(failure) =
+                        rust_generics::proven_operator_result_failure(&typ, expected)
+                {
+                    Expr::Ident(failure.symbol())
+                } else {
+                    lookup
+                };
+                return ResolvedValue {
+                    typ: Some(typ),
+                    c_kind,
+                    values: None,
+                };
+            } else if core_ir::receiver_name(name) == Some("join")
                 && let Some([Some(receiver), rest @ ..]) = resolved_arguments.as_deref()
                 && let Some(Typ::Array(element)) =
                     rust_arrays::slice_type(rust_arrays::SLICE_FROM, receiver.clone())
@@ -2509,6 +2573,12 @@ impl TypeChecker {
                     {
                         *name = failure.symbol();
                     } else {
+                        if receiver == &Typ::String {
+                            args[0] = Expr::Unary {
+                                op: rust_references::SHARED_VALUE.into(),
+                                expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+                            };
+                        }
                         args.push(Expr::BoolLit(method == "rsplit_once"));
                         *name = crate::compiler::rust_front::integer_parse::SPLIT_ONCE.into();
                     }
@@ -3174,9 +3244,11 @@ impl TypeChecker {
             && facts.unary_methods.is_none()
             && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
             && let [value] = args.as_slice()
-            && let Some(typ) = closure_inference::argument_type(self, value, facts, env)
-            && !matches!(typ, Typ::Vector(_))
-            && !matches!(typ, Typ::Named(ref name) if crate::core_ir::tuples::fields(name).is_some())
+            && (matches!(value, Expr::Unary { op, .. } if crate::core_ir::rust_arrays::value_length(op) == Some(0))
+                || closure_inference::argument_type(self, value, facts, env).is_some_and(|typ| {
+                    !matches!(typ, Typ::Vector(_))
+                        && !matches!(typ, Typ::Named(ref name) if crate::core_ir::tuples::fields(name).is_some())
+                }))
         {
             *expr = value.clone();
         }
@@ -3294,6 +3366,7 @@ impl TypeChecker {
                     "starts_with"
                         | "ends_with"
                         | "contains"
+                        | "get"
                         | "join"
                         | "trim"
                         | "strip_prefix"
@@ -5785,7 +5858,8 @@ impl TypeChecker {
                         .map(|(_, t)| t.clone());
                 }
                 if let Some(Typ::Named(shape)) = self.expr_type(base, facts, env) {
-                    return crate::core_ir::tuples::fields(&shape)?
+                    return crate::core_ir::tuples::fields(&shape)
+                        .or_else(|| rust_options::fields(&shape))?
                         .into_iter()
                         .find(|(field, _)| field == name)
                         .map(|(_, typ)| typ);

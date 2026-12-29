@@ -469,10 +469,21 @@ fn prepare_body(
             stable.insert(binding);
         }
     }
-    for stmt in body.iter() {
+    for (index, stmt) in body.iter().enumerate() {
         if let Stmt::Let(name, _, value) = stmt
             && can_borrow(name)
         {
+            // A fallible call returns its success carrier in the value slot.
+            // Only propagation makes that carrier a standalone Option.
+            if let Expr::Call { callee, .. } = value
+                && let Expr::Ident(target) = callee.as_ref()
+                && env.get(name) == Some(&rust_options::owned_string())
+                && let Some(signature) = facts.callable_signatures.get(target)
+                && signature.result != rust_options::source_string_option()
+                && !matches!(body.get(index + 1), Some(Stmt::Propagate))
+            {
+                continue;
+            }
             // Some(s) must be the only move of s. Inferred records can cause
             // another resolution pass after the constructor has been lowered.
             let payload = match value {

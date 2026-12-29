@@ -1,9 +1,31 @@
-//! Owned integer parsing, lowered through the normal Rust/Core IR pipeline.
+//! Owned string operations lowered through the normal Rust/Core IR pipeline.
 use super::*;
 
 pub(super) const U64_PARSE: &str = "#rust-parse-u64";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
 pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
+pub(crate) const FIRST_LINE: &str = "#rust-str-first-line";
+
+/// Recognize the direct chain only. Its receiver still needs a source type proof.
+pub(crate) fn first_line_source(expr: &mut Expr) -> Option<&mut Expr> {
+    let mut call = expr;
+    for method in ["next", "lines"] {
+        let Expr::Call { callee, args } = call else {
+            return None;
+        };
+        let Expr::Ident(name) = callee.as_ref() else {
+            return None;
+        };
+        if crate::core_ir::receiver_name(name) != Some(method) {
+            return None;
+        }
+        let [receiver] = args.as_mut_slice() else {
+            return None;
+        };
+        call = receiver;
+    }
+    Some(call)
+}
 
 pub(super) fn unmaterialized_result() -> Expr {
     Expr::Ident(
@@ -17,7 +39,9 @@ pub(super) fn unmaterialized_result() -> Expr {
 pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut needed = false;
     let mut split = false;
+    let mut first_line = false;
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        first_line = first_line || first_line_source(expr).is_some();
         if let Expr::Ident(name) = expr {
             needed |= name == U64_PARSE;
             split |= matches!(
@@ -27,6 +51,26 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
             );
         }
     });
+    if first_line {
+        add_helper(
+            module,
+            FIRST_LINE,
+            r#"
+        fn first_line(text: &str) -> Option<&str> {
+            if text.len() == 0 { return None; }
+            let mut end: usize = 0;
+            while end < text.len() {
+                if __in_str_byte(text, end) == 10 {
+                    if end > 0 && __in_str_byte(text, end-1) == 13 { end -= 1; }
+                    return Some(&text[..end]);
+                }
+                end += 1;
+            }
+            Some(text)
+        }
+        "#,
+        )?;
+    }
     if split {
         // Only a complete UTF-8 match proves that both slice boundaries are
         // valid. Search one byte at a time to retain overlapping candidates.

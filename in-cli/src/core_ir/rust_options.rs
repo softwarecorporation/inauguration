@@ -192,6 +192,68 @@ fn reference(typ: &Typ) -> Option<rust_references::ReferenceType> {
     rust_references::decode(name)
 }
 
+/// Only shared slices whose elements already travel in a single word can
+/// produce a borrowed view without copying an aggregate or losing an alias.
+pub(crate) fn slice_view(receiver: &Typ) -> Option<Typ> {
+    let view = reference(receiver)?;
+    let Typ::Array(element) = view.referent else {
+        return None;
+    };
+    if view.mutable
+        || !(super::rust_arrays::scalar(&element)
+            || *element == Typ::String
+            || is_str_ref(&element))
+    {
+        return None;
+    }
+    rust_references::value_type(rust_references::SHARED_VALUE, *element)
+}
+
+pub(crate) fn slice_get(receiver: &Typ, args: &mut Vec<Expr>) -> Option<(Expr, Typ)> {
+    let item = slice_view(receiver)?;
+    let inactive = zero(&item, &|_| None, &mut Default::default())?;
+    let Typ::Named(name) = typ(item) else {
+        return None;
+    };
+    let base = Expr::Ident("#get-slice".into());
+    let at = Expr::Ident("#get-index".into());
+    let length = Expr::Unary {
+        op: "rust-integer-value-usize".into(),
+        expr: Box::new(Expr::Call {
+            callee: Box::new(Expr::Ident("array-len".into())),
+            args: vec![base.clone()],
+        }),
+    };
+    let in_bounds = Expr::Binary {
+        op: "<".into(),
+        lhs: Box::new(at.clone()),
+        rhs: Box::new(length),
+    };
+    let element = Expr::Unary {
+        op: rust_references::SHARED_VALUE.into(),
+        expr: Box::new(Expr::Index {
+            base: Box::new(base),
+            index: Box::new(at),
+        }),
+    };
+    let block = Expr::Block {
+        body: vec![
+            Stmt::Let("#get-slice".into(), None, args.remove(0)),
+            Stmt::Let(
+                "#get-index".into(),
+                Some(Typ::Named("#rust-integer-usize".into())),
+                args.remove(0),
+            ),
+        ],
+        result: Some(Box::new(Expr::Conditional {
+            cond: Box::new(in_bounds),
+            then_expr: Box::new(value(name.clone(), true, element)),
+            else_expr: Box::new(value(name.clone(), false, inactive)),
+        })),
+    };
+    Some((block, Typ::Named(name)))
+}
+
 fn is_str_ref(typ: &Typ) -> bool {
     reference(typ).is_some_and(|view| {
         !view.mutable
@@ -515,10 +577,9 @@ pub(crate) fn constructor(
     let payload_type =
         destination.or_else(|| some.then(|| arguments.first().cloned().flatten()).flatten())?;
     // Preliminary float and array checks need the shape but cannot resolve
-    // text methods, inferred T or the success value of `?`. Do not freeze
-    // that provisional payload into a record before source resolution.
-    if some && !resolve_source && matches!(payload_type.canonical(), Typ::String | Typ::Generic(_))
-    {
+    // the success value of `?`. In particular, the destination alone cannot
+    // prove that a borrowed slice element was dereferenced.
+    if some && !resolve_source {
         return Some(typ(payload_type));
     }
     if some

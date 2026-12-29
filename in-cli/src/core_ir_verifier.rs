@@ -2893,6 +2893,11 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
         {
             crate::core_ir::rust_references::iteration_type(op, expr_type(expr, facts, env)?)
         }
+        Expr::Unary { op, expr } if op == crate::core_ir::rust_references::VIEW_READ => {
+            let source = expr_type(expr, facts, env)?;
+            crate::core_ir::rust_references::view_read_type(&source)
+                .or_else(|| crate::core_ir::rust_references::aggregate_referent(&source))
+        }
         Expr::Unary { op, expr }
             if matches!(
                 op.as_str(),

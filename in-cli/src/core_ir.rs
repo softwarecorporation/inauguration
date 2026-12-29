@@ -419,6 +419,20 @@ pub(crate) fn comparison_operand_mismatch(
     if !matches!(op, "<" | "<=" | ">" | ">=") {
         return None;
     }
+    // A scalar view and its referent share storage, but Rust ordering does
+    // not implicitly dereference either operand.
+    if let (Some(left), Some(right)) = (lhs, rhs)
+        && !lhs_diverges
+        && !rhs_diverges
+        && rust_references::view_read_type(left).is_some()
+            != rust_references::view_read_type(right).is_some()
+    {
+        return Some(ComparisonOperandMismatch {
+            side: None,
+            expected: left.clone(),
+            actual: right.clone(),
+        });
+    }
     let expected = if lhs == Some(&Typ::Float) || rhs == Some(&Typ::Float) {
         Typ::Float
     } else {

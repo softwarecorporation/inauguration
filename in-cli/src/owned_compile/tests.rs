@@ -2967,6 +2967,172 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
 }
 
 #[test]
+fn rust_slice_get_borrows_only_in_bounds_and_evaluates_the_index_once() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn read(xs:&[i64], i:usize)->Option<i64>{
+                   let mut count=0i64;
+                   let r=xs.get({count+=1;i})?;
+                   Some(*r+count)
+               }
+               fn score(xs:&[i64], i:usize)->i64{match read(xs,i){Some(n)=>n,None=>5}}
+               fn main()->i64{
+                   score(&[7,31],1)+score(&[7,31],2)+score(&[],usize::MAX)
+               }"#,
+        ),
+        (
+            true,
+            r#"fn read(xs:&[String])->Option<String>{let s=xs.get(1)?;Some(s.clone())}
+               fn main()->i64{
+                   let xs=["wrong".to_string(),"ok".to_string()];
+                   match read(&xs){Some(s)=>if s=="ok"{42}else{4},None=>7}
+               }"#,
+        ),
+        (
+            false,
+            "fn read(xs:&[i64],i:i64)->Option<i64>{Some(*xs.get(i)?)}fn main()->i64{let n=read(&[42],0);42}",
+        ),
+        (
+            false,
+            "fn read(xs:&[i64])->Option<i64>{Some(xs.get(0)?)}fn main()->i64{let n=read(&[42]);42}",
+        ),
+        (
+            false,
+            "fn read(xs:&[i64])->Option<i64>{let r=xs.get(0)?;Some(r)}fn main()->i64{let n=read(&[42]);42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_option_predicates_and_fallbacks_run_only_on_their_live_branch() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn select(n:Option<i64>,d:i64)->Option<i64>{
+                 let x=n.filter(|n: &i64| *n>10).or_else(||Some(12/d))?;
+                 Some(x)
+             }
+             fn main()->i64{
+                 let a=match select(Some(36),0){Some(v)=>v,None=>0};
+                 let b=match select(Some(5),2){Some(v)=>v,None=>0};
+                 a+b
+             }",
+        ),
+        (
+            true,
+            "fn f(n:Option<i64>)->Option<i64>{let a=n.filter(|v| 84/ *v>0)?;Some(a)}
+             fn main()->i64{match f(None){Some(_)=>0,None=>42}}",
+        ),
+        (
+            true,
+            "fn f(n:Option<i64>)->Option<i64>{let a=n.filter(|v| *v==42)?;Some(a)}
+             fn main()->i64{match f(Some(42)){Some(n)=>n,None=>0}}",
+        ),
+        (
+            false,
+            "fn f(n:Option<i64>)->Option<i64>{let a=n.filter(|v| v>0)?;Some(a)}
+             fn main()->i64{let v=f(None);42}",
+        ),
+        (
+            false,
+            "fn f(n:Option<i64>)->Option<i64>{let a=n.filter(|v:i64| v>0)?;Some(a)}
+             fn main()->i64{let v=f(None);42}",
+        ),
+        (
+            false,
+            "fn f(n:Option<i64>)->Option<i64>{let a=n.or_else(||Some(1u64))?;Some(a)}
+             fn main()->i64{let v=f(Some(42));42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_find_map_tests_patterns_in_iterator_order_and_stops_at_the_first_hit() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn width(src:&str, prefixes:&[&str])->Option<usize>{
+                   let line=src.lines().next()?;
+                   let text=line.trim();
+                   let tail=prefixes.iter().find_map(|p|text.strip_prefix(p))?;
+                   Some(tail.len())
+               }
+               fn main()->i64{
+                   let first=match width(" π:hi\nother", &["?","π","π:"]){Some(n)=>n,None=>9};
+                   let miss=match width("π:hi", &[]){Some(_)=>8,None=>12};
+                   first as i64*10+miss
+               }"#,
+        ),
+        (
+            true,
+            r#"fn width(s:&str, ps:&[&str])->i64{
+                   match ps.iter().rev().find_map(|p:&&str| s.strip_suffix(*p)) {
+                       Some(n)=>n.len() as i64,None=>8
+                   }
+               }
+               fn main()->i64{width("ab:π", &["π",":π"])+40}"#,
+        ),
+        (
+            false,
+            r#"fn f(s:&str,ps:&[&str])->Option<usize>{
+                   let tail=ps.iter().find_map(|p:&str|s.strip_prefix(p))?;Some(tail.len())
+               }fn main()->i64{let n=f("abc",&["a"]);42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_split_once_preserves_both_views_and_overlapping_matches() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn pair(t:&str)->Option<i64>{
+                   let (a,b)=t.split_once('π')?;
+                   Some((a.len()*10+b.len()) as i64)
+               }
+               fn main()->i64 {
+                   let x=match pair("🚀πβ"){Some(n)=>n,None=>7};
+                   match "a:::b".rsplit_once("::") {
+                       Some(p)=>if p.0=="a:" && p.1=="b"{x}else{5},None=>9
+                   }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn pair(t:&str)->Option<(&str,String)>{t.split_once(":")}
+               fn main()->i64{let p=pair("a:b");42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_first_line_distinguishes_crlf_empty_lines_and_a_bare_cr() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn width(t:&str)->Option<usize>{Some(t.lines().next()?.len())}
+               fn score(t:&str)->i64{match width(t){Some(n)=>n as i64,None=>30}}
+               fn main()->i64 {
+                   score("")+score("\nignored")+score("π🐈\r\nx")+score("a\r\r\nb")+score("abc\r")
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64 {
+                   let mut n=0i64;
+                   let head={n+=1;"π\nrest"}.lines().next();
+                   match head{Some(s)=>n*40+s.len() as i64,None=>9}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn f(t:&str)->Option<String>{t.lines().next()}fn main()->i64{let s=f("x");42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
         (
@@ -3346,6 +3512,10 @@ fn rust_scalar_writes_reach_the_caller_across_reborrows_and_early_returns() {
     check_rust_execution_cases(&[
         (
             true,
+            "fn add(p:&mut i64){*p+={*p=35;7};}fn main()->i64{let mut n=5i64;add(&mut n);n}",
+        ),
+        (
+            true,
             r#"fn digit(p: &mut i64, d: i64) { *p = *p * 10 + d; }
                fn update(p: &mut i64, next: Option<i64>) -> Option<i64> {
                    digit(&mut *p, 1);
@@ -3396,6 +3566,25 @@ fn rust_scalar_writes_reach_the_caller_across_reborrows_and_early_returns() {
 #[test]
 fn rust_nested_option_try_returns_from_the_enclosing_function() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn read(flag: bool, v: Option<i64>) -> Option<i64> {
+                   let n = match flag { true => v, false => None }?;
+                   Some(n + 2)
+               }
+               fn main() -> i64 {
+                   let a = match read(false, Some(1)) { Some(_) => 0, None => 7 };
+                   match read(true, Some(33)) { Some(n) => n + a, None => 11 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn read(flag: bool, v: Option<i64>) -> Option<i64> {
+                   let n = match flag { true => v, false => Some(2u64) }?;
+                   Some(n)
+               }
+               fn main() -> i64 { let n = read(true, Some(42)); 42 }"#,
+        ),
         (
             true,
             r#"type Maybe = Option<Option<i64>>;

@@ -56,6 +56,9 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                                 storage(value)?,
                             );
                         }
+                        ("#rust-source-signature:slice", [_, item]) => {
+                            return Some(Typ::Array(Box::new(storage(item)?)));
+                        }
                         ("#rust-source-signature:std:option:Option", [_, value]) => {
                             return Some(crate::core_ir::rust_options::typ(storage(value)?));
                         }
