@@ -3005,6 +3005,39 @@ fn rust_slice_get_borrows_only_in_bounds_and_evaluates_the_index_once() {
 }
 
 #[test]
+fn rust_assert_checks_unsigned_multiples_without_duplicating_effects() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn check(shift:u8)->i64{assert!(shift.is_multiple_of(16) && shift<=48,);shift as i64}
+                fn main()->i64{check(32)+10}",
+        ),
+        (
+            true,
+            "fn valid(n:u64,d:u64)->bool{n.is_multiple_of(d)}
+                fn main()->i64{if valid(0,0)&&!valid(7,0)&&valid(u64::MAX,3){42}else{0}}",
+        ),
+        (
+            true,
+            "fn main()->i64{let mut n=0;assert!({n+=1;n==1});#[cfg(any())] assert!(false);n+41}",
+        ),
+        (false, "fn main()->i64{assert!(1);42}"),
+        (
+            false,
+            "fn main()->i64{assert!(16u8.is_multiple_of(4u16));42}",
+        ),
+        (
+            false,
+            "fn main()->i64{assert!(true);use core::stringify as assert;42}",
+        ),
+        (
+            false,
+            "macro_rules! assert {($e:expr)=>{}} mod child{pub fn run()->i64{assert!(true);42}}fn main()->i64{child::run()}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_predicates_and_fallbacks_run_only_on_their_live_branch() {
     check_rust_execution_cases(&[
         (
@@ -3240,6 +3273,7 @@ fn check_borrowed_slices(sources: &[&str]) {
 fn rust_slice_bounds_trap_before_access() {
     use std::os::unix::process::ExitStatusExt;
     for expression in [
+        "assert!(a[0]==2);42",
         "a[2..1].len() as i64",
         "a[..=2].len() as i64",
         "a[..=usize::MAX].len() as i64",

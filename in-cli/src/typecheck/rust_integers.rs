@@ -1649,6 +1649,54 @@ impl Pass<'_> {
                     kind
                 }
             }
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(name) if core_ir::receiver_name(name) == Some("is_multiple_of"))
+                    && matches!(args.as_slice(), [value, _] if self.hint(value, env).is_some_and(|k| k.source && !k.signed)) =>
+            {
+                let kind = self.expression(&mut args[0], None, env, ret);
+                let divisor = self.expression(&mut args[1], kind, env, ret);
+                if !kind.is_some_and(|k| k.source && !k.signed && k.supported(self.semantics))
+                    || !divisor.is_some_and(|k| k.source)
+                    || !same_kinds(kind, divisor)
+                {
+                    bad = true;
+                } else if self.rewrite {
+                    // Both operands run once, in source order. Rust defines only
+                    // zero as a multiple of zero, without executing a remainder.
+                    let value = "#multiple-value";
+                    let by = "#multiple-divisor";
+                    let zero = |input| Expr::Binary {
+                        op: "==".into(),
+                        lhs: Box::new(input),
+                        rhs: Box::new(Expr::IntLit(0)),
+                    };
+                    let id = |name: &str| Expr::Ident(name.into());
+                    *expr = Expr::Block {
+                        body: vec![
+                            Stmt::Let(
+                                value.into(),
+                                Some(Typ::Int),
+                                std::mem::replace(&mut args[0], Expr::UnitLit),
+                            ),
+                            Stmt::Let(
+                                by.into(),
+                                Some(Typ::Int),
+                                std::mem::replace(&mut args[1], Expr::UnitLit),
+                            ),
+                        ],
+                        result: Some(Box::new(Expr::Conditional {
+                            cond: Box::new(zero(id(by))),
+                            then_expr: Box::new(zero(id(value))),
+                            else_expr: Box::new(zero(Expr::Binary {
+                                op: "urem".into(),
+                                lhs: Box::new(id(value)),
+                                rhs: Box::new(id(by)),
+                            })),
+                        })),
+                    };
+                }
+                None
+            }
             Expr::Call { callee, args } if matches!(callee.as_ref(),Expr::Ident(name) if name == core_ir::INLINE_CONST) => {
                 if let [value] = args.as_mut_slice() {
                     let outer = self.const_env.replace(HashMap::new());

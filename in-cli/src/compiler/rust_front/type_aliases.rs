@@ -283,6 +283,7 @@ struct Scope {
     glob_sources: Vec<(Vec<String>, bool, Presence, syn::Visibility)>,
     conditional: bool,
     no_implicit_prelude: bool,
+    may_shadow_assert: bool,
     may_shadow_try_from: bool,
     imports_try_from: bool,
 }
@@ -334,6 +335,19 @@ impl Scope {
             {
                 scope.aliases.push(alias.ident.clone());
             }
+            let may_import = |attrs: &[syn::Attribute]| {
+                attrs.iter().any(|attr| {
+                    attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
+                })
+            };
+            scope.may_shadow_assert |= match item {
+                syn::Item::Macro(item) => item.ident.as_ref().is_none_or(|id| {
+                    id == "assert" || id == "r#assert" || !item.mac.path.is_ident("macro_rules")
+                }),
+                syn::Item::Mod(item) => may_import(&item.attrs),
+                syn::Item::ExternCrate(item) => may_import(&item.attrs),
+                _ => false,
+            };
             let named = match item {
                 syn::Item::Type(item) => Some((
                     item.ident.to_string(),
@@ -580,6 +594,14 @@ impl Catalog {
                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
             Some(&mut trait_statics),
         );
+        if file
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("no_core") || attr.path().is_ident("cfg_attr"))
+            && let Some(root) = modules.get_mut(&Vec::new())
+        {
+            Rc::make_mut(root).may_shadow_assert = true;
+        }
         let library = library.and_then(|(name, source)| {
             let root = vec![name.to_string()];
             // Never overwrite a binary module with a same-spelled external crate.
@@ -617,6 +639,27 @@ impl Frame {
             module: vec![],
             locals: vec![],
         }
+    }
+    pub(super) fn standard_assert(&self) -> bool {
+        if !self.catalog.owns_crate_root || !self.source_is_active() || !self.implicit_prelude() {
+            return false;
+        }
+        // Textual macro definitions reach descendants; ordinary imports do
+        // not. Neither a local value nor a function named `assert` shadows it.
+        let unbound = |scope: &Rc<Scope>| {
+            !scope.may_shadow_assert
+                && !scope.glob
+                && !scope.imports.contains_key("assert")
+                && !scope.imports.contains_key("r#assert")
+        };
+        self.locals.iter().all(unbound)
+            && self.catalog.modules.get(&self.module).is_some_and(unbound)
+            && (0..self.module.len()).all(|i| {
+                self.catalog
+                    .modules
+                    .get(&self.module[..i])
+                    .is_some_and(|scope| !scope.may_shadow_assert)
+            })
     }
     pub(super) fn source_is_active(&self) -> bool {
         self.catalog
@@ -684,7 +727,7 @@ impl Frame {
         }
     }
     pub(super) fn block(&self, block: &syn::Block) -> Self {
-        let scope = Scope::items(
+        let mut scope = Scope::items(
             block.stmts.iter().filter_map(|stmt| {
                 if let syn::Stmt::Item(item) = stmt {
                     Some(item)
@@ -694,6 +737,10 @@ impl Frame {
             }),
             None,
         );
+        scope.may_shadow_assert |= block.stmts.iter().any(|stmt| {
+            matches!(stmt, syn::Stmt::Macro(m) if !m.mac.path.is_ident("assert")
+                && attrs_presence(&m.attrs) != Presence::Inactive)
+        });
         let mut frame = self.clone();
         frame.locals.push(Rc::new(scope));
         frame

@@ -4789,6 +4789,28 @@ fn lower_block_inner_with_types_go(
                 }
             }
             syn::Stmt::Macro(m) => {
+                if m.mac.path.is_ident("assert") && m.semi_token.is_some() {
+                    let presence = type_aliases::attrs_presence(&m.attrs);
+                    if presence == type_aliases::Presence::Inactive {
+                        continue;
+                    }
+                    if presence == type_aliases::Presence::Active
+                        && type_aliases::current().is_some_and(|frame| frame.standard_assert())
+                        && let Ok(args) = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                            .parse2(m.mac.tokens.clone())
+                        && args.len() == 1
+                    {
+                        out.push(Stmt::If {
+                            cond: lower_expr_with_types(&args[0], local_types),
+                            then_body: vec![],
+                            else_body: vec![Stmt::Expr(Expr::Call {
+                                callee: Box::new(Expr::Ident(crate::core_ir::COMPILER_UNREACHABLE.into())),
+                                args: vec![],
+                            })],
+                        });
+                        continue;
+                    }
+                }
                 let expr = syn::Expr::Macro(syn::ExprMacro {
                     attrs: vec![],
                     mac: m.mac.clone(),
