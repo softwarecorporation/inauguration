@@ -71,12 +71,12 @@ impl Presence {
         }
     }
 }
-fn meta_arguments(list: &syn::MetaList) -> Option<Vec<syn::Meta>> {
+pub(super) fn meta_arguments(list: &syn::MetaList) -> Option<Vec<syn::Meta>> {
     list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
         .ok()
         .map(|values| values.into_iter().collect())
 }
-fn cfg_predicate(meta: &syn::Meta) -> Presence {
+pub(super) fn cfg_predicate(meta: &syn::Meta) -> Presence {
     // The Rust frontend compiles ordinary source, not a test harness or rustdoc.
     // This is the source compilation mode, independent of this compiler's own
     // cfg(test), which is enabled when running its regression suite.

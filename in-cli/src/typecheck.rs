@@ -400,6 +400,22 @@ impl Facts {
             .is_some_and(|reference| !reference.mutable && self.is_record(&reference.referent)))
     }
 
+    fn copy_enum(&self, owner: &str, source: &mut Expr) {
+        use crate::core_ir::{rust_references::COPY_ENUM, type_proofs::ResolutionFailure};
+        *source = match self.implementations_of(owner, COPY_ENUM) {
+            [copy] if self.implementations_of(owner, "drop").is_empty() => Expr::Call {
+                callee: Box::new(Expr::Ident(copy.clone())),
+                args: vec![std::mem::replace(source, Expr::UnitLit)],
+            },
+            _ => Expr::Ident(
+                ResolutionFailure::Unsupported(format!(
+                    "cannot move `{owner}` through a reference without a proven Copy implementation"
+                ))
+                .symbol(),
+            ),
+        };
+    }
+
     /// Project a single Box only for an unambiguous inherent `fn method(&self, ...)`.
     fn boxed_shared_method(&self, owner: &str, method: &str, arity: usize) -> Option<&str> {
         let Typ::Named(payload) = crate::core_ir::rust_boxes::payload(owner)? else {
@@ -1469,6 +1485,22 @@ impl TypeChecker {
             && op == "*"
             && let Some(Typ::Named(reference)) = self.expr_type(inner, facts, env)
             && let Some(reference) = crate::core_ir::rust_references::decode(&reference)
+            && let Typ::Named(owner) = &reference.referent
+            && facts.is_record(&reference.referent)
+        {
+            // Projecting or reborrowing a record keeps its address. A value
+            // read needs a proven copy, never a scalar load of its first field.
+            if matches!(context, ValueContext::Place) {
+                *op = crate::core_ir::rust_references::VIEW_READ.into();
+            } else {
+                *expr = std::mem::replace(inner.as_mut(), Expr::UnitLit);
+                facts.copy_enum(owner, expr);
+            }
+        }
+        if let Expr::Unary { op, expr: inner } = expr
+            && op == "*"
+            && let Some(Typ::Named(reference)) = self.expr_type(inner, facts, env)
+            && let Some(reference) = crate::core_ir::rust_references::decode(&reference)
             && let Typ::Named(name) = &reference.referent
             && let Some(fields) = rust_options::fields(name)
         {
@@ -1579,13 +1611,25 @@ impl TypeChecker {
             // or `&mut Row`. Check the source proof on actual transfer edges.
             if context.destination()
                 && let Typ::Named(name) = expected
-                && facts.is_shared_record(&actual)
-                && (facts.is_record(expected)
-                    || crate::core_ir::rust_references::decode(name).is_some_and(|r| r.mutable))
+                && ((facts.is_record(expected)
+                    && crate::core_ir::rust_references::has_reference_proof(&actual))
+                    || (facts.is_shared_record(&actual)
+                        && crate::core_ir::rust_references::decode(name)
+                            .is_some_and(|r| r.mutable)))
             {
                 *expr = Expr::Ident(
                     crate::core_ir::type_proofs::ResolutionFailure::Invalid(
                         "cannot use a shared record reference as an owned or mutable record".into(),
+                    )
+                    .symbol(),
+                );
+            } else if context.destination()
+                && crate::core_ir::rust_references::has_reference_proof(expected)
+                && matches!(expr, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name.ends_with(crate::core_ir::rust_references::COPY_ENUM)))
+            {
+                *expr = Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        "an explicitly dereferenced enum is a value, not a reference".into(),
                     )
                     .symbol(),
                 );
@@ -1886,10 +1930,18 @@ impl TypeChecker {
                     context: operand,
                 },
             );
-            if op == crate::core_ir::rust_references::MUTABLE_VALUE
-                && let Expr::Field { base, .. } | Expr::Index { base, .. } = expr.as_mut()
-            {
-                self.check_record_write(base, facts, env);
+            if op == crate::core_ir::rust_references::MUTABLE_VALUE {
+                match expr.as_mut() {
+                    Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                        self.check_record_write(base, facts, env);
+                    }
+                    Expr::Unary { op, expr }
+                        if op == crate::core_ir::rust_references::VIEW_READ =>
+                    {
+                        self.check_record_write(expr, facts, env);
+                    }
+                    _ => {}
+                }
             }
             let inner = resolved.c_kind;
             if crate::core_ir::rust_arrays::value_length(op).is_some() {
@@ -3226,9 +3278,40 @@ impl TypeChecker {
                 });
             }
         }
-        // A method that no rule above claimed resolves through the
-        // implementations in the module: the functions whose `self` parameter
-        // has the receiver's type. Exactly one of them may provide it.
+        // `Trait::method(receiver)` must name an implementation for the exact
+        // argument. A default body with an unbound Self is not an implementation.
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && let Some((_, method)) = name.rsplit_once("::")
+            && let Some((params, _)) = facts.functions.get(name)
+            && matches!(params.first(), Some((param, Typ::Named(ty))) if param == "self" && ty == "Self")
+            && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
+            && let Some(identity) = crate::core_ir::rust_references::receiver_identity(&receiver)
+            && let Some(owner) =
+                crate::core_ir::rust_references::receiver_nominal_identity(&identity)
+            && facts.structs.contains_key(owner)
+        {
+            let suffix = format!("::{name}");
+            let mut providers = facts
+                .implementations_of(owner, method)
+                .iter()
+                .filter(|target| {
+                    target.ends_with(&suffix)
+                        && crate::core_ir::rust_references::same_source_type(
+                            &facts.functions[*target].0[0].1,
+                            &receiver,
+                        )
+                });
+            *name = match (providers.next(), providers.next()) {
+                (Some(target), None) => target.clone(),
+                _ => crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                    "trait call `{name}` needs an exact implementation for `{identity}`"
+                ))
+                .symbol(),
+            };
+        }
+        // A dot call searches each receiver adjustment in turn. At the same
+        // adjustment an inherent method precedes trait implementations.
         if let Expr::Call { callee, args } = expr
             && facts.unary_methods.is_none()
             && let Expr::Ident(name) = callee.as_mut()
@@ -3238,7 +3321,23 @@ impl TypeChecker {
             && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)
             && facts.structs.contains_key(owner)
         {
-            let providers = facts.implementations_of(owner, method);
+            let mut providers = facts.implementations_of(owner, method);
+            if providers.len() > 1
+                && crate::core_ir::rust_references::has_reference_proof(&receiver)
+            {
+                let rank = |target: &String| {
+                    let parameter = &facts.functions[target].0[0].1;
+                    let adjustment = rust_trait_methods::receiver_rank(&receiver, parameter)?;
+                    let inherent = target.rsplit_once("::")?.0 == owner;
+                    Some((adjustment, !inherent))
+                };
+                if let Some(best) = providers.iter().filter_map(rank).min() {
+                    let mut matches = providers.iter().filter(|target| rank(target) == Some(best));
+                    if let (Some(target), None) = (matches.next(), matches.next()) {
+                        providers = std::slice::from_ref(target);
+                    }
+                }
+            }
             let failure = match providers {
                 [] if method != "as_ref"
                     && let Some(target) = facts.boxed_shared_method(owner, method, args.len()) =>
@@ -3267,6 +3366,12 @@ impl TypeChecker {
                     ))
                 }
                 [only] => {
+                    if crate::core_ir::rust_references::has_reference_proof(&receiver)
+                        && matches!(facts.functions[only].0.first(), Some((_, Typ::Named(typ))) if typ == owner)
+                        && matches!(facts.structs.get(owner).map(Vec::as_slice), Some([(field, Typ::Int)]) if field == "__discriminant")
+                    {
+                        facts.copy_enum(owner, &mut args[0]);
+                    }
                     **callee = Expr::Ident(only.clone());
                     None
                 }
@@ -5574,7 +5679,11 @@ impl TypeChecker {
                     crate::core_ir::rust_references::VIEW_READ | rust_integers::COPY_SHARED_ITEM
                 ) =>
             {
-                crate::core_ir::rust_references::view_read_type(&self.expr_type(expr, facts, env)?)
+                let source = self.expr_type(expr, facts, env)?;
+                crate::core_ir::rust_references::view_read_type(&source).or_else(|| {
+                    (op == crate::core_ir::rust_references::VIEW_READ)
+                        .then(|| crate::core_ir::rust_references::aggregate_referent(&source))?
+                })
             }
             Expr::Unary { op, expr }
                 if matches!(

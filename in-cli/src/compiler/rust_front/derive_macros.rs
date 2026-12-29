@@ -1,5 +1,5 @@
 //! Owned expansion of the procedural macros listed in [`OWNED_MACROS`]
-//! and the built-in `Clone` derive for supported source enums.
+//! and the built-in `Clone` and `Copy` derives for supported source enums.
 //!
 //! After `macro_rules!` expansion, emit declarations using operations the
 //! engine implements. Never run a macro crate or call rustc. Leave an
@@ -315,6 +315,135 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
             .attrs
             .iter()
             .any(|attr| attr.path().is_ident("cfg_attr") || attr.path().is_ident("no_core"))
+}
+
+/// Copying a fieldless enum reads its discriminant, never its `clone` method.
+/// Carry the proof as a private operation on this exact nominal owner so it
+/// follows module qualification and cannot leak to a namesake in another file.
+pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> {
+    use type_aliases::Presence;
+    let frame = type_aliases::current()?;
+    if !frame.source_is_active()
+        || !frame.implicit_prelude()
+        || !item.generics.params.is_empty()
+        || item.generics.where_clause.is_some()
+        || type_aliases::attrs_presence(&item.attrs) != Presence::Active
+        || item.variants.iter().any(|v| {
+            type_aliases::attrs_presence(&v.attrs) != Presence::Inactive
+                && !matches!(v.fields, syn::Fields::Unit)
+        })
+    {
+        return None;
+    }
+    let owner = &item.ident;
+    let mut proofs = HashSet::new();
+    let mut attrs: Vec<_> = item.attrs.iter().map(|attr| attr.meta.clone()).collect();
+    while let Some(meta) = attrs.pop() {
+        let syn::Meta::List(attr) = meta else {
+            continue;
+        };
+        if attr.path.is_ident("derive") {
+            for path in attr.parse_args_with(DeriveList::parse_terminated).ok()? {
+                if !proofs.insert(compact_rust_tokens(&path)) {
+                    return None;
+                }
+            }
+        } else if attr.path.is_ident("cfg_attr") {
+            let arguments = type_aliases::meta_arguments(&attr)?;
+            let (condition, applied) = arguments.split_first()?;
+            match type_aliases::cfg_predicate(condition) {
+                Presence::Active => attrs.extend_from_slice(applied),
+                Presence::Inactive => {}
+                Presence::Conditional => return None,
+            }
+        }
+    }
+    // A trait declaration is in the type namespace and cannot shadow a
+    // derive. An import, unlike a local trait, can supply a different macro.
+    let mut imports = HashMap::new();
+    for source in &file.items {
+        let presence = type_aliases::item_presence(source);
+        if presence == Presence::Inactive {
+            continue;
+        }
+        if let syn::Item::Use(value) = source
+            && (presence != Presence::Active
+                || imports::import_leaves(
+                    &value.tree,
+                    &[],
+                    value.leading_colon.is_some(),
+                    &mut imports,
+                ))
+        {
+            return None;
+        }
+        let syn::Item::Impl(implementation) = source else {
+            continue;
+        };
+        let Some((None, path, _)) = &implementation.trait_ else {
+            continue;
+        };
+        if !matches!(implementation.self_ty.as_ref(), syn::Type::Path(ty) if ty.qself.is_none() && ty.path.is_ident(owner))
+        {
+            continue;
+        }
+        for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
+            let prelude = path.is_ident(name) && frame.unshadowed_root_name(name);
+            if !prelude && !unary_methods::standard_trait(path, file, module, name) {
+                continue;
+            }
+            if presence != Presence::Active
+                || !implementation.generics.params.is_empty()
+                || implementation.generics.where_clause.is_some()
+                || !proofs.insert(name.into())
+                || (name == "Copy" && !implementation.items.is_empty())
+            {
+                return None;
+            }
+            if name == "Clone" {
+                let [syn::ImplItem::Fn(f)] = implementation.items.as_slice() else {
+                    return None;
+                };
+                let syn::ReturnType::Type(_, result) = &f.sig.output else {
+                    return None;
+                };
+                let receiver = f.sig.receiver()?;
+                if f.sig.ident != "clone"
+                    || f.sig.inputs.len() != 1
+                    || receiver.reference.is_none()
+                    || receiver.mutability.is_some()
+                    || !matches!(result.as_ref(), syn::Type::Path(ty) if ty.qself.is_none() && (ty.path.is_ident(owner) || ty.path.is_ident("Self")))
+                    || type_aliases::attrs_presence(&f.attrs) != Presence::Active
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    if !proofs.contains("Copy")
+        || !proofs.contains("Clone")
+        || imports
+            .keys()
+            .any(|name| matches!(name.trim_start_matches("r#"), "Copy" | "Clone" | "derive"))
+    {
+        return None;
+    }
+    Some(Decl::Function {
+        name: format!("{owner}::{}", crate::core_ir::rust_references::COPY_ENUM),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(owner.to_string()),
+        body: vec![Stmt::Return(Some(Expr::StructInit {
+            name: owner.to_string(),
+            fields: vec![(
+                "__discriminant".into(),
+                Expr::Field {
+                    base: Box::new(Expr::Ident("self".into())),
+                    name: "__discriminant".into(),
+                },
+            )],
+        }))],
+        type_params: vec![],
+    })
 }
 
 pub(super) fn enum_clone(

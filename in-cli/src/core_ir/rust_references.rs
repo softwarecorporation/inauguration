@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 const TYPE_PREFIX: &str = "#rust-reference-type:";
 const ADDRESS_PREFIX: &str = "#rust-reference-address:";
 pub(crate) const NEGATE_VALUE: &str = "#rust-negate";
+pub(crate) const COPY_ENUM: &str = "#rust-copy-enum";
 pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
 pub(crate) const SHARED_VALUE: &str = "#rust-reference-shared";
 pub(crate) const MUTABLE_VALUE: &str = "#rust-reference-mutable";
@@ -89,7 +90,9 @@ pub(crate) fn view_read_type(value: &Typ) -> Option<Typ> {
     let reference = decode(name)?;
     let runtime = reference.runtime.canonical();
     (matches!(runtime, Typ::Int | Typ::Bool | Typ::Float)
-        || (runtime == Typ::String && shared_view(&reference.referent))
+        // A borrowed shared reference already carries the pointee's address.
+        // A machine load here would read the first field instead of the pointer.
+        || shared_view(&reference.referent)
         || matches!(&runtime, Typ::Named(name) if super::rust_boxes::payload(name).is_some()))
     .then_some(reference.referent)
 }

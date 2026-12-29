@@ -281,6 +281,55 @@ fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
 }
 
 #[test]
+fn rust_borrowed_enum_calls_copy_only_proven_values_after_receiver_lookup() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Flag { Off, On }
+               impl Clone for Flag { fn clone(&self) -> Self { Flag::Off } }
+               impl core::marker::Copy for Flag {}
+               impl Flag {
+                   fn score(self) -> i64 { match self { Flag::Off => 9, Flag::On => 21 } }
+                   fn read(&self) -> i64 { let r = &self; Flag::score(**r) + self.score() }
+               }
+               fn main() -> i64 { Flag::On.read() }"#,
+        ),
+        (
+            true,
+            r#"#[derive(Clone, Copy)] enum Flag { Off, On }
+               trait Rank: Sized { fn score(self) -> i64 { 7 } }
+               impl Rank for &Flag { fn score(self) -> i64 { 29 } }
+               impl Flag {
+                   fn score(self) -> i64 { 13 }
+                   fn read(&self) -> i64 { self.score() + (*self).score() }
+               }
+               fn main() -> i64 { Flag::On.read() }"#,
+        ),
+        (
+            false,
+            r#"#[derive(Clone)] enum Flag { On }
+               trait Copy {} impl Copy for Flag {}
+               impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
+               fn main() -> i64 { Flag::On.read() }"#,
+        ),
+        (
+            false,
+            r#"#[derive(Clone, Copy)] enum Flag { On }
+               impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { Flag::take(self) } }
+               fn main() -> i64 { Flag::On.read() }"#,
+        ),
+        (
+            false,
+            r#"#[derive(Clone, Copy)] enum Flag { On }
+               trait Rank: Sized { fn score(self) -> i64 { 42 } }
+               impl Rank for Flag { fn score(self) -> i64 { 9 } }
+               fn read(value: &Flag) -> i64 { Rank::score(value) }
+               fn main() -> i64 { read(&Flag::On) }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proof() {
     if !super::jit::host_supports_jit() {
         return;
@@ -1392,6 +1441,30 @@ fn rust_box_as_ref_borrows_only_known_records() {
         }
     }
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_option_reborrows_keep_record_addresses_without_moving_the_record() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Row { value: i64 }
+               fn main() -> i64 {
+                   let mut row = Row { value: 21 }; let r = &mut row;
+                   let v: Option<&Row> = Some(&*r);
+                   match v { Some(t) => t.value * 2, None => 9 }
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Row { value: i64 }
+               fn main() -> i64 {
+                   let mut row = Row { value: 21 }; let r = &mut row;
+                   let v: Option<Row> = Some(*r);
+                   match v { Some(t) => t.value * 2, None => 9 }
+               }"#,
+        ),
+    ]);
 }
 
 #[test]
