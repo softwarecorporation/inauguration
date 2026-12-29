@@ -7453,6 +7453,15 @@ fn owned_rust_compile_time_constants_copy_values_at_use() {
     }
     for (source, expected) in [
         (
+            r#"fn decode(x: i64) -> i64 { x + 1 }
+               struct Shape { decoder: Option<fn(i64) -> i64> }
+               const SHAPE: Shape = Shape { decoder: Some(decode) };
+               fn main() -> i64 {
+                   match SHAPE.decoder { Some(f) => f(41), _ => 9 }
+               }"#,
+            EvalValue::Int(42),
+        ),
+        (
             "const TEXT: &str = \"constant\"; fn main() -> &str { TEXT }",
             EvalValue::Str("constant".into()),
         ),
