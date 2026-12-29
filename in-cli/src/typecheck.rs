@@ -2348,15 +2348,10 @@ impl TypeChecker {
                 })
                 .or_else(|| facts.structs.get(name).cloned())
                 .or_else(|| crate::core_ir::tuples::fields(name));
-            // None initializes storage, not a source borrow. Check its padding
-            // against the carrier without changing the type of the Option.
-            if matches!(fields.first(), Some((tag, Expr::BoolLit(false))) if tag == "tag")
-                && rust_options::payload(name).is_some()
-                && let Some([_, (_, payload)]) = schema.as_deref_mut()
-                && let Typ::Named(key) = payload
-                && let Some(view) = crate::core_ir::rust_references::decode(key)
+            if let Some([_, (_, payload)]) = schema.as_deref_mut()
+                && let Some(storage) = rust_options::inactive_borrow(name, fields)
             {
-                *payload = view.runtime;
+                *payload = storage;
             }
             let tuple = crate::core_ir::tuples::fields(name).is_some();
             let mut values = Vec::with_capacity(fields.len());
@@ -2601,7 +2596,10 @@ impl TypeChecker {
                 }
             } else if let Some(method) = core_ir::receiver_name(name)
                 && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
-                && let Some((lookup, typ)) = rust_options::slice_lookup(receiver, method, args)
+                && let Some((lookup, typ)) =
+                    rust_options::slice_lookup(receiver, method, args, &|name| {
+                        facts.structs.get(name).cloned()
+                    })
             {
                 *expr = if context.destination()
                     && let Some(failure) =

@@ -3502,6 +3502,23 @@ fn rust_slice_get_borrows_only_in_bounds_and_evaluates_the_index_once() {
                    read(&xs)*10+read(&[])}"#,
         ),
         (
+            true,
+            r#"enum Field{Text(String),Empty} enum Row{Cell(Field),Missing}
+               fn read(xs:&[Row], index:usize)->i64{
+                   let Some(Row::Cell(Field::Text(s)))=xs.get(index) else{return 6;};
+                   s.len()as i64
+               }
+               fn main()->i64{let rows=[Row::Missing,Row::Cell(Field::Text("two".to_string()))];
+                   read(&rows,1)*10+read(&rows,0)+read(&[],0)}"#,
+        ),
+        (
+            false,
+            r#"enum Row{Text(String),Missing}
+               fn take(s:String)->i64{s.len()as i64}
+               fn read(xs:&[Row])->i64{let Some(Row::Text(s))=xs.first() else{return 0;};take(s)}
+               fn main()->i64{read(&[Row::Text("two".to_string())])}"#,
+        ),
+        (
             false,
             "fn first(xs:&[i64],n:i64)->i64{n}fn read(xs:&[i64])->i64{xs.first(42)}fn main()->i64{read(&[1])}",
         ),
@@ -11391,6 +11408,10 @@ fn rust_primitive_from_executes_only_proven_conversions() {
         ),
         (
             "fn flag(b:bool)->usize{usize::from(b)}fn main()->i64{i64::from(u8::from(3u8>2u8))+flag(false) as i64+flag(true) as i64+40}",
+            Some(42),
+        ),
+        (
+            "fn main()->i64{41+i64::from(16u64.is_multiple_of(8))-i64::from(17u64.is_multiple_of(8))}",
             Some(42),
         ),
         (

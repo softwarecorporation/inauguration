@@ -573,11 +573,18 @@ pub(super) fn rust_entry_can_execute(module: &UnifiedModule, entry: &str, reques
             || matches!(typ.canonical(), Typ::Vector(item)
             if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String))
     };
-    // Callers own a string slice's storage for the duration of the call.
-    // This doesn't establish that the backing storage survives a return.
+    // Callers own a string or local tagged-record slice's storage for the duration
+    // of the call. This doesn't establish that the backing storage survives a return.
     let internal_parameter = |typ: &Typ| {
         internal_type(typ)
-            || matches!(typ.canonical(), Typ::Array(item) if item.canonical() == Typ::String)
+            || matches!(typ.canonical(), Typ::Array(item)
+                if item.canonical() == Typ::String
+                    || matches!(item.canonical(), Typ::Named(name)
+                        if crate::native_emit::struct_layout::local_record_array_fields(
+                            &return_structs,
+                            &name,
+                        )
+                        .is_ok()))
     };
     let supported_return = |ret: &Typ| {
         if internal_type(ret) {
@@ -1070,5 +1077,143 @@ mod imported_rust_validation_tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn nested_tagged_record_slices_are_jit_parameters_but_not_returns() {
+        use crate::core_ir::{Expr, Stmt, Typ};
+
+        let e2 = Decl::Struct {
+            name: "E2".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("V_0".into(), Typ::String),
+            ],
+            type_params: vec![],
+        };
+        let e = Decl::Struct {
+            name: "E".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("U_0".into(), Typ::String),
+                ("F_0".into(), Typ::Named("E2".into())),
+            ],
+            type_params: vec![],
+        };
+        let slice_e = Typ::Array(Box::new(Typ::Named("E".into())));
+        let param_module = UnifiedModule::new(vec![
+            e2.clone(),
+            e.clone(),
+            Decl::Function {
+                name: "project".into(),
+                params: vec![("item".into(), slice_e.clone())],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::IntLit(42)))],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident("project".into())),
+                    args: vec![Expr::ArrayLit(vec![])],
+                }))],
+                type_params: vec![],
+            },
+        ]);
+        assert!(rust_entry_can_execute(&param_module, "main", "main"));
+
+        let return_module = UnifiedModule::new(vec![
+            e2,
+            e,
+            Decl::Function {
+                name: "make".into(),
+                params: vec![],
+                ret: slice_e,
+                body: vec![Stmt::Return(Some(Expr::ArrayLit(vec![])))],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![
+                    Stmt::Expr(Expr::Call {
+                        callee: Box::new(Expr::Ident("make".into())),
+                        args: vec![],
+                    }),
+                    Stmt::Return(Some(Expr::IntLit(42))),
+                ],
+                type_params: vec![],
+            },
+        ]);
+        assert!(!rust_entry_can_execute(&return_module, "main", "main"));
+
+        let plain_nested = UnifiedModule::new(vec![
+            Decl::Struct {
+                name: "Inner".into(),
+                fields: vec![("x".into(), Typ::Int)],
+                type_params: vec![],
+            },
+            Decl::Struct {
+                name: "Outer".into(),
+                fields: vec![("inner".into(), Typ::Named("Inner".into()))],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "take".into(),
+                params: vec![(
+                    "item".into(),
+                    Typ::Array(Box::new(Typ::Named("Outer".into()))),
+                )],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident("take".into())),
+                    args: vec![Expr::ArrayLit(vec![])],
+                }))],
+                type_params: vec![],
+            },
+        ]);
+        assert!(!rust_entry_can_execute(&plain_nested, "main", "main"));
+
+        let recursive = UnifiedModule::new(vec![
+            Decl::Struct {
+                name: "Rec".into(),
+                fields: vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("Next_0".into(), Typ::Named("Rec".into())),
+                ],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "take".into(),
+                params: vec![(
+                    "item".into(),
+                    Typ::Array(Box::new(Typ::Named("Rec".into()))),
+                )],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident("take".into())),
+                    args: vec![Expr::ArrayLit(vec![])],
+                }))],
+                type_params: vec![],
+            },
+        ]);
+        assert!(!rust_entry_can_execute(&recursive, "main", "main"));
     }
 }

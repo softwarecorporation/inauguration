@@ -177,7 +177,7 @@ pub(crate) fn ensure_return_type(
         }
         Typ::Array(elem) => {
             ensure_native_array_element(elem, fn_name, "return")?;
-            record_array_fields(elem, structs)?;
+            flat_record_array_fields(elem, structs)?;
             Ok(())
         }
         Typ::Vector(_) => Ok(()),
@@ -436,15 +436,28 @@ pub(crate) fn expr_type(expr: &Expr) -> Option<Typ> {
 
 pub(crate) use crate::core_ir::expr_contains_call;
 
-/// Record array slots contain pointers to independent, declaration-ordered payloads.
-/// This is deliberately narrower than recursively flattened scalar struct ABI layouts.
-pub(crate) fn record_array_fields(
+/// Strict flat-record admission for returns, writes, and global storage.
+pub(crate) fn flat_record_array_fields(
     elem: &Typ,
     structs: &HashMap<String, Vec<(String, Typ)>>,
 ) -> Result<Option<Vec<(String, Typ)>>, String> {
     match elem.canonical() {
         Typ::Named(name) => {
             crate::native_emit::struct_layout::flat_record_fields(structs, &name).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Record array slots contain pointers to independent, declaration-ordered payloads.
+/// Local storage admits flat records plus proven finite tagged records with scalar leaves.
+pub(crate) fn record_array_fields(
+    elem: &Typ,
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+) -> Result<Option<Vec<(String, Typ)>>, String> {
+    match elem.canonical() {
+        Typ::Named(name) => {
+            crate::native_emit::struct_layout::local_record_array_fields(structs, &name).map(Some)
         }
         _ => Ok(None),
     }

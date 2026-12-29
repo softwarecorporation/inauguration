@@ -1182,11 +1182,14 @@ pub(crate) fn lower_unary(
         }
         return Ok(());
     }
-    if crate::core_ir::rust_references::value_kind(op).is_some() {
+    if let Some(mutable) = crate::core_ir::rust_references::value_kind(op) {
         if let Some(Typ::Named(name)) = native_expr_type(expr, ctx, functions)
             .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
             && ctx.structs.contains_key(&name)
         {
+            if mutable && matches!(expr, Expr::Index { .. }) {
+                crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &name)?;
+            }
             return super::lower_call::lower_struct_ptr_arg(
                 emitter,
                 ctx,

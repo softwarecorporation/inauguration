@@ -1026,7 +1026,7 @@ pub(crate) fn lower_call_arg(
     fn_name: &str,
     param_name: &str,
 ) -> Result<u8, String> {
-    if crate::core_ir::rust_references::aggregate_referent(typ).is_some() {
+    if let Some(Typ::Named(name)) = crate::core_ir::rust_references::aggregate_referent(typ) {
         if super::lower_expr::native_expr_type(arg, ctx, functions)
             .as_ref()
             .and_then(crate::core_ir::rust_references::aggregate_referent)
@@ -1043,6 +1043,14 @@ pub(crate) fn lower_call_arg(
             }
             value => value,
         };
+        let mutable = matches!(
+            typ,
+            Typ::Named(raw)
+                if crate::core_ir::rust_references::decode(raw).is_some_and(|r| r.mutable)
+        );
+        if mutable && matches!(referent, Expr::Index { .. }) {
+            crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &name)?;
+        }
         return lower_struct_ptr_arg(
             emitter,
             ctx,
@@ -1060,10 +1068,15 @@ pub(crate) fn lower_call_arg(
         }
         Typ::Named(struct_name) => {
             if param_name == "self" {
-                if matches!(arg, Expr::Index { .. })
-                    && !matches!(super::lower_expr::native_expr_type(arg, ctx, functions).map(|typ| typ.canonical()), Some(Typ::Named(actual)) if actual == *struct_name)
-                {
-                    return Err("native-lower: indexed record receiver type mismatch".into());
+                if matches!(arg, Expr::Index { .. }) {
+                    if !matches!(super::lower_expr::native_expr_type(arg, ctx, functions).map(|typ| typ.canonical()), Some(Typ::Named(actual)) if actual == *struct_name)
+                    {
+                        return Err("native-lower: indexed record receiver type mismatch".into());
+                    }
+                    crate::native_emit::struct_layout::flat_record_fields(
+                        ctx.structs,
+                        struct_name,
+                    )?;
                 }
                 // Pass pointer to struct by emitting address of first field into reg
                 lower_struct_ptr_arg(emitter, ctx, arg, reg, functions, pending_calls, fn_name)

@@ -566,7 +566,7 @@ fn lower_module_impl(
     let structs = collect_structs(module);
     for decl in &module.decls {
         if let Decl::Global { typ, .. } = decl {
-            record_array_fields(&structs, typ)?;
+            flat_record_array_fields(&structs, typ)?;
         }
     }
     let globals = collect_globals(module, &structs)?;
@@ -1321,7 +1321,7 @@ fn lower_function(
     noalias: &[String],
 ) -> Result<Vec<PendingGlobal>, String> {
     super::lower::ensure_unit_sequence_layout(&func.ret)?;
-    record_array_fields(structs, &func.ret)?;
+    flat_record_array_fields(structs, &func.ret)?;
     for (_, typ) in &func.params {
         record_array_fields(structs, typ)?;
     }
@@ -1703,6 +1703,19 @@ fn lower_stmt(
         }
         Stmt::Let(name, typ, expr) => {
             if let Some(&pointer) = ctx.receiver_pointers.get(name) {
+                if let Some(local_typ) = typ.as_ref().or_else(|| ctx.scalar_types.get(name))
+                    && let Some(Typ::Named(record)) =
+                        crate::core_ir::rust_references::aggregate_referent(local_typ)
+                    && matches!(
+                        local_typ,
+                        Typ::Named(raw)
+                            if crate::core_ir::rust_references::decode(raw)
+                                .is_some_and(|r| r.mutable)
+                    )
+                    && matches!(expr, Expr::Index { .. })
+                {
+                    crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &record)?;
+                }
                 lower_record_address(emitter, ctx, expr, RAX, pending_calls)?;
                 emitter.emit_insns(&x86_64::str64(RAX, pointer as u16));
                 return Ok(());
@@ -1897,7 +1910,7 @@ fn lower_stmt(
                 let typ =
                     scalar_expr_type(array, ctx).ok_or("x86_64-lower: unknown record array")?;
                 let FlatRecordArray { fields: schema, .. } =
-                    record_array_fields(ctx.structs, &typ)?
+                    flat_record_array_fields(ctx.structs, &typ)?
                         .ok_or("x86_64-lower: field store requires a flat record array")?;
                 let field = schema
                     .iter()
@@ -1971,7 +1984,7 @@ fn lower_stmt(
                 && let Some(FlatRecordArray {
                     name,
                     fields: schema,
-                }) = record_array_fields(ctx.structs, &typ)?
+                }) = flat_record_array_fields(ctx.structs, &typ)?
             {
                 if scalar_expr_type(value, ctx).map(|typ| typ.canonical()) != Some(Typ::Named(name))
                 {
@@ -4443,8 +4456,24 @@ fn lower_call_args(
     for (index, arg) in args.iter().enumerate() {
         let slot = ctx.alloc_slot();
         if let Some((_, typ)) = params.as_ref().and_then(|params| params.get(index))
-            && crate::core_ir::rust_references::aggregate_referent(typ).is_some()
+            && let Some(Typ::Named(name)) = crate::core_ir::rust_references::aggregate_referent(typ)
         {
+            let mutable = matches!(
+                typ,
+                Typ::Named(raw)
+                    if crate::core_ir::rust_references::decode(raw).is_some_and(|r| r.mutable)
+            );
+            let referent = match arg {
+                Expr::Unary { op, expr }
+                    if crate::core_ir::rust_references::value_kind(op).is_some() =>
+                {
+                    expr.as_ref()
+                }
+                value => value,
+            };
+            if mutable && matches!(referent, Expr::Index { .. }) {
+                crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &name)?;
+            }
             lower_record_address(emitter, ctx, arg, RAX, pending_calls)?;
         } else if let Some((_, typ)) = params.as_ref().and_then(|params| params.get(index))
             && record_array_fields(ctx.structs, typ)?.is_some()
@@ -4476,7 +4505,9 @@ fn lower_call_args(
                 .unwrap_or_else(|| ctx.alloc_slot());
             emitter.emit_insns(&x86_64::mov_rr(RAX, RBP));
             emitter.emit_insns(&x86_64::sub_rmi32(RAX, base as i32 + 8));
-        } else if matches!(params.as_ref().and_then(|params| params.get(index)), Some((name, Typ::Named(_))) if name == "self")
+        } else if let Some((param_name, Typ::Named(struct_name))) =
+            params.as_ref().and_then(|params| params.get(index))
+            && param_name == "self"
             && let Expr::Index {
                 base,
                 index: element_index,
@@ -4490,6 +4521,7 @@ fn lower_call_args(
             {
                 return Err("x86_64-lower: indexed receiver type mismatch".into());
             }
+            crate::native_emit::struct_layout::flat_record_fields(ctx.structs, struct_name)?;
             let slots = stage_record_index(emitter, ctx, base, element_index, pending_calls)?;
             load_record_index_address(emitter, ctx, slots)?;
         } else if matches!(params.as_ref().and_then(|params| params.get(index)), Some((name, Typ::Named(_))) if name == "self")
@@ -5739,11 +5771,14 @@ fn lower_unary_expr(
         }
         return Ok(());
     }
-    if crate::core_ir::rust_references::value_kind(op).is_some() {
+    if let Some(mutable) = crate::core_ir::rust_references::value_kind(op) {
         if let Some(Typ::Named(name)) = scalar_expr_type(expr, ctx)
             .map(|typ| crate::core_ir::rust_references::dereferenced(&typ))
             && ctx.structs.contains_key(&name)
         {
+            if mutable && matches!(expr, Expr::Index { .. }) {
+                crate::native_emit::struct_layout::flat_record_fields(ctx.structs, &name)?;
+            }
             return lower_record_address(emitter, ctx, expr, target_reg, pending_calls);
         }
         return lower_expr_into(emitter, ctx, expr, target_reg, pending_calls);
@@ -5920,10 +5955,10 @@ struct FlatRecordArray {
     fields: Vec<(String, Typ)>,
 }
 
-/// Fixed arrays keep word slots; flat record slots hold independent payloads.
-fn record_array_fields(
+fn record_array_fields_with(
     structs: &HashMap<String, Vec<(String, Typ)>>,
     typ: &Typ,
+    layout: fn(&HashMap<String, Vec<(String, Typ)>>, &str) -> Result<Vec<(String, Typ)>, String>,
 ) -> Result<Option<FlatRecordArray>, String> {
     let Typ::Array(item) = typ.canonical() else {
         return Ok(None);
@@ -5944,11 +5979,35 @@ fn record_array_fields(
     if x86_64::is_32bit() {
         return Err("x86_64-lower: record arrays require 64-bit mode".into());
     }
-    let fields = crate::native_emit::struct_layout::flat_record_fields(structs, name)?;
+    let fields = layout(structs, name)?;
     Ok(Some(FlatRecordArray {
         name: name.clone(),
         fields,
     }))
+}
+
+/// Strict flat-record admission for global storage, returns, and writes.
+fn flat_record_array_fields(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    typ: &Typ,
+) -> Result<Option<FlatRecordArray>, String> {
+    record_array_fields_with(
+        structs,
+        typ,
+        crate::native_emit::struct_layout::flat_record_fields,
+    )
+}
+
+/// Fixed arrays keep word slots; local record slots hold independent payloads.
+fn record_array_fields(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    typ: &Typ,
+) -> Result<Option<FlatRecordArray>, String> {
+    record_array_fields_with(
+        structs,
+        typ,
+        crate::native_emit::struct_layout::local_record_array_fields,
+    )
 }
 
 fn stage_record_index(
@@ -6514,6 +6573,11 @@ fn lower_typed_sequence_value(
     target: u8,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
+    if let Expr::Unary { op, expr } = expr
+        && crate::core_ir::rust_references::value_kind(op).is_some()
+    {
+        return lower_typed_sequence_value(emitter, ctx, expr, typ, target, pending_calls);
+    }
     let record = record_array_fields(ctx.structs, typ)?;
     if record.is_some()
         && matches!(
@@ -8850,6 +8914,217 @@ mod flat_record_array_tests {
                 .unwrap()
                 .contains("nested record arrays")
         );
+    }
+
+    #[test]
+    fn borrowed_nested_tagged_record_slices_lower_and_preserve_refusals() {
+        use crate::core_ir::rust_references;
+
+        let shared_e =
+            rust_references::value_type(rust_references::SHARED_VALUE, Typ::Named("E".into()))
+                .unwrap();
+        let mutable_e =
+            rust_references::value_type(rust_references::MUTABLE_VALUE, Typ::Named("E".into()))
+                .unwrap();
+        let e2_struct = Decl::Struct {
+            name: "E2".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("V_0".into(), Typ::String),
+            ],
+            type_params: vec![],
+        };
+        let e_struct = Decl::Struct {
+            name: "E".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("U_0".into(), Typ::String),
+                ("F_0".into(), Typ::Named("E2".into())),
+            ],
+            type_params: vec![],
+        };
+        let make_e = |tag: i64, u: &str, inner_tag: i64, v: &str| Expr::StructInit {
+            name: "E".into(),
+            fields: vec![
+                ("__discriminant".into(), Expr::IntLit(tag)),
+                ("U_0".into(), Expr::StringLit(u.into())),
+                (
+                    "F_0".into(),
+                    Expr::StructInit {
+                        name: "E2".into(),
+                        fields: vec![
+                            ("__discriminant".into(), Expr::IntLit(inner_tag)),
+                            ("V_0".into(), Expr::StringLit(v.into())),
+                        ],
+                    },
+                ),
+            ],
+        };
+
+        let structs = HashMap::from([
+            (
+                "E2".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("V_0".into(), Typ::String),
+                ],
+            ),
+            (
+                "E".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("U_0".into(), Typ::String),
+                    ("F_0".into(), Typ::Named("E2".into())),
+                ],
+            ),
+        ]);
+        let slice_e = Typ::Array(Box::new(Typ::Named("E".into())));
+        assert_eq!(
+            record_array_fields(&structs, &slice_e)
+                .unwrap()
+                .unwrap()
+                .fields,
+            vec![
+                ("__discriminant".into(), Typ::Int),
+                ("U_0".into(), Typ::String),
+                ("F_0.__discriminant".into(), Typ::Int),
+                ("F_0.V_0".into(), Typ::String),
+            ]
+        );
+        assert!(flat_record_array_fields(&structs, &slice_e).is_err());
+
+        let read_module = UnifiedModule::new(vec![
+            e2_struct.clone(),
+            e_struct.clone(),
+            Decl::Function {
+                name: "project".into(),
+                params: vec![("item".into(), slice_e.clone())],
+                ret: Typ::Int,
+                body: vec![
+                    Stmt::Let(
+                        "borrowed".into(),
+                        Some(shared_e),
+                        Expr::Unary {
+                            op: rust_references::SHARED_VALUE.into(),
+                            expr: Box::new(Expr::Index {
+                                base: Box::new(Expr::Ident("item".into())),
+                                index: Box::new(Expr::IntLit(0)),
+                            }),
+                        },
+                    ),
+                    Stmt::Return(Some(Expr::Field {
+                        base: Box::new(Expr::Field {
+                            base: Box::new(Expr::Ident("borrowed".into())),
+                            name: "F_0".into(),
+                        }),
+                        name: "__discriminant".into(),
+                    })),
+                ],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![
+                    Stmt::Let(
+                        "v".into(),
+                        Some(Typ::Named("E".into())),
+                        make_e(1, "", 42, "two"),
+                    ),
+                    Stmt::Return(Some(Expr::Call {
+                        callee: Box::new(Expr::Ident("project".into())),
+                        args: vec![Expr::Unary {
+                            op: rust_references::SHARED_VALUE.into(),
+                            expr: Box::new(Expr::ArrayLit(vec![Expr::Ident("v".into())])),
+                        }],
+                    })),
+                ],
+                type_params: vec![],
+            },
+        ]);
+        lower_module(&read_module, "main")
+            .expect("borrowed nested tagged enum slice lowers on x86_64");
+
+        // Global storage remains refused.
+        let mut global_module = read_module.clone();
+        global_module.decls.push(Decl::Global {
+            name: "GLOBAL_E".into(),
+            typ: slice_e.clone(),
+            init: Some(Box::new(Expr::ArrayLit(vec![make_e(1, "", 0, "two")]))),
+            mutable: false,
+            constant_value: false,
+        });
+        assert!(lower_module(&global_module, "main").is_err());
+
+        // Returning [E] remains refused.
+        let return_module = UnifiedModule::new(vec![
+            e2_struct,
+            e_struct,
+            Decl::Function {
+                name: "make".into(),
+                params: vec![],
+                ret: slice_e,
+                body: vec![Stmt::Return(Some(Expr::ArrayLit(vec![make_e(
+                    1, "", 0, "two",
+                )])))],
+                type_params: vec![],
+            },
+            Decl::Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+                type_params: vec![],
+            },
+        ]);
+        assert!(lower_module(&return_module, "main").is_err());
+
+        // Writes and mutable element borrows remain refused.
+        for (label, stmt) in [
+            (
+                "index write",
+                Stmt::IndexAssign {
+                    base: Expr::Ident("item".into()),
+                    index: Expr::IntLit(0),
+                    value: make_e(0, "a", 0, ""),
+                },
+            ),
+            (
+                "field write",
+                Stmt::FieldAssign {
+                    base: Expr::Index {
+                        base: Box::new(Expr::Ident("item".into())),
+                        index: Box::new(Expr::IntLit(0)),
+                    },
+                    name: "U_0".into(),
+                    value: Expr::StringLit("x".into()),
+                },
+            ),
+            (
+                "mutable borrow",
+                Stmt::Let(
+                    "mut_ref".into(),
+                    Some(mutable_e),
+                    Expr::Unary {
+                        op: rust_references::MUTABLE_VALUE.into(),
+                        expr: Box::new(Expr::Index {
+                            base: Box::new(Expr::Ident("item".into())),
+                            index: Box::new(Expr::IntLit(0)),
+                        }),
+                    },
+                ),
+            ),
+        ] {
+            let mut write_module = read_module.clone();
+            if let Decl::Function { body, .. } = &mut write_module.decls[2] {
+                body.insert(0, stmt);
+            }
+            assert!(
+                lower_module(&write_module, "main").is_err(),
+                "{label} must stay refused"
+            );
+        }
     }
 
     #[cfg(all(unix, target_arch = "x86_64"))]

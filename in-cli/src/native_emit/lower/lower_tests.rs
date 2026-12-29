@@ -4374,3 +4374,292 @@ fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
     .expect("an archive for the Mac");
     assert!(artifact.bytes.starts_with(b"!<arch>\n"));
 }
+
+#[test]
+fn borrowed_nested_tagged_record_slices_lower_and_preserve_refusals() {
+    use crate::core_ir::rust_references;
+    use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
+
+    let shared_e =
+        rust_references::value_type(rust_references::SHARED_VALUE, Typ::Named("E".into())).unwrap();
+    let mutable_e =
+        rust_references::value_type(rust_references::MUTABLE_VALUE, Typ::Named("E".into()))
+            .unwrap();
+    let e2_struct = Decl::Struct {
+        name: "E2".into(),
+        fields: vec![
+            ("__discriminant".into(), Typ::Int),
+            ("V_0".into(), Typ::String),
+        ],
+        type_params: vec![],
+    };
+    let e_struct = Decl::Struct {
+        name: "E".into(),
+        fields: vec![
+            ("__discriminant".into(), Typ::Int),
+            ("U_0".into(), Typ::String),
+            ("F_0".into(), Typ::Named("E2".into())),
+        ],
+        type_params: vec![],
+    };
+    let make_e = |tag: i64, u: &str, inner_tag: i64, v: &str| Expr::StructInit {
+        name: "E".into(),
+        fields: vec![
+            ("__discriminant".into(), Expr::IntLit(tag)),
+            ("U_0".into(), Expr::StringLit(u.into())),
+            (
+                "F_0".into(),
+                Expr::StructInit {
+                    name: "E2".into(),
+                    fields: vec![
+                        ("__discriminant".into(), Expr::IntLit(inner_tag)),
+                        ("V_0".into(), Expr::StringLit(v.into())),
+                    ],
+                },
+            ),
+        ],
+    };
+
+    let read_module = UnifiedModule::new(vec![
+        e2_struct.clone(),
+        e_struct.clone(),
+        Decl::Function {
+            name: "project".into(),
+            params: vec![("item".into(), Typ::Array(Box::new(Typ::Named("E".into()))))],
+            ret: Typ::Int,
+            body: vec![
+                Stmt::Let(
+                    "borrowed".into(),
+                    Some(shared_e.clone()),
+                    Expr::Unary {
+                        op: rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(Expr::Index {
+                            base: Box::new(Expr::Ident("item".into())),
+                            index: Box::new(Expr::IntLit(0)),
+                        }),
+                    },
+                ),
+                Stmt::Return(Some(Expr::Binary {
+                    op: "+".into(),
+                    lhs: Box::new(Expr::Binary {
+                        op: "+".into(),
+                        lhs: Box::new(Expr::Field {
+                            base: Box::new(Expr::Ident("borrowed".into())),
+                            name: "__discriminant".into(),
+                        }),
+                        rhs: Box::new(Expr::Field {
+                            base: Box::new(Expr::Field {
+                                base: Box::new(Expr::Ident("borrowed".into())),
+                                name: "F_0".into(),
+                            }),
+                            name: "__discriminant".into(),
+                        }),
+                    }),
+                    rhs: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("str_len".into())),
+                        args: vec![Expr::Field {
+                            base: Box::new(Expr::Field {
+                                base: Box::new(Expr::Ident("borrowed".into())),
+                                name: "F_0".into(),
+                            }),
+                            name: "V_0".into(),
+                        }],
+                    }),
+                })),
+            ],
+            type_params: vec![],
+        },
+        Decl::Function {
+            name: "main".into(),
+            params: vec![],
+            ret: Typ::Int,
+            body: vec![
+                Stmt::Let(
+                    "v".into(),
+                    Some(Typ::Named("E".into())),
+                    make_e(1, "", 38, "two"),
+                ),
+                Stmt::Return(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident("project".into())),
+                    args: vec![Expr::Unary {
+                        op: rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(Expr::ArrayLit(vec![Expr::Ident("v".into())])),
+                    }],
+                })),
+            ],
+            type_params: vec![],
+        },
+    ]);
+    let lowered = lower_module(&read_module, "main", NativeLinkage::Executable)
+        .expect("borrowed nested tagged enum slice lowers on AArch64");
+    assert!(
+        lowered.degradations.is_empty(),
+        "valid borrowed nested tagged slice should not degrade: {:?}",
+        lowered.degradations
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        let offsets = lowered
+            .function_offsets
+            .iter()
+            .map(|(name, offset)| (name.clone(), *offset, 0))
+            .collect::<Vec<_>>();
+        let mut runtime = crate::jit_runtime::JitRuntime::new();
+        runtime
+            .load_with_data_relocations(
+                &lowered.code,
+                &offsets,
+                &lowered.relocations,
+                &lowered.data,
+                &lowered.global_relocs,
+                &lowered.data_relocations,
+            )
+            .expect("load ARM64 JIT");
+        assert_eq!(unsafe { runtime.invoke("main", &[]) }.unwrap(), 42);
+    }
+
+    // Global storage remains refused for nested tagged records.
+    let mut global_module = read_module.clone();
+    global_module.decls.push(Decl::Global {
+        name: "GLOBAL_E".into(),
+        typ: Typ::Array(Box::new(Typ::Named("E".into()))),
+        init: Some(Box::new(Expr::ArrayLit(vec![make_e(1, "", 0, "two")]))),
+        mutable: false,
+        constant_value: false,
+    });
+    assert!(lower_module(&global_module, "main", NativeLinkage::Executable).is_err());
+
+    // Returning a nested tagged record array remains refused.
+    let return_module = UnifiedModule::new(vec![
+        e2_struct.clone(),
+        e_struct.clone(),
+        Decl::Function {
+            name: "make".into(),
+            params: vec![],
+            ret: Typ::Array(Box::new(Typ::Named("E".into()))),
+            body: vec![Stmt::Return(Some(Expr::ArrayLit(vec![make_e(
+                1, "", 0, "two",
+            )])))],
+            type_params: vec![],
+        },
+        Decl::Function {
+            name: "main".into(),
+            params: vec![],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::Call {
+                callee: Box::new(Expr::Ident("array-len".into())),
+                args: vec![Expr::Call {
+                    callee: Box::new(Expr::Ident("make".into())),
+                    args: vec![],
+                }],
+            }))],
+            type_params: vec![],
+        },
+    ]);
+    assert!(lower_module(&return_module, "make", NativeLinkage::Executable).is_err());
+    let degraded = lower_module(&return_module, "main", NativeLinkage::Executable)
+        .expect("helper return failure degrades from main");
+    assert!(
+        degraded.degradations.iter().any(|item| {
+            item.code == DEGRADATION_SKIPPED_FUNCTION && item.function == "make" && item.reachable
+        }),
+        "expected reachable skipped-function degradation for make: {:?}",
+        degraded.degradations
+    );
+
+    // Index writes, field writes, and mutable element borrows remain refused.
+    for (label, stmt) in [
+        (
+            "index write",
+            Stmt::IndexAssign {
+                base: Expr::Ident("item".into()),
+                index: Expr::IntLit(0),
+                value: make_e(0, "a", 0, ""),
+            },
+        ),
+        (
+            "field write",
+            Stmt::FieldAssign {
+                base: Expr::Index {
+                    base: Box::new(Expr::Ident("item".into())),
+                    index: Box::new(Expr::IntLit(0)),
+                },
+                name: "U_0".into(),
+                value: Expr::StringLit("x".into()),
+            },
+        ),
+        (
+            "mutable borrow",
+            Stmt::Let(
+                "mut_ref".into(),
+                Some(mutable_e),
+                Expr::Unary {
+                    op: rust_references::MUTABLE_VALUE.into(),
+                    expr: Box::new(Expr::Index {
+                        base: Box::new(Expr::Ident("item".into())),
+                        index: Box::new(Expr::IntLit(0)),
+                    }),
+                },
+            ),
+        ),
+    ] {
+        let mut write_module = read_module.clone();
+        if let Decl::Function { body, .. } = &mut write_module.decls[2] {
+            body.insert(0, stmt);
+        }
+        assert!(
+            lower_module(&write_module, "project", NativeLinkage::Executable).is_err(),
+            "{label} must stay refused"
+        );
+        let degraded = lower_module(&write_module, "main", NativeLinkage::Executable)
+            .expect("helper write failure degrades from main");
+        assert!(
+            degraded.degradations.iter().any(|item| {
+                item.code == DEGRADATION_SKIPPED_FUNCTION
+                    && item.function == "project"
+                    && item.reachable
+            }),
+            "{label} must degrade project from main: {:?}",
+            degraded.degradations
+        );
+    }
+
+    // Nested arrays and recursive tagged enums remain refused.
+    let nested_array = UnifiedModule::new(vec![
+        e2_struct,
+        e_struct,
+        Decl::Function {
+            name: "main".into(),
+            params: vec![(
+                "item".into(),
+                Typ::Array(Box::new(Typ::Array(Box::new(Typ::Named("E".into()))))),
+            )],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+            type_params: vec![],
+        },
+    ]);
+    assert!(lower_module(&nested_array, "main", NativeLinkage::Executable).is_err());
+
+    let recursive_enum = UnifiedModule::new(vec![
+        Decl::Struct {
+            name: "Rec".into(),
+            fields: vec![
+                ("__discriminant".into(), Typ::Int),
+                ("Next_0".into(), Typ::Named("Rec".into())),
+            ],
+            type_params: vec![],
+        },
+        Decl::Function {
+            name: "main".into(),
+            params: vec![(
+                "item".into(),
+                Typ::Array(Box::new(Typ::Named("Rec".into()))),
+            )],
+            ret: Typ::Int,
+            body: vec![Stmt::Return(Some(Expr::IntLit(0)))],
+            type_params: vec![],
+        },
+    ]);
+    assert!(lower_module(&recursive_enum, "main", NativeLinkage::Executable).is_err());
+}

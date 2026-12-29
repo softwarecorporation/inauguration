@@ -2744,6 +2744,7 @@ fn check_struct_init(
         "unknown-struct".to_string(),
         format!("unknown struct `{struct_name}` in `{fn_name}`"),
     ))?;
+    let padding = crate::core_ir::rust_options::inactive_borrow(struct_name, fields);
     let mut seen = HashSet::new();
     for (field, expr) in fields {
         if !seen.insert(field.as_str()) {
@@ -2764,6 +2765,7 @@ fn check_struct_init(
             .find(|(schema_field, _)| schema_field == field)
             && let Some(actual) = expr_type(expr, facts, env)
             && !expected.compatible_with(&actual)
+            && !(field == "value" && padding.as_ref() == Some(&actual))
             && !expected.accepts_sequence_literal(expr, &actual)
             && !crate::core_ir::expr_diverges(expr)
         {

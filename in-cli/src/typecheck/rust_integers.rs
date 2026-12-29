@@ -1773,11 +1773,10 @@ impl Pass<'_> {
             Expr::Call { callee, args } if from_target(callee, self.semantics).is_some() => {
                 let target = from_target(callee, self.semantics).unwrap();
                 if let [value] = args.as_mut_slice() {
-                    let boolean = self.checker.expr_type(value, self.facts, env) == Some(Typ::Bool);
                     // The destination never constrains the source of a From call.
                     let source = self.expression(value, None, env, ret);
                     if self.rewrite {
-                        if boolean {
+                        if self.checker.expr_type(value, self.facts, env) == Some(Typ::Bool) {
                             *expr = Expr::Conditional {
                                 cond: Box::new(value.clone()),
                                 then_expr: Box::new(Expr::IntLit(1)),

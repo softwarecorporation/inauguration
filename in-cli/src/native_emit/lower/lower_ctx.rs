@@ -1122,9 +1122,9 @@ impl<'a> LowerCtx<'a> {
         if let Some(typ) = &resolved {
             super::lower_util::ensure_unit_sequence_layout(typ)?;
         }
-        if let Some(Typ::Array(elem)) = resolved.as_ref() {
-            ensure_native_array_element(elem, fn_name, "local")?;
-            let record = super::lower_util::record_array_fields(elem, self.structs)?;
+        if let Some(Typ::Array(elem)) = resolved.as_ref().map(Typ::canonical) {
+            ensure_native_array_element(&elem, fn_name, "local")?;
+            let record = super::lower_util::record_array_fields(&elem, self.structs)?;
 
             // Local aliases share inline array metadata rather than pretending
             // an inline array is a returned pointer/length pair.
@@ -1166,7 +1166,7 @@ impl<'a> LowerCtx<'a> {
             let mut offsets = Vec::with_capacity(items.len());
             for item in items {
                 if let Some(item_ty) = expr_type(item)
-                    && !array_item_matches(elem, &item_ty)
+                    && !array_item_matches(&elem, &item_ty)
                 {
                     return Err(format!(
                         "native-lower: array item type mismatch in `{fn_name}`"

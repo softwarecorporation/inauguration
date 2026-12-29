@@ -33,6 +33,23 @@ pub(crate) fn fields(name: &str) -> Option<Vec<(String, Typ)>> {
     ])
 }
 
+/// `None` initializes storage without creating a source borrow. A borrowed
+/// record occupies one address word, never a zero-filled copy of the record.
+pub(crate) fn inactive_borrow(name: &str, fields: &[(String, Expr)]) -> Option<Typ> {
+    let [(tag, Expr::BoolLit(false)), (field, value)] = fields else {
+        return None;
+    };
+    if tag != "tag" || field != "value" {
+        return None;
+    }
+    let item = payload(name)?;
+    let view = reference(&item)?;
+    if rust_references::aggregate_referent(&item).is_some() {
+        return matches!(value, Expr::IntLit(0)).then_some(Typ::Int);
+    }
+    Some(view.runtime)
+}
+
 /// Resolve only value tails. Rechecking a block would lose its local bindings
 /// and repeat the work of the scoped resolver for each enclosing branch.
 pub(crate) fn resolve_none_tail(
@@ -116,6 +133,9 @@ fn zero(
             return Some(value(name.clone(), false, zero(&payload, schema, active)?));
         }
         if let Some(reference) = super::rust_references::decode(name) {
+            if rust_references::aggregate_referent(typ).is_some() {
+                return Some(Expr::IntLit(0));
+            }
             return zero(&reference.runtime, schema, active);
         }
         let fields = schema(name)?;
@@ -214,12 +234,27 @@ pub(crate) fn slice_lookup(
     receiver: &Typ,
     method: &str,
     args: &mut Vec<Expr>,
+    schema: &impl Fn(&str) -> Option<Vec<(String, Typ)>>,
 ) -> Option<(Expr, Typ)> {
     if !matches!((method, args.len()), ("first", 1) | ("get", 2)) {
         return None;
     }
-    let item = slice_view(receiver)?;
-    let inactive = zero(&item, &|_| None, &mut Default::default())?;
+    let item = slice_view(receiver).or_else(|| {
+        let view = reference(receiver)?;
+        let Typ::Array(element) = view.referent else {
+            return None;
+        };
+        let Typ::Named(owner) = element.as_ref() else {
+            return None;
+        };
+        if view.mutable || schema(owner).is_none() {
+            return None;
+        }
+        let item = rust_references::value_type(rust_references::SHARED_VALUE, *element)?;
+        rust_references::aggregate_referent(&item)?;
+        Some(item)
+    })?;
+    let inactive = zero(&item, schema, &mut Default::default())?;
     let Typ::Named(name) = typ(item) else {
         return None;
     };
