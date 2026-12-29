@@ -1,4 +1,4 @@
-//! Concrete owned storage for standard ordered maps.
+//! Concrete owned storage for standard ordered maps and stored Results.
 use super::*;
 use crate::core_ir::rust_references as references;
 
@@ -17,7 +17,7 @@ fn pair(name: &str) -> Option<Typ> {
     (crate::core_ir::tuples::fields(pair)?.len() == 2).then(|| Typ::Named(pair.into()))
 }
 
-fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
+pub(super) fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
     let fields = crate::core_ir::tuples::fields(name.strip_prefix(RESULT)?)?;
     (fields.len() == 3 && fields[0].1 == Typ::Bool).then_some(fields)
 }

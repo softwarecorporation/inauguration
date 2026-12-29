@@ -7,6 +7,8 @@ enum Carrier {
     // A constructor can be known to be Some/None before its payload is inferred.
     Owned(Option<Typ>),
     Borrowed(Typ),
+    StoredResult(Typ, Typ),
+    ResultCall(Typ),
     Text,
     Other,
 }
@@ -21,6 +23,8 @@ impl Carrier {
         };
         if let Some(payload) = rust_options::payload(name) {
             Self::Owned(Some(payload))
+        } else if let Some((success, error)) = stored_results::payloads(typ) {
+            Self::StoredResult(success, error)
         } else if let Some(reference) = rust_references::decode(name)
             && let Typ::Named(owner) = reference.referent
             && let Some(payload) = rust_options::payload(&owner)
@@ -52,7 +56,11 @@ fn pattern_scope(locals: &Locals, pattern: &str) -> Locals {
     scope
 }
 
-pub(super) fn lower(decls: &mut [Decl], checked_callers: &mut HashMap<String, usize>) {
+pub(super) fn lower(
+    decls: &mut [Decl],
+    checked_callers: &mut HashMap<String, usize>,
+    captured: &HashSet<String>,
+) {
     let fallible: Vec<_> = decls
         .iter()
         .enumerate()
@@ -83,13 +91,14 @@ pub(super) fn lower(decls: &mut [Decl], checked_callers: &mut HashMap<String, us
             if !type_params.is_empty() || !signature.ordinary_rust_form() {
                 return None;
             }
-            Some((
-                name.clone(),
-                (
-                    Carrier::source(&signature.result, ret),
-                    signature.parameters,
-                ),
-            ))
+            let result = if let Some((_, error)) = source_result(&signature.result)
+                && let Some(error) = collections::storage(&error)
+            {
+                Carrier::ResultCall(error)
+            } else {
+                Carrier::source(&signature.result, ret)
+            };
+            Some((name.clone(), (result, signature.parameters)))
         })
         .collect();
     for index in fallible {
@@ -112,6 +121,11 @@ pub(super) fn lower(decls: &mut [Decl], checked_callers: &mut HashMap<String, us
             receiver_fields: HashMap::new(),
             shared_fields: HashMap::new(),
             returns_option: matches!(result, Carrier::Owned(_)),
+            result_error: match result {
+                Carrier::ResultCall(error) => Some(error),
+                _ => None,
+            },
+            captured: captured.contains(name),
             propagated: checked_callers.get_mut(name),
         }
         .statements(body, &mut locals);
@@ -214,6 +228,8 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         receiver_fields,
         shared_fields,
         returns_option: true,
+        result_error: None,
+        captured: false,
         propagated: None,
     }
     .statements(body, &mut locals);
@@ -224,6 +240,8 @@ struct Lowering<'a> {
     receiver_fields: HashMap<String, Typ>,
     shared_fields: HashMap<String, Typ>,
     returns_option: bool,
+    result_error: Option<&'a Typ>,
+    captured: bool,
     propagated: Option<&'a mut usize>,
 }
 
@@ -315,6 +333,11 @@ impl Lowering<'_> {
         crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
             self.expression(child, locals);
         });
+        if let Expr::StructInit { name, .. } = expr
+            && collections::result_fields(name).is_some()
+        {
+            return Carrier::from_type(&Typ::Named(name.clone()));
+        }
         if let Expr::Call { callee, .. } = expr
             && let Expr::Ident(name) = callee.as_ref()
         {
@@ -339,6 +362,39 @@ impl Lowering<'_> {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
                     let mut carrier = self.expression(value, locals);
                     if matches!(statements.peek(), Some(Stmt::Propagate))
+                        && let Carrier::StoredResult(success, error) = &carrier
+                    {
+                        statements.next();
+                        if self.result_error == Some(error) {
+                            let temp = format!("#result-try-{}", body.len());
+                            let field = |name: &str| Expr::Field {
+                                base: Box::new(Expr::Ident(temp.clone())),
+                                name: name.into(),
+                            };
+                            body.push(Stmt::Let(
+                                temp.clone(),
+                                None,
+                                std::mem::replace(value, field("_1")),
+                            ));
+                            body.push(Stmt::If {
+                                cond: Expr::Unary {
+                                    op: "!".into(),
+                                    expr: Box::new(field("_0")),
+                                },
+                                then_body: vec![Stmt::Throw(field("_2"))],
+                                else_body: vec![],
+                            });
+                            carrier = Carrier::from_type(success);
+                        } else {
+                            body.push(Stmt::Expr(Expr::Ident(
+                                ResolutionFailure::Unsupported(
+                                    "stored Result ? requires the same owned error type".into(),
+                                )
+                                .symbol(),
+                            )));
+                            carrier = Carrier::Other;
+                        }
+                    } else if matches!(statements.peek(), Some(Stmt::Propagate))
                         && (matches!(carrier, Carrier::Owned(_)) || self.returns_option)
                     {
                         statements.next();
@@ -423,6 +479,16 @@ impl Lowering<'_> {
                         Carrier::Other
                     };
                     locals.insert(name.clone(), carrier);
+                }
+                Stmt::Throw(value) if self.captured && self.result_error.is_some() => {
+                    // Check E before it reaches the untyped Core error slot.
+                    self.expression(value, locals);
+                    let name = "#rust-error-payload";
+                    let input = std::mem::replace(value, Expr::UnitLit);
+                    *value = Expr::Block {
+                        body: vec![Stmt::Let(name.into(), self.result_error.cloned(), input)],
+                        result: Some(Box::new(Expr::Ident(name.into()))),
+                    };
                 }
                 Stmt::Assign(_, value) | Stmt::Return(Some(value)) | Stmt::Throw(value) => {
                     self.expression(value, locals);

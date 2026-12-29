@@ -27,6 +27,7 @@ mod integer_try;
 mod item_macros;
 mod option_try;
 mod scalar_borrows;
+mod stored_results;
 mod type_aliases;
 mod unary_methods;
 mod vector_borrows;
@@ -302,6 +303,7 @@ fn lower_file_items_at(
     rewrite_global_references(&mut module.decls, &references, file);
     let function_names = crate::core_bindings::module_names(&module.decls);
     let mut result_patterns = HashSet::new();
+    let mut captured = HashSet::new();
     let mut checked_callers = HashMap::new();
     for declaration in &mut module.decls {
         let caller = match declaration {
@@ -355,11 +357,21 @@ fn lower_file_items_at(
             if let Some((target, _)) = matched_source_call(expr) {
                 result_patterns.insert(target.clone());
             }
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(target) = callee.as_ref()
+                && args.iter().any(stored_results::constructor)
+            {
+                result_patterns.insert(target.clone());
+            }
             if let Expr::Ident(name) = expr {
                 if let Some(target) = name
                     .strip_prefix(LET_OK)
                     .or_else(|| name.strip_prefix(RESULT_OK))
+                    .or_else(|| name.strip_prefix(stored_results::CAPTURE))
                 {
+                    if name.starts_with(stored_results::CAPTURE) {
+                        captured.insert(target.to_owned());
+                    }
                     result_patterns.insert(target.to_owned());
                     return;
                 }
@@ -397,7 +409,7 @@ fn lower_file_items_at(
     if !result_patterns.is_empty() {
         resolve_result_patterns(module, &access, &result_patterns);
     }
-    option_try::lower(&mut module.decls, &mut checked_callers);
+    option_try::lower(&mut module.decls, &mut checked_callers, &captured);
     if !checked_callers.is_empty() {
         integer_try::resolve(
             file,
@@ -2206,7 +2218,7 @@ impl Drop for PrimitiveRootScope {
 // Unresolved imports/globs cannot establish a standard root or prelude constructor.
 fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> HashSet<String> {
     fn binding(name: &syn::Ident, roots: &mut HashSet<String>) {
-        if name == "std" || name == "core" || name == "Ok" {
+        if name == "std" || name == "core" || name == "Ok" || name == "Err" {
             roots.insert(name.to_string());
         }
     }
@@ -2221,7 +2233,7 @@ fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> Ha
                 }
             }
             syn::UseTree::Glob(_) => {
-                roots.extend(["std".into(), "core".into(), "Ok".into()]);
+                roots.extend(["std".into(), "core".into(), "Ok".into(), "Err".into()]);
             }
         }
     }
@@ -2231,11 +2243,15 @@ fn primitive_root_bindings<'a>(items: impl Iterator<Item = &'a syn::Item>) -> Ha
             continue;
         }
         match item {
-            syn::Item::Fn(value) if value.sig.ident == "Ok" => {
+            syn::Item::Fn(value) if value.sig.ident == "Ok" || value.sig.ident == "Err" => {
                 binding(&value.sig.ident, &mut roots)
             }
-            syn::Item::Const(value) if value.ident == "Ok" => binding(&value.ident, &mut roots),
-            syn::Item::Static(value) if value.ident == "Ok" => binding(&value.ident, &mut roots),
+            syn::Item::Const(value) if value.ident == "Ok" || value.ident == "Err" => {
+                binding(&value.ident, &mut roots)
+            }
+            syn::Item::Static(value) if value.ident == "Ok" || value.ident == "Err" => {
+                binding(&value.ident, &mut roots)
+            }
             syn::Item::Mod(value) => binding(&value.ident, &mut roots),
             syn::Item::Struct(value) => binding(&value.ident, &mut roots),
             syn::Item::Enum(value) => binding(&value.ident, &mut roots),
@@ -4304,6 +4320,7 @@ fn resolve_result_patterns(
     targets: &HashSet<String>,
 ) {
     // The runtime return type alone cannot distinguish Result<T, E> from T.
+    let mut parameters = HashMap::new();
     let payloads: HashMap<_, _> = module
         .decls
         .iter()
@@ -4313,7 +4330,7 @@ fn resolve_result_patterns(
                 body,
                 ret,
                 type_params,
-                ..
+                params,
             } = decl
             else {
                 return None;
@@ -4326,12 +4343,17 @@ fn resolve_result_patterns(
             if !signature.ordinary_rust_form() {
                 return None;
             }
+            for (index, ((_, typ), source)) in params.iter().zip(&signature.parameters).enumerate() {
+                if stored_results::payloads(typ).is_some() && collections::storage(source).as_ref() == Some(typ) {
+                    parameters.entry(name.clone()).or_insert_with(Vec::new).push((index, typ.clone()));
+                }
+            }
             let (payload, _) = source_result(&signature.result)?;
             let success = collections::storage(&payload)?;
             (success == *ret
                 || (success == Typ::String
                     && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
-                .then(|| (name.clone(), success))
+                .then(|| (name.clone(), (success, collections::storage(&signature.result))))
         })
         .collect();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
@@ -4358,11 +4380,33 @@ fn resolve_result_patterns(
         let Expr::Ident(marker) = callee.as_mut() else {
             return;
         };
+        if let Some(slots) = parameters.get(marker) {
+            for (index, typ) in slots {
+                if let Some(argument) = args.get_mut(*index) {
+                    stored_results::materialize(argument, typ);
+                }
+            }
+        }
+        if let Some(target) = marker.strip_prefix(stored_results::CAPTURE) {
+            if let Some((_, Some(typ))) = payloads.get(target)
+                && let [call] = args.as_slice()
+                && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+                && let Some(stored) = stored_results::capture(call.clone(), typ)
+            {
+                *expr = stored;
+            } else {
+                *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "match requires a proven source Result with supported payloads".into(),
+                )
+                .symbol();
+            }
+            return;
+        }
         let as_option = marker.starts_with(RESULT_OK);
         let Some(target) = marker.strip_prefix(if as_option { RESULT_OK } else { LET_OK }) else {
             return;
         };
-        if let Some(typ) = payloads.get(target)
+        if let Some((typ, _)) = payloads.get(target)
             && let [call, otherwise @ ..] = args.as_mut_slice()
             && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
         {
@@ -4386,9 +4430,8 @@ fn resolve_result_patterns(
     });
 }
 
-fn catch_result_call(mut call: Expr, payload: Typ, otherwise: Option<Expr>) -> Expr {
-    use crate::core_ir::rust_options;
-    let Expr::Call { args, .. } = &mut call else {
+fn stage_result_arguments(call: &mut Expr) -> Vec<Stmt> {
+    let Expr::Call { args, .. } = call else {
         unreachable!("a proven Result call has a callee")
     };
     // An argument's `?` exits the caller. Evaluate arguments once, in source
@@ -4399,6 +4442,12 @@ fn catch_result_call(mut call: Expr, payload: Typ, otherwise: Option<Expr>) -> E
         let value = std::mem::replace(argument, Expr::Ident(name.clone()));
         body.push(Stmt::Let(name, None, value));
     }
+    body
+}
+
+fn catch_result_call(mut call: Expr, payload: Typ, otherwise: Option<Expr>) -> Expr {
+    use crate::core_ir::rust_options;
+    let mut body = stage_result_arguments(&mut call);
     // Only this Try's success arm can pass the text to a binding or Some.
     if payload == Typ::String {
         call = Expr::Unary {
@@ -4668,8 +4717,17 @@ fn lower_block_inner_with_types_go(
                         out.push(Stmt::Propagate);
                         continue;
                     }
-                    let expr = lower_expr_with_types(&init.expr, local_types);
-                    let local_ty = local_decl_type(&local.pat, local_types).or_else(|| {
+                    let declared = local_decl_type(&local.pat, local_types);
+                    let expr = if let Some(typ) = &declared
+                        && stored_results::payloads(typ).is_some()
+                    {
+                        let mut value = stored_results::argument(&init.expr, local_types);
+                        stored_results::materialize(&mut value, typ);
+                        value
+                    } else {
+                        lower_expr_with_types(&init.expr, local_types)
+                    };
+                    let local_ty = declared.or_else(|| {
                         matches!(
                             &expr,
                             Expr::Call { callee, .. }
@@ -4842,6 +4900,15 @@ fn lower_match_with_types(
     out: &mut Vec<Stmt>,
     local_types: &mut HashMap<String, String>,
 ) {
+    let position = if tail {
+        stored_results::Position::Tail
+    } else {
+        stored_results::Position::Statement
+    };
+    if let Some(expr) = stored_results::matched(value, local_types, position) {
+        out.push(Stmt::Expr(expr));
+        return;
+    }
     let scrutinee = lower_expr_with_types(&value.expr, local_types);
     let arms = enums::match_arms(&value.arms)
         .map(|(arm, pattern)| {
@@ -5786,7 +5853,7 @@ fn lower_expr_with_types_inner(
             let args: Vec<Expr> = c
                 .args
                 .iter()
-                .map(|a| lower_expr_with_types(a, local_types))
+                .map(|a| stored_results::argument(a, local_types))
                 .collect();
             if let Expr::Ident(name) = &callee {
                 let short = name.rsplit("::").next().unwrap_or(name);
@@ -6236,22 +6303,25 @@ fn lower_expr_with_types_inner(
                 .map(|e| lower_expr_with_types(e, local_types))
                 .collect(),
         },
-        syn::Expr::Match(value) => Expr::MatchValue {
-            scrutinee: Box::new(lower_expr_with_types(&value.expr, local_types)),
-            arms: enums::match_arms(&value.arms)
-                .map(|(arm, pattern)| {
-                    let mut inner = match_locals(&arm.pat, &value.expr, local_types);
-                    MatchValueArm {
-                        pattern,
-                        guard: arm
-                            .guard
-                            .as_ref()
-                            .map(|(_, value)| lower_expr_with_types(value, &mut inner)),
-                        value: lower_match_arm_value(&arm.body, &inner),
-                    }
+        syn::Expr::Match(value) => {
+            stored_results::matched(value, local_types, stored_results::Position::Value)
+                .unwrap_or_else(|| Expr::MatchValue {
+                    scrutinee: Box::new(lower_expr_with_types(&value.expr, local_types)),
+                    arms: enums::match_arms(&value.arms)
+                        .map(|(arm, pattern)| {
+                            let mut inner = match_locals(&arm.pat, &value.expr, local_types);
+                            MatchValueArm {
+                                pattern,
+                                guard: arm
+                                    .guard
+                                    .as_ref()
+                                    .map(|(_, value)| lower_expr_with_types(value, &mut inner)),
+                                value: lower_match_arm_value(&arm.body, &inner),
+                            }
+                        })
+                        .collect(),
                 })
-                .collect(),
-        },
+        }
         syn::Expr::Group(g) => lower_expr_with_types(&g.expr, local_types),
         syn::Expr::Const(c) => Expr::Call {
             callee: Box::new(Expr::Ident(crate::core_ir::INLINE_CONST.into())),

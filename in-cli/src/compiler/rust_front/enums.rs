@@ -2,7 +2,7 @@
 use super::*;
 use type_aliases::VariantUse;
 
-fn zero(typ: &Typ) -> Option<Expr> {
+pub(super) fn zero(typ: &Typ) -> Option<Expr> {
     if let Typ::Named(name) = typ
         && let Some(kind) = crate::core_ir::rust_integer_type_name(name)
     {

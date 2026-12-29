@@ -2652,6 +2652,51 @@ fn rust_ordered_map_aliases_construct_owned_empty_storage() {
 }
 
 #[test]
+fn rust_stored_results_preserve_the_error_across_calls_and_propagation() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"type Answer = Result<i64, i64>;
+            fn step(x: Answer) -> Answer { Ok(x? * 3 + 2) }
+            fn main() -> i64 {
+                let x: Answer = Ok(8);
+                let a = match step(x) { Ok(n) => n, Err(_) => 0 };
+                match step(Err(6)) { Err(e) => a + e * 2 + 4, Ok(_) => 1 }
+            }"#,
+        ),
+        (
+            true,
+            r#"fn fail() -> Result<i64,i64> { Err(42) }
+            fn step(x: Result<i64,i64>) -> Result<i64,i64> { let n = x?; Ok(n + 1) }
+            fn run() -> Result<i64,i64> {
+                match step(Ok(fail()?)) { Ok(n) => Ok(n), Err(_) => Ok(9) }
+            }
+            fn main() -> i64 { match run() { Ok(_) => 3, Err(n) => n } }"#,
+        ),
+        (
+            false,
+            "fn f(x:Result<i64,i64>)->Result<i64,u8>{Ok(x?)}
+                 fn main()->i64{match f(Ok(42)){Ok(n)=>n,Err(_)=>3}}",
+        ),
+        (
+            false,
+            "fn f(x:Result<i64,i64>)->Result<i64,i64>{Ok(x?)}
+                 fn main()->i64{match f(Err(42u8)){Ok(n)=>n,Err(e)=>e}}",
+        ),
+        (
+            false,
+            "fn f()->Result<i64,i64>{Err(false)}
+                 fn main()->i64{match f(){Ok(n)=>n,Err(e)=>e}}",
+        ),
+        (
+            false,
+            "fn f(x:Result<i64,i64>)->Result<i64,i64>{Ok(x?)}
+                 fn main()->i64{let Err=|e:i64|e;match f(Err(42)){Ok(n)=>n,Err(_)=>0}}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_result_ok_catches_the_receiver_but_not_its_arguments() {
     check_rust_execution_cases(&[
         (
