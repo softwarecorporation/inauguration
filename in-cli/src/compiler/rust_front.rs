@@ -430,7 +430,7 @@ fn lower_file_items_at(
         );
     }
     if owns_crate_root {
-        let private_root_fns: HashSet<String> = file
+        let private_root_fns: HashMap<String, &syn::ItemFn> = file
             .items
             .iter()
             .filter_map(|item| match item {
@@ -438,7 +438,7 @@ fn lower_file_items_at(
                     if matches!(function.vis, syn::Visibility::Inherited)
                         && function.sig.generics.params.is_empty() =>
                 {
-                    Some(function.sig.ident.to_string())
+                    Some((function.sig.ident.to_string(), function))
                 }
                 _ => None,
             })
@@ -471,7 +471,7 @@ fn lower_file_items_at(
                     ..
                 } = decl
                     && type_params.is_empty()
-                    && private_root_fns.contains(name)
+                    && private_root_fns.contains_key(name)
                     && !referenced.contains(name)
                     && let Some(Stmt::Expr(Expr::Unary { op, expr })) = body.first()
                     && matches!(expr.as_ref(), Expr::UnitLit)

@@ -3849,6 +3849,29 @@ fn rust_result_aliases_preserve_success_payloads_and_source_obligations() {
 }
 
 #[test]
+fn rust_named_scalar_reborrow_releases_the_parent_after_last_use() {
+    for (valid, body) in [
+        (true, "let q=&mut *p; *q=*q*10+2;"),
+        (true, "let q=&mut *p; *q+=3; let v=*q; *p=v*6;"),
+        (true, "{let p=&mut *p; *p=*p*10+1;} *p+=1;"),
+        (false, "let q=&mut *p; *p=17; *q=23;"),
+        (false, "let q=&mut *p; let v=*p; *q=v+1;"),
+        (false, "let q=&mut *p; *q+=3; *p=17; let v=*q;"),
+        (false, "let q=p; *q=23; *p=17;"),
+        (false, "let q=&*p; *q=42;"),
+        (false, "let q=&mut *p; *q=42u64;"),
+        (false, "let &mut q=&mut *p; *q=42;"),
+        (false, "let q=&mut *p; *q+=1; let q=4i64; *q=42;"),
+        (false, "let q=&mut *p; *q+=1; let r=q; *p=17; *r=23;"),
+    ] {
+        let source = format!(
+            "fn update(p:&mut i64){{{body}}}fn main()->i64{{let mut n:i64=4;update(&mut n);n}}"
+        );
+        check_rust_execution_cases(&[(valid, &source)]);
+    }
+}
+
+#[test]
 fn rust_scalar_writes_reach_the_caller_across_reborrows_and_early_returns() {
     check_rust_execution_cases(&[
         (

@@ -22,6 +22,10 @@ fn forwarded(arg: &Expr) -> Option<&str> {
     if let Expr::Ident(id) = arg {
         return Some(id);
     }
+    reborrowed(arg)
+}
+
+fn reborrowed(arg: &Expr) -> Option<&str> {
     if let Expr::Unary { op, expr } = borrowed(arg)?
         && op == "*"
         && let Expr::Ident(id) = &**expr
@@ -29,6 +33,94 @@ fn forwarded(arg: &Expr) -> Option<&str> {
         return Some(id);
     }
     None
+}
+
+// A reference pattern such as `let &mut q = ...` can have the same lowered
+// binder as `let q = ...`. Require plain bindings and visible source uses.
+fn plain_bindings(function: &syn::ItemFn) -> bool {
+    struct Check(bool);
+    impl<'ast> syn::visit::Visit<'ast> for Check {
+        fn visit_pat(&mut self, pat: &'ast syn::Pat) {
+            self.0 &= matches!(pat, syn::Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none())
+                || matches!(pat, syn::Pat::Type(_));
+            syn::visit::visit_pat(self, pat);
+        }
+        fn visit_ident(&mut self, id: &'ast syn::Ident) {
+            self.0 &= !id.to_string().starts_with("r#");
+        }
+        fn visit_macro(&mut self, _: &'ast syn::Macro) {
+            self.0 = false;
+        }
+        fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
+            self.0 = false;
+        }
+        fn visit_item(&mut self, _: &'ast syn::Item) {
+            self.0 = false;
+        }
+    }
+    let mut check = Check(true);
+    syn::visit::Visit::visit_item_fn(&mut check, function);
+    check.0
+}
+
+// Names are unique after normalization, including a nested `let p = &mut *p`.
+// Resolve only dereferences and stores. Leave the original loan intact if it
+// escapes or the parent is used through the last statement touching the child.
+fn resolve_reborrows(body: &mut [Stmt], formal: &impl Fn(&str) -> Option<usize>) {
+    for index in 0..body.len() {
+        let (binding, rest) = body[index..].split_first_mut().unwrap();
+        if let Stmt::Expr(Expr::Block { body, result: None }) = binding {
+            resolve_reborrows(body, formal);
+            continue;
+        }
+        let Stmt::Let(child, None, init) = binding else {
+            continue;
+        };
+        let Some(parent) = reborrowed(init).filter(|id| formal(id).is_some()) else {
+            continue;
+        };
+        let child = child.as_str();
+        let mut names = HashSet::new();
+        let Some(last) = rest.iter().rposition(|stmt| {
+            names.clear();
+            core_bindings::reserve_body(std::slice::from_ref(stmt), &mut names);
+            names.contains(child)
+        }) else {
+            continue;
+        };
+        let live = &mut rest[..=last];
+        names.clear();
+        core_bindings::reserve_body(live, &mut names);
+        if names.contains(parent) {
+            continue;
+        }
+        let mut staged = live.to_vec();
+        let mut writes = false;
+        for stmt in &mut staged {
+            core_opt::map_stmt_exprs_mut(stmt, &mut |expr| match expr {
+                Expr::Unary { op, expr }
+                    if op == "*" && matches!(&**expr, Expr::Ident(id) if id == child) =>
+                {
+                    **expr = Expr::Ident(parent.into());
+                }
+                Expr::Call { callee, args } if matches!(&**callee, Expr::Ident(n) if n == core_ir::RUST_ASSIGNMENT_TARGET) => {
+                    if let [Expr::Ident(id), _] = args.as_mut_slice()
+                        && id.as_str() == child
+                    {
+                        *id = parent.into();
+                        writes = true;
+                    }
+                }
+                _ => {}
+            });
+        }
+        names.clear();
+        core_bindings::reserve_body(&staged, &mut names);
+        if writes && !names.contains(child) {
+            *binding = Stmt::Expr(Expr::UnitLit);
+            live.swap_with_slice(&mut staged);
+        }
+    }
 }
 
 fn slot(id: &str) -> String {
@@ -42,7 +134,7 @@ fn load(id: &str) -> Expr {
     }
 }
 
-pub(super) fn lower(decls: &mut [Decl], private: &HashSet<String>) {
+pub(super) fn lower(decls: &mut [Decl], private: &HashMap<String, &syn::ItemFn>) {
     let mut candidates = HashMap::new();
     for decl in decls.iter() {
         let Decl::Function {
@@ -51,7 +143,8 @@ pub(super) fn lower(decls: &mut [Decl], private: &HashSet<String>) {
         else {
             continue;
         };
-        if !private.contains(name) || !params.iter().any(|(_, typ)| refs::has_reference_proof(typ))
+        if !private.contains_key(name)
+            || !params.iter().any(|(_, typ)| refs::has_reference_proof(typ))
         {
             continue;
         }
@@ -99,6 +192,9 @@ pub(super) fn lower(decls: &mut [Decl], private: &HashSet<String>) {
         };
         core_bindings::normalize_function(params, body, &names);
         let formal = |id: &str| indices.keys().copied().find(|&index| params[index].0 == id);
+        if plain_bindings(private[name]) {
+            resolve_reborrows(body, &formal);
+        }
         for stmt in body {
             core_opt::map_stmt_exprs_mut(stmt, &mut |expr| {
                 let Expr::Call { callee, args } = expr else {
