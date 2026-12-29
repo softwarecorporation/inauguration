@@ -18,6 +18,7 @@ Ship an **ultrafast** compiler for **general object-oriented and C-type** langua
 - Do not break `in test`.
 - Preserve CLI ergonomics: sensible defaults first, flags second.
 - When adding concurrency, keep behavior deterministic and observable.
+- Keep `.in` imports of local `.h` files within the [fixed C prototype subset](README.md#local-c-headers). Reject signatures that change the default calling convention, symbol or word ABI rather than guessing from the general C frontend. Verify pointer round trips with `scripts/check-native-linkable-objects.sh` on Linux x86-64.
 
 ## Required checks before push
 
