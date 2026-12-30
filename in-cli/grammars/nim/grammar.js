@@ -69,7 +69,7 @@ module.exports = grammar({
 
     assignment: $ => seq(
       field('name', $.identifier),
-      '=',
+      field('operator', choice('=', '+=', '*=')),
       field('value', $._expr)
     ),
 
