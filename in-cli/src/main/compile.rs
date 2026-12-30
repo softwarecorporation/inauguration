@@ -423,7 +423,11 @@ fn cmd_emit_boot(
         .map_err(|e| InError::Message(format!("lower: {e}")))?;
         let table = build_boot_export_table(&kernel.exports);
         let (code, data) = package
-            .link_boot(&kernel, table.len())
+            .link_boot(
+                &kernel,
+                table.len(),
+                &inauguration::package_rust::extern_declarations(&module),
+            )
             .map_err(InError::Message)?;
         (code, table, data)
     } else {
