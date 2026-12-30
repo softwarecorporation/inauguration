@@ -54,7 +54,7 @@ fn go_integer(raw: &str) -> Option<Expr> {
 fn norm_go_type(raw: &str) -> Typ {
     match raw.trim() {
         "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32"
-        | "uint64" | "byte" | "rune" => Typ::Int,
+        | "uint64" | "uintptr" | "byte" | "rune" => Typ::Int,
         "string" => Typ::String,
         "bool" => Typ::Bool,
         "float32" | "float64" => Typ::Float,
@@ -62,6 +62,65 @@ fn norm_go_type(raw: &str) -> Typ {
         other if other.starts_with('*') => Typ::Named(other.to_string()),
         other => Typ::Named(other.to_string()),
     }
+}
+
+// Core Int has no unsigned high half. Prove a straight-line update against
+// its initializer, or against every direct call of a scalar parameter.
+pub(super) fn unsigned_update_fits(
+    src: &[u8],
+    target: Node<'_>,
+    ty: Node<'_>,
+    value: &Expr,
+) -> Option<bool> {
+    let name = node_txt(src, target);
+    let fits = |n| super::extract::checked_integer(value, Some((name, n))).is_some();
+    let stmt = target.parent()?.parent()?;
+    let decl = ty.parent()?;
+    if decl.kind() == "var_spec" {
+        if stmt.prev_named_sibling()? != decl.parent()? {
+            return None;
+        }
+        let initial = match decl.child_by_field_name("value") {
+            Some(v) => match go_integer(node_txt(src, v))? {
+                Expr::IntLit(n) => n,
+                _ => return None,
+            },
+            None => 0,
+        };
+        return Some(fits(initial));
+    }
+    let function = decl.parent()?.parent()?;
+    if function.kind() != "function_declaration"
+        || stmt.prev_named_sibling().is_some()
+        || stmt.parent()?.parent()? != function.child_by_field_name("body")?
+    {
+        return None;
+    }
+    let index = go_params(src, function)
+        .iter()
+        .position(|(id, _)| id == name)?;
+    let callee = node_txt(src, function.child_by_field_name("name")?);
+    let mut calls = Vec::new();
+    super::extract::collect_kinds(function.parent()?, &["call_expression"], &mut calls);
+    let mut seen = false;
+    for call in calls {
+        if node_txt(src, call.child_by_field_name("function")?) != callee {
+            continue;
+        }
+        let args = call.child_by_field_name("arguments")?;
+        let arg = args
+            .named_children(&mut args.walk())
+            .filter(|n| !n.is_extra())
+            .nth(index)?;
+        let Expr::IntLit(n) = go_integer(node_txt(src, arg))? else {
+            return None;
+        };
+        if !fits(n) {
+            return Some(false);
+        }
+        seen = true;
+    }
+    Some(seen)
 }
 
 pub(super) fn go_params(src: &[u8], func: Node<'_>) -> Vec<(String, Typ)> {

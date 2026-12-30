@@ -298,6 +298,38 @@ fn polyglot_assignment_reads_previous_local() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_proven_unsigned_updates() {
+    for ty in ["uint", "uint64", "uintptr"] {
+        check_integer_answers(&[
+            (
+                "fits.go",
+                &format!(
+                    "package main\nfunc answer() {ty} {{ var n {ty} = 7; n += 3; return n }}\n"
+                ),
+                10,
+            ),
+            (
+                "parameter.go",
+                &format!(
+                    "package main\nfunc f(n {ty}) {ty} {{ n += 2; return n }}\nfunc answer() {ty} {{ return f(7) }}\n"
+                ),
+                9,
+            ),
+        ]);
+        for update in ["n -= 8", "n += 9223372036854775807"] {
+            let (ok, report) = polyglot_report(
+                "range.go",
+                &format!(
+                    "package main\nfunc answer() {ty} {{ var n {ty} = 7; {update}; return n }}\n"
+                ),
+            );
+            assert!(!ok, "{report}");
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_fixed_width_updates() {
     check_integer_answers(&[
         (
