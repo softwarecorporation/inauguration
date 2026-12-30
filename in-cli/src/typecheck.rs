@@ -1796,6 +1796,17 @@ impl TypeChecker {
                 Box::new(Expr::UnitLit),
             ));
         }
+        if policy == ResolvePolicy::TypeScript
+            && !matches!(context, ValueContext::Place)
+            && let Expr::Field { base, name } = expr
+            && name == "length"
+            && matches!(self.expr_type(base, facts, env), Some(Typ::Array(_)))
+        {
+            *expr = Expr::Call {
+                callee: Box::new(Expr::Ident("array-len".into())),
+                args: vec![std::mem::replace(base.as_mut(), Expr::UnitLit)],
+            };
+        }
         if let Expr::Field { base, name } = expr
             && name != crate::core_ir::rust_boxes::DATA
         {

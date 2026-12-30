@@ -214,6 +214,23 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_typescript_array_length() {
+    check_integer_answers(&[
+        (
+            "length.ts",
+            "function answer(): number { const a: Array<number> = [8,2,13]; return a[a.length-1] + a[0]; }",
+            21,
+        ),
+        (
+            "field.ts",
+            "class Meter { length = 9; } function answer(): number { const m = new Meter(); return m.length; }",
+            9,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_typescript_inferred_instance_method() {
     check_integer_answers(&[(
         "method.ts",
