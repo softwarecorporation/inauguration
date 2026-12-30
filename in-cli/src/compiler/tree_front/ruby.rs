@@ -132,12 +132,11 @@ fn ruby_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
                 .map(Expr::IntLit)
                 .unwrap_or_else(|| super::extract::refused_expr("a Ruby integer outside i64")),
         ),
-        "string" => Some(Expr::StringLit(
-            node_txt(src, expr)
-                .trim()
-                .trim_matches(['"', '\''])
-                .to_string(),
-        )),
+        "string" => Some(
+            ruby_string(node_txt(src, expr))
+                .map(Expr::StringLit)
+                .unwrap_or_else(super::extract::refused_expr),
+        ),
         "true" => Some(Expr::BoolLit(true)),
         "false" => Some(Expr::BoolLit(false)),
         "call" => ruby_call_expr(src, expr),
@@ -166,6 +165,53 @@ fn ruby_integer(text: &str) -> Option<i64> {
         (10, text.as_str())
     };
     i64::from_str_radix(digits, radix).ok()
+}
+
+fn ruby_string(text: &str) -> Result<String, &'static str> {
+    let (quote, body) =
+        if let Some(body) = text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            ('\'', body)
+        } else if let Some(body) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            ('"', body)
+        } else {
+            return Err("a Ruby string delimiter Inauguration does not decode");
+        };
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quote == '"' && ch == '#' && matches!(chars.peek(), Some('{' | '$' | '@')) {
+            return Err("Ruby string interpolation");
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let escaped = chars
+            .next()
+            .ok_or("an incomplete Ruby string escape sequence")?;
+        if quote == '\'' {
+            if !matches!(escaped, '\\' | '\'') {
+                out.push('\\');
+            }
+            out.push(escaped);
+            continue;
+        }
+        out.push(match escaped {
+            '\\' | '"' | '\'' | '#' => escaped,
+            'a' => '\x07',
+            'b' => '\x08',
+            'e' => '\x1b',
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            's' => ' ',
+            't' => '\t',
+            'v' => '\x0b',
+            '\n' => continue,
+            _ => return Err("a Ruby string escape sequence Inauguration does not decode"),
+        });
+    }
+    Ok(out)
 }
 
 fn ruby_binary_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {

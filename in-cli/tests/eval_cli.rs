@@ -241,6 +241,17 @@ fn polyglot_ruby_octal_update() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_ruby_escaped_update() {
+    let (ok, report) = polyglot_report(
+        "compare.rb",
+        "def answer\n x = \"a\"\n x += \"\\nb\"\n return x == \"a\nb\"\nend\n",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Bool"], true);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(
