@@ -983,6 +983,22 @@ pub(super) fn ast_stmt(
     locals: &mut HashSet<String>,
 ) -> Option<Stmt> {
     let stmt = ast_body_node(stmt, shape).unwrap_or(stmt);
+    if stmt.kind() == "break_statement" && stmt.named_child_count() == 0 {
+        // A switch break must not escape an enclosing loop.
+        let mut parent = stmt.parent();
+        while let Some(node) = parent {
+            if kind_in(node, shape.while_kinds) {
+                return Some(Stmt::Break);
+            }
+            if !kind_in(node, shape.block_kinds)
+                && !kind_in(node, shape.if_kinds)
+                && node.kind() != "else_clause"
+            {
+                break;
+            }
+            parent = node.parent();
+        }
+    }
     if kind_in(stmt, shape.return_kinds) {
         return ast_return_expr(src, stmt, shape).map(Stmt::Return);
     }
