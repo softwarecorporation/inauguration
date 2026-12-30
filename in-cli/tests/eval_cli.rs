@@ -154,6 +154,53 @@ fn check_integer_answers(cases: &[(&str, &str, i64)]) {
 }
 
 #[cfg(feature = "parse-extended")]
+fn check_diagnostic(file: &str, source: &str, reason: &str) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{file}: {}",
+        report["eval_result"]
+    );
+    assert!(
+        report["error"].as_str().is_some_and(|e| e.contains(reason)),
+        "{}",
+        report["error"]
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_unsupported_ternary_condition() {
+    for keyword in ["if", "while"] {
+        check_diagnostic(
+            "condition.java",
+            &format!(
+                "class Sample {{ static int answer() {{ int i = 1; {keyword} (i > 0 ? 1.5 > 1 : false) return 7; return 3; }} }}"
+            ),
+            "ternary",
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_arithmetic_precedence() {
     check_integer_answers(&[
