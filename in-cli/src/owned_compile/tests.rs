@@ -468,6 +468,10 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
         ("", 42),
         ("impl Flag { fn clone(&self) -> Flag { Flag::Off } }", 9),
         (
+            "impl Flag { fn clone(&mut self) -> Flag { Flag::Off } }",
+            42,
+        ),
+        (
             "mod m { impl crate::Flag { pub fn clone(&self) -> crate::Flag { crate::Flag::Off } } }",
             9,
         ),
@@ -478,7 +482,7 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
     ] {
         let source = format!(
             "#[derive(::core::clone::Clone)] enum Flag {{ Off, On }} {implementation}
-             fn main() -> i64 {{ let x = Flag::On; match x.clone() {{ Flag::On => 42, _ => 9 }} }}"
+             fn main() -> i64 {{ let mut x = Flag::On; match x.clone() {{ Flag::On => 42, _ => 9 }} }}"
         );
         fs::write(&path, source).unwrap();
         let report = compile_owned(&request);
@@ -501,10 +505,6 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
         ),
         ("impl Flag { fn r#clone(&self) -> Flag { Flag::Off } }", ""),
         ("impl r#Flag { fn clone(&self) -> Flag { Flag::Off } }", ""),
-        (
-            "impl Flag { fn clone(&mut self) -> Flag { Flag::Off } }",
-            "",
-        ),
     ] {
         let source = format!(
             "#[derive(Clone)] enum Flag {{ Off, On }} {outside}
