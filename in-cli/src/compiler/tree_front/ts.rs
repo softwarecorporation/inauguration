@@ -291,15 +291,26 @@ fn ts_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     })
 }
 
-pub(super) fn update_binding<'a>(src: &[u8], target: Node<'a>) -> Result<Node<'a>, &'static str> {
+pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'static str> {
     let name = node_txt(src, target);
     let mut node = target;
+    let mut steps = 1u64;
+    let unknown = "cannot prove exact TypeScript Number update";
     while let Some(parent) = node.parent() {
         if parent.kind() == "statement_block" {
             while let Some(prev) = node.prev_named_sibling() {
                 node = prev;
-                if !matches!(prev.kind(), "lexical_declaration" | "variable_declaration") {
+                if prev.is_extra() {
                     continue;
+                }
+                if prev.kind() == "expression_statement"
+                    && first_named(prev, "update_expression").is_some()
+                {
+                    steps += 1;
+                    continue;
+                }
+                if !matches!(prev.kind(), "lexical_declaration" | "variable_declaration") {
+                    return Err(unknown);
                 }
                 for var in prev.named_children(&mut prev.walk()) {
                     if var
@@ -312,7 +323,13 @@ pub(super) fn update_binding<'a>(src: &[u8], target: Node<'a>) -> Result<Node<'a
                         {
                             return Err("cannot update a TypeScript const binding");
                         }
-                        return Ok(var);
+                        // Count both directions conservatively. Every intermediate
+                        // integer in [-2^53, 2^53] is exactly representable.
+                        let value = var.child_by_field_name("value").ok_or(unknown)?;
+                        let initial = node_txt(src, value).parse::<i64>().map_err(|_| unknown)?;
+                        return (initial.unsigned_abs() + steps <= 1 << 53)
+                            .then_some(())
+                            .ok_or(unknown);
                     }
                 }
             }
@@ -329,7 +346,7 @@ pub(super) fn update_binding<'a>(src: &[u8], target: Node<'a>) -> Result<Node<'a
         }
         node = parent;
     }
-    Err("unproven TypeScript update binding")
+    Err(unknown)
 }
 
 /// A template substitution is kept where TypeScript declared a string
