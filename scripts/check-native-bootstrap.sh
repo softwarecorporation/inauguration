@@ -133,6 +133,34 @@ fn main() -> Int {
 }
 IN
 
+program locals 42 '' <<'IN'
+fn mix(x: Int, shift: Int, mask: Int, y: Int) -> Int {
+  if x < y || y <= shift { return 1; }
+  if x - y * shift != 14 { return 2; }
+  if ((x << shift) >> shift) != x { return 3; }
+  if x % y != 2 || x / y != 4 { return 4; }
+  let lower = x & mask;
+  if true {
+    let mask = y + 1;
+    if (x & mask) != 2 { return 5; }
+  }
+  return (lower ^ y) + (x | y);
+}
+fn main() -> Int { return mix(26, 2, 15, 6); }
+IN
+
+program masks 42 '' <<'IN'
+fn bits(x: Int, y: Int) -> Int {
+  if (x >> 63) != -1 || (x >> 0) != x { return 1; }
+  if (x & 0) != 0 || (x & 0x7fffffffffffffff) != 0x7fffffffffffffff { return 2; }
+  if ((x & 0x7f800000) >> 23) != 255 { return 3; }
+  if (y | 0x80000000) != 0x8000002a || (y ^ 0x8080) != 0x80aa { return 4; }
+  if (y << 1 + 2) != 336 || y * 65535 + 42 != y * 65536 { return 5; }
+  return (y << 32) >> 32;
+}
+fn main() -> Int { return bits(-1, 42); }
+IN
+
 program memory 86 '' <<'IN'
 extern c fn calloc(count: Int, size: Int) -> Int;
 fn main() -> Int {
@@ -337,6 +365,7 @@ reject 'module only; fn f() -> String { return "x"; }' 'module has no word expor
 reject 'fn main() -> Int { if true { return 1; } }' 'missing return'
 reject 'fn main() -> Int { return false; }' 'type mismatch'
 reject 'fn main() -> Int { if true == 1 { return 1; } return 0; }' 'type mismatch'
+reject 'fn main() -> Int { let b = true; return 42 + b; }' 'type mismatch'
 reject 'fn main() -> Int { return missing(1); }' 'unknown function'
 reject 'fn main() -> Int { return load16(true); }' 'type mismatch'
 reject 'fn main() -> Int { store32(0, "x"); return 0; }' 'type mismatch'
@@ -373,8 +402,7 @@ reject 'fn main() -> Int { print("unterminated); }' 'unterminated string'
 
 # Compile a different compiler, then observe its changed semantics on new
 # input. Copying an existing executable would also pass a fixed-point check.
-sed -e 's/emit("add x0, x1, x0/emit("sub x0, x1, x0/' -e 's/emit("add")/emit("sub")/' \
-  "$source_file" >"$work/changed.in"
+sed 's/emit("add")/emit("sub")/' "$source_file" >"$work/changed.in"
 compile "$work/3/compiler" "$work/changed.in" "$work/changed"
 : >"$work/expected"
 for operand in 13 value; do

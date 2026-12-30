@@ -723,25 +723,56 @@ fn divide-constant(d: Int, remainder: Bool) -> void {
   } else { emit("mov x0, x2\n"); }
 }
 
-fn binary(op: Int) -> void {
-  if spelling(op, "+") { emit("add x0, x1, x0\n"); return; }
-  if spelling(op, "-") { emit("sub x0, x1, x0\n"); return; }
-  if spelling(op, "*") { emit("mul x0, x1, x0\n"); return; }
+fn operands(left: Int, right: Int) -> void {
+  indexed(", x", left, ", x");
+  number(right);
+  byte(10);
+}
+
+fn emit-op(op: Int) -> void {
+  if spelling(op, "+") { emit("add"); }
+  else if spelling(op, "-") { emit("sub"); }
+  else if spelling(op, "*") { emit("mul"); }
+  else if spelling(op, "|") { emit("orr"); }
+  else if spelling(op, "^") { emit("eor"); }
+  else if spelling(op, "&") { emit("and"); }
+  else if spelling(op, "<<") { emit("lsl"); }
+  else if spelling(op, ">>") { emit("asr"); }
+  else { fail("unknown binary operator"); }
+}
+
+// Positive literals fit the logical-immediate encoding when the set bits
+// form one run. Leave other patterns and zero to the register form.
+fn immediate(rank: Int, value: Int) -> Bool {
+  if rank == 9 { return value <= 4095; }
+  if rank == 8 { return value < 64; }
+  if rank > 5 || value == 0 { return false; }
+  while (value & 1) == 0 { value = value >> 1; }
+  while (value & 1) == 1 { value = value >> 1; }
+  return value == 0;
+}
+
+// A computed RHS lands in x0 after saving the LHS in x1. A register
+// operand can instead be read in place, leaving the LHS in x0.
+fn binary(op: Int, right: Int) -> void {
+  let left = 0;
+  if right == 0 { left = 1; }
   if spelling(op, "/") || spelling(op, "%") {
     // ARM64 divides by zero without trapping. Match the seed's failure
     // return, unwinding any pending expression temporaries with the frame.
-    emit("cbnz x0, 1f\n");
+    indexed("cbnz x", right, ", 1f\n");
     failure-return();
-    if spelling(op, "/") { emit("sdiv x0, x1, x0\n"); }
-    else { emit("sdiv x2, x1, x0\nmsub x0, x2, x0, x1\n"); }
-    return;
-  }
-  if spelling(op, "|") { emit("orr x0, x1, x0\n"); return; }
-  if spelling(op, "^") { emit("eor x0, x1, x0\n"); return; }
-  if spelling(op, "&") { emit("and x0, x1, x0\n"); return; }
-  if spelling(op, "<<") { emit("lsl x0, x1, x0\n"); return; }
-  if spelling(op, ">>") { emit("asr x0, x1, x0\n"); return; }
-  fail("unknown binary operator");
+    emit("sdiv");
+    if spelling(op, "%") {
+      emit(" x2");
+      operands(left, right);
+      emit("msub x0, x2");
+      operands(right, left);
+      return;
+    }
+  } else { emit-op(op); }
+  emit(" x0");
+  operands(left, right);
 }
 
 fn flags(yes: String, inverse: String, no: Int) -> void {
@@ -797,23 +828,35 @@ fn parse-expression(minimum: Int, no: Int) -> Int {
     } else {
       if rank != 6 || typ != 2 { check(typ, 1); }
       let leaf = leaf-operand(rank);
-      if leaf && kind() == 2 && (rank == 9 || spelling(op, "/") || spelling(op, "%")) {
+      let comparison = rank == 6 || rank == 7;
+      if leaf && kind() == 2 && !comparison {
         let value = integer(false);
-        if rank == 10 {
+        if spelling(op, "/") || spelling(op, "%") {
           divide-constant(value, spelling(op, "%"));
+        } else if immediate(rank, value) {
+          emit-op(op);
+          indexed(" x0, x0, #", value, "\n");
+        } else if value <= 65535 {
+          indexed("movz x1, #", value, "\n");
+          binary(op, 1);
         } else {
-          if value <= 4095 {
-            if spelling(op, "+") { emit("add"); } else { emit("sub"); }
-            indexed(" x0, x0, #", value, "\n");
-          } else {
-            emit("mov x1, x0\n");
-            constant(value);
-            binary(op);
-          }
+          emit("mov x1, x0\n");
+          constant(value);
+          binary(op, 0);
         }
       } else {
-        let comparison = rank == 6 || rank == 7;
-        if comparison && leaf && kind() == 2 {
+        let right = 0;
+        if leaf && register-count > 0 && kind() == 1 {
+          let slot = local(token);
+          if slot != 0 && slot < locals + register-count * 16 {
+            check(load64(slot + 8), typ);
+            right = 10 + (slot - locals) / 16;
+            advance();
+          }
+        }
+        if right != 0 {
+          if comparison { indexed("cmp x0, x", right, "\n"); }
+        } else if comparison && leaf && kind() == 2 {
           check(typ, 1);
           let value = integer(false);
           if value <= 4095 { indexed("cmp x0, #", value, "\n"); }
@@ -829,7 +872,7 @@ fn parse-expression(minimum: Int, no: Int) -> Int {
           if no != 0 && at("{") { compare(op, no); no = 0; }
           else { compare(op, 0); }
           typ = 2;
-        } else { binary(op); }
+        } else { binary(op, right); }
       }
     }
     rank = precedence(token);
@@ -986,7 +1029,7 @@ fn statement() -> Bool {
     emit("str x0, [sp, #-16]!\n");
     check(expression(1), typ);
     emit("ldr x1, [sp], #16\n");
-    binary(op);
+    binary(op, 0);
     if base-type != 0 { emit("ldr x1, [sp], #16\nstr x0, [x1]\n"); }
     else { variable(name, true); }
     finish();
