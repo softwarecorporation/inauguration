@@ -268,6 +268,19 @@ pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'stati
     let unknown = "cannot prove exact TypeScript Number update";
     while let Some(parent) = node.parent() {
         if parent.kind() == "statement_block" {
+            // A later lexical declaration shadows outer bindings from the
+            // start of this block, including inside a nested loop or branch.
+            for decl in parent.named_children(&mut parent.walk()) {
+                if decl.start_byte() > target.start_byte()
+                    && decl.kind() == "lexical_declaration"
+                    && decl.named_children(&mut decl.walk()).any(|var| {
+                        var.child_by_field_name("name")
+                            .is_some_and(|id| node_txt(src, id) == name)
+                    })
+                {
+                    return Err("TypeScript update before declaration");
+                }
+            }
             while let Some(prev) = node.prev_named_sibling() {
                 node = prev;
                 if prev.is_extra() {

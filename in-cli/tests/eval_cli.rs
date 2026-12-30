@@ -84,6 +84,22 @@ fn polyglot_java_unsupported_ternary_condition() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_typescript_update_before_declaration() {
+    for statement in ["if (true)", "while (x < 3)"] {
+        for binding in ["let", "const"] {
+            check_diagnostic(
+                "shadow.ts",
+                &format!(
+                    "function answer(): number {{ let x = 1; {statement} {{ x++; {binding} x = 2; }} return x; }}"
+                ),
+                "before declaration",
+            );
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_typescript_const_updates() {
     for update in ["x++", "--x"] {
         check_diagnostic(
