@@ -595,6 +595,15 @@ fn polyglot_fixed_width_updates() {
 }
 
 #[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_holyc_bitwise_initializers() {
+    check_integer_answers(&[
+        ("bit.hc", "I64 answer() { I64 x = 13 & 6; return x; }", 4),
+        ("shift.hc", "I64 answer() { I64 x = 3 << 2; return x; }", 12),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
 fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
     let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
     std::fs::write(&path, source).unwrap();
