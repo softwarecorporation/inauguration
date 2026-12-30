@@ -103,6 +103,15 @@ fn polyglot_java_octal_literals() {
 }
 
 #[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_long_list_elements() {
+    check_refused(
+        "long.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(7L); return a.get(0); } }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {
