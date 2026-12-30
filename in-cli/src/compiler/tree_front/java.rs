@@ -188,10 +188,25 @@ pub(super) fn qualified_call(
     name: &str,
     mut args: Vec<Expr>,
 ) -> Option<Expr> {
-    if name == "of"
-        && node_txt(src, object) == "java.util.List"
-        && args.iter().all(|arg| matches!(arg, Expr::IntLit(_)))
-    {
+    if name == "of" && node_txt(src, object) == "java.util.List" {
+        let arguments = call.child_by_field_name("arguments")?;
+        let mut cursor = arguments.walk();
+        let integer_elements = arguments
+            .named_children(&mut cursor)
+            .filter(|arg| !arg.is_extra())
+            .all(|mut arg| {
+                while arg.kind() == "parenthesized_expression" {
+                    let Some(inner) = arg.named_child(0) else {
+                        return false;
+                    };
+                    arg = inner;
+                }
+                JAVA_AST.int_kinds.contains(&arg.kind())
+                    && !node_txt(src, arg).ends_with(['l', 'L'])
+            });
+        if !integer_elements || !args.iter().all(|arg| matches!(arg, Expr::IntLit(_))) {
+            return Some(Expr::Ident("#unsupported-java-list-element".into()));
+        }
         return Some(Expr::ArrayLit(args));
     }
     let callee = if name == "equals"
