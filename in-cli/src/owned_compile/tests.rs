@@ -330,6 +330,36 @@ fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
 }
 
 #[test]
+fn rust_text_scrutinees_borrow_string_receivers() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn score(s:&String)->i64 { match s.as_str() { "π"=>40, _=>0 } }
+               fn main()->i64 {
+                   let s=String::from("π");
+                   if matches!(s.as_str(),"other"|"π") {score(&s)+s.len() as i64}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"enum Token { Name(String), End }
+               fn read(t:&Token)->i64 { match t {
+                   Token::Name(name)=>match name.as_str(){"ok"=>42,_=>1},Token::End=>0
+               } }
+               fn main()->i64{let t=Token::Name(String::from("ok"));read(&t)}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=42;match n.as_str(){"42"=>42,_=>0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=String::from("a");match s.as_str(1){"a"=>42,_=>0}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
     check_rust_execution_cases(&[
         (

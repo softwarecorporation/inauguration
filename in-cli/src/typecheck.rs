@@ -2805,6 +2805,17 @@ impl TypeChecker {
                 let text = rust_references::shared_str();
                 if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text) {
                     *expr = args.remove(0);
+                } else if let [call @ Expr::Call { .. }] = args.as_slice()
+                    && let Some((rust_references::TextPlace::StrRef, carrier)) =
+                        rust_references::TextPlace::operand(call, None, &|value| {
+                            self.expr_type(value, facts, env)
+                        })
+                    && !competing_text_method(&Typ::String, "as_str")
+                {
+                    *expr = Expr::Unary {
+                        op: rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(carrier.clone()),
+                    };
                 } else {
                     *name = ResolutionFailure::unsupported_symbol(
                         "Rust text patterns require a proven &str scrutinee",
