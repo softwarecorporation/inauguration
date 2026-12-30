@@ -42,6 +42,22 @@ Set `BENCH_BOOTSTRAP_BASELINE` to include a second verified `.in` compiler. Set 
 
 For an even number of compilers, use a multiple of that number of rounds. For an odd number, double the multiple. In each complete block every compiler runs equally often in every position and immediately after every other compiler. The JSON records versions, input hashes, flags, answers, machine load, run order (warmup first) and individual trials.
 
+### Direct ARM64 operands reduce loop CPU time
+
+On an Apple M5 Pro running macOS 27.0, the new bootstrap generated a recurrence loop that used less CPU in **20 of 20** paired trials. The prime counter used less in **17 of 20**. Optimized Rust and C still had lower medians on both programs. Build plus first launch showed no clear change.
+
+All times below are medians in milliseconds, with minimum and maximum in brackets. Build and build plus first launch measure wall time. The two loop columns measure user CPU on subsequent launches. The [samples, flags and compiler hashes](native-arm64-323.json) cover 20 balanced rounds after one warmup. All 420 executions returned the expected eight bytes. The host's `gcc` was Clang, so the run has no GNU GCC result.
+
+| Compiler and input | Build | Build + first launch | Recurrence CPU | Primes CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Bootstrap `9fb13725`, `.in` | 41.04 [39.91, 45.08] | 110.24 [106.79, 142.28] | 19.69 [19.47, 20.28] | 18.06 [17.02, 21.52] |
+| Bootstrap `201f8dec`, `.in` | 40.82 [39.63, 43.25] | 109.94 [105.84, 171.20] | 21.21 [20.80, 21.68] | 21.00 [19.29, 21.79] |
+| In CLI `201f8dec`, Rust | 45.29 [44.45, 49.47] | 114.96 [108.14, 136.53] | 19.81 [19.51, 20.38] | 20.82 [18.93, 21.61] |
+| rustc 1.98.1, Rust | 68.91 [67.56, 72.65] | 142.15 [134.94, 216.00] | 18.82 [18.46, 19.51] | 17.05 [16.86, 17.30] |
+| Apple Clang 21, C | 40.03 [39.21, 45.26] | 109.87 [101.73, 177.42] | 18.36 [18.21, 18.97] | 16.77 [16.62, 17.19] |
+
+The new assembly reads the loop index and divisor directly from their registers. It drops three register moves per recurrence iteration and six on the prime loop's continuing path. The median paired CPU reduction was 6.6% for the recurrence and 14.6% for primes. The prime result depended on order: 15.5% when the new binary ran first and 5.7% when it ran second. The frontend took 2.90 ms; assembling and linking took 19.93 ms and 18.21 ms. A faster loop does little to shorten that build.
+
 ## Apple M5 Pro, 0.9.323
 
 The prime loop used less CPU time than the previous main build. The mixed workload did not improve. Optimized C, Rust and V used less CPU time than In on both workloads.
