@@ -576,12 +576,15 @@ impl Catalog {
                 index.collect(items, &module, conditional);
                 Scope::items(items.iter(), Some(&module))
             } else {
-                // Only the sibling's module and enum declarations are indexed.
+                // Index the sibling's module paths and nominal receiver types.
                 // Its implementations and values belong to the separately linked crate.
                 Scope::items(
-                    items
-                        .iter()
-                        .filter(|item| matches!(item, syn::Item::Mod(_) | syn::Item::Enum(_))),
+                    items.iter().filter(|item| {
+                        matches!(
+                            item,
+                            syn::Item::Mod(_) | syn::Item::Enum(_) | syn::Item::Struct(_)
+                        )
+                    }),
                     Some(&module),
                 )
             };

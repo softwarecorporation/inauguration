@@ -546,6 +546,50 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
 }
 
 #[test]
+fn cargo_binary_preserves_float_payload_from_library_struct_method() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("cargo-float");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'reports'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    let library = src.join("lib.rs");
+    let source = "pub mod coverage {
+            pub struct Report { pub n: f64 }
+            impl Report { pub fn lowered_fraction(&self) -> Option<f64> { Some(self.n) } }
+        }";
+    fs::write(&library, source).unwrap();
+    let entry = src.join("main.rs");
+    fs::write(
+        &entry,
+        "mod tools {
+            use reports::coverage::Report;
+            pub fn render(report: &Report) -> i64 {
+                match report.lowered_fraction() {
+                    Some(fraction) => if fraction * 100.0 == 42.0 { 42 } else { 8 },
+                    None => 9
+                }
+            }
+        }
+        fn answer() -> i64 { tools::render(&reports::coverage::Report { n: 0.42 }) }
+        fn main() { let _ = answer(); }",
+    )
+    .unwrap();
+    let request = default_request(entry, CompileTarget::Jit, Some("answer"), None);
+    let report = compile_owned(&request);
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    fs::write(library, source.replace("pub struct", "pub(crate) struct")).unwrap();
+    let hidden = compile_owned(&request);
+    fs::remove_dir_all(root).unwrap();
+    assert!(!hidden.success && !hidden.execution_started, "{hidden:?}");
+}
+
+#[test]
 fn cargo_binary_uses_its_library_enum_in_signatures_patterns_and_clap() {
     if !super::jit::host_supports_jit() {
         return;
