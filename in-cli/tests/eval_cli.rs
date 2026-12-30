@@ -630,6 +630,23 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_dart_shift_counts() {
+    for count in [-1, 64] {
+        let (ok, report) = polyglot_report(
+            "count.dart",
+            &format!("int answer() {{ return 3 << {count}; }}"),
+        );
+        assert!(
+            !ok && report["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("shift")),
+            "{report}"
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(
