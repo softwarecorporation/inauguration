@@ -263,6 +263,12 @@ pub(super) fn extract_go(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String
             .child_by_field_name("name")
             .ok_or("missing Go function name")?;
         let mut params = go_params(src, node);
+        let mut names = HashSet::new();
+        for (name, _) in &params {
+            if name != "_" && !names.insert(name) {
+                return Err(format!("duplicate Go parameter `{name}`"));
+            }
+        }
         let mut body = node
             .child_by_field_name("body")
             .map(|b| go_body(src, b))

@@ -224,6 +224,21 @@ fn polyglot_typescript_update_precision() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_duplicate_parameters() {
+    check_diagnostic(
+        "duplicate.go",
+        "package main\nfunc f(x, x int) int { return x }\nfunc answer() int { return f(3,7) }\n",
+        "duplicate Go parameter",
+    );
+    check_integer_answers(&[(
+        "blank.go",
+        "package main\nfunc f(_, _ int) int { return 9 }\nfunc answer() int { return f(3,7) }\n",
+        9,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_arithmetic_precedence() {
     check_integer_answers(&[
         (
