@@ -112,6 +112,15 @@ fn polyglot_java_long_list_elements() {
 }
 
 #[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_abstract_instantiation() {
+    check_refused(
+        "abstract.java",
+        "abstract class Sample { int x = 7; int scale(int n) { return x*n; } static int answer() { Sample p = new Sample(); return p.scale(3); } }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {
