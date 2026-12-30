@@ -269,6 +269,7 @@ enum Binding {
 #[derive(Clone, Default)]
 struct Scope {
     aliases: Vec<syn::Ident>,
+    inherent_owner: Option<String>,
     input_owners: Vec<Typ>,
     elided_output: bool,
     parameters: bool,
@@ -648,6 +649,12 @@ pub(super) struct Frame {
     locals: Vec<Rc<Scope>>,
 }
 impl Frame {
+    fn inherent_owner(&self) -> Option<&str> {
+        self.locals
+            .iter()
+            .rev()
+            .find_map(|scope| scope.inherent_owner.as_deref())
+    }
     pub(super) fn root(catalog: Rc<Catalog>) -> Self {
         Self {
             catalog,
@@ -884,7 +891,12 @@ fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64
         qself: None,
         path: owner.clone(),
     });
-    let Typ::Named(identity) = source_signature_type(&typ).ok()? else {
+    let source = if owner.is_ident("Self") {
+        crate::core_ir::source_types::nominal(current()?.inherent_owner()?)
+    } else {
+        source_signature_type(&typ).ok()?
+    };
+    let Typ::Named(identity) = source else {
         return None;
     };
     let identity = crate::core_ir::source_types::nominal_identity(&identity)?;
@@ -915,6 +927,29 @@ pub(super) fn block_scope(block: &syn::Block) -> Option<Guard> {
 }
 pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
     current().map(|frame| frame.generics(generics).enter())
+}
+
+/// Nested payloads and unit variants need the owner before the impl rewrite.
+pub(super) fn inherent_scope(implementation: &syn::ItemImpl) -> Option<Guard> {
+    let mut frame = current()?;
+    let syn::Type::Path(owner) = implementation.self_ty.as_ref() else {
+        return None;
+    };
+    if owner.qself.is_some() {
+        return None;
+    }
+    let resolved = path_type(&owner.path, &frame, &mut HashSet::new(), false).ok()?;
+    let Resolved::Nominal(obligations) = resolved.visibility().0 else {
+        return None;
+    };
+    let Typ::Named(owner) = nominal_runtime_type(&obligations)? else {
+        return None;
+    };
+    frame.locals.push(Rc::new(Scope {
+        inherent_owner: Some(owner),
+        ..Scope::default()
+    }));
+    Some(frame.enter())
 }
 
 /// Give the existing output lookup the signature's input owners. The guard
@@ -2151,6 +2186,17 @@ fn runtime_enum(
         let syn::GenericArgument::Type(argument) = argument else {
             return Err(Failure::Invalid(format!("{name} requires type arguments")));
         };
+        if name == "Option"
+            && context.origin == LookupOrigin::Direct
+            && (parts.len() > 1 || frame.implicit_prelude())
+            && let syn::Type::Path(path) = argument
+            && path.qself.is_none()
+            && path.path.is_ident("Self")
+            && let Some(owner) = frame.inherent_owner()
+        {
+            payload = Some(Typ::Named(owner.into()));
+            continue;
+        }
         if name == "Vec" {
             // Parameters substituted in runtime mode no longer have source identity.
             if frame.locals.iter().any(|scope| scope.parameters) {

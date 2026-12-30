@@ -2860,6 +2860,7 @@ fn retain_generic_scope(decl: &mut Decl, parameters: Vec<String>) {
 
 fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
+    let _owner = implementation.and_then(type_aliases::inherent_scope);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
     let name = implementation.map_or_else(
         || f.sig.ident.to_string(),
