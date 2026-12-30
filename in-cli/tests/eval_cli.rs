@@ -7,6 +7,88 @@ use std::process::Command;
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn methods_update_receiver_fields_without_capturing_parameters() {
+    let root = std::env::temp_dir().join(format!("in-receiver-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut results = Vec::new();
+    for (file, source) in [
+        (
+            "Counter.kt",
+            r"class Counter {
+    var total: Int = 7
+    fun add(delta: Int): Int {
+        total = total + delta
+        return total
+    }
+    fun subtract(total: Int): Int {
+        this.total = this.total - total
+        return total
+    }
+}
+fun answer(): Int {
+    val counter = Counter()
+    val sum = counter.add(8)
+    val amount = counter.subtract(4)
+    return sum * 100 + amount * 10 + counter.total
+}",
+        ),
+        (
+            "Counter.swift",
+            r"struct Counter {
+    var total: Int
+    mutating func add(_ delta: Int) -> Int {
+        total = total + delta
+        return total
+    }
+    mutating func subtract(_ total: Int) -> Int {
+        self.total = self.total - total
+        return total
+    }
+}
+func answer() -> Int {
+    var counter = Counter(total: 7)
+    let sum = counter.add(8)
+    let amount = counter.subtract(4)
+    let remaining = counter.total
+    return sum * 100 + amount * 10 + remaining
+}",
+        ),
+    ] {
+        std::fs::write(root.join(file), source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--entry",
+                "answer",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        results.push((
+            file,
+            report["eval_result"]["Int"].as_i64(),
+            report["error"].clone(),
+        ));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|(_, value, error)| *value == Some(1551) && error.is_null()),
+        "{results:?}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn scalar_compound_assignments_keep_the_previous_value() {
     let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();

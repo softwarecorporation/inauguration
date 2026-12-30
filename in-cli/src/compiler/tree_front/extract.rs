@@ -1364,6 +1364,27 @@ fn ast_assignment(
     if is_javascript(shape) {
         return Some(js_assignment(src, expr, shape));
     }
+    if let Some(left) = expr.child_by_field_name("left")
+        && left.kind() == "navigation_expression"
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())
+    {
+        let right = expr.child_by_field_name("right")?;
+        let value = match node_txt(src, expr.child_by_field_name("operator")?) {
+            "=" => ast_expr(src, right, shape),
+            "+=" | "-=" | "*=" => compound_value(src, expr, left, right, shape),
+            _ => None,
+        };
+        if let (Some(Expr::Field { base, name }), Some(value)) = (ast_expr(src, left, shape), value)
+            && matches!(base.as_ref(), Expr::Ident(id) if id == "this")
+        {
+            return Some(Stmt::FieldAssign {
+                base: *base,
+                name,
+                value,
+            });
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
     if let Some(operator) = expr.child_by_field_name("operator")
         && matches!(node_txt(src, operator), "+=" | "-=" | "*=")
         && [ParserId::Go, ParserId::V, ParserId::Kotlin, ParserId::Dart]
@@ -2066,6 +2087,10 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
             .and_then(|n| ast_expr(src, n, shape))?
     } else {
         call.child_by_field_name("function")
+            .or_else(|| {
+                first_named(call, "navigation_expression")
+                    .filter(|_| try_lang_for(ParserId::Kotlin).as_ref() == Some(&*call.language()))
+            })
             .and_then(|n| ast_expr(src, n, shape))
             .or_else(|| {
                 call.child_by_field_name("callee")
