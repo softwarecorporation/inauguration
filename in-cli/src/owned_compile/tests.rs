@@ -376,6 +376,50 @@ fn rust_generic_mutable_record_visitors() {
     ]);
 }
 
+// Probes for mutable borrows through a Box. Each is valid Rust that rustc
+// accepts with the result 42. They map which forms the compiler handles today.
+#[test]
+fn rust_box_reborrow_probe_explicit_deref() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Node{value:i64}
+           fn add(node:&mut Node){node.value+=2;}
+           fn main()->i64{let mut b=Box::new(Node{value:40});add(&mut *b);b.as_ref().value}"#,
+    )]);
+}
+
+#[test]
+fn rust_box_reborrow_probe_through_reference() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Node{value:i64}
+           fn add(node:&mut Node){node.value+=2;}
+           fn walk(node:&mut Box<Node>){add(&mut **node);}
+           fn main()->i64{let mut b=Box::new(Node{value:40});walk(&mut b);b.as_ref().value}"#,
+    )]);
+}
+
+#[test]
+fn rust_box_deref_coercion_probe_plain_call() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Node{value:i64}
+           fn add(node:&mut Node){node.value+=2;}
+           fn walk(node:&mut Box<Node>){add(node);}
+           fn main()->i64{let mut b=Box::new(Node{value:40});walk(&mut b);b.as_ref().value}"#,
+    )]);
+}
+
+#[test]
+fn rust_box_deref_coercion_probe_visitor_call() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Node{value:i64}
+           fn walk(node:&mut Box<Node>,f:&mut impl FnMut(&mut Node)){f(node);}
+           fn main()->i64{let mut b=Box::new(Node{value:40});walk(&mut b,&mut |x|x.value+=2);b.as_ref().value}"#,
+    )]);
+}
+
 #[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
