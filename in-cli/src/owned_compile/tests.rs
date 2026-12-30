@@ -1876,6 +1876,38 @@ fn rust_array_arguments_keep_literal_and_parameter_string_borrows() {
 }
 
 #[test]
+fn rust_option_text_only_requires_borrows_on_live_payloads() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn check(stop:bool)->bool {
+                 let x:Option<String>=if stop{return false}else{None}; x.is_none()
+             }
+             fn main()->i64{if check(false) && !check(true){42}else{0}}",
+        ),
+        (
+            false,
+            "fn check(stop:bool)->bool {
+                 let x:Option<String>=if stop{()}else{None}; x.is_none()
+             }
+             fn main()->i64{if check(false){42}else{0}}",
+        ),
+        (
+            true,
+            "fn main()->i64{
+                 let s=String::new(); let a:Option<(&String,)>=None;
+                 let b:Option<(&String,)>=Some((&s,));
+                 if a.is_none() && b.is_some(){42}else{0}
+             }",
+        ),
+        (
+            false,
+            "fn main()->i64{let s=String::new(); let x:Option<(&String,)>=Some((s,));42}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_payloads_preserve_reference_depth_and_string_ownership() {
     if !super::jit::host_supports_jit() {
         return;

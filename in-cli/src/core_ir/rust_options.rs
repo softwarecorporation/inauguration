@@ -43,6 +43,13 @@ pub(crate) fn inactive_borrow(name: &str, fields: &[(String, Expr)]) -> Option<T
         return None;
     }
     let item = payload(name)?;
+    // The zero initializer of a tuple contains storage, not source borrows.
+    if let Expr::StructInit { name, .. } = value
+        && matches!(&item, Typ::Named(shape) if shape == name)
+        && tuples::fields(name).is_some()
+    {
+        return Some(rust_references::erase_type(item));
+    }
     let view = reference(&item)?;
     if rust_references::aggregate_referent(&item).is_some() {
         return matches!(value, Expr::IntLit(0)).then_some(Typ::Int);
@@ -835,7 +842,7 @@ pub(crate) fn destination_failure(
     actual: &Typ,
     value: &Expr,
 ) -> Option<ResolutionFailure> {
-    if expected == actual {
+    if expected == actual || *actual == Typ::Void && super::expr_diverges(value) {
         return None;
     }
     let conflict = if expected == &Typ::String {
