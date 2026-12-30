@@ -293,6 +293,35 @@ fn main() -> Int {
 }
 IN
 
+# Link a separate caller. The private helper takes Bool and must never appear
+# in the C symbol table. Both public names retain their original spelling.
+cat >"$work/words.in" <<'IN'
+module example.words;
+var bias = 0;
+fn set-bias(n: Int) -> void { bias = n; }
+fn choose(ok: Bool, x: Int) -> Int { if ok { return x; } return 0; }
+fn total_words(a: Int, b: Int) -> Int { return choose(a < b, a + b + bias); }
+IN
+cat >"$work/caller.c" <<'C'
+extern void set_bias(long) __asm__("_set-bias");
+extern long total_words(long, long);
+int main(void) {
+    set_bias(0x10000000bL);
+    if (total_words(2, -5) != 0) return 1;
+    return total_words(-0x100000003L, 34) == 42 ? 42 : 2;
+}
+C
+for n in 1 2 3; do
+  env -i PATH=/no-toolchain "$work/$n/compiler" <"$work/words.in" >"$work/$n/words.s"
+  cmp "$work/1/words.s" "$work/$n/words.s"
+done
+"$assembler" -arch arm64 -o "$work/words.o" "$work/3/words.s"
+nm -gUj "$work/words.o" | LC_ALL=C sort >"$work/exports"
+printf '%s\n' _set-bias _total_words | diff -u - "$work/exports"
+xcrun clang -arch arm64 -isysroot "$sdk" "$work/caller.c" "$work/words.o" -o "$work/caller"
+: >"$work/expected"
+run "$work/caller" 42
+
 reject() {
   local status=0
   printf '%s\n' "$1" | env -i PATH=/no-toolchain "$work/3/compiler" >"$work/bad.s" 2>"$work/error" || status=$?
@@ -302,6 +331,9 @@ reject() {
     exit 1
   fi
 }
+reject 'fn f() -> Int { return 42; }' 'missing main'
+reject 'module only; fn f(x: Bool) -> Int { return 42; }' 'module has no word exports'
+reject 'module only; fn f() -> String { return "x"; }' 'module has no word exports'
 reject 'fn main() -> Int { if true { return 1; } }' 'missing return'
 reject 'fn main() -> Int { return false; }' 'type mismatch'
 reject 'fn main() -> Int { if true == 1 { return 1; } return 0; }' 'type mismatch'

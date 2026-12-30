@@ -74,6 +74,10 @@ fn digit(c: Int) -> Bool {
   return c >= 48 && c <= 57;
 }
 
+fn name-start(c: Int) -> Bool {
+  return letter(c) || c == 95;
+}
+
 fn pair(a: Int, b: Int) -> Bool {
   if b == 61 { return a == 33 || a == 60 || a == 61 || a == 62; }
   if a == 45 && b == 62 { return true; }
@@ -131,9 +135,9 @@ fn lex(input: Int, size: Int) -> Int {
           if i >= size { fail("unterminated string"); }
           i = i + 1;
         } else {
-          if letter(c) {
+          if name-start(c) {
             kind = 1;
-            while letter(load8(input + i)) || digit(load8(input + i)) || (load8(input + i) == 45 && load8(input + i + 1) != 61) {
+            while name-start(load8(input + i)) || digit(load8(input + i)) || (load8(input + i) == 45 && load8(input + i + 1) != 61) {
               i = i + 1;
             }
           } else {
@@ -297,25 +301,28 @@ fn bind-local(name: Int, typ: Int) -> void {
   top = top + 16;
 }
 
+fn named-symbol(p: Int, quoted: Bool) -> void {
+  if quoted { byte(34); }
+  byte(95);
+  let name = load64(p);
+  let i = 0;
+  while i < load64(name) {
+    let c = load8(name + 8 + i);
+    if !name-start(c) && !digit(c) && !(quoted && c == 45) { fail("invalid external name"); }
+    byte(c);
+    i = i + 1;
+  }
+  if quoted { byte(34); }
+}
+
 fn symbol(p: Int) -> void {
   if p == entry {
     emit("_main");
+  } else if load64(p + 8) == 2 {
+    named-symbol(p, false);
   } else {
-    if load64(p + 8) == 2 {
-      // Only alphanumeric C names may appear verbatim in the assembly.
-      byte(95);
-      let name = load64(p);
-      let i = 0;
-      while i < load64(name) {
-        let c = load8(name + 8 + i);
-        if !letter(c) && !digit(c) { fail("invalid external name"); }
-        byte(c);
-        i = i + 1;
-      }
-    } else {
-      emit("Ldecl");
-      number((p - declarations) / 168);
-    }
+    emit("Ldecl");
+    number((p - declarations) / 168);
   }
 }
 
@@ -1021,6 +1028,24 @@ fn block() -> Bool {
   return returns;
 }
 
+// A library exposes only the machine-word ABI. Keep the same local label
+// for internal calls; the quoted public name also accepts hyphens.
+fn export-word-function(p: Int) -> Bool {
+  let result = load64(p + 16);
+  if result != 1 && result != 4 { return false; }
+  let i = 0;
+  while i < load64(p + 24) {
+    if load64(p + 40 + i * 16) != 1 { return false; }
+    i += 1;
+  }
+  emit(".globl ");
+  named-symbol(p, true);
+  byte(10);
+  named-symbol(p, true);
+  emit(":\n");
+  return true;
+}
+
 fn function(p: Int) -> void {
   token = load64(p + 160);
   position = load64(token - 16);
@@ -1076,13 +1101,19 @@ fn main() -> Int {
     finish();
   }
   while kind() != 0 { declare(); }
-  if entry == 0 { fail("missing main"); }
-  emit(".text\n.p2align 2\n.globl _main\n");
+  if entry == 0 && !has-module { fail("missing main"); }
+  emit(".text\n.p2align 2\n");
+  if entry != 0 { emit(".globl _main\n"); }
+  let exported = false;
   let p = declarations;
   while p < end-decls {
-    if load64(p + 8) == 1 || load64(p + 8) == 3 { function(p); }
+    if load64(p + 8) == 1 || load64(p + 8) == 3 {
+      if entry == 0 && export-word-function(p) { exported = true; }
+      function(p);
+    }
     p = p + 168;
   }
+  if entry == 0 && !exported { fail("module has no word exports"); }
   flush(1);
   return 0;
 }

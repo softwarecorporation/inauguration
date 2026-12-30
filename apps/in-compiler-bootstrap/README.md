@@ -17,9 +17,21 @@ The check compares the stage 2 and 3 assembly, objects and entire executables, t
 
 To keep the verified compiler, run `bash scripts/check-native-bootstrap.sh --out ./compiler`. Then `./compiler < apps/in-compiler-bootstrap/native.in > compiler.s` rebuilds its own assembly without running the Rust CLI.
 
+## Link a library from Rust or C
+
+A named `module` without `main` builds as a library. Each defined function with only `Int` parameters and an `Int` or `void` return exports its original name, including hyphens. Use 64-bit words on both sides. The module name does not prefix the symbols. Globals and functions with any other signature stay private. A library needs at least one export.
+
+```sh
+printf '%s\n' 'module example.words;' 'fn twice(n: Int) -> Int { return n + n; }' | ./compiler > words.s
+xcrun as -arch arm64 -o words.o words.s
+nm -gUj words.o
+```
+
+The bootstrap check compares library assembly from all three stages and links a C caller against the stage 3 object. It checks word width, a private helper, a mutable global and the public symbol table.
+
 ## Supported input
 
-Start with optional dotted `package` and `module` declarations. Define `fn main() -> Int` or `fn main() -> Bool`. The compiler reads function signatures before bodies, so forward calls and recursion work. Functions can use `Int`, `Bool`, length-prefixed `String`, and `void` returns. Initialize globals with signed integer literals: `var` creates writable storage and `const` inlines the value. Local `let` and `var` declarations can shadow earlier bindings after the initializer runs.
+Start with optional dotted `package` and `module` declarations. For an executable, define `fn main() -> Int` or `fn main() -> Bool`. The compiler reads function signatures before bodies, so forward calls and recursion work. Functions can use `Int`, `Bool`, length-prefixed `String`, and `void` returns. Initialize globals with signed integer literals: `var` creates writable storage and `const` inlines the value. Local `let` and `var` declarations can shadow earlier bindings after the initializer runs.
 
 Use `if`/`else if`/`else`, `while`, `for i in start..end`, `start..=end`, `start..`, `break`, `continue` and `return`. Range bounds run once, from left to right. Changing `i` in the body does not change the next iteration. Expressions support signed integer arithmetic, bitwise operations, comparisons and short-circuit Boolean operators. Scalar assignments include compound updates. Programs can call `extern c fn`, `print` and `str-len`.
 
@@ -29,6 +41,6 @@ Use `[Int]` for local arrays, function arguments and return values. A literal su
 
 When `p` is an `Int` address, `p[i]` reads or writes the word at `p + 8 * i`. Unlike `[Int]`, raw memory has no length header or bounds check. The caller must supply a valid address and index.
 
-Separate statements with a newline or semicolon. The last statement before `}` needs neither. Integer literals accept decimal, `0x` hexadecimal, `0o` octal and `0b` binary in the signed 64-bit range. Start names with an ASCII letter, use letters, digits or hyphens, and put whitespace around subtraction. There are no imports, structs or closures. Limits are 256 KiB of source, 8 MiB of assembly, 512 declarations, eight parameters per function, 32 simultaneous locals including parameters, and 96 levels of nested blocks and expressions.
+Separate statements with a newline or semicolon. The last statement before `}` needs neither. Integer literals accept decimal, `0x` hexadecimal, `0o` octal and `0b` binary in the signed 64-bit range. Start names with an ASCII letter or underscore. Later characters may also be digits or hyphens. Put whitespace around subtraction. There are no imports, structs or closures. Limits are 256 KiB of source, 8 MiB of assembly, 512 declarations, eight parameters per function, 32 simultaneous locals including parameters, and 96 levels of nested blocks and expressions.
 
 [`compiler.in`](compiler.in) remains the separate Rust-backed stdlib fixture that reads and parses [`sample.expr`](sample.expr).
