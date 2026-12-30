@@ -359,8 +359,7 @@ pub(super) fn join(types: &[Option<Typ>]) -> Option<Typ> {
 // Signatures encode source constructors, while a parameter in the body
 // carries a reference to the record's layout. Keep the nominal identity.
 // The compiler cannot yet translate `?` on Option in its own sources, so
-// this helper keeps the `let...else` form it can compile.
-#[allow(clippy::question_mark)]
+// the two `Option` steps are matches that yield the same value.
 pub(super) fn mutable_visitor(signature: &Signature) -> Option<Typ> {
     use crate::core_ir::{rust_references, source_types, tuples};
     let [Typ::Named(name)] = signature.parameters.as_slice() else {
@@ -369,19 +368,24 @@ pub(super) fn mutable_visitor(signature: &Signature) -> Option<Typ> {
     if !signature.ordinary_rust_form() || signature.result != Typ::Void {
         return None;
     }
-    let Some(fields) = tuples::fields(name) else {
-        return None;
-    };
-    let [(_, Typ::Named(kind)), (_, Typ::Named(owner))] = fields.as_slice() else {
-        return None;
-    };
-    if kind != "#rust-source-signature:ref-mut" {
-        return None;
+    match tuples::fields(name) {
+        Some(fields) => {
+            let [(_, Typ::Named(kind)), (_, Typ::Named(owner))] = fields.as_slice() else {
+                return None;
+            };
+            if kind != "#rust-source-signature:ref-mut" {
+                return None;
+            }
+            match source_types::nominal_identity(owner) {
+                Some(identity) => rust_references::value_type(
+                    rust_references::MUTABLE_VALUE,
+                    Typ::Named(identity.into()),
+                ),
+                None => None,
+            }
+        }
+        None => None,
     }
-    let Some(identity) = source_types::nominal_identity(owner) else {
-        return None;
-    };
-    rust_references::value_type(rust_references::MUTABLE_VALUE, Typ::Named(identity.into()))
 }
 
 // A discarded unit result needs no carrier. Only an exact item supplies
