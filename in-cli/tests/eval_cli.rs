@@ -552,6 +552,44 @@ fn polyglot_grouping_and_precedence() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_d_integer_operations() {
+    for (body, expected) in [
+        ("return 0x20 + 3;", 35),
+        ("return 21 ^ 6;", 19),
+        ("return 7 << 2;", 28),
+        ("return 26 % 7;", 5),
+        ("int n = 8; n++; return n;", 9),
+        ("int n = 8; --n; return n;", 7),
+        ("int n = 8; n %= 3; return n;", 2),
+        ("int n = 8; n ^= 3; return n;", 11),
+        ("int n = 8; n <<= 3; return n;", 64),
+        ("\nint n = 2147483647;\nn++;\nreturn n;\n", -2147483648),
+        ("int n = 8; if (n < 3) { n = 7; } return n;", 8),
+        (
+            "int n = 8; if (n > 3) { n = 7; } else { n = 2; } return n;",
+            7,
+        ),
+        (
+            "int n = 8; if (n < 3) { n = 7; } else { n = 2; } return n;",
+            2,
+        ),
+        ("return 8 < 3 ? 11 : 17;", 17),
+    ] {
+        check_integer_answers(&[(
+            "arithmetic.d",
+            &format!("int answer() {{ {body} }}"),
+            expected,
+        )]);
+    }
+    check_refused(
+        "effects.d",
+        "int answer() { int n = 1; n++; side(); return n; }",
+    );
+    check_refused("effects.d", "int answer() {\nside();\nreturn 1;\n}");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_integer_comparison_ternaries() {
     for (file, template) in [
         ("select.c", "int answer(void) { return EXPR; }"),

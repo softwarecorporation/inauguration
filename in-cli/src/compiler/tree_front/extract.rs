@@ -686,7 +686,6 @@ pub(super) fn local_integer_update(id: ParserId, body: &str) -> Option<Expr> {
         _ => body,
     };
     let (prefix, bind, separator) = match id {
-        D => ("int ", "=", ';'),
         Perl => ("my ", "=", ';'),
         Php => ("", "=", ';'),
         R => ("", "<-", ';'),
@@ -696,7 +695,7 @@ pub(super) fn local_integer_update(id: ParserId, body: &str) -> Option<Expr> {
         _ => return None,
     };
     let body = body.trim();
-    let body = if matches!(id, D | Perl | Php) {
+    let body = if matches!(id, Perl | Php) {
         body.strip_suffix(';')?
     } else {
         body
@@ -821,10 +820,14 @@ fn textual_integer_return(id: ParserId, source: &str) -> Option<Expr> {
             if !integer_fn {
                 return None;
             }
-            let body = body.strip_suffix('}')?.trim();
-            if id == ParserId::D && body.starts_with("int ") {
-                return local_integer_update(id, body);
+            if id == ParserId::D {
+                // The line-oriented fallback would discard unsupported statements.
+                return Some(
+                    super::d::integer_return(source)
+                        .unwrap_or_else(|| refused_expr("unsupported D integer body")),
+                );
             }
+            let body = body.strip_suffix('}')?.trim();
             body.strip_prefix("return ")?.trim_end_matches(';')
         }
         ParserId::VbNet => {
@@ -957,9 +960,12 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
         ParserId::D => {
             for (i, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
-                if (trimmed.contains('(') && trimmed.ends_with('{'))
-                    || trimmed.starts_with("void ")
-                    || trimmed.starts_with("int ")
+                if let Some((prefix, _)) = trimmed.split_once('(')
+                    && prefix.split_whitespace().count() >= 2
+                    && !prefix.contains('=')
+                    && (trimmed.ends_with('{')
+                        || trimmed.starts_with("void ")
+                        || trimmed.starts_with("int "))
                 {
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
                     if parts.len() >= 2 {

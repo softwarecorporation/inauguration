@@ -7,6 +7,7 @@ mod blood;
 mod crystal;
 #[cfg(feature = "parse-extended")]
 mod csharp;
+mod d;
 #[cfg(feature = "parse-extended")]
 mod dart;
 #[cfg(feature = "parse-extended")]
