@@ -1366,6 +1366,16 @@ fn ast_decl_type(
     if shape.type_kinds.is_empty() {
         return None;
     }
+    // Java local annotations reach equality checks without the signature
+    // normalization applied to parameters and return types.
+    if decl.kind() == "local_variable_declaration"
+        && decl
+            .child_by_field_name("type")
+            .is_some_and(|t| node_txt(src, t) == "int")
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*decl.language())
+    {
+        return Some(Typ::Int);
+    }
     for kind in shape.type_kinds {
         let mut hits = Vec::new();
         collect_kinds(decl, &[*kind], &mut hits);
@@ -1816,6 +1826,16 @@ fn ast_stmt_or_body(
 }
 
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
+    if expr.kind() == "ternary_expression"
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+    {
+        let lower = |field| ast_expr(src, expr.child_by_field_name(field)?, shape).map(Box::new);
+        return Some(Expr::Conditional {
+            cond: lower("condition")?,
+            then_expr: lower("consequence")?,
+            else_expr: lower("alternative")?,
+        });
+    }
     if expr.kind() == "composite_literal"
         && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
     {
@@ -2768,11 +2788,7 @@ class X {
                                 name: "length".into(),
                             }],
                         }),
-                        Stmt::Let(
-                            "local".into(),
-                            Some(Typ::Named("int".into())),
-                            Expr::IntLit(9)
-                        ),
+                        Stmt::Let("local".into(), Some(Typ::Int), Expr::IntLit(9)),
                         Stmt::Return(Some(Expr::Binary {
                             op: "+".into(),
                             lhs: Box::new(Expr::Call {
@@ -2853,8 +2869,7 @@ class X {
                 assert!(
                     matches!(
                         &body[0],
-                        Stmt::Let(name, Some(Typ::Named(ty)), Expr::IntLit(1))
-                            if name == "value" && ty == "int"
+                        Stmt::Let(name, Some(Typ::Int), Expr::IntLit(1)) if name == "value"
                     ),
                     "{body:?}"
                 );

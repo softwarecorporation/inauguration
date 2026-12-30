@@ -170,6 +170,28 @@ fn polyglot_go_grouped_parameters() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_java_conditional_values() {
+    check_integer_answers(&[
+        (
+            "ternary.java",
+            "class Sample { static int answer() { return 3 > 5 ? 11 : 19; } }\n",
+            19,
+        ),
+        (
+            "choose.java",
+            "class Sample { static int answer() { int a = 7; return a > 4 ? a * 3 : a - 2; } }\n",
+            21,
+        ),
+        (
+            "nested.java",
+            "class Sample { static int answer() { int a = 2; return a > 5 ? 9 : a == 2 ? 6 : 4; } }\n",
+            6,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_assignment_reads_previous_local() {
     check_integer_answers(&[
         (
