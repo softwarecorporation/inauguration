@@ -936,11 +936,35 @@ mod eval_output_tests {
             );
         }
         // Shebang parser directives must not hijack an explicit eval parser.
-        let shebang_in = "#!in parser=in\nfn main() -> Int { return 42; }\n";
-        let forced_rust = handle_eval(shebang_in, Some("rust"), false);
+        let only_in = "@pure\nfn main() -> Int { return 42; }\n";
+        let forced_rust = handle_eval(&format!("#!in parser=in\n{only_in}"), Some("rust"), false);
         assert!(!forced_rust.success, "{forced_rust:?}");
         assert_eq!(forced_rust.execution_started, Some(false));
         assert_eq!(forced_rust.eval_result, None);
+        assert!(
+            forced_rust
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("rust parse failed")),
+            "{forced_rust:?}"
+        );
+
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        for (code, parser) in [
+            (only_in, "in"),
+            ("#!in parser=in\nfn main() -> i64 { 42 }\n", "rust"),
+        ] {
+            let response = handle_eval(code, Some(parser), false);
+            assert!(response.success, "{response:?}");
+            assert_eq!(response.execution_started, Some(true));
+            assert_eq!(
+                response.eval_result,
+                Some(crate::owned_compile::EvalValue::Int(42))
+            );
+        }
 
         let shebang_inx = format!("#!in parser=inx\n{mixed}");
         for parser in [None, Some("in"), Some("rust")] {

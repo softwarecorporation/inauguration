@@ -1156,6 +1156,17 @@ impl TypeChecker {
                         });
                         falls = false;
                     }
+                    Stmt::Expr(Expr::Block { body, result: None }) => {
+                        falls = walk(
+                            checker,
+                            body,
+                            facts,
+                            &mut env.clone(),
+                            returns,
+                            resolve,
+                            update,
+                        )?;
+                    }
                     Stmt::If {
                         cond,
                         then_body,
@@ -3382,14 +3393,6 @@ impl TypeChecker {
             };
         }
         if let Expr::Call { callee, args } = expr
-            && matches!(callee.as_ref(), Expr::Ident(name) if matches!(name.as_str(), "Vec::new" | "std::vec::Vec::new" | "alloc::vec::Vec::new") && !facts.functions.contains_key(name))
-            && args.is_empty()
-            && !matches!(callee.as_ref(), Expr::Ident(name) if name == "Vec::new"
-                && facts.structs.keys().any(|owner| owner == "Vec" || owner.ends_with("::Vec")))
-        {
-            *expr = Expr::ArrayLit(vec![]);
-        }
-        if let Expr::Call { callee, args } = expr
             && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::tuples::VALUE)
             && !args.is_empty()
             && let Some(types) = args
@@ -3566,8 +3569,9 @@ impl TypeChecker {
                 };
             }
             let receiver = receiver.canonical();
-            let sequence_method = matches!(method, "iter" | "count" | "to_vec" | "len")
-                && matches!(receiver, Typ::Array(_) | Typ::Vector(_));
+            let sequence_method =
+                matches!(method, "iter" | "count" | "to_vec" | "len" | "is_empty")
+                    && matches!(receiver, Typ::Array(_) | Typ::Vector(_));
             if copy_str {
                 // A direct trim already owns a fresh string. A forwarded view
                 // still needs a copy to produce owned String storage.
@@ -3680,38 +3684,32 @@ impl TypeChecker {
             } else if method == "capacity" && args.len() == 1 && matches!(receiver, Typ::Vector(_))
             {
                 **callee = Expr::Ident("vector-capacity".into());
-            } else if method == "len"
+            } else if matches!(method, "len" | "is_empty")
                 && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
             {
-                **callee = Expr::Ident(if receiver == Typ::String {
-                    "str-len".into()
-                } else if args.len() != 1 {
-                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(
-                        "len takes no arguments".into(),
-                    )
-                    .symbol()
+                let empty = method == "is_empty";
+                if args.len() != 1 {
+                    **callee = Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                            "{method} takes no arguments"
+                        ))
+                        .symbol(),
+                    );
                 } else {
-                    use_sequence_descriptor(&mut args[0]);
-                    "array-len".into()
-                });
-            } else if method == "is_empty"
-                && matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
-            {
-                *expr = Expr::Binary {
-                    op: "==".into(),
-                    lhs: Box::new(Expr::Call {
-                        callee: Box::new(Expr::Ident(
-                            if receiver == Typ::String {
-                                "str-len"
-                            } else {
-                                "array-len"
-                            }
-                            .into(),
-                        )),
-                        args: vec![args[0].clone()],
-                    }),
-                    rhs: Box::new(Expr::IntLit(0)),
-                };
+                    **callee = Expr::Ident(if receiver == Typ::String {
+                        "str-len".into()
+                    } else {
+                        use_sequence_descriptor(&mut args[0]);
+                        "array-len".into()
+                    });
+                    if empty {
+                        *expr = Expr::Binary {
+                            op: "==".into(),
+                            lhs: Box::new(std::mem::replace(expr, Expr::UnitLit)),
+                            rhs: Box::new(Expr::IntLit(0)),
+                        };
+                    }
+                }
             } else if matches!(method, "iter" | "iter_mut")
                 && matches!(receiver, Typ::Array(_) | Typ::Vector(_))
             {

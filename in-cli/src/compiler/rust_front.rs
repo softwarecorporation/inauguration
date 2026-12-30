@@ -526,6 +526,17 @@ fn register_explicit_vector_constructors(module: &mut UnifiedModule) {
         if names.contains(name) {
             return;
         }
+        // Resolve empty constructors before closure lifting can mistake the
+        // qualified callee for a captured local. Its element type is still inferred.
+        if matches!(
+            name.as_str(),
+            "Vec::new" | "std::vec::Vec::new" | "alloc::vec::Vec::new"
+        ) && args.is_empty()
+            && !(name == "Vec::new" && shadowed)
+        {
+            *expr = Expr::ArrayLit(vec![]);
+            return;
+        }
         if matches!(
             name.as_str(),
             "Vec::with_capacity"
@@ -581,11 +592,11 @@ fn register_explicit_vector_constructors(module: &mut UnifiedModule) {
             return;
         };
         if matches!(item, syn::Type::Infer(_)) {
-            **callee = Expr::Ident(if owner.ends_with("::with_capacity") {
-                crate::core_ir::VECTOR_ALLOCATION.into()
+            if owner.ends_with("::with_capacity") {
+                **callee = Expr::Ident(crate::core_ir::VECTOR_ALLOCATION.into());
             } else {
-                owner
-            });
+                *expr = Expr::ArrayLit(vec![]);
+            }
             return;
         }
         // References need an ownership model; do not erase them into scalar elements.
@@ -5546,8 +5557,12 @@ fn lower_else_body_with_types(
     local_types: &mut HashMap<String, String>,
     tail: bool,
 ) -> Vec<Stmt> {
-    let mut out = Vec::new();
     let mut inner = local_types.clone();
+    // The branch already owns a scope, just like the then body.
+    if let syn::Expr::Block(block) = else_branch {
+        return lower_block_inner_with_types(&block.block, tail, &mut inner);
+    }
+    let mut out = Vec::new();
     if tail {
         lower_tail_expr_with_types(else_branch, &mut out, &mut inner);
     } else {

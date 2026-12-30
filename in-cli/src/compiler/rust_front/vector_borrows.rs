@@ -298,7 +298,6 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                     Expr::ArrayLit(_) => matches!(typ, Some(Typ::Vector(_))),
                     Expr::Call { callee, .. } => {
                         matches!(&**callee, Expr::Ident(n) if n == core_ir::VECTOR_ALLOCATION
-                        || (matches!(n.as_str(), "Vec::new" | "std::vec::Vec::new" | "alloc::vec::Vec::new") && !names.contains(n))
                         || constructors.iter().any(|d| matches!(d, Decl::Function { name, ret, .. } if n == name && ret == expected)))
                     }
                     _ => false,

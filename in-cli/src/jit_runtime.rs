@@ -4706,7 +4706,7 @@ fn step(a: f32, b: f32) -> f32 {
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn typed_vector_length_reads_the_live_header() {
         let mut sources = vec![
-            "fn len(items: Vec<i64>) -> i64 { return 42; } fn main() -> i64 { let items: Vec<i64> = vec![0]; return items.len(); }",
+            "fn len(_items: Vec<i64>) -> i64 { 41 } fn main() -> i64 { let items: Vec<i64> = vec![0]; items.len() as i64 + len(items) }",
             "fn main() -> i64 { let items: [i64;2] = [20,22]; return items.len()+40; }",
             "fn values() -> [i64;2] { return [20,22]; } fn main() -> i64 { return values().len()+40; }",
             "fn main() -> i64 { let items: Vec<i64> = vec![20,22]; return items.len()+40; }",
@@ -4766,7 +4766,7 @@ fn step(a: f32, b: f32) -> f32 {
     fn typed_sequence_empty_uses_length() {
         let mut sources = vec![
             "fn clone(items: Vec<i64>) -> Vec<i64> { return vec![20,22]; } fn main() -> i64 { let items: Vec<i64> = vec![0]; let copied: Vec<i64> = items.clone(); return copied[0]+copied[1]; }",
-            "fn is_empty(items: Vec<i64>) -> bool { return false; } fn main() -> i64 { let items: Vec<i64> = vec![]; if items.is_empty() { return 0; } return 42; }",
+            "fn is_empty(_items: Vec<i64>) -> bool { false } fn main() -> i64 { let items: Vec<i64> = vec![]; if items.is_empty() && !is_empty(items) {42} else {7} }",
             "fn main() -> i64 { let items: Vec<i64> = vec![]; if items.is_empty() { return 42; } return 0; }",
             "fn main() -> i64 { let items: Vec<i64> = vec![1]; if items.is_empty() { return 0; } return 42; }",
             "fn values() -> Vec<i64> { return vec![]; } fn main() -> i64 { if values().is_empty() { return 42; } return 0; }",
@@ -4819,7 +4819,7 @@ fn step(a: f32, b: f32) -> f32 {
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn typed_string_length_and_empty_preserve_bytes() {
         let mut sources = vec![
-            "fn len(text: String) -> i64 { return 42; } fn main() -> i64 { let text: String = \"\"; return text.len(); }",
+            "fn len(_text: String) -> i64 { 40 } fn main() -> i64 { let text = String::from(\"é\"); text.len() as i64 + len(text) }",
             "fn accept(text: String) -> i64 { return text.len()+40; } fn main() -> i64 { return accept(\"hi\"); }",
             "struct Bag { text: String } fn main() -> i64 { let bag: Bag = Bag { text: \"hi\" }; return bag.text.len()+40; }",
             "fn main() -> i64 { let text: String = \"hi\"; return text.len()+40; }",
@@ -4829,7 +4829,7 @@ fn step(a: f32, b: f32) -> f32 {
             "fn main() -> i64 { let text: String = \"\"; if text.is_empty() { return 42; } return 0; }",
             "fn main() -> i64 { let text: String = \"hi\"; if text.is_empty() { return 0; } return 42; }",
             "fn values() -> String { return \"\"; } fn main() -> i64 { if values().is_empty() { return 42; } return 0; }",
-            "fn is_empty(text: String) -> bool { return false; } fn main() -> i64 { let text: String = \"\"; if text.is_empty() { return 0; } return 42; }",
+            "fn is_empty(_text: String) -> bool { false } fn main() -> i64 { let text = String::from(\"\"); if text.is_empty() && !is_empty(text) {42} else {7} }",
         ];
         if cfg!(target_arch = "aarch64") {
             sources.push("struct Bag { text: String } impl Bag { fn answer(&mut self) -> i64 { self.text=\"hi\"; return self.text.len()+40; } } fn main() -> i64 { let mut bag: Bag = Bag { text: \"\" }; return Bag::answer(&mut bag); }");
@@ -5712,7 +5712,7 @@ fn step(a: f32, b: f32) -> f32 {
             "fn main()->i64 {let items=vec![true,false];if items[0] && !items[1] {42} else {0}}",
             "fn main()->i64 {let items=vec![20,22];items.clone().len()+40}",
             "fn values()->Vec<i64> {vec![20,22]} fn main()->i64 {let items:Vec<_>=values();items[0]+items[1]}",
-            "fn len(items:Vec<i64>)->i64 {42} fn main()->i64 {vec![0].len()}",
+            "fn len(_items:Vec<i64>)->i64 {41} fn main()->i64 {vec![0].len() as i64 + len(vec![1,2])}",
             "fn len(flag:bool)->i64 {if flag {7} else {0}} fn main()->i64 {let items:Vec<i64>=vec![20,22];items.len()+40}",
             "fn len(items:Vec<i64>,extra:i64)->i64 {extra} fn main()->i64 {let items:Vec<i64>=vec![20,22];items.len()+40}",
             "fn len(text:String)->i64 {0} fn main()->i64 {let items:[i64;2]=[20,22];items.len()+40}",
