@@ -4900,6 +4900,17 @@ fn rust_format_displays_buffers_from_borrowed_text() {
 }
 
 #[test]
+fn rust_first_propagates_borrowed_record_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Item { value:i64 }
+           fn read(items:&[Item])->Option<i64>{let item=items.first()?;Some(item.value)}
+           fn score(items:&[Item])->i64{match read(items){Some(n)=>n,None=>11}}
+           fn main()->i64{score(&[Item{value:31},Item{value:9}])+score(&[])}"#,
+    )]);
+}
+
+#[test]
 fn rust_format_displays_standard_paths_without_normalizing() {
     check_rust_execution_cases(&[
         (

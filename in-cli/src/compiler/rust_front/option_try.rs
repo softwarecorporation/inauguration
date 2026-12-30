@@ -56,7 +56,7 @@ impl Carrier {
             Self::Owned(Some(payload))
         } else if let Some((success, error)) = stored_results::payloads(typ) {
             Self::StoredResult(success, error)
-        } else if let Some(item) = rust_options::slice_view(typ) {
+        } else if let Some(item) = rust_options::lookup_view(typ) {
             Self::SharedSlice(item)
         } else if let Some(reference) = rust_references::decode(name)
             && let Typ::Named(owner) = &reference.referent
