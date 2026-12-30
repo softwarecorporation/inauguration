@@ -2458,7 +2458,7 @@ pub(super) fn extract_fn_nodes<'a>(
     Ok(hits.into_iter().filter_map(|n| map_one(src, n)).collect())
 }
 
-fn java_int_literal(raw: &str) -> Option<i64> {
+pub(super) fn java_int_literal(raw: &str) -> Option<i64> {
     let lower = raw
         .trim()
         .trim_end_matches(['l', 'L'])
