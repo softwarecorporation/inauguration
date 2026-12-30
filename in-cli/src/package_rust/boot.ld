@@ -1,11 +1,11 @@
-/* Keep owned offsets stable for the SCI v1 jump and export table. */
+/* Keep owned offsets stable for boot exports and SCI v2 import sites. */
 SECTIONS {
-  .text 0x101100 : {
+  .text __in_text_base : {
     KEEP(kernel.o(.text))
     *(.text .text.* .rodata .rodata.*)
   }
   /* Match boot_data_base_for_prefix, leaving the table immediately after code. */
-  .data MAX(0x200000, ALIGN(. + table_size, 4096)) : {
+  .data MAX(__in_data_floor, ALIGN(. + table_size, 4096)) : {
     KEEP(kernel.o(.data))
     *(.data .data.* .got .got.* .bss .bss.* COMMON)
     BYTE(0) /* materialize zero-fill even for BSS-only kernels */

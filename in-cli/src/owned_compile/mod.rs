@@ -925,7 +925,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             }
         };
         crate::native_emit::x86_64::set_32bit(false);
-        match crate::native_emit::sci::emit_sci_image(&module, entry_name, base) {
+        let package = if triple == "x86_64-unknown-none"
+            && crate::package_rust::depends_on_rust(primary_path)
+        {
+            crate::package_rust::RustPackage::resolve_boot(primary_path)
+        } else {
+            Ok(None)
+        };
+        match package.and_then(|package| {
+            crate::native_emit::sci::emit_package_image(&module, entry_name, base, package.as_ref())
+        }) {
             Ok(image) => {
                 if let Err(err) = std::fs::write(out_path, &image.bytes) {
                     let err = format!("write SCI binary `{}`: {err}", out_path.display());

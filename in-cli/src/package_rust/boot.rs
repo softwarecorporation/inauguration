@@ -1,4 +1,4 @@
-//! Link the owned kernel object without a host CRT, libc or implicit libraries.
+//! Link freestanding objects without a host CRT, libc or implicit libraries.
 use super::*;
 use crate::native_emit::{object::x86_object_bytes, x86_64_lower::X86_64CompileResult};
 
@@ -22,11 +22,60 @@ impl RustPackage {
         kernel: &X86_64CompileResult,
         table_size: usize,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let dir = self.location.root.join(".build/boot");
-        let io = |err: std::io::Error| format!("link boot package in {}: {err}", dir.display());
+        self.link_freestanding(None, table_size, |_| {
+            x86_object_bytes(kernel, &kernel.exports, true)
+        })
+    }
+
+    pub(crate) fn link_sci(&self, image: &mut X86_64CompileResult) -> Result<(), String> {
+        let base = image.codegen_base;
+        if !base.is_multiple_of(16) {
+            return Err("SCI package code requires a 16-byte aligned base".into());
+        }
+        let (code, data) = self.link_freestanding(Some(base), 0, |symbols| {
+            // Leave non-archive calls as E8 placeholders for the SCI loader. Only
+            // the ELF linker sees relocations for calls the archive can satisfy.
+            let providers: std::collections::HashSet<_> = symbols
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let name = fields.next()?;
+                    matches!(fields.next(), Some("T" | "W")).then_some(name)
+                })
+                .collect();
+            let dynamic = image
+                .extern_calls
+                .extract_if(.., |(name, _)| !providers.contains(name.as_str()))
+                .collect();
+            let imports = image
+                .externs
+                .extract_if(.., |name| !providers.contains(name.as_str()))
+                .collect();
+            let object = x86_object_bytes(image, &image.exports, true)?;
+            image.extern_calls = dynamic;
+            image.externs = imports;
+            Ok(object)
+        })?;
+        image.code = code;
+        image.data = data;
+        Ok(())
+    }
+
+    fn link_freestanding(
+        &self,
+        sci_base: Option<u64>,
+        table_size: usize,
+        object: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let dir = self.location.root.join(if sci_base.is_some() {
+            ".build/sci"
+        } else {
+            ".build/boot"
+        });
+        let io = |err: std::io::Error| format!("link package in {}: {err}", dir.display());
         fs::create_dir_all(&dir).map_err(io)?;
         let lock = self.lock_build(&dir)?;
-        let run = |cmd: &mut Command| -> Result<(), String> {
+        let run = |cmd: &mut Command| -> Result<Vec<u8>, String> {
             let output = cmd
                 .current_dir(&dir)
                 .stdin(lock.try_clone().map_err(io)?)
@@ -39,12 +88,21 @@ impl RustPackage {
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
-            Ok(())
+            Ok(output.stdout)
         };
-        let object = x86_object_bytes(kernel, &kernel.exports, true)?;
-        fs::write(dir.join("kernel.o"), object).map_err(io)?;
+        let binutils = |tool: &str| {
+            if cfg!(target_os = "macos") {
+                Command::new(format!("x86_64-linux-gnu-{tool}"))
+            } else {
+                Command::new(tool)
+            }
+        };
+        let mut ld = binutils("ld");
+        let text = sci_base.unwrap_or(0x101100);
+        let data_floor = if sci_base.is_some() { 0 } else { 0x200000 };
+        ld.arg(format!("--defsym=__in_text_base={text}"))
+            .arg(format!("--defsym=__in_data_floor={data_floor}"));
         fs::write(dir.join("boot.ld"), include_str!("boot.ld")).map_err(io)?;
-        let mut ld = Command::new("ld");
         ld.args([
             "-m",
             "elf_x86_64",
@@ -58,12 +116,23 @@ impl RustPackage {
         ])
         .arg(format!("--defsym=table_size={table_size}"))
         .args(["kernel.o", "--start-group"]);
+        let mut symbols = Vec::new();
         if !self.crates.is_empty() {
             let (archive, _) = self.build_crates(&lock, &dir, BOOT_TARGET, true)?;
+            if sci_base.is_some() {
+                symbols = run(binutils("nm")
+                    .args(["-g", "--defined-only", "-P"])
+                    .arg(&archive))?;
+            }
             ld.arg(archive);
         }
+        fs::write(
+            dir.join("kernel.o"),
+            object(&String::from_utf8_lossy(&symbols))?,
+        )
+        .map_err(io)?;
         for (index, (name, dep)) in self.manifest.dependencies.iter().enumerate() {
-            if dep.kind.as_deref() != Some("cpp") {
+            if sci_base.is_some() || dep.kind.as_deref() != Some("cpp") {
                 continue;
             }
             let source = dep
@@ -119,7 +188,7 @@ impl RustPackage {
         run(ld.arg("--end-group"))?;
         let section = |name: &str| {
             let file = format!("{name}.bin");
-            run(Command::new("objcopy").args(["-O", "binary", "-j", name, "kernel.elf", &file]))?;
+            run(binutils("objcopy").args(["-O", "binary", "-j", name, "kernel.elf", &file]))?;
             fs::read(dir.join(file)).map_err(io)
         };
         let code = section(".text")?;
