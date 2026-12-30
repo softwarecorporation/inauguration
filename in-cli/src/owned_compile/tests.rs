@@ -330,6 +330,53 @@ fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
 }
 
 #[test]
+fn rust_generic_mutable_record_visitors() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Node { value:i64 }
+               fn visit<F:FnMut(&mut Node)>(node:&mut Node,mut f:F){f(node);}
+               fn add(node:&mut Node){node.value+=2;}
+               fn main()->i64{let mut n=Node{value:40};visit(&mut n,add);n.value}"#,
+        ),
+        (
+            true,
+            r#"struct Node { value:i64 }
+               fn visit(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut n=Node{value:40};visit(&mut n,&mut |x|{x.value+=2;});n.value}"#,
+        ),
+        (
+            true,
+            r#"struct Node{value:i64}
+               fn step<F:FnMut(&mut Node)>(node:&mut Node,f:&mut F){f(node);}
+               fn walk<F:FnMut(&mut Node)>(node:&mut Node,f:&mut F){step(node,f);}
+               fn add(node:&mut Node){node.value+=2;}
+               fn main()->i64{let mut n=Node{value:40};let mut f=add;walk(&mut n,&mut f);n.value}"#,
+        ),
+        (
+            true,
+            r#"struct Node{value:i64}
+               fn repeat<F:FnMut(&mut Node)>(node:&mut Node,f:&mut F,depth:i64){f(node);if depth>0{repeat(node,f,depth-1);}}
+               fn add(node:&mut Node){node.value+=2;}
+               fn main()->i64{let mut n=Node{value:40};let mut f=add;repeat(&mut n,&mut f,1);n.value}"#,
+        ),
+        (
+            false,
+            r#"struct Node{value:i64} struct Other{value:i64}
+               fn visit<F:FnMut(&mut Node)>(node:&mut Node,mut f:F){f(node);}
+               fn add(node:&mut Other){node.value+=2;}
+               fn main()->i64{let mut n=Node{value:40};visit(&mut n,add);n.value}"#,
+        ),
+        (
+            false,
+            r#"struct Node{value:i64}
+               fn visit(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut n=Node{value:40};visit(&mut n,&mut |x|x.value+2);n.value}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
         (

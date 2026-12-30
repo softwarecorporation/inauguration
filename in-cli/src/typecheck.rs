@@ -6250,8 +6250,19 @@ impl TypeChecker {
                         }
                         for ((_, param_typ), arg) in params.iter().zip(args.iter()) {
                             self.check_expr(fn_name, arg, facts, env, errors);
+                            // A generic callee's parameter that mentions one of
+                            // its own type parameters is an inference slot.
+                            let inferred =
+                                facts
+                                    .generic_parameters
+                                    .get(callee_name)
+                                    .is_some_and(|slots| {
+                                        !slots.is_empty()
+                                            && rust_generics::contains_generic(param_typ)
+                                    });
                             if let Some(arg_typ) = self.expr_type(arg, facts, env)
                                 && !is_compatible(param_typ, &arg_typ)
+                                && !inferred
                                 && !param_typ.accepts_sequence_literal(arg, &arg_typ)
                             {
                                 errors.push(TypeError::TypeMismatch {
