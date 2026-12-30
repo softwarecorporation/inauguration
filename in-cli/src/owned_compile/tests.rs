@@ -1195,6 +1195,52 @@ fn a_call_through_a_function_value_is_refused_not_declared_invalid() {
 }
 
 #[test]
+fn rust_result_propagation_distinguishes_unresolved_operands_from_invalid_ones() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("result-propagation.rs");
+    for (operand, live, valid) in [
+        (r#"std::fs::read("x").map_err(|_|7u8)"#, false, true),
+        ("char::from_digit(2,10).ok_or(7u8)", false, true),
+        ("char::from_digit(2,10).ok_or(7u8)", true, false),
+        ("false", false, false),
+        ("other()", false, false),
+    ] {
+        let entry = if live { "observe()" } else { "42" };
+        let source = format!(
+            "fn other()->Result<i64,i64>{{Err(1i64)}}
+             fn read()->Result<i64,u8>{{let _value={operand}?; Ok(42)}}
+             fn observe()->i64{{match read(){{Ok(n)=>n,Err(_)=>7}}}}
+             fn main()->i64{{{entry}}}"
+        );
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert_eq!(report.success, valid, "{source}: {report:?}");
+        assert_eq!(report.execution_started, valid, "{source}: {report:?}");
+        if valid {
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+        } else {
+            assert_eq!(
+                report
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("invalid Rust associated type"),
+                !live,
+                "{source}: {report:?}"
+            );
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn a_match_on_a_value_of_unknown_type_does_not_fail_the_compile() {
     if !super::jit::host_supports_jit() {
         return;

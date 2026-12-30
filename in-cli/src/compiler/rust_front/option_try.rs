@@ -1504,12 +1504,20 @@ impl Lowering<'_> {
                             }
                             _ => {
                                 statements.next();
-                                body.push(Stmt::Expr(Expr::Ident(
+                                // An unowned call or binding has no source error type to
+                                // compare. Refuse execution without invalidating unrelated entries.
+                                let failure = if carrier == Carrier::Other
+                                    && matches!(value, Expr::Call { .. } | Expr::Ident(_))
+                                {
+                                    ResolutionFailure::Unsupported(
+                                        "Result ? operand has no proven source type".into(),
+                                    )
+                                } else {
                                     ResolutionFailure::Invalid(
                                         "Result ? requires a proven matching error type".into(),
                                     )
-                                    .symbol(),
-                                )));
+                                };
+                                body.push(Stmt::Expr(Expr::Ident(failure.symbol())));
                                 carrier = Carrier::Other;
                             }
                         }
