@@ -25,6 +25,8 @@ cat > "$tmp/adder/src/lib.rs" <<'EOF'
 #![no_std]
 #[no_mangle]
 pub extern "C" fn rust_add(x: i64, y: i64) -> i64 { x + y }
+#[no_mangle]
+pub extern "C" fn shared(x: i64) -> i64 { x + 11 }
 EOF
 cat > "$tmp/kernel.in" <<'EOF'
 extern c fn rust_add(x: Int, y: Int) -> Int;
@@ -80,6 +82,48 @@ EOF
 "$IN" compile --path "$tmp/library.inx" --entry kernel-entry --emit sci \
     --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/library.sci"
 execute "$tmp/library.sci" "$tmp/trampoline"
+check_sci_binding() {
+    local case_name=$1 symbol=$2 expected=$3
+    cat > "$tmp/$case_name.inx" <<EOF
+extern c fn $symbol(x: Int) -> Int;
+rust { fn call(x: i64) -> i64 { $symbol(x) } }
+fn kernel-entry(x: Int) -> Int { return call(x); }
+EOF
+    rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+    if "$IN" compile --path "$tmp/$case_name.inx" --entry kernel-entry --emit sci \
+        --base 0x100fc0 --target native --target-triple x86_64-unknown-none \
+        --out "$tmp/$case_name.sci" > "$tmp/$case_name.log" 2>&1; then
+        test "$expected" = success && test -s "$tmp/$case_name.sci" || {
+            echo "$case_name: unexpectedly linked" >&2; return 1;
+        }
+    else
+        cat "$tmp/$case_name.log" >&2
+        test "$expected" != success && grep -Fq "$expected" "$tmp/$case_name.log" &&
+            test ! -e "$tmp/$case_name.sci" && test ! -e "$tmp/.build/sci/kernel.o" &&
+            test ! -e "$tmp/.build/sci/kernel.elf" || return 1
+    fi
+    echo "$case_name: passed"
+}
+check_sci_binding sci_one_argument shared success
+failed=0
+check_sci_binding sci_arity_mismatch rust_add 'does not match its binding' || failed=1
+mkdir -p "$tmp/second/src"
+sed 's/adder/second/g' "$tmp/adder/Cargo.toml" > "$tmp/second/Cargo.toml"
+cat > "$tmp/second/src/lib.rs" <<'EOF'
+#![no_std]
+#[no_mangle]
+pub extern "C" fn shared(x: i64) -> i64 { x + 42 }
+EOF
+cp "$tmp/inauguration.package" "$tmp/one-provider"
+cat >> "$tmp/inauguration.package" <<'EOF'
+  second:
+    kind: rust
+    version: 0.1.0
+    source: path:./second
+EOF
+check_sci_binding sci_ambiguous_provider shared 'defines `shared` twice' || failed=1
+mv "$tmp/one-provider" "$tmp/inauguration.package"
+test "$failed" = 0
 cat >> "$tmp/inauguration.package" <<'EOF'
   adjust:
     kind: cpp
