@@ -604,11 +604,8 @@ enabled = []
     .unwrap();
     let request = default_request(entry.clone(), CompileTarget::Jit, Some("answer"), None);
     let run = |args: &[&str], expected| {
-        crate::clap_runtime::set_process_arguments(Some(
-            args.iter().map(|s| s.to_string()).collect(),
-        ));
-        let report = compile_owned(&request);
-        crate::clap_runtime::set_process_arguments(None);
+        let argv = args.iter().map(|s| s.to_string()).collect();
+        let report = crate::clap_runtime::with_process_arguments(argv, || compile_owned(&request));
         assert!(
             report.success && report.execution_started && report.degradations.is_empty(),
             "{args:?}: {report:?}"
@@ -675,15 +672,8 @@ fn clap_derives_parse_arguments_like_clap() {
         fs::write(&path, source).unwrap();
         let mut argv = vec!["sample".to_string()];
         argv.extend(arguments.iter().map(|argument| argument.to_string()));
-        crate::clap_runtime::set_process_arguments(Some(argv));
-        let report = compile_owned(&default_request(
-            path.clone(),
-            CompileTarget::Jit,
-            Some("main"),
-            None,
-        ));
-        crate::clap_runtime::set_process_arguments(None);
-        report
+        let request = default_request(path.clone(), CompileTarget::Jit, Some("main"), None);
+        crate::clap_runtime::with_process_arguments(argv, || compile_owned(&request))
     };
     let source = format!("{definitions}{check}");
     for (arguments, expected) in [
