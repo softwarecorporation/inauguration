@@ -254,6 +254,31 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_dart_constant_shift_counts() {
+    check_integer_answers(&[
+        ("shift.dart", "int answer() { return 3 << (1 + 2); }", 24),
+        (
+            "right.dart",
+            "int answer() { return 32 >> (2 * 3 - 4); }",
+            8,
+        ),
+    ]);
+    for count in ["1 - 2", "8 * 8"] {
+        let (ok, report) = polyglot_report(
+            "unsafe.dart",
+            &format!("int answer() {{ return 3 << ({count}); }}"),
+        );
+        assert!(
+            !ok && report["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("shift")),
+            "{report}"
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_dart_shift_counts() {
     for count in [-1, 64] {
         let (ok, report) = polyglot_report(
