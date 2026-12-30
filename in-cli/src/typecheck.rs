@@ -6166,6 +6166,7 @@ impl TypeChecker {
                             if let Some(expected) = signature.parameters.get(index)
                                 && let Some(actual) = self.expr_type(arg, facts, env)
                                 && !is_compatible(expected, &actual)
+                                && !deref_coerces_argument(expected, &actual)
                             {
                                 errors.push(TypeError::TypeMismatch {
                                     context: format!("bounded callable argument in `{fn_name}`"),
@@ -6893,6 +6894,27 @@ fn is_concrete(typ: &Typ) -> bool {
 
 fn is_numeric(typ: &Typ) -> bool {
     matches!(typ, Typ::Int | Typ::Float)
+}
+
+/// Rust deref-coerces a borrowed `Box` argument to its payload. Concrete
+/// calls rewrite the argument; the audit only reads the two types. A
+/// shared borrow never coerces to a mutable one.
+fn deref_coerces_argument(expected: &Typ, actual: &Typ) -> bool {
+    let Some(payload) = crate::core_ir::rust_boxes::deref_payload(expected, actual) else {
+        return false;
+    };
+    let (Typ::Named(expected), Typ::Named(actual)) = (expected, actual) else {
+        return false;
+    };
+    match (
+        crate::core_ir::rust_references::decode(expected),
+        crate::core_ir::rust_references::decode(actual),
+    ) {
+        (Some(expected), Some(actual)) => {
+            matches!(payload.canonical(), Typ::Named(_)) && (!expected.mutable || actual.mutable)
+        }
+        _ => false,
+    }
 }
 
 fn is_compatible(expected: &Typ, actual: &Typ) -> bool {
