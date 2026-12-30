@@ -57,6 +57,24 @@ fn polyglot_unproven_collection_indices() {
 }
 
 #[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_composite_element_types() {
+    check_refused(
+        "type.go",
+        "package main\nfunc answer() int { a := []string{7}; return len(a) }\n",
+    );
+    check_refused(
+        "overflow.go",
+        "package main\nfunc answer() int { a := [2]uint8{1,256}; return len(a) }\n",
+    );
+    check_integer_answers(&[(
+        "fits.go",
+        "package main\nfunc answer() int { a := [2]uint8{1,255}; return len(a) }\n",
+        2,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {
