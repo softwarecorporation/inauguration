@@ -1394,6 +1394,7 @@ fn ast_decl_type(
         match node_txt(src, ty) {
             "int" => return Some(Typ::Int),
             "String" | "java.lang.String" => return Some(Typ::String),
+            "java.util.List<Integer>" => return Some(Typ::Array(Box::new(Typ::Int))),
             _ => {}
         }
     }

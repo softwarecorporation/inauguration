@@ -214,6 +214,16 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_java_integer_list_reads() {
+    check_integer_answers(&[(
+        "list.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(8,2,13); return a.get(a.size()-1) + a.get(0); } }",
+        21,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_java_implicit_constructor() {
     check_integer_answers(&[(
         "method.java",

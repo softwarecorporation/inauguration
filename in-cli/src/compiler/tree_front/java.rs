@@ -167,6 +167,12 @@ pub(super) fn qualified_call(
     name: &str,
     mut args: Vec<Expr>,
 ) -> Option<Expr> {
+    if name == "of"
+        && node_txt(src, object) == "java.util.List"
+        && args.iter().all(|arg| matches!(arg, Expr::IntLit(_)))
+    {
+        return Some(Expr::ArrayLit(args));
+    }
     let callee = if name == "equals"
         && args.len() == 1
         && string_expr(src, object)
@@ -174,10 +180,25 @@ pub(super) fn qualified_call(
     {
         args.insert(0, ast_expr(src, object, JAVA_AST)?);
         Expr::Ident("str-eq".into())
-    } else if object.kind() == "identifier" && local_type(src, object).is_some() {
-        Expr::Field {
-            base: Box::new(ast_expr(src, object, JAVA_AST)?),
-            name: name.into(),
+    } else if object.kind() == "identifier"
+        && let Some(ty) = local_type(src, object)
+    {
+        let base = Box::new(ast_expr(src, object, JAVA_AST)?);
+        match (ty, name, args.len()) {
+            ("java.util.List<Integer>", "get", 1) => {
+                return Some(Expr::Index {
+                    base,
+                    index: Box::new(args.pop()?),
+                });
+            }
+            ("java.util.List<Integer>", "size", 0) => {
+                args.push(*base);
+                Expr::Ident("array-len".into())
+            }
+            _ => Expr::Field {
+                base,
+                name: name.into(),
+            },
         }
     } else {
         Expr::Ident(name.into())
