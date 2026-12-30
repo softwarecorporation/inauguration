@@ -1380,7 +1380,9 @@ fn ast_decl_type(
     value: Node<'_>,
     shape: AstShape,
 ) -> Option<Typ> {
-    if shape.type_kinds.is_empty() {
+    // Go's := has no annotation. A type inside the initializer may be
+    // the element type of a composite literal, not the local's type.
+    if shape.type_kinds.is_empty() || decl.kind() == "short_var_declaration" {
         return None;
     }
     // Java local annotations reach equality checks without the signature
@@ -1856,7 +1858,7 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
     if expr.kind() == "composite_literal"
         && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
     {
-        return super::go::struct_literal(src, expr);
+        return super::go::composite_literal(src, expr);
     }
     if expr.kind() == "print_intrinsic" {
         let inner = expr.named_child(0)?;

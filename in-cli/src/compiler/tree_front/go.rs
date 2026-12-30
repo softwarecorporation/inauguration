@@ -107,10 +107,30 @@ pub(super) fn go_return_type(src: &[u8], func: Node<'_>) -> Option<Typ> {
     None
 }
 
-pub(super) fn struct_literal(src: &[u8], node: Node<'_>) -> Option<Expr> {
-    let name = first_named(node, "type_identifier")?;
+pub(super) fn composite_literal(src: &[u8], node: Node<'_>) -> Option<Expr> {
+    let ty = node.child_by_field_name("type")?;
     let body = node.child_by_field_name("body")?;
     let mut cursor = body.walk();
+    if matches!(ty.kind(), "array_type" | "slice_type") {
+        let mut items = Vec::new();
+        for element in body.named_children(&mut cursor).filter(|n| !n.is_extra()) {
+            if element.kind() != "literal_element" {
+                return None;
+            }
+            items.push(ast_expr(src, element.named_child(0)?, GO_AST)?);
+        }
+        // Short fixed literals need implicit zero values, unlike slices.
+        if ty.kind() == "array_type"
+            && node_txt(src, ty.child_by_field_name("length")?)
+                .parse::<usize>()
+                .ok()?
+                != items.len()
+        {
+            return None;
+        }
+        return Some(Expr::ArrayLit(items));
+    }
+    let name = first_named(node, "type_identifier")?;
     let mut fields = Vec::new();
     for element in body.named_children(&mut cursor).filter(|n| !n.is_extra()) {
         let key = element.child_by_field_name("key")?;

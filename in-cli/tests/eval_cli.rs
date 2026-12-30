@@ -214,11 +214,40 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_array_and_slice_indices() {
+    check_integer_answers(&[
+        (
+            "offset.go",
+            "package main\nfunc answer() int { a := [3]int{4, 7, 15}; i := 1; return a[i+1] - a[i-1] }\n",
+            11,
+        ),
+        (
+            "slice.go",
+            "package main\nfunc answer() int { a := []int{8, 2, 13}; return a[len(a)-1] + a[0] }\n",
+            21,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_conditional_loop_exit() {
     check_integer_answers(&[
-        ("exit.go", "package main\nfunc answer() int { i := 0; for i < 7 { i += 1; if i == 4 { break } }; return i }\n", 4),
-        ("exit.java", "class Sample { static int answer() { int i = 0; while (i < 7) { i++; if (i == 4) break; } return i; } }", 4),
-        ("exit.ts", "function answer(): number { let i = 0; while (i < 7) { i++; if (i == 4) break; } return i; }", 4),
+        (
+            "exit.go",
+            "package main\nfunc answer() int { i := 0; for i < 7 { i += 1; if i == 4 { break } }; return i }\n",
+            4,
+        ),
+        (
+            "exit.java",
+            "class Sample { static int answer() { int i = 0; while (i < 7) { i++; if (i == 4) break; } return i; } }",
+            4,
+        ),
+        (
+            "exit.ts",
+            "function answer(): number { let i = 0; while (i < 7) { i++; if (i == 4) break; } return i; }",
+            4,
+        ),
     ]);
 }
 
