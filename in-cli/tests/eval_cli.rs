@@ -376,6 +376,16 @@ fn polyglot_dart_shift_counts() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_legacy_octal() {
+    check_integer_answers(&[(
+        "octal.go",
+        "package main\nfunc answer() int { x := 3; x = x + 012; return x }\n",
+        13,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(
