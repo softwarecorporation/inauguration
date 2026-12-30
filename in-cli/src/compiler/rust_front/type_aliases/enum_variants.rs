@@ -133,11 +133,10 @@ fn lookup(
 ) -> Result<Option<PatternValue>, Failure> {
     let _guard = frame.enter();
     if path.segments.len() > 1 {
-        if let Some(variant) = qualified_enum_variant(path) {
-            return Ok(Some(PatternValue::Variant(variant)));
-        }
-        if let Some(variant) = qualified_option_variant(path) {
-            return Ok(Some(PatternValue::Variant(variant)));
+        if let Some(variant) =
+            qualified_enum_variant(path).or_else(|| qualified_option_variant(path))
+        {
+            return Ok(Some(PatternValue::Variant(Box::new(variant))));
         }
         let mut owner = path.clone();
         let Some(member) = owner.segments.pop() else {
@@ -273,7 +272,9 @@ fn lookup(
             }
         }
         Ok(if matches!(origin, Origin::Direct) {
-            option_variant(&name).map(PatternValue::Variant)
+            option_variant(&name)
+                .map(Box::new)
+                .map(PatternValue::Variant)
         } else {
             None
         })

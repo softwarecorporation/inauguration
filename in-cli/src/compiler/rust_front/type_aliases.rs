@@ -901,7 +901,7 @@ pub(super) enum VariantUse {
 }
 
 pub(super) enum PatternValue {
-    Variant((String, syn::Variant, i64)),
+    Variant(Box<(String, syn::Variant, i64)>),
     Text { key: Key, value: String },
 }
 
@@ -920,7 +920,7 @@ pub(super) fn resolve_enum_variant(
     usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
     match enum_variants::resolve(path, usage)? {
-        Some(PatternValue::Variant(variant)) => Ok(Some(variant)),
+        Some(PatternValue::Variant(variant)) => Ok(Some(*variant)),
         // Callers checking whether a name is a binder must not mistake a constant for one.
         Some(PatternValue::Text { .. }) => Err(unsupported("constant value pattern")),
         None => Ok(None),

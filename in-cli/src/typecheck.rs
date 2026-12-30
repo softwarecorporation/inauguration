@@ -2740,6 +2740,19 @@ impl TypeChecker {
                 .symbol();
             }
         }
+        // Some(match ...) needs arm types before the callable pass checks and
+        // removes the text-pattern marker. Preserve the actual scrutinee type.
+        if policy == ResolvePolicy::RustGenericArguments
+            && let Expr::Call { callee, .. } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::compiler::rust_front::MATCH_TEXT)
+            && let Some([typ]) = resolved_arguments.as_deref()
+        {
+            return ResolvedValue {
+                typ: typ.clone(),
+                c_kind,
+                values: None,
+            };
+        }
         // unwrap_or needs the borrowed payload now. Leave pattern validation and
         // lowering to the callable pass, which also checks competing methods.
         if policy == ResolvePolicy::RustGenericArguments

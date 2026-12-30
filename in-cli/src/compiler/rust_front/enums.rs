@@ -292,7 +292,7 @@ fn lower_arm_pattern<'a>(
             Ok((crate::core_bindings::render_pattern(&literal), None))
         }
         Some(PatternValue::Variant(variant)) => Ok((
-            variant_pattern(pattern, variant, vec![], covered),
+            variant_pattern(pattern, *variant, vec![], covered),
             Some(pattern),
         )),
         None => {
