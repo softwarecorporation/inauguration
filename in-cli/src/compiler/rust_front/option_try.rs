@@ -1299,20 +1299,21 @@ impl Lowering<'_> {
         let binding = if source_owned_string(error_type) {
             // `?` converts a literal &str via From. With no `?`, the return
             // type must supply String to an explicit conversion in the closure.
-            if propagate != eager
-                || !matches!(&argument, Expr::Unary { op, expr }
-                if op == rust_references::SHARED_VALUE && matches!(expr.as_ref(), Expr::StringLit(_)))
-            {
+            if propagate != eager {
                 return None;
             }
-            Stmt::Let(
-                error.into(),
-                Some(Typ::String),
-                Expr::Call {
+            if eager {
+                if !matches!(&argument, Expr::Unary { op, expr }
+                    if op == rust_references::SHARED_VALUE && matches!(expr.as_ref(), Expr::StringLit(_)))
+                {
+                    return None;
+                }
+                argument = Expr::Call {
                     callee: Box::new(Expr::Ident(STRING_FROM.into())),
                     args: vec![argument],
-                },
-            )
+                };
+            }
+            Stmt::Let(error.into(), Some(Typ::String), argument)
         } else if eager && rust_options::copy_scalar(error_type) {
             let expected = Carrier::from_type(error_type);
             // A direct return supplies the literal's width. Across `?` Rust

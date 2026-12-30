@@ -3642,6 +3642,24 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn read(failed:bool)->Result<i64,String>{
+                   if failed { return Err("outside λ".into()); }
+                   Ok(19)
+               }
+               fn main()->i64{
+                   let a=match read(false){Ok(n)=>n,Err(_)=>0};
+                   match read(true){Ok(_)=>0,Err(s)=>if s=="outside λ"{a+23}else{0}}
+               }"#,
+        ),
+        (
+            false,
+            r#"trait Convert { fn into(self)->String; }
+               impl Convert for &str { fn into(self)->String{String::new()} }
+               fn read()->Result<i64,String>{Err("ambiguous".into())}
+               fn main()->i64{match read(){Ok(n)=>n,Err(_)=>42}}"#,
+        ),
+        (
+            true,
             r#"fn end(base: u64, size: u64) -> Result<u64, String> {
                    let addr = base.checked_add(size).ok_or("end overflow")?;
                    addr.checked_add(7).map(|v| v & !7u64).ok_or_else(|| "align overflow".into())

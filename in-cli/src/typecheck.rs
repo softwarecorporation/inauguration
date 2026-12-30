@@ -4245,6 +4245,7 @@ impl TypeChecker {
                             && matches!(typ, Some(Typ::String))
                             && matches!(statements.peek(), Some(Stmt::Throw(Expr::Ident(id))) if id == name)
                             && inferred != Some(Typ::String)
+                            && !matches!(expr, Expr::Ident(id) if crate::core_ir::type_proofs::decode(id).is_some())
                             && !crate::core_ir::expr_diverges(expr)
                         {
                             *expr = Expr::Ident(

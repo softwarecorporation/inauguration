@@ -35,6 +35,7 @@ mod vector_borrows;
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
 const STRING_NEW: &str = "#rust-string-new";
+const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
 type RustLayoutSpecs = HashMap<String, (BoundaryRepr, Vec<(String, syn::Type)>)>;
 
@@ -2736,7 +2737,7 @@ fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
 }
 
 fn source_owned_string(source: &Typ) -> bool {
-    matches!(source, Typ::Named(name) if name == "#rust-source-signature:std:string:String")
+    matches!(source, Typ::Named(name) if name == SOURCE_STRING)
 }
 
 pub(crate) fn source_scalar_result(source: &Typ) -> Option<(Typ, Typ)> {
@@ -2886,10 +2887,10 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
         )
     };
     if let Ok(sig) = &signature {
-        if source_result(&sig.result).is_none() {
-            local_types.insert(NON_RESULT_RETURN.into(), String::new());
+        if let Some((_, error)) = source_result(&sig.result) {
+            local_types.insert(RESULT_RETURN.into(), type_to_string(&error));
         } else {
-            local_types.insert(RESULT_RETURN.into(), String::new());
+            local_types.insert(NON_RESULT_RETURN.into(), String::new());
         }
     }
     let collected_map = collections::infer_cloned_pair_maps(&mut f);
@@ -5529,13 +5530,44 @@ fn lower_return_expr(
             out.push(Stmt::Return(Some(value)));
         }
         ("Err", 1) => {
-            out.push(Stmt::Throw(lower_expr_with_types(
-                call.args.first().expect("one Err argument"),
-                local_types,
-            )));
+            let input = &call.args[0];
+            let value = literal_string_error(input, local_types)
+                .unwrap_or_else(|| lower_expr_with_types(input, local_types));
+            out.push(Stmt::Throw(value));
         }
         _ => out.push(Stmt::Return(Some(lower_fallible_expr(expr, local_types)))),
     }
+}
+
+fn literal_string_error(source: &syn::Expr, locals: &mut HashMap<String, String>) -> Option<Expr> {
+    let syn::Expr::MethodCall(convert) = unparenthesized(source) else {
+        return None;
+    };
+    if convert.method != "into"
+        || !convert.args.is_empty()
+        || convert.turbofish.is_some()
+        || locals.get(RESULT_RETURN)?.as_str() != SOURCE_STRING
+        || !matches!(
+            unparenthesized(&convert.receiver),
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(_),
+                ..
+            })
+        )
+    {
+        return None;
+    }
+    if !type_aliases::current()?.standard_conversion("into") {
+        return Some(Expr::Ident(
+            crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                "cannot prove the standard Into conversion for a String error",
+            ),
+        ));
+    }
+    Some(Expr::Call {
+        callee: Box::new(Expr::Ident(STRING_FROM.into())),
+        args: vec![lower_expr_with_types(&convert.receiver, locals)],
+    })
 }
 
 fn rust_path_name(expr: &syn::Expr) -> Option<String> {
@@ -6138,25 +6170,11 @@ fn lower_expr_with_types_inner(
                 && f.asyncness.is_none()
                 && f.inputs.is_empty()
                 && matches!(f.output, syn::ReturnType::Default)
-                && let syn::Expr::MethodCall(convert) = unparenthesized(&f.body)
-                && convert.method == "into"
-                && convert.args.is_empty()
-                && convert.turbofish.is_none()
-                && matches!(
-                    unparenthesized(&convert.receiver),
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(_),
-                        ..
-                    })
-                )
-                && type_aliases::current().is_some_and(|scope| scope.standard_conversion("into"))
+                && let Some(error) = literal_string_error(&f.body, local_types)
             {
                 return Expr::Call {
                     callee: Box::new(Expr::Ident(option_try::INTO_ERROR.into())),
-                    args: vec![
-                        lower_expr_with_types(&m.receiver, local_types),
-                        lower_expr_with_types(&convert.receiver, local_types),
-                    ],
+                    args: vec![lower_expr_with_types(&m.receiver, local_types), error],
                 };
             }
             // Resolve the item in its lexical scope before lowering the
