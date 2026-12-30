@@ -358,6 +358,9 @@ pub(super) fn join(types: &[Option<Typ>]) -> Option<Typ> {
 
 // Signatures encode source constructors, while a parameter in the body
 // carries a reference to the record's layout. Keep the nominal identity.
+// The compiler cannot yet translate `?` on Option in its own sources, so
+// this helper keeps the `let...else` form it can compile.
+#[allow(clippy::question_mark)]
 pub(super) fn mutable_visitor(signature: &Signature) -> Option<Typ> {
     use crate::core_ir::{rust_references, source_types, tuples};
     let [Typ::Named(name)] = signature.parameters.as_slice() else {

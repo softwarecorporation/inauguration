@@ -732,7 +732,7 @@ fn lift_borrowed_visitors(module: &mut UnifiedModule) {
             // One underscore per earlier visitor keeps every name distinct.
             let mut name = String::from("#rust-visitor:");
             for _ in 0..next {
-                name.push_str("_");
+                name.push('_');
             }
             next += 1;
             names.insert(name.clone());
