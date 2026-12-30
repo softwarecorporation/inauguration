@@ -2943,13 +2943,20 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
 }
 
 fn check_rust_execution_cases(cases: &[(bool, &str)]) {
-    if !super::jit::host_supports_jit() {
-        return;
-    }
+    let targets = [
+        (CompileTarget::Jit, super::jit::host_supports_jit()),
+        (
+            CompileTarget::Native,
+            crate::native_emit::lower::host_supports_native_subset(),
+        ),
+    ];
     for &(valid, source) in cases {
         let path = temp_path("execution.rs");
         fs::write(&path, source).unwrap();
-        for target in [CompileTarget::Jit, CompileTarget::Native] {
+        for (target, available) in targets {
+            if !available {
+                continue;
+            }
             let out = temp_path("execution-native");
             let report = compile_owned(&default_request(
                 path.clone(),
