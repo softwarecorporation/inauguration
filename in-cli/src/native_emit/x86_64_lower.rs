@@ -552,7 +552,15 @@ fn lower_module_impl(
     tolerates_unsupported: bool,
     soft_float: bool,
 ) -> Result<X86_64CompileResult, String> {
-    crate::core_ir_verifier::check_execution_contracts(module)?;
+    // Only the owned JIT can retain traps for unsupported, unused functions.
+    let check = |module: &UnifiedModule| {
+        if tolerates_unsupported {
+            crate::core_ir_verifier::check_entry_contracts(module, entry)
+        } else {
+            crate::core_ir_verifier::check_execution_contracts(module)
+        }
+    };
+    check(module)?;
     let semantics = if x86_64::is_32bit() {
         crate::integer_semantics::IntegerSemantics::Word32
     } else {
@@ -560,7 +568,7 @@ fn lower_module_impl(
     };
     let prepared = crate::lower_core::prepared_native_module_with_semantics(module, semantics);
     let module = prepared.as_ref();
-    crate::core_ir_verifier::check_execution_contracts(module)?;
+    check(module)?;
     crate::core_ir_verifier::check_nonvoid_completion(module)?;
     let mut functions = collect_functions(module)?;
     let structs = collect_structs(module);
@@ -7131,6 +7139,34 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
                 .err()
                 .is_some_and(|reason| reason.contains("unsupported match pattern"))
         );
+    }
+
+    #[test]
+    fn only_the_owned_jit_can_isolate_an_unreachable_rust_contract() {
+        let fixture = include_str!("../../tests/fixtures/rust_integer_inference_selfhost.rs");
+        let parsed = crate::compiler::rust_front::parse_rust_source(fixture).unwrap();
+        let module =
+            crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+        let result = lower_jit_module(&module, "main").unwrap();
+        assert!(
+            result
+                .degradations
+                .iter()
+                .any(|item| { item.function == "lua_string_literal" && !item.reachable }),
+            "{:?}",
+            result.degradations
+        );
+        for error in [
+            lower_module(&module, "main").err(),
+            lower_jit_module(&module, "lua_string_literal").err(),
+        ] {
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("source-type-proof:")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
