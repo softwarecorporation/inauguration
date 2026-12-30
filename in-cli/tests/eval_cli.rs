@@ -214,6 +214,56 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_grouping_and_precedence() {
+    for (file, template) in [
+        ("expr.cr", "def answer : Int32\n  return EXPR\nend\n"),
+        ("expr.d", "int answer() { return EXPR; }\n"),
+        (
+            "expr.erl",
+            "-module(probe).\n-export([answer/0]).\nanswer() -> EXPR.\n",
+        ),
+        (
+            "expr.ex",
+            "defmodule Sample do\n  def answer do\n    EXPR\n  end\nend\n",
+        ),
+        ("expr.fs", "let answer () = EXPR\n"),
+        ("expr.jl", "function answer()\n  return EXPR\nend\n"),
+        ("expr.lua", "function answer()\n  return EXPR\nend\n"),
+        ("expr.ml", "let answer () = EXPR\n"),
+        (
+            "expr.odin",
+            "package main\nanswer :: proc() -> int { return EXPR }\n",
+        ),
+        ("expr.pl", "sub answer { return EXPR; }\n"),
+        ("expr.r", "answer <- function() { return(EXPR) }\n"),
+        (
+            "expr.vb",
+            "Module Sample\nFunction answer() As Integer\n  Return EXPR\nEnd Function\nEnd Module\n",
+        ),
+    ] {
+        check_integer_answers(&[
+            (file, &template.replace("EXPR", "(9 + 4) * 3"), 39),
+            (file, &template.replace("EXPR", "9 + 4 * 3"), 21),
+        ]);
+    }
+    check_integer_answers(&[
+        ("group.clj", "(defn answer [] (* (+ 9 4) 3))\n", 39),
+        ("precedence.clj", "(defn answer [] (+ 9 (* 4 3)))\n", 21),
+        (
+            "group.cr",
+            "def answer : Int\n  return (9 + 4) * 3\nend\n",
+            39,
+        ),
+        (
+            "both.cr",
+            "def answer : Int32\n  return (7 - 2) * (3 + 2)\nend\n",
+            25,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_typescript_array_length() {
     check_integer_answers(&[
         (

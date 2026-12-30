@@ -279,5 +279,13 @@ fn infer_elixir_ret(body: &[Stmt]) -> Typ {
 }
 
 fn elixir_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if !body.has_error()
+        && body.named_child_count() == 1
+        && let Some(stmt) = body
+            .named_child(0)
+            .and_then(|v| super::extract::integer_return(src, v))
+    {
+        return vec![stmt];
+    }
     ast_body(src, body, ELIXIRAST)
 }

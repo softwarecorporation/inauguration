@@ -613,6 +613,121 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
+/// Only the common decimal integer subset has the same syntax and precedence
+/// as .in. Do not interpret language-specific operators or identifiers here.
+pub(super) fn integer_arithmetic(text: &str) -> Option<Expr> {
+    fn checked(expr: &Expr) -> Option<i64> {
+        match expr {
+            Expr::IntLit(n) => Some(*n),
+            Expr::Binary { op, lhs, rhs } => match op.as_str() {
+                "+" => checked(lhs)?.checked_add(checked(rhs)?),
+                "-" => checked(lhs)?.checked_sub(checked(rhs)?),
+                "*" => checked(lhs)?.checked_mul(checked(rhs)?),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace() || b"()+-*".contains(&b))
+        || text.matches(['(', '+', '-', '*']).count() > 64
+        || text
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|digits| digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    let expr = crate::in_lang_parse::expr::parse_module_expr(text);
+    checked(&expr)?;
+    Some(expr)
+}
+
+pub(super) fn integer_return(src: &[u8], value: Node<'_>) -> Option<Stmt> {
+    if value.has_error() {
+        return None;
+    }
+    Some(Stmt::Return(Some(integer_arithmetic(node_txt(
+        src, value,
+    ))?)))
+}
+
+fn clojure_integer(text: &str) -> Option<Expr> {
+    let text = text.trim();
+    let digits = text.trim_start_matches(['+', '-']);
+    if let Ok(n) = text.parse()
+        && (digits == "0" || !digits.starts_with('0'))
+    {
+        return Some(Expr::IntLit(n));
+    }
+    let inner = text.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let (op, args) = inner.split_once(char::is_whitespace)?;
+    if !matches!(op, "+" | "-" | "*") {
+        return None;
+    }
+    let args = args.trim();
+    let mut depth = 0usize;
+    for (i, c) in args.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            c if depth == 0 && c.is_whitespace() => {
+                return Some(Expr::Binary {
+                    op: op.into(),
+                    lhs: Box::new(clojure_integer(&args[..i])?),
+                    rhs: Box::new(clojure_integer(&args[i..])?),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn textual_integer_return(id: ParserId, source: &str) -> Option<Expr> {
+    let source = source.trim();
+    let value = match id {
+        ParserId::D | ParserId::Odin => {
+            let (header, body) = source.split_once('{')?;
+            let header = header.trim();
+            let integer_fn = match id {
+                ParserId::D => header.starts_with("int ") && header.ends_with("()"),
+                _ => header.ends_with("proc() -> int"),
+            };
+            if !integer_fn {
+                return None;
+            }
+            body.strip_suffix('}')?
+                .trim()
+                .strip_prefix("return ")?
+                .trim_end_matches(';')
+        }
+        ParserId::VbNet => {
+            let mut lines = source.lines().map(str::trim).filter(|s| !s.is_empty());
+            let header = lines.next()?.to_ascii_lowercase();
+            if !header.starts_with("function ") || !header.ends_with("() as integer") {
+                return None;
+            }
+            let (keyword, value) = lines.next()?.split_once(char::is_whitespace)?;
+            if !keyword.eq_ignore_ascii_case("return")
+                || !lines.next()?.eq_ignore_ascii_case("end function")
+            {
+                return None;
+            }
+            value
+        }
+        ParserId::Clojure => {
+            let (header, body) = source.strip_suffix(')')?.split_once("[]")?;
+            if header.split_whitespace().count() != 2 || body.matches('(').count() > 64 {
+                return None;
+            }
+            return clojure_integer(body);
+        }
+        _ => return None,
+    };
+    integer_arithmetic(value)
+}
+
 fn textual_fn(name: String, body_src: &str) -> Decl {
     let body = simple_bounded_body(body_src, "=")
         .or_else(|| simple_bounded_body(body_src, "<-"))
@@ -751,7 +866,17 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
     let mut decls = Vec::new();
     for (idx, (name, start)) in headers.iter().enumerate() {
         let end = headers.get(idx + 1).map(|(_, n)| *n).unwrap_or(lines.len());
-        decls.push(textual_fn(name.clone(), &slice_lines(&lines, *start, end)));
+        if let Some(value) = textual_integer_return(id, &lines[*start..end].join("\n")) {
+            decls.push(Decl::Function {
+                name: name.clone(),
+                params: vec![],
+                ret: Typ::Int,
+                body: vec![Stmt::Return(Some(value))],
+                type_params: vec![],
+            });
+        } else {
+            decls.push(textual_fn(name.clone(), &slice_lines(&lines, *start, end)));
+        }
     }
 
     if decls.is_empty() {

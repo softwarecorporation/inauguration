@@ -6905,11 +6905,11 @@ pub fn typecheck_resolved(
     typecheck_executable(module)
 }
 
-/// Numeric C-family normalization is independent of full frontend typechecking support.
+/// Numeric alias normalization is independent of full frontend typechecking support.
 pub fn uses_family_normalization(parser_id: ParserId) -> bool {
     matches!(
         parser_id,
-        ParserId::C | ParserId::Cpp | ParserId::ObjC | ParserId::ObjCpp
+        ParserId::C | ParserId::Cpp | ParserId::ObjC | ParserId::ObjCpp | ParserId::Crystal
     ) || uses_family_typecheck(parser_id)
 }
 

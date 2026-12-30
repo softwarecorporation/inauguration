@@ -81,6 +81,12 @@ fn ocaml_params(src: &[u8], binding: Node<'_>) -> Vec<(String, Typ)> {
     let mut w = binding.walk();
     for ch in binding.named_children(&mut w) {
         if ch.kind() == "parameter" {
+            if ch
+                .child_by_field_name("pattern")
+                .is_some_and(|p| p.kind() == "unit")
+            {
+                continue;
+            }
             let name = first_named(ch, "value_name")
                 .or_else(|| first_named(ch, "value_pattern"))
                 .map(|n| node_txt(src, n).trim().to_string())
@@ -92,6 +98,9 @@ fn ocaml_params(src: &[u8], binding: Node<'_>) -> Vec<(String, Typ)> {
 }
 
 fn ocaml_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if let Some(stmt) = super::extract::integer_return(src, body) {
+        return vec![stmt];
+    }
     // ponytail: unit literal () = empty body (void return)
     if body.kind() == "unit" {
         return vec![];

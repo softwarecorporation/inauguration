@@ -126,15 +126,28 @@ fn perl_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     let name_n = n.child_by_field_name("name")?;
     let name = normalize_entry(node_txt(src, name_n).trim());
     let params = perl_params(src, n);
-    let body = n
+    let block = n
         .child_by_field_name("body")
-        .or_else(|| first_named(n, "block"))
-        .map(|b| perl_body(src, b))
-        .unwrap_or_default();
+        .or_else(|| first_named(n, "block"));
+    let (ret, body) = if let Some(b) = block
+        && !b.has_error()
+        && b.named_child_count() == 1
+        && let Some(ret) = first_named(b, "return_expression")
+        && ret.named_child_count() == 1
+        && let Some(expr) = ret.named_child(0)
+        && let Some(stmt) = super::extract::integer_return(src, expr)
+    {
+        (Typ::Int, vec![stmt])
+    } else {
+        (
+            Typ::Void,
+            block.map(|b| perl_body(src, b)).unwrap_or_default(),
+        )
+    };
     Some(Decl::Function {
         name,
         params,
-        ret: Typ::Void,
+        ret,
         body,
         type_params: vec![],
     })

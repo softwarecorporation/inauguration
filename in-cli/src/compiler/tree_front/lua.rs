@@ -202,6 +202,18 @@ fn lua_params<'a>(src: &[u8], n: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn lua_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    // Let normal Lua literal inference see the signed 64-bit result. Never
+    // collapse a multiple return or bypass other statements in the block.
+    if !body.has_error()
+        && body.named_child_count() == 1
+        && let Some(ret) = first_named(body, "return_statement")
+        && let Some(values) = first_named(ret, "expression_list")
+        && values.named_child_count() == 1
+        && let Some(expr) = values.named_child(0)
+        && let Some(value) = lua_closed_integer_initializer(src, expr)
+    {
+        return vec![Stmt::Return(Some(crate::core_ir::Expr::IntLit(value)))];
+    }
     ast_body(src, body, LUAAST)
 }
 
