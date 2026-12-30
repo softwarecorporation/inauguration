@@ -377,7 +377,7 @@ fn rust_text_scrutinee_bindings_keep_the_string_owner_borrowed() {
         ),
         (
             true,
-            r#"fn main()->i64{let s=String::new();let r=match s.as_str(){""=>40,_=>1};r+s.len() as i64}"#,
+            r#"fn main()->i64{let s=String::new();let r=match s.as_str(){""=>40,_=>1};r+s.len() as i64+2}"#,
         ),
     ]);
 }
