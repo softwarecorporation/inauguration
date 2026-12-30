@@ -2873,18 +2873,10 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
                 .unwrap_or(Typ::Void);
             Some(Typ::Array(Box::new(item_typ)))
         }
-        Expr::Index { base, .. } => {
-            if let Some(Typ::Array(item) | Typ::Vector(item)) =
-                expr_type(base, facts, env).map(|typ| typ.canonical())
-            {
-                Some(*item)
-            } else if expr_type(base, facts, env) == Some(Typ::Int) {
-                // Indexing an Int pointer returns Int
-                Some(Typ::Int)
-            } else {
-                None
-            }
-        }
+        Expr::Index { base, .. } => match expr_type(base, facts, env)? {
+            Typ::Int => Some(Typ::Int), // Raw Int pointer.
+            sequence => crate::core_ir::rust_arrays::indexed_element(sequence),
+        },
         Expr::Unary { op, expr, .. }
             if crate::core_ir::rust_references::value_kind(op).is_some() =>
         {

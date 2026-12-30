@@ -57,6 +57,20 @@ pub(crate) fn scalar(typ: &Typ) -> bool {
         || matches!(typ, Typ::Named(name) if super::rust_integer_type_name(name).is_some() || super::rust_floats::is_proof(name))
 }
 
+/// Auto-deref the receiver, not the element: indexing &[&str] yields &str.
+pub(crate) fn indexed_element(mut base: Typ) -> Option<Typ> {
+    while let Typ::Named(name) = &base {
+        let Some(reference) = super::rust_references::decode(name) else {
+            return decode(name).map(|array| array.element);
+        };
+        base = reference.referent;
+    }
+    match base {
+        Typ::Array(item) | Typ::Vector(item) => Some(*item),
+        _ => None,
+    }
+}
+
 /// The owned sequence ABI addresses scalar elements in word slots. Keep
 /// their source identities until reference and integer proofs have run.
 pub(crate) fn slice_type(op: &str, mut base: Typ) -> Option<Typ> {

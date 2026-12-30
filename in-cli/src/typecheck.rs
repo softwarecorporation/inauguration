@@ -6213,22 +6213,7 @@ impl TypeChecker {
                 Some(Typ::Array(Box::new(item_typ.unwrap_or(Typ::Void))))
             }
             Expr::Index { base, .. } => {
-                let mut base = self.expr_type(base, facts, env)?;
-                // Auto-deref the sequence receiver without erasing source facts
-                // from its elements (for example, the &str in &[&str]).
-                while let Typ::Named(name) = &base {
-                    let Some(reference) = crate::core_ir::rust_references::decode(name) else {
-                        break;
-                    };
-                    base = reference.referent;
-                }
-                match base {
-                    Typ::Array(item) | Typ::Vector(item) => Some(*item),
-                    Typ::Named(name) => {
-                        crate::core_ir::rust_arrays::decode(&name).map(|array| array.element)
-                    }
-                    _ => None,
-                }
+                crate::core_ir::rust_arrays::indexed_element(self.expr_type(base, facts, env)?)
             }
             Expr::Unary { op, expr } if crate::core_ir::rust_arrays::value_length(op).is_some() => {
                 let length = crate::core_ir::rust_arrays::value_length(op)?;
