@@ -1,4 +1,4 @@
-use crate::{DEFAULT_BENCH_METRICS, InError, Result};
+use crate::{InError, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,17 +14,8 @@ struct BenchMetric {
 pub(crate) fn cmd_bench(root: &Path, metrics: &str) -> Result<()> {
     let path = root.join(metrics);
     if !path.is_file() {
-        if metrics == DEFAULT_BENCH_METRICS {
-            println!("rows: 0");
-            println!("compatible_rate: 0.00%");
-            println!("cache_hit_rate: 0.00%");
-            println!("compile_check_ms_p50: 0");
-            println!("compile_check_ms_p95: 0");
-            println!("reason_counts:");
-            return Ok(());
-        }
         return Err(InError::Message(format!(
-            "metrics file not found at {}; pass --metrics or run a command that writes benchmark metrics first",
+            "metrics file not found at {}; record hot-reload metrics with `in run` or pass --metrics <path> to an NDJSON file",
             path.display()
         )));
     }

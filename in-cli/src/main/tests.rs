@@ -353,6 +353,15 @@ fn parse_bench_subcommand_defaults() {
 }
 
 #[test]
+fn bench_rejects_missing_default_metrics() {
+    let root = std::env::temp_dir().join(format!("in-cli-bench-{}", std::process::id()));
+    let err = bench::cmd_bench(&root, DEFAULT_BENCH_METRICS).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains(DEFAULT_BENCH_METRICS), "{message}");
+    assert!(message.contains("--metrics"), "{message}");
+}
+
+#[test]
 fn bench_compare_excludes_metrics_file() {
     let cli = Cli::try_parse_from(["in", "bench", "--compare", "--metrics", "x"]).unwrap();
     let err = cli.command.execute(std::path::Path::new(".")).unwrap_err();
