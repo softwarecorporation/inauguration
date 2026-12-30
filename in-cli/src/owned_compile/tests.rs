@@ -1220,7 +1220,8 @@ fn a_match_on_a_value_of_unknown_type_does_not_fail_the_compile() {
     ));
     assert!(report.success, "{report:?}");
     assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
-    // The function the entry cannot reach is still reported as not lowered.
+    // The prefix match now lowers. The enum-valued error still cannot be
+    // carried by the scalar error slot, and must stay isolated from main.
     let [degradation] = report.degradations.as_slice() else {
         panic!("{report:?}");
     };
@@ -1228,7 +1229,12 @@ fn a_match_on_a_value_of_unknown_type_does_not_fail_the_compile() {
     assert_eq!(degradation.code, "IN3001");
     assert!(!degradation.reachable);
     assert!(
-        degradation.reason.contains("unsupported match pattern"),
+        degradation
+            .reason
+            .contains("unsupported throw payload type")
+            || degradation
+                .reason
+                .contains("missing struct initializer layout"),
         "{degradation:?}"
     );
     fs::remove_file(&path).unwrap();
@@ -4650,6 +4656,13 @@ fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
 #[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn parse_base(value:&str)->i64 {
+                   if let Some(stripped)=value.strip_prefix("0x"){stripped.len() as i64}else{0}
+               }
+               fn main()->i64 {parse_base("0x10") + parse_base("10") + 40}"#,
+        ),
         (
             true,
             r#"fn unquote(t:&str) -> Option<&str> {

@@ -7080,11 +7080,13 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
 
     #[test]
     fn a_function_the_entry_cannot_reach_keeps_a_trap_instead_of_failing_the_module() {
-        use crate::compiler::rust_front::parse_rust_source;
-        // The match pattern of `parse_base` has no lowering on this backend.
-        let refused = "fn parse_base(value:&str)->i64{if let Some(stripped)=value.strip_prefix(\"0x\"){stripped.len() as i64}else{0}}";
-        let module = parse_rust_source(&format!("{refused}fn main()->i64{{42}}")).unwrap();
-        let result = lower_jit_module(&module, "main").unwrap();
+        use crate::in_lang_parse::parse_in_source;
+        // Keep an unlowered variant pattern at the backend boundary. Rust's
+        // strip_prefix now resolves Some before native lowering.
+        let refused =
+            "fn parse_base()->Int { match 5 { Some(_) {return 1;} _ {return 0;} } return 0; }";
+        let unused = parse_in_source(&format!("{refused}\nfn main()->Int{{return 42;}}")).unwrap();
+        let result = lower_jit_module(&unused, "main").unwrap();
         let [degradation] = result.degradations.as_slice() else {
             panic!("{:?}", result.degradations)
         };
@@ -7094,9 +7096,17 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
             "{degradation:?}"
         );
         assert!(!degradation.reachable, "{degradation:?}");
+        let (_, offset) = result
+            .exports
+            .iter()
+            .find(|(name, _)| name == "parse_base")
+            .unwrap();
+        assert!(result.code[*offset as usize..].starts_with(&[0x0f, 0x0b])); // UD2
         // Reached from the entry, the same trap is marked as reachable.
-        let module =
-            parse_rust_source(&format!("{refused}fn main()->i64{{parse_base(\"0x10\")}}")).unwrap();
+        let module = parse_in_source(&format!(
+            "{refused}\nfn main()->Int{{return parse_base();}}"
+        ))
+        .unwrap();
         let result = lower_jit_module(&module, "main").unwrap();
         assert!(
             result.degradations.iter().any(|degradation| {
@@ -7106,20 +7116,15 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
             result.degradations
         );
         // The entry itself has no trap to fall back on and must lower.
-        let module = parse_rust_source(
-            "fn main()->i64{if let Some(stripped)=\"0x\".strip_prefix(\"0x\"){stripped.len() as i64}else{0}}",
-        )
-        .unwrap();
         assert!(
-            lower_jit_module(&module, "main")
+            lower_jit_module(&unused, "parse_base")
                 .err()
                 .is_some_and(|reason| reason.contains("unsupported match pattern"))
         );
         // An image or executable written to a file holds every function, so
         // it still refuses one that cannot be lowered.
-        let module = parse_rust_source(&format!("{refused}fn main()->i64{{42}}")).unwrap();
         assert!(
-            lower_module(&module, "main")
+            lower_module(&unused, "main")
                 .err()
                 .is_some_and(|reason| reason.contains("unsupported match pattern"))
         );
