@@ -164,6 +164,31 @@ fn reported(text: &str) -> Option<(&str, &str, &str, &str)> {
     Some((abi, params, ret, name.strip_suffix('}')?))
 }
 
+/// Cargo's output without the escape sequences that color it. A diagnostic
+/// that Cargo colors keeps its words between them.
+fn plain(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\x1b') {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if rest.starts_with('[') {
+            // Parameters follow the bracket, and a byte from `@` to `~` ends it.
+            rest = &rest[1..];
+            match rest.find(|byte| ('\x40'..='\x7e').contains(&byte)) {
+                Some(end) => rest = &rest[end + 1..],
+                None => break,
+            }
+        } else if !rest.is_empty() {
+            let mut characters = rest.chars();
+            characters.next();
+            rest = characters.as_str();
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
 /// Every export whose signature rustc named in a diagnostic.
 fn reported_all(diagnostics: &str) -> Vec<(&str, &str, &str, &str)> {
     const FOUND: &str = "found fn item `";
@@ -754,7 +779,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
                     "Cargo did not build the Rust dependencies of `{}`: {}",
                     self.manifest.name, output.status
                 ),
-                diagnostics: String::from_utf8_lossy(&output.stderr).into_owned(),
+                diagnostics: plain(&String::from_utf8_lossy(&output.stderr)),
             });
         }
         Ok((profile.join("libin_package_deps.a"), output.stdout))
@@ -1032,6 +1057,15 @@ mod tests {
         }
         // A result that is not the declared one does not match either.
         assert_eq!(Stated::learned(reported[2], 0, &release), None);
+        // Cargo colors a diagnostic when a terminal or a host asks for it.
+        let colored = " \x1b[2m--> \x1b[0m\x1b[32mlib.rs\x1b[0m\x1b[2m:\x1b[0m\x1b[32m6\x1b[0m\x1b[2m:\x1b[0m\x1b[32m45\x1b[0m\n\
+                     \x1b[1m\x1b[35m= note\x1b[0m\x1b[1m: expected fn pointer `unsafe extern \"C\" fn(i64) -> i64`\x1b[0m\n\
+                     \x1b[1m          found \x1b[0m\x1b[1mfn item\x1b[0m `extern \"C\" fn(i64, i64) -> i64 {fixture_add}`\n";
+        assert_eq!(plain(colored).lines().next(), Some(" --> lib.rs:6:45"));
+        assert_eq!(
+            reported_all(&plain(colored))[0],
+            ("C", "i64, i64", "i64", "fixture_add")
+        );
     }
 
     #[test]
