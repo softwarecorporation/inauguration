@@ -2264,7 +2264,10 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
     if expr.kind() == "composite_literal"
         && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
     {
-        return super::go::composite_literal(src, expr);
+        return Some(
+            super::go::composite_literal(src, expr)
+                .unwrap_or_else(|| refused_expr("unsupported Go composite literal")),
+        );
     }
     if expr.kind() == "print_intrinsic" {
         let inner = expr.named_child(0)?;
