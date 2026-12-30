@@ -2850,6 +2850,14 @@ impl TypeChecker {
                                 expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
                             };
                         }
+                        // Staging a range receiver can spill the pattern too. Keep
+                        // the character's UTF-8 spelling borrowed across that spill.
+                        if name.starts_with(core_ir::RUST_CHAR_PATTERN) {
+                            args[1] = Expr::Unary {
+                                op: rust_references::SHARED_VALUE.into(),
+                                expr: Box::new(std::mem::replace(&mut args[1], Expr::UnitLit)),
+                            };
+                        }
                         args.push(Expr::BoolLit(method == "rsplit_once"));
                         *name = helper.into();
                     }

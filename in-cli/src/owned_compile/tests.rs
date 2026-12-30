@@ -4850,6 +4850,23 @@ fn rust_and_then_preserves_borrowed_strip_results_for_format() {
 }
 
 #[test]
+fn rust_find_borrows_range_receivers_for_search() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn locate(inner:&str,pos:usize)->usize{
+               let rest=&inner[pos..];
+               let Some(rel)=rest.find("fn ") else{return 0;};
+               let start=pos+rel;
+               let Some(open)=inner[start..].find('{') else{return 0;};
+               start+open
+           }
+           fn main()->i64{
+               locate("π fn x{",2) as i64+35
+           }"#,
+    )]);
+}
+
+#[test]
 fn rust_str_find_propagates_byte_offsets_and_absence() {
     check_rust_execution_cases(&[
         (
