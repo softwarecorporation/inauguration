@@ -1068,6 +1068,52 @@ fn ast_expr_statement(
     if kind_in(expr, shape.assignment_kinds) {
         return ast_assignment(src, expr, shape, locals);
     }
+    // In statement position the prefix and postfix results are both unused.
+    // Only a bare local can safely be read and written without a second evaluation.
+    if matches!(
+        expr.kind(),
+        "update_expression"
+            | "prefix_unary_expression"
+            | "postfix_unary_expression"
+            | "postfix_expression"
+            | "unary_expression"
+    ) && let Some(op) = expr
+        .children(&mut expr.walk())
+        .find_map(|token| match token.kind() {
+            "++" => Some("+"),
+            "--" => Some("-"),
+            _ => None,
+        })
+        && [
+            ParserId::Java,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Dart,
+        ]
+        .into_iter()
+        .filter_map(try_lang_for)
+        .any(|lang| lang == *expr.language())
+    {
+        let mut cursor = expr.walk();
+        let Some(mut target) = expr.named_children(&mut cursor).find(|n| !n.is_extra()) else {
+            return Some(refused_stmt(expr.kind()));
+        };
+        if target.kind() == "assignable_expression" && target.named_child_count() == 1 {
+            target = target.named_child(0)?;
+        }
+        if target.kind() != "identifier" {
+            return Some(refused_stmt(expr.kind()));
+        }
+        let name = node_txt(src, target);
+        return Some(Stmt::Assign(
+            name.into(),
+            Expr::Binary {
+                op: op.into(),
+                lhs: Box::new(Expr::Ident(name.into())),
+                rhs: Box::new(Expr::IntLit(1)),
+            },
+        ));
+    }
     ast_expr(src, expr, shape).map(Stmt::Expr)
 }
 

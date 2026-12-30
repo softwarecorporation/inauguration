@@ -65,6 +65,53 @@ fn polyglot_arithmetic_precedence() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_standalone_updates() {
+    check_integer_answers(&[
+        (
+            "increment.java",
+            "class Sample { static int answer() { int x = 13; x++; return x; } }\n",
+            14,
+        ),
+        (
+            "decrement.java",
+            "class Sample { static int answer() { int x = 13; --x; return x; } }\n",
+            12,
+        ),
+        (
+            "increment.groovy",
+            "class Sample { static int answer() { int x = 13; x++; return x } }\n",
+            14,
+        ),
+        (
+            "decrement.groovy",
+            "class Sample { static int answer() { int x = 13; --x; return x } }\n",
+            12,
+        ),
+        (
+            "increment.cs",
+            "class Program { public static int answer() { int x = 13; x++; return x; } }\n",
+            14,
+        ),
+        (
+            "decrement.cs",
+            "class Program { public static int answer() { int x = 13; --x; return x; } }\n",
+            12,
+        ),
+        (
+            "increment.dart",
+            "int answer() { int x = 13; x++; return x; }\n",
+            14,
+        ),
+        (
+            "decrement.dart",
+            "int answer() { int x = 13; --x; return x; }\n",
+            12,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(
