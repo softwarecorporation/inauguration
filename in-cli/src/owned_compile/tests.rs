@@ -20058,3 +20058,78 @@ fn main() -> Int { return 1; }
     }
     fs::remove_dir_all(workspace).unwrap();
 }
+
+/// Link a program of a package with local crates, as `in build` does. Returns
+/// the executable, or the complaint of the compiler or of the linker.
+fn host_link(crates: &[(&str, &str)], program: &str) -> Result<PathBuf, String> {
+    let folder = temp_path("hosted-rust-package");
+    let _ = fs::remove_dir_all(&folder);
+    let mut manifest = String::from("name: sample\nversion: 0.1.0\ndependencies:\n");
+    for (name, source) in crates {
+        fs::create_dir_all(folder.join(name).join("src")).unwrap();
+        fs::write(
+            folder.join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(folder.join(name).join("src/lib.rs"), source).unwrap();
+        manifest +=
+            &format!("  {name}:\n    kind: rust\n    version: 0.1.0\n    source: path:./{name}\n");
+    }
+    fs::write(folder.join("inauguration.package"), manifest).unwrap();
+    let source = folder.join("main.in");
+    fs::write(&source, program).unwrap();
+    let out = folder.join("demo");
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source)?;
+    let package = package.ok_or("the package depends on no crate of Rust")?;
+    let mut request = default_request(source, CompileTarget::Native, Some("main"), None);
+    let lock = package.prepare(&mut request)?;
+    let report = compile_owned(&request);
+    if !report.success {
+        return Err(report.error.or(report.reason).unwrap_or_default());
+    }
+    package.link(
+        &lock,
+        &out,
+        false,
+        &report.wide_externs,
+        &report.extern_declarations,
+    )?;
+    Ok(out)
+}
+
+#[test]
+fn hosted_link_refuses_a_symbol_that_two_dependencies_export() {
+    let first = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 11 }\n";
+    let second = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 42 }\n";
+    let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n";
+    let error = host_link(&[("first", first), ("second", second)], program)
+        .err()
+        .expect("a binding cannot choose between two exports of `shared`");
+    assert!(error.contains("defines `shared` twice"), "{error}");
+}
+
+#[test]
+fn hosted_link_refuses_a_binding_whose_export_has_another_arity() {
+    let export = "#[no_mangle]\npub extern \"C\" fn rust_add(x: i64, y: i64) -> i64 { x + y }\n";
+    let program =
+        "extern c fn rust_add(x: Int) -> Int;\nfn main() -> Int { return rust_add(19); }\n";
+    let error = host_link(&[("adder", export)], program)
+        .err()
+        .expect("a binding of one argument cannot call an export of two");
+    assert!(
+        error.contains("export `rust_add` of dependency `adder` does not match its binding"),
+        "{error}"
+    );
+}
+
+#[test]
+fn hosted_link_checks_each_export_and_runs_a_matching_program() {
+    let plain = "#[no_mangle]\npub extern \"C\" fn answer(x: i64) -> i64 { x + 41 }\n";
+    let unwinding = "#[no_mangle]\npub extern \"C-unwind\" fn again(x: u64) -> u64 { x }\n";
+    let program = "extern c fn answer(x: Int) -> Int;\nextern c fn again(x: Int) -> Int;\nfn main() -> Int { return answer(again(1)); }\n";
+    let executable = host_link(&[("first", plain), ("second", unwinding)], program).unwrap();
+    let status = std::process::Command::new(&executable).status().unwrap();
+    fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+    assert_eq!(status.code(), Some(42));
+}
