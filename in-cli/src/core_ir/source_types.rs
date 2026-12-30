@@ -9,6 +9,14 @@ pub(crate) fn is_path(name: &str) -> bool {
     matches!(name, PATH | PATH_BUF)
 }
 
+pub(crate) fn path_view(typ: &Typ) -> bool {
+    let Typ::Named(name) = typ else { return false };
+    is_path(name)
+        || super::rust_references::decode(name).is_some_and(
+            |reference| matches!(reference.referent, Typ::Named(name) if is_path(&name)),
+        )
+}
+
 pub(crate) fn uses_string_storage(name: &str) -> bool {
     name == STR || is_path(name)
 }

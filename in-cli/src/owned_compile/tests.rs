@@ -4850,6 +4850,46 @@ fn rust_and_then_preserves_borrowed_strip_results_for_format() {
 }
 
 #[test]
+fn rust_format_displays_standard_paths_without_normalizing() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn render(label:&str,path:&Path)->String {format!("{label} mismatch for {}",path.display())}
+               fn main()->i64{
+                   if render("checksum",Path::new("dir//π file"))=="checksum mismatch for dir//π file"{42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::Path;
+               fn show(p:&Path)->String{format!("{}",p.display())}
+               fn main()->i64{let base=||Path::new(".");if show(base())=="."{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=format!("{}","file".display());42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=format!("{}",std::path::Path::new("file"));42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=format!("{}",std::path::Path::new(1).display());42}"#,
+        ),
+        (
+            false,
+            r#"fn take(_: &str)->i64{42} fn main()->i64{take(std::path::Path::new("file"))}"#,
+        ),
+        (
+            false,
+            r#"fn take(p:&std::path::Path)->i64{let s=format!("{}",p.display());42} fn main()->i64{take("file")}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_find_borrows_range_receivers_for_search() {
     check_rust_execution_cases(&[(
         true,

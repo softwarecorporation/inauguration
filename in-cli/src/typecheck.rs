@@ -1106,7 +1106,7 @@ impl TypeChecker {
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
         )?;
-        if inferred_snapshot {
+        if inferred_snapshot || returns.iter().any(crate::core_ir::source_types::path_view) {
             // Canonical carriers erase both borrowed results and integer widths.
             let typ = returns.first()?;
             return returns
@@ -2706,6 +2706,15 @@ impl TypeChecker {
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.
                 if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
+                {
+                    *expr = args.remove(0);
+                } else if let [Expr::Call { callee, args }] = args.as_mut_slice()
+                    && matches!(callee.as_ref(), Expr::Ident(method) if core_ir::receiver_name(method) == Some("display"))
+                    && let [path] = args.as_slice()
+                    && self
+                        .expr_type(path, facts, env)
+                        .as_ref()
+                        .is_some_and(core_ir::source_types::path_view)
                 {
                     *expr = args.remove(0);
                 } else {
@@ -6256,6 +6265,12 @@ impl TypeChecker {
                     }
                 };
                 Some(crate::core_ir::rust_arrays::typ(element, length))
+            }
+            Expr::Unary { op, .. } if op == crate::core_ir::rust_references::PATH_VIEW => {
+                crate::core_ir::rust_references::value_type(
+                    crate::core_ir::rust_references::SHARED_VALUE,
+                    Typ::Named(crate::core_ir::source_types::PATH.into()),
+                )
             }
             Expr::Unary { op, expr }
                 if op == crate::core_ir::rust_references::SHARED_VALUE

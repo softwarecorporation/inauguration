@@ -878,10 +878,15 @@ pub(crate) fn destination_failure(
         } else {
             reference(actual).is_some_and(|src| {
                 dst.mutable && !src.mutable
+                    || matches!(&src.referent, Typ::Named(name) if super::source_types::is_path(name))
                     || dst.referent == Typ::String
                         && matches!(src.referent, Typ::Named(name) if name == super::source_types::STR)
             })
         }
+    } else if reference(expected).is_some_and(
+        |dst| matches!(&dst.referent, Typ::Named(name) if super::source_types::is_path(name)),
+    ) {
+        super::string_view(actual)
     } else {
         text_option(expected)
             && reference(expected).is_none_or(|dst| {
