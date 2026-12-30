@@ -2380,7 +2380,7 @@ fn rust_slice_extension_preserves_the_source_and_updates_the_owner() {
             true,
             "fn main()->i64{let mut v=Vec::<f64>::with_capacity(1);v.push(-8.25);
                  v.extend_from_slice(&[0.5,7.0,42.75]);
-                 if v[0]==-8.25 && v[1]==0.5 && v[2]==7.0 {v[3] as i64}else{2}}",
+                 if v[0]==-8.25 && v[1]==0.5 && v[2]==7.0 && v[3]==42.75 {42}else{2}}",
         ),
         (
             true,
@@ -3905,7 +3905,7 @@ fn rust_direct_record_results_transfer_success_and_discard_only_the_error() {
                    let b = match rewrap(Some(String::from("rp"))) { Ok(v) => if v.dual { 11 } else { 1 }, Err(_) => 3 };
                    let c = match load(None) { Ok(n) => n, Err(_) => 4 };
                    let d = match load(Some(String::from("rp"))) { Ok(n) => n, Err(_) => 5 };
-                   a + b + c + d
+                   if a == 9 && b == 11 && c == 10 && d == 12 { 42 } else { 0 }
                }"#,
         ),
         (
@@ -4059,6 +4059,20 @@ fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
 #[test]
 fn rust_checked_string_errors_keep_the_conversion_and_propagation_boundaries() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn next(n:u8)->Result<u8,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow".to_string())?;Ok(b)
+               }
+               fn main()->i64{match next(255){Ok(_)=>0,Err(msg)=>if msg=="overflow"{42}else{1}}}"#,
+        ),
+        (
+            false,
+            r#"fn next(n:u8)->Result<u8,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow"tag.to_string())?;Ok(b)
+               }
+               fn main()->i64{match next(255){Ok(_)=>0,Err(msg)=>if msg=="overflow"{42}else{1}}}"#,
+        ),
         (
             false,
             r#"fn byte(n:usize)->Result<u8,String>{

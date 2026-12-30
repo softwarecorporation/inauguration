@@ -4630,7 +4630,7 @@ fn step(a: f32, b: f32) -> f32 {
             crate::native_emit::x86_64_lower::lower_native_module(&native, "main")
                 .err()
                 .unwrap()
-                .contains("vector clone requires the 64-bit JIT runtime")
+                .contains("Rust slices require hosted 64-bit sequence storage")
         );
         let declared = crate::compiler::rust_front::parse_rust_source("fn clone(items: Vec<i64>) -> Vec<i64> { return items; } fn main() -> i64 { let items: Vec<i64> = vec![42]; let copied: Vec<i64> = items.clone(); return copied[0]; }").unwrap();
         let declared =
