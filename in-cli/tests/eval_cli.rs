@@ -37,6 +37,16 @@ fn check_refused(file: &str, source: &str) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_octal_index_binding() {
+    check_integer_answers(&[(
+        "octal-index.go",
+        "package main\nfunc answer() int { a := []int{0,1,2,3,4,5,6,7,81}; i := 010; return a[i] }\n",
+        81,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_unproven_collection_indices() {
     check_refused(
         "bounds.java",

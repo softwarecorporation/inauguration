@@ -35,7 +35,7 @@ const GO_AST: AstShape = AstShape {
     number_decoder: Some(go_integer),
 };
 
-fn go_integer(raw: &str) -> Option<Expr> {
+pub(super) fn go_integer(raw: &str) -> Option<Expr> {
     let digits = raw.replace('_', "").to_ascii_lowercase();
     let (digits, radix) = if let Some(s) = digits.strip_prefix("0x") {
         (s, 16)
