@@ -1095,7 +1095,7 @@ impl Lowering<'_> {
             && let Expr::Ident(name) = callee.as_ref()
             && let Some(
                 method @ ("strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "trim"
-                | "get" | "first" | "len"),
+                | "get" | "first" | "len" | "find"),
             ) = crate::core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN))
             && let [receiver, rest @ ..] = args.as_mut_slice()
@@ -1115,6 +1115,9 @@ impl Lowering<'_> {
                     Carrier::Integer("#rust-integer-usize".into())
                 }
                 (Carrier::SharedSlice(item), "get" | "first") => Carrier::Owned(Some(item)),
+                (Carrier::Text(_), "find") if rest.len() == 1 => {
+                    Carrier::Owned(Some(Typ::Named("#rust-integer-usize".into())))
+                }
                 (Carrier::Text(_), "trim") => Carrier::Text(rust_references::shared_str()),
                 (Carrier::Text(_), "split_once" | "rsplit_once") => {
                     Carrier::Owned(Some(rust_options::split_pair()))

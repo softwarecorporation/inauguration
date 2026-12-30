@@ -4850,6 +4850,37 @@ fn rust_and_then_preserves_borrowed_strip_results_for_format() {
 }
 
 #[test]
+fn rust_str_find_propagates_byte_offsets_and_absence() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn offset(line:&str)->Option<usize>{
+                   let rest=line.strip_prefix("sil ")?;
+                   let at=rest.find('@')?;
+                   Some(at+1)
+               }
+               fn main()->i64{
+                   let n=match offset("sil π@@"){Some(i)=>i as i64,None=>0};
+                   if offset("sil missing").is_none() && offset("@").is_none(){n+39}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn position(s:&str,p:&str)->Option<usize>{s.find(p)}
+               fn main()->i64{
+                   let n=match position("αββ","β"){Some(i)=>i as i64,None=>9};
+                   match position("",""){Some(i)=>n+40+i as i64,None=>0}
+               }"#,
+        ),
+        (false, r#"fn main()->i64{let bad="abc".find(1);42}"#),
+        (
+            false,
+            r#"fn bad(s:&str)->Option<u32>{s.find('a')}fn main()->i64{let x=bad("a");42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
         (

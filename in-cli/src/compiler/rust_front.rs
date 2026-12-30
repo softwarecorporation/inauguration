@@ -6345,6 +6345,7 @@ fn lower_expr_with_types_inner(
             let pattern = m.method == "starts_with"
                 || m.method == "ends_with"
                 || m.method == "contains"
+                || m.method == "find"
                 || m.method == "strip_prefix"
                 || m.method == "strip_suffix"
                 || m.method == "split_once"
