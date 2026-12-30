@@ -360,6 +360,29 @@ fn rust_text_scrutinees_borrow_string_receivers() {
 }
 
 #[test]
+fn rust_text_scrutinee_bindings_keep_the_string_owner_borrowed() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            r#"fn main()->i64 { let s=String::from("ab"); match s.as_str() { ""=>0, text=>{ let moved=s; text.len() as i64+40 } } }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let s=String::from("ab");
+                   let r=match s.as_str(){ ""=>0, text=>text.len() as i64 };
+                   let moved=s;
+                   r+moved.len() as i64+38
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let s=String::new();let r=match s.as_str(){""=>40,_=>1};r+s.len() as i64}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
     check_rust_execution_cases(&[
         (
