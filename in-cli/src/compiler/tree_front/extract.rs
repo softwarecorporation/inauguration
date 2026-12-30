@@ -1105,16 +1105,86 @@ fn ast_expr_statement(
             return Some(refused_stmt(expr.kind()));
         }
         let name = node_txt(src, target);
-        return Some(Stmt::Assign(
-            name.into(),
-            Expr::Binary {
-                op: op.into(),
-                lhs: Box::new(Expr::Ident(name.into())),
-                rhs: Box::new(Expr::IntLit(1)),
-            },
-        ));
+        let value = Expr::Binary {
+            op: op.into(),
+            lhs: Box::new(Expr::Ident(name.into())),
+            rhs: Box::new(Expr::IntLit(1)),
+        };
+        return Some(Stmt::Assign(name.into(), update_value(src, target, value)));
     }
     ast_expr(src, expr, shape).map(Stmt::Expr)
+}
+
+// Recover the storage width before the front erases it to Core Int.
+fn update_value(src: &[u8], target: Node<'_>, value: Expr) -> Expr {
+    let Some(parser) = [ParserId::Java, ParserId::CSharp, ParserId::Go]
+        .into_iter()
+        .find(|id| try_lang_for(*id).as_ref() == Some(&*target.language()))
+    else {
+        return value;
+    };
+    let name = node_txt(src, target);
+    let mut node = target;
+    let mut ty = None;
+    while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "block" | "statement_list") {
+            while let Some(prev) = node.prev_named_sibling() {
+                node = prev;
+                let decl = match prev.kind() {
+                    "local_variable_declaration" => prev,
+                    "local_declaration_statement" => {
+                        first_named(prev, "variable_declaration").unwrap_or(prev)
+                    }
+                    "var_declaration" => first_named(prev, "var_spec").unwrap_or(prev),
+                    "short_var_declaration"
+                        if prev
+                            .child_by_field_name("left")
+                            .is_some_and(|n| node_txt(src, n) == name) =>
+                    {
+                        return value;
+                    }
+                    _ => continue,
+                };
+                let binding = first_named(decl, "variable_declarator").unwrap_or(decl);
+                if binding
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_txt(src, n) == name)
+                {
+                    ty = decl.child_by_field_name("type");
+                    break;
+                }
+            }
+        }
+        if ty.is_some() {
+            break;
+        }
+        if let Some(params) = parent.child_by_field_name("parameters") {
+            ty = params
+                .named_children(&mut params.walk())
+                .find(|param| {
+                    param
+                        .children_by_field_name("name", &mut param.walk())
+                        .any(|n| node_txt(src, n) == name)
+                })
+                .and_then(|param| param.child_by_field_name("type"));
+            break;
+        }
+        node = parent;
+    }
+    let op = match (parser, ty.map(|n| node_txt(src, n))) {
+        (ParserId::Java | ParserId::CSharp, Some("int")) => "int-cast-i32",
+        (ParserId::Go, Some("int8")) => "int-cast-i8",
+        (ParserId::Go, Some("uint8" | "byte")) => "int-cast-u8",
+        (ParserId::Go, Some("int16")) => "int-cast-i16",
+        (ParserId::Go, Some("uint16")) => "int-cast-u16",
+        (ParserId::Go, Some("int32" | "rune")) => "int-cast-i32",
+        (ParserId::Go, Some("uint32")) => "int-cast-u32",
+        (ParserId::Go, Some("uint" | "uint64" | "uintptr")) => {
+            return refused_expr("unsigned Go assignment");
+        }
+        _ => return value,
+    };
+    crate::core_ir::integer_cast_expr(value, op).expect("known storage width")
 }
 
 pub(super) fn unsupported_body_stmt() -> Stmt {
@@ -1484,7 +1554,10 @@ fn ast_assignment(
                 compound_value(src, operator, left, right, shape)
             };
             if let Some(value) = value {
-                return Some(Stmt::Assign(node_txt(src, left).into(), value));
+                return Some(Stmt::Assign(
+                    node_txt(src, left).into(),
+                    update_value(src, left, value),
+                ));
             }
         }
         return Some(refused_stmt(expr.kind()));
