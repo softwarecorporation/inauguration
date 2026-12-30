@@ -25,6 +25,7 @@ enum Carrier {
     },
     MappedError,
     SharedSlice(Typ),
+    Record(String),
     Integer(String),
     Boolean,
     Text(Typ),
@@ -1291,14 +1292,27 @@ impl Lowering<'_> {
         crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
             self.expression(child, locals);
         });
-        if let Expr::StructInit { name, .. } = expr
-            && collections::result_fields(name).is_some()
-        {
-            return Carrier::from_type(&Typ::Named(name.clone()));
+        if let Expr::StructInit { name, .. } = expr {
+            if collections::result_fields(name).is_some() {
+                return Carrier::from_type(&Typ::Named(name.clone()));
+            }
+            return Carrier::Record(name.clone());
         }
-        if let Expr::Call { callee, .. } = expr
+        if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
         {
+            if let [Expr::Ident(local)] = args.as_slice()
+                && let Some(Carrier::Record(owner)) = locals.get(local)
+                && let Some(method) = crate::core_ir::receiver_name(name)
+                && let Some(frame) = type_aliases::current()
+                && let Some(source) = frame.getter_result(owner, method)
+                && source_result(&source).is_none()
+                && let Some(runtime) = collections::storage(&source)
+                && let Carrier::Owned(Some(payload)) = Carrier::from_type(&runtime)
+                && rust_options::copy_scalar(&payload)
+            {
+                return Carrier::Owned(Some(payload));
+            }
             if matches!(name.as_str(), rust_options::SOME | rust_options::NONE)
                 || integer_try::produces_option(name)
             {

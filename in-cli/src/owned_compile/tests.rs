@@ -4127,6 +4127,12 @@ fn rust_result_ok_propagates_from_associated_calls_and_method_bodies() {
                impl Reader { fn read(&self)->Option<i64>{let value=parse(self.n).ok()?;Some(value)} }
                fn main()->i64{let r=Reader{n:42};let x:Option<i64>=r.read();x.unwrap_or(0)}"#,
         ),
+        (
+            false,
+            r#"struct Reader { n:i64 }
+               impl Reader { fn read(&self)->Result<Option<i64>,i64>{Ok(Some(self.n))} }
+               fn main()->i64{let r=Reader{n:42};let x:Option<i64>=r.read();x.unwrap_or(0)}"#,
+        ),
     ]);
 }
 
