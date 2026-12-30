@@ -99,6 +99,16 @@ fn polyglot_typescript_const_updates() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_typescript_update_precision() {
+    check_diagnostic(
+        "precision.ts",
+        "function answer(): number { let x = 9007199254740992; x++; return x; }",
+        "Number",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_arithmetic_precedence() {
     check_integer_answers(&[
         (
