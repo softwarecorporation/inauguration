@@ -10,6 +10,17 @@ use std::collections::HashMap;
 use tree_sitter::Node;
 
 pub(super) fn extract_ts_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    // The integer backend must not distinguish literals that round to the same Number.
+    let mut numbers = Vec::new();
+    collect_kinds(root, &["number"], &mut numbers);
+    for number in numbers {
+        let raw = node_txt(src, number);
+        if let Some(n) = super::extract::java_int_literal(raw)
+            && n as f64 as i128 != i128::from(n)
+        {
+            return Err(format!("TypeScript integer {raw} is not exact as a Number"));
+        }
+    }
     let mut decls = Vec::new();
 
     let mut defaults = HashMap::new();

@@ -75,6 +75,15 @@ fn polyglot_go_composite_element_types() {
 }
 
 #[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_inexact_numbers() {
+    check_refused(
+        "strict.ts",
+        "function answer(): number { if (9007199254740992 === 9007199254740993) return 7; return 3; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {
