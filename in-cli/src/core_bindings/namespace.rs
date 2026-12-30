@@ -1026,6 +1026,39 @@ mod tests {
     }
 
     #[test]
+    fn qualified_trait_forwarding_selects_the_borrowed_implementation() {
+        let source = r#"
+            struct Row { n: i64 }
+            trait Read { fn read(&mut self) -> i64; }
+            impl Read for &Row { fn read(&mut self) -> i64 { self.n } }
+            impl Read for Row { fn read(&mut self) -> i64 { (&*self).read() } }
+            fn invalid(row: &Row) -> i64 { row.read() }
+        "#;
+        let mut artifact =
+            crate::compiler::rust_front::parse_rust_artifact_source(source, "dep").unwrap();
+        qualify_module_artifact(&mut artifact, "dep::io").unwrap();
+        let module = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &artifact.semantic,
+        );
+        let mut calls = HashSet::new();
+        for decl in &module.decls {
+            if let Decl::Function { name, body, .. } = decl
+                && name == "dep::io::Row::Read::read"
+            {
+                super::super::reserve_body(body, &mut calls);
+            }
+        }
+        assert!(calls.contains("dep::io::&Row::Read::read"), "{calls:?}");
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
+        assert!(
+            !proofs.contains_key("dep::io::Row::Read::read"),
+            "{proofs:?}"
+        );
+        assert!(proofs["dep::io::invalid"].is_invalid());
+    }
+
+    #[test]
     fn prequalified_nested_trait_method_names_keep_owner_schema_and_helpers() {
         let source = "mod child {pub struct Thing {pub x:i64} pub trait Read {fn read(&self)->i64;} fn helper()->i64 {20} impl Read for Thing {fn read(&self)->i64 {helper()+self.x}}} fn main()->i64 {42}";
         let mut module = crate::compiler::rust_front::parse_rust_source(source).unwrap();

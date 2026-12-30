@@ -3853,8 +3853,15 @@ impl TypeChecker {
                         format!("method `{method}` requires a mutable receiver of type `{owner}`"),
                     ))
                 }
-                RankedProviders::Unique { target, .. } => {
-                    if crate::core_ir::rust_references::has_reference_proof(&receiver)
+                RankedProviders::Unique { target, adjustment } => {
+                    // The direct call must retain the autoref of the binding
+                    // (`&mut &Row`), not request mutable access to the record.
+                    if adjustment == 2 && facts.is_shared_record(&receiver) {
+                        args[0] = Expr::Unary {
+                            op: crate::core_ir::rust_references::MUTABLE_VALUE.into(),
+                            expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+                        };
+                    } else if crate::core_ir::rust_references::has_reference_proof(&receiver)
                         && matches!(facts.functions[target].0.first(), Some((_, Typ::Named(typ))) if typ == owner)
                         && matches!(facts.structs.get(owner).map(Vec::as_slice), Some([(field, Typ::Int)]) if field == "__discriminant")
                     {

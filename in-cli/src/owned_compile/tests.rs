@@ -1202,6 +1202,7 @@ fn rust_result_propagation_distinguishes_unresolved_operands_from_invalid_ones()
     let path = temp_path("result-propagation.rs");
     for (operand, live, valid) in [
         (r#"std::fs::read("x").map_err(|_|7u8)"#, false, true),
+        (r#"std::fs::read("x").map_err(|_|7u8)"#, true, false),
         ("char::from_digit(2,10).ok_or(7u8)", false, true),
         ("char::from_digit(2,10).ok_or(7u8)", true, false),
         ("false", false, false),

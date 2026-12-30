@@ -74,12 +74,14 @@ pub(crate) fn impl_module(scope: &str, is_type: impl Fn(&str) -> bool) -> &str {
         .split_once('<')
         .map_or(scope, |(base, _)| base.trim_end_matches("::"));
     loop {
-        if is_type(owner) {
-            return owner.rsplit_once("::").map_or("", |(module, _)| module);
+        let (parent, leaf) = owner.rsplit_once("::").unwrap_or(("", owner));
+        // `impl Read for &File` has a reference owner, not a nominal `&File` declaration.
+        if leaf.starts_with('&') || is_type(owner) {
+            return parent;
         }
-        let Some((parent, _)) = owner.rsplit_once("::") else {
+        if parent.is_empty() {
             return scope;
-        };
+        }
         owner = parent;
     }
 }
