@@ -1,6 +1,7 @@
 //! Link freestanding objects without a host CRT, libc or implicit libraries.
 use super::*;
 use crate::native_emit::{object::x86_object_bytes, x86_64_lower::X86_64CompileResult};
+use std::collections::{BTreeSet, HashMap};
 
 impl RustPackage {
     pub fn resolve_boot(source: &Path) -> Result<Option<Self>, String> {
@@ -21,41 +22,47 @@ impl RustPackage {
         &self,
         kernel: &X86_64CompileResult,
         table_size: usize,
+        declarations: &[ExternDeclaration],
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        self.link_freestanding(None, table_size, |_| {
+        let requested = requested(kernel);
+        self.link_freestanding(None, table_size, declarations, &requested, |_| {
             x86_object_bytes(kernel, &kernel.exports, true)
         })
     }
 
-    pub(crate) fn link_sci(&self, image: &mut X86_64CompileResult) -> Result<(), String> {
+    pub(crate) fn link_sci(
+        &self,
+        image: &mut X86_64CompileResult,
+        declarations: &[ExternDeclaration],
+    ) -> Result<(), String> {
         let base = image.codegen_base;
         if !base.is_multiple_of(16) {
             return Err("SCI package code requires a 16-byte aligned base".into());
         }
-        let (code, data) = self.link_freestanding(Some(base), 0, |symbols| {
-            // Leave non-archive calls as E8 placeholders for the SCI loader. Only
-            // the ELF linker sees relocations for calls the archive can satisfy.
-            let providers: std::collections::HashSet<_> = symbols
-                .lines()
-                .filter_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    let name = fields.next()?;
-                    matches!(fields.next(), Some("T" | "W")).then_some(name)
-                })
-                .collect();
-            let dynamic = image
-                .extern_calls
-                .extract_if(.., |(name, _)| !providers.contains(name.as_str()))
-                .collect();
-            let imports = image
-                .externs
-                .extract_if(.., |name| !providers.contains(name.as_str()))
-                .collect();
-            let object = x86_object_bytes(image, &image.exports, true)?;
-            image.extern_calls = dynamic;
-            image.externs = imports;
-            Ok(object)
-        })?;
+        let requested = requested(image);
+        let (code, data) = self.link_freestanding(
+            Some(base),
+            0,
+            declarations,
+            &requested,
+            |definitions: &Definitions| {
+                // Leave non-archive calls as E8 placeholders for the SCI loader.
+                // Only the ELF linker sees relocations for calls the archive can
+                // satisfy.
+                let dynamic = image
+                    .extern_calls
+                    .extract_if(.., |(name, _)| !definitions.contains_key(name))
+                    .collect();
+                let imports = image
+                    .externs
+                    .extract_if(.., |name| !definitions.contains_key(name))
+                    .collect();
+                let object = x86_object_bytes(image, &image.exports, true)?;
+                image.extern_calls = dynamic;
+                image.externs = imports;
+                Ok(object)
+            },
+        )?;
         image.code = code;
         image.data = data;
         Ok(())
@@ -65,7 +72,9 @@ impl RustPackage {
         &self,
         sci_base: Option<u64>,
         table_size: usize,
-        object: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+        declarations: &[ExternDeclaration],
+        requested: &BTreeSet<String>,
+        object: impl FnOnce(&Definitions) -> Result<Vec<u8>, String>,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let dir = self.location.root.join(if sci_base.is_some() {
             ".build/sci"
@@ -116,21 +125,14 @@ impl RustPackage {
         ])
         .arg(format!("--defsym=table_size={table_size}"))
         .args(["kernel.o", "--start-group"]);
-        let mut symbols = Vec::new();
+        let mut definitions = Definitions::new();
         if !self.crates.is_empty() {
-            let (archive, _) = self.build_crates(&lock, &dir, BOOT_TARGET, true)?;
-            if sci_base.is_some() {
-                symbols = run(binutils("nm")
-                    .args(["-g", "--defined-only", "-P"])
-                    .arg(&archive))?;
-            }
+            let (archive, _, found) =
+                self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations, requested)?;
+            definitions = found;
             ld.arg(archive);
         }
-        fs::write(
-            dir.join("kernel.o"),
-            object(&String::from_utf8_lossy(&symbols))?,
-        )
-        .map_err(io)?;
+        fs::write(dir.join("kernel.o"), object(&definitions)?).map_err(io)?;
         for (index, (name, dep)) in self.manifest.dependencies.iter().enumerate() {
             if sci_base.is_some() || dep.kind.as_deref() != Some("cpp") {
                 continue;
@@ -195,5 +197,269 @@ impl RustPackage {
         let data = section(".data")?;
         self.check_manifest()?;
         Ok((code, data))
+    }
+}
+
+/// An archive member that defines a symbol, with the dependency it came from.
+/// `None` marks the runtime or the generated crate, which no binding names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Provider {
+    pub(super) member: String,
+    pub(super) dependency: Option<usize>,
+}
+
+/// Every symbol the archive defines, by the members that define it.
+pub(super) type Definitions = HashMap<String, BTreeSet<Provider>>;
+
+fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
+    image
+        .extern_calls
+        .iter()
+        .map(|(name, _)| name.clone())
+        .chain(image.externs.iter().cloned())
+        .collect()
+}
+
+impl RustPackage {
+    pub(super) fn definitions(&self, symbols: &str, prefixed: bool) -> Definitions {
+        symbols
+            .lines()
+            .filter_map(|line| {
+                let (_, tail) = line
+                    .rsplit_once("]: ")
+                    .or_else(|| line.rsplit_once("): "))?;
+                let (_, member) = line.rsplit_once(['[', '('])?;
+                let mut fields = tail.split_whitespace();
+                let name = fields.next()?;
+                let name = if prefixed {
+                    name.strip_prefix('_').unwrap_or(name)
+                } else {
+                    name
+                };
+                matches!(fields.next(), Some("T" | "W"))
+                    .then(|| (name.to_owned(), self.provider(member)))
+            })
+            .fold(Definitions::new(), |mut definitions, (name, provider)| {
+                definitions.entry(name).or_default().insert(provider);
+                definitions
+            })
+    }
+
+    /// rustc names the units of a crate `<name>-<hash>.<name>.<hash>-cgu.<n>.rcgu.o`.
+    /// Units of one crate are one provider.
+    fn provider(&self, member: &str) -> Provider {
+        let stem = member.strip_suffix(".rcgu.o").unwrap_or(member);
+        let stem = match stem.rsplit_once("-cgu.") {
+            Some((crate_stem, unit)) if unit.bytes().all(|byte| byte.is_ascii_digit()) => {
+                crate_stem
+            }
+            _ => stem,
+        };
+        let dependency = self.crates.iter().position(|dependency| {
+            let crate_name = dependency.name.replace('-', "_");
+            stem.strip_prefix(&format!("{crate_name}-"))
+                .is_some_and(|rest| {
+                    rest.len() > 16
+                        && rest.as_bytes()[16] == b'.'
+                        && rest[..16].bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        });
+        Provider {
+            member: stem.to_owned(),
+            dependency,
+        }
+    }
+
+    /// Build the generated crate as it stands, so that an unchanged program
+    /// links a cached archive. Its members tell which dependency exports each
+    /// symbol; a member that no dependency names comes from the runtime or from
+    /// the generated crate itself.
+    pub(super) fn checked_library(
+        &self,
+        lock: &File,
+        dir: &Path,
+        target: &str,
+        release: bool,
+        declarations: &[ExternDeclaration],
+        requested: &BTreeSet<String>,
+    ) -> Result<(PathBuf, Vec<u8>, Definitions), String> {
+        let standing = fs::read_to_string(dir.join("lib.rs")).ok();
+        let (archive, _) = match self.build_crates(lock, dir, target, release, None) {
+            Ok(built) => built,
+            // A binding that an earlier program declared may no longer hold.
+            Err(error) if standing.is_some() => self
+                .build_crates(lock, dir, target, release, Some(&[]))
+                .map_err(|_| error.message)?,
+            Err(error) => return Err(error.message),
+        };
+        // A freestanding archive holds ELF objects. The hosted library holds
+        // objects of the host, and macOS prefixes each of their symbols with
+        // an underscore.
+        let freestanding = target == BOOT_TARGET;
+        let nm = match (cfg!(target_os = "macos"), freestanding) {
+            (true, true) => "x86_64-linux-gnu-nm",
+            (true, false) => "/usr/bin/nm",
+            _ => "nm",
+        };
+        let listed = Command::new(nm)
+            .args(["-A", "-P", "-g", "--defined-only"])
+            .arg(&archive)
+            .output()
+            .map_err(|err| format!("run {nm} on {}: {err}", archive.display()))?;
+        if !listed.status.success() {
+            return Err(format!(
+                "{nm} could not list {}: {}",
+                archive.display(),
+                String::from_utf8_lossy(&listed.stderr)
+            ));
+        }
+        let definitions = self.definitions(
+            &String::from_utf8_lossy(&listed.stdout),
+            cfg!(target_os = "macos") && !freestanding,
+        );
+        // The linker takes one member for a symbol that two dependencies
+        // export, without a diagnostic. Refuse before the program is linked,
+        // naming each dependency.
+        for name in requested {
+            let Some(providers) = definitions.get(name) else {
+                continue;
+            };
+            let labels = providers
+                .iter()
+                .map(|provider| self.label(provider))
+                .collect::<BTreeSet<_>>();
+            if labels.len() > 1 {
+                return Err(format!(
+                    "Rust archive defines `{name}` twice: {}; a binding cannot choose between them",
+                    labels.into_iter().collect::<Vec<_>>().join(" and ")
+                ));
+            }
+        }
+        let required = self.required(&definitions, declarations);
+        for declaration in declarations {
+            let Some(providers) = definitions.get(&declaration.name) else {
+                continue;
+            };
+            if !providers
+                .iter()
+                .any(|provider| provider.dependency.is_some())
+            {
+                continue;
+            }
+            let scalars = declaration.params.iter().all(|typ| *typ == Typ::Int)
+                && matches!(declaration.ret, Typ::Int | Typ::Void);
+            if !scalars {
+                return Err(format!(
+                    "binding `{}` must take Int parameters and return Int or Void to call a function its Rust dependency exports",
+                    declaration.name
+                ));
+            }
+        }
+        for name in requested {
+            if definitions.get(name).is_some_and(|providers| {
+                providers
+                    .iter()
+                    .any(|provider| provider.dependency.is_some())
+            }) && !declarations
+                .iter()
+                .any(|declaration| declaration.name == *name)
+            {
+                return Err(format!(
+                    "Rust export `{name}` is called without a declaration that states its parameters and return"
+                ));
+            }
+        }
+        let (archive, messages) = self.stated_library(lock, dir, target, release, &required)?;
+        Ok((archive, messages, definitions))
+    }
+
+    /// Build the generated crate with a statement of each binding that names
+    /// an export of a dependency. The statement refers to the export with the
+    /// signature of that export, so that Cargo refuses to compile it when a
+    /// later export has another arity, types or calling convention.
+    fn stated_library(
+        &self,
+        lock: &File,
+        dir: &Path,
+        target: &str,
+        release: bool,
+        required: &[(usize, &ExternDeclaration)],
+    ) -> Result<(PathBuf, Vec<u8>), String> {
+        let build =
+            |stated: &[Stated<'_>]| self.build_crates(lock, dir, target, release, Some(stated));
+        // A library that already states these bindings keeps what it proved.
+        let library = fs::read_to_string(dir.join("lib.rs")).unwrap_or_default();
+        let mut stated = required
+            .iter()
+            .map(|&(dependency, declaration)| {
+                let export = format!("= dep{dependency}::{};", declaration.name);
+                library
+                    .lines()
+                    .find(|line| line.trim_end().ends_with(&export))
+                    .and_then(|line| Stated::remembered(line, dependency, declaration))
+                    .unwrap_or_else(|| Stated::assumed(dependency, declaration))
+            })
+            .collect::<Vec<_>>();
+        let failure = match build(&stated) {
+            Ok(built) => return Ok(built),
+            Err(failure) => failure,
+        };
+        // An export may take and return another of the types that hold an
+        // Int, or let a panic cross it. rustc has named each signature it
+        // could not coerce. State each one that matches its declaration.
+        let reported = reported_all(&failure.diagnostics);
+        let mut complaints = Vec::new();
+        for statement in &mut stated {
+            let declaration = statement.declaration;
+            let name = &declaration.name;
+            let dependency = &self.crates[statement.dependency].name;
+            let found = reported.iter().find(|(.., export)| *export == name);
+            match found.and_then(|found| Stated::learned(*found, statement.dependency, declaration)) {
+                Some(learned) => *statement = learned,
+                None => complaints.push(match found {
+                    Some((abi, params, ret, _)) => format!(
+                        "export `{name}` of dependency `{dependency}` does not match its binding: the export is `extern \"{abi}\" fn({params}) -> {ret}`"
+                    ),
+                    None => format!(
+                        "export `{name}` of dependency `{dependency}` does not match its binding"
+                    ),
+                }),
+            }
+        }
+        if !complaints.is_empty() {
+            return Err(complaints.join("\n"));
+        }
+        build(&stated).map_err(|failure| {
+            format!(
+                "a Rust export does not match its binding: {}",
+                failure.message
+            )
+        })
+    }
+
+    pub(super) fn label(&self, provider: &Provider) -> String {
+        provider
+            .dependency
+            .map(|index| format!("dependency `{}`", self.crates[index].name))
+            .unwrap_or_else(|| format!("archive member `{}`", provider.member))
+    }
+
+    /// Each declaration that names an export of a dependency, with that
+    /// dependency. The runtime and the generated crate have no item to check.
+    fn required<'a>(
+        &self,
+        definitions: &Definitions,
+        declarations: &'a [ExternDeclaration],
+    ) -> Vec<(usize, &'a ExternDeclaration)> {
+        declarations
+            .iter()
+            .filter_map(|declaration| {
+                definitions
+                    .get(&declaration.name)?
+                    .iter()
+                    .find_map(|provider| provider.dependency)
+                    .map(|dependency| (dependency, declaration))
+            })
+            .collect()
     }
 }
