@@ -32,8 +32,24 @@ const GO_AST: AstShape = AstShape {
     strict_args: false,
     binary_precedence: None,
     string_decoder: None,
-    number_decoder: None,
+    number_decoder: Some(go_integer),
 };
+
+fn go_integer(raw: &str) -> Option<Expr> {
+    let digits = raw.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = if let Some(s) = digits.strip_prefix("0x") {
+        (s, 16)
+    } else if let Some(s) = digits.strip_prefix("0b") {
+        (s, 2)
+    } else if let Some(s) = digits.strip_prefix("0o") {
+        (s, 8)
+    } else if digits.starts_with('0') {
+        (digits.as_str(), 8)
+    } else {
+        (digits.as_str(), 10)
+    };
+    i64::from_str_radix(digits, radix).ok().map(Expr::IntLit)
+}
 
 fn norm_go_type(raw: &str) -> Typ {
     match raw.trim() {
