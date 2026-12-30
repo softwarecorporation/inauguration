@@ -6,6 +6,7 @@
 //! object for the same target, links the two with `cc`, and an `extern c fn` of
 //! the program calls a function that a crate exports with a C interface.
 
+use crate::core_ir::{Decl, Typ, UnifiedModule};
 use crate::native_emit::NativeLinkage;
 use crate::owned_compile::{OwnedCompileRequest, OwnedEmit};
 use crate::package_manifest::{
@@ -57,6 +58,44 @@ pub fn depends_on_rust(source: &Path) -> bool {
                 .any(PackageDependency::is_rust)
         })
     })
+}
+
+/// A C function that the program declares. `params` and `ret` are its
+/// signature in the program, to compare with the export of a crate.
+pub(crate) struct ExternDeclaration {
+    name: String,
+    params: Vec<Typ>,
+    ret: Typ,
+}
+
+/// The declarations of a program that links its Rust dependencies. A
+/// declaration that names an export of a dependency is checked against it.
+pub(crate) fn extern_declarations(module: &UnifiedModule) -> Vec<ExternDeclaration> {
+    let mut declarations: Vec<ExternDeclaration> = Vec::new();
+    for decl in &module.decls {
+        let Decl::Function {
+            name,
+            params,
+            ret,
+            body,
+            ..
+        } = decl
+        else {
+            continue;
+        };
+        if body.is_empty()
+            && !declarations
+                .iter()
+                .any(|declaration| declaration.name == *name)
+        {
+            declarations.push(ExternDeclaration {
+                name: name.clone(),
+                params: params.iter().map(|(_, typ)| typ.clone()).collect(),
+                ret: ret.clone(),
+            });
+        }
+    }
+    declarations
 }
 
 /// The Rust dependencies of one package.
@@ -337,7 +376,12 @@ impl RustPackage {
 
     /// The source of that package's library. Each crate is named, so that Rust
     /// keeps the code of each one in the static library.
-    fn lib_source(&self) -> String {
+    ///
+    /// `required` names each binding of the program with the dependency whose
+    /// export it calls. The library refers to that export with the signature
+    /// the program declared, so that Cargo refuses another arity, another
+    /// type or another calling convention. An export takes and returns `i64`.
+    fn lib_source(&self, required: &[(usize, &ExternDeclaration)]) -> String {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
             writeln!(lib, "pub extern crate dep{index};").unwrap();
@@ -379,6 +423,20 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
                 )
                 .unwrap();
             }
+        }
+        for (index, declaration) in required {
+            let params = vec!["i64"; declaration.params.len()].join(", ");
+            let ret = if declaration.ret == Typ::Void {
+                "()"
+            } else {
+                "i64"
+            };
+            writeln!(
+                lib,
+                "const _: unsafe extern \"C\" fn({params}) -> {ret} = dep{index}::{};",
+                declaration.name
+            )
+            .unwrap();
         }
         lib
     }
@@ -454,6 +512,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         dir: &Path,
         target: &str,
         release: bool,
+        required: Option<&[(usize, &ExternDeclaration)]>,
     ) -> Result<(PathBuf, Vec<u8>), String> {
         let io = |err: std::io::Error| {
             format!(
@@ -463,13 +522,18 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
             )
         };
         let mut manifest = self.cargo_manifest();
-        let mut lib = self.lib_source();
+        // `None` keeps a library that an earlier program checked bindings in.
+        let keep_library = required.is_none();
+        let required = required.unwrap_or(&[]);
+        let mut lib = self.lib_source(required);
         if target == BOOT_TARGET {
             manifest.push_str("\n[profile.release]\npanic = \"abort\"\n");
             lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
         }
         for (file, text) in [("Cargo.toml", manifest.as_str()), ("lib.rs", lib.as_str())] {
-            if fs::read_to_string(dir.join(file)).ok().as_deref() != Some(text) {
+            let current = fs::read_to_string(dir.join(file)).ok();
+            let keep = keep_library && file == "lib.rs" && current.is_some();
+            if !keep && current.as_deref() != Some(text) {
                 fs::write(dir.join(file), text).map_err(io)?;
             }
         }
@@ -532,7 +596,8 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
     ) -> Result<(), String> {
         self.check_manifest()?;
         let dir = self.location.root.join(BUILD_DIR);
-        let (archive, messages) = self.build_crates(lock, &dir, host_target()?, release)?;
+        let (archive, messages) =
+            self.build_crates(lock, &dir, host_target()?, release, Some(&[]))?;
         let io = |err: std::io::Error| format!("link package `{}`: {err}", self.manifest.name);
         let flags = archive.with_file_name("native-static-libs");
         let libs =
@@ -701,7 +766,7 @@ mod tests {
                 "{HEAD}\n[dependencies.dep0]\npackage = \"adder\"\nversion = \"=0.1.0\"\npath = {path:?}\n"
             )
         );
-        assert_eq!(package.lib_source(), "pub extern crate dep0;\n");
+        assert_eq!(package.lib_source(&[]), "pub extern crate dep0;\n");
     }
 
     #[test]
@@ -720,9 +785,54 @@ mod tests {
             )
         );
         assert_eq!(
-            package.lib_source(),
+            package.lib_source(&[]),
             "pub extern crate dep0;\npub extern crate dep1;\npub extern crate dep2;\n"
         );
+    }
+
+    #[test]
+    fn the_library_states_each_binding_with_the_signature_the_program_declared() {
+        let (_folder, found) = package(ADDER);
+        let package = found.unwrap();
+        let declaration = |name: &str, params: &[Typ], ret: Typ| ExternDeclaration {
+            name: name.to_owned(),
+            params: params.to_vec(),
+            ret,
+        };
+        let add = declaration("fixture_add", &[Typ::Int, Typ::Int], Typ::Int);
+        let release = declaration("fixture_release", &[Typ::Int], Typ::Void);
+        assert_eq!(
+            package.lib_source(&[(0, &add), (0, &release)]),
+            "pub extern crate dep0;\nconst _: unsafe extern \"C\" fn(i64, i64) -> i64 = dep0::fixture_add;\nconst _: unsafe extern \"C\" fn(i64) -> () = dep0::fixture_release;\n"
+        );
+    }
+
+    #[test]
+    fn two_dependencies_that_export_one_symbol_are_two_providers() {
+        let (_folder, found) = package(&format!("{ADDER}{INUIT}"));
+        let package = found.unwrap();
+        let units = "deps.a[adder-cb415742e4180ea1.adder.df1b8d25a011a0e0-cgu.0.rcgu.o]: rust_add T 0 5\n\
+                      deps.a[adder-cb415742e4180ea1.adder.df1b8d25a011a0e0-cgu.1.rcgu.o]: shared W 0 5\n\
+                      deps.a[adder-cb415742e4180ea1.adder.df1b8d25a011a0e0.rcgu.o]: shared W 0 5\n\
+                      deps.a[inuit_abi-563a149f51e49905.inuit_abi.71de2edf2a0e2d2d-cgu.0.rcgu.o]: shared T 0 5\n\
+                      deps.a[in_package_deps-2ee5b2dce49a469c.in_package_deps.aaaa-cgu.0.rcgu.o]: in_bytes_adder_sum T 0 5\n\
+                      deps.a[compiler_builtins-ef64629c0e22717c.compiler_builtins.a9d37eaac892a4b3-cgu.283.rcgu.o]: memcpy W 0 2f\n\
+                      deps.a[adjust.o]: adjust T 0 5\n";
+        let definitions = package.definitions(units);
+        // Units of one crate are one provider; a hyphen in the name of a
+        // dependency becomes an underscore in the name rustc gives its crate.
+        let shared = definitions["shared"]
+            .iter()
+            .map(|provider| package.label(provider))
+            .collect::<Vec<_>>();
+        assert_eq!(shared, ["dependency `adder`", "dependency `inuit-abi`"]);
+        // The runtime, the generated crate and other objects have no item a
+        // binding could name.
+        for name in ["memcpy", "in_bytes_adder_sum", "adjust"] {
+            assert_eq!(definitions[name].len(), 1);
+            assert_eq!(definitions[name].first().unwrap().dependency, None);
+        }
+        assert_eq!(definitions["missing"].first(), None);
     }
 
     #[test]
