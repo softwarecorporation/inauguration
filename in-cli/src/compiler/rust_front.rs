@@ -5940,6 +5940,16 @@ fn lower_expr_with_types_inner(
                     target
                 } else if let Some(value) = enums::path_value(&scoped_path, call_target) {
                     return value;
+                } else if call_target
+                    && scoped_path.leading_colon.is_none()
+                    && scoped_path.segments.len() == 2
+                    && matches!(scoped_path.segments[0].arguments, syn::PathArguments::None)
+                    && let Some(module) =
+                        type_aliases::imported_module(&scoped_path.segments[0].ident)
+                {
+                    // Keep the crate anchor until all declarations are prefixed and
+                    // the normal function visibility check can validate the target.
+                    format!("crate::{module}::{}", scoped_path.segments[1].ident)
                 } else {
                     path
                 }

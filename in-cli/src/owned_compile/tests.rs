@@ -1597,6 +1597,31 @@ fn rust_box_as_ref_borrows_only_known_records() {
 }
 
 #[test]
+fn rust_grouped_module_imports_preserve_integer_parameter_widths() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "mod native { pub mod arch {
+                 pub struct Emitter;
+                 pub fn load_i64(_rd: u8, value: i64) -> i64 { value }
+             } }
+             mod lower {
+                 use crate::native::arch::{self, Emitter};
+                 pub fn emit() -> i64 { arch::load_i64(1, 0xffff_ffff) - 4294967253i64 }
+             }
+             fn main() -> i64 { lower::emit() }",
+        ),
+        (
+            false,
+            "mod native { pub mod arch { pub fn load(value: u16) -> i64 { 42 } } }
+             mod lower { use crate::native::arch::{self as op};
+                 pub fn emit() -> i64 { op::load(65536) } }
+             fn main() -> i64 { lower::emit() }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_self_uses_the_inherent_impl_owner() {
     check_rust_execution_cases(&[
         (

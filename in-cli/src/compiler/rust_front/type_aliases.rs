@@ -276,6 +276,7 @@ struct Scope {
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
     imports: HashMap<String, Vec<Binding>>,
+    self_imports: HashSet<String>,
     values: HashMap<String, Binding>,
     enums: HashMap<String, Rc<derive_macros::DeclaredEnum>>,
     active_types: HashSet<String>,
@@ -291,19 +292,32 @@ struct Scope {
     imports_try_from: bool,
 }
 impl Scope {
-    fn glob_sources(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    fn import_sources(
+        &mut self,
+        tree: &syn::UseTree,
+        prefix: &mut Vec<String>,
+        out: &mut Vec<Vec<String>>,
+    ) {
         match tree {
             syn::UseTree::Path(path) => {
                 prefix.push(path.ident.to_string());
-                Self::glob_sources(&path.tree, prefix, out);
+                self.import_sources(&path.tree, prefix, out);
                 prefix.pop();
             }
             syn::UseTree::Group(group) => {
                 for tree in &group.items {
-                    Self::glob_sources(tree, prefix, out);
+                    self.import_sources(tree, prefix, out);
                 }
             }
             syn::UseTree::Glob(_) => out.push(prefix.clone()),
+            syn::UseTree::Name(leaf) if leaf.ident == "self" => {
+                if let Some(name) = prefix.last() {
+                    self.self_imports.insert(name.clone());
+                }
+            }
+            syn::UseTree::Rename(leaf) if leaf.ident == "self" => {
+                self.self_imports.insert(leaf.rename.to_string());
+            }
             _ => {}
         }
     }
@@ -429,7 +443,7 @@ impl Scope {
                         &mut leaves,
                     );
                     let mut globs = Vec::new();
-                    Self::glob_sources(&item.tree, &mut Vec::new(), &mut globs);
+                    scope.import_sources(&item.tree, &mut Vec::new(), &mut globs);
                     scope.glob_sources.extend(globs.into_iter().map(|path| {
                         (
                             path,
@@ -2529,6 +2543,18 @@ pub(super) fn source_module_path(path: &syn::Path) -> Result<Option<Vec<String>>
         Resolved::Module(module) => Ok(Some(module)),
         _ => Ok(None),
     }
+}
+
+pub(super) fn imported_module(name: &syn::Ident) -> Option<String> {
+    let frame = current()?;
+    let scope = frame.catalog.modules.get(&frame.module)?;
+    // A grouped `self` leaf imports only the type namespace. Ordinary use
+    // leaves can also import values and retain their existing call resolution.
+    if !frame.catalog.owns_crate_root || !scope.self_imports.contains(&name.to_string()) {
+        return None;
+    }
+    let module = source_module_path(&syn::Path::from(name.clone())).ok()??;
+    (!module.is_empty()).then(|| module.join("::"))
 }
 
 /// Exact current source module identity; an owned crate root is Some(empty).
