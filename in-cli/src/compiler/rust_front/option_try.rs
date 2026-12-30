@@ -1459,6 +1459,17 @@ impl Lowering<'_> {
                         self.expression(value, locals)
                     };
                     let propagates = matches!(statements.as_slice(), [Stmt::Propagate, ..]);
+                    // Receiver bodies run before module-wide Result resolution.
+                    // Require that pass to prove this conversion, with no dot fallback.
+                    if returns_option
+                        && propagates
+                        && let Expr::Call { callee, .. } = value
+                        && let Expr::Ident(marker) = callee.as_mut()
+                        && let Some(target) = marker.strip_prefix(RESULT_OK)
+                    {
+                        *marker = format!("{PROPAGATED_OK}{target}");
+                        carrier = Carrier::Owned(None);
+                    }
                     if propagates && let Carrier::StoredResult(success, error) = &carrier {
                         statements.next();
                         if self.result_error == Some(error) {
