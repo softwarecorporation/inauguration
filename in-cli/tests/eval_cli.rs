@@ -124,26 +124,9 @@ fn polyglot_java_abstract_instantiation() {
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {
-        let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
-        std::fs::write(&path, source).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_in"))
-            .args(["compile", "--path"])
-            .arg(&path)
-            .args([
-                "--entry",
-                "answer",
-                "--target",
-                "jit",
-                "--out",
-                "/dev/null",
-                "--json",
-            ])
-            .output()
-            .unwrap();
-        std::fs::remove_file(path).unwrap();
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let (ok, report) = polyglot_report(file, source);
         let actual = &report["eval_result"]["Int"];
-        if !output.status.success() || actual != expected {
+        if !ok || actual != expected {
             failures.push(format!(
                 "{file}: expected {expected}, got {actual}: {}",
                 report["error"]
@@ -582,6 +565,58 @@ fn polyglot_assignment_reads_previous_local() {
             41,
         ),
     ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_fixed_width_updates() {
+    check_integer_answers(&[
+        (
+            "wrap.java",
+            "class Sample { static int answer() { int x = 2147483647; x++; return x; } }",
+            -2147483648,
+        ),
+        (
+            "wrap.cs",
+            "class Program { public static int answer() { int x = 2147483647; x += 1; return x; } }",
+            -2147483648,
+        ),
+        (
+            "uint.go",
+            "package main\nfunc f(x uint8) uint8 { x += 1; return x }\nfunc answer() uint8 { return f(255) }\n",
+            0,
+        ),
+        (
+            "signed.go",
+            "package main\nfunc f(x int8) int8 { x = x + 1; return x }\nfunc answer() int8 { return f(127) }\n",
+            -128,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    (
+        output.status.success(),
+        serde_json::from_slice(&output.stdout).unwrap(),
+    )
 }
 
 #[cfg(feature = "parse-extended")]
