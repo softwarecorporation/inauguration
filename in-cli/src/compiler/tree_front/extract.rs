@@ -1388,12 +1388,14 @@ fn ast_decl_type(
     // Java local annotations reach equality checks without the signature
     // normalization applied to parameters and return types.
     if decl.kind() == "local_variable_declaration"
-        && decl
-            .child_by_field_name("type")
-            .is_some_and(|t| node_txt(src, t) == "int")
+        && let Some(ty) = decl.child_by_field_name("type")
         && try_lang_for(ParserId::Java).as_ref() == Some(&*decl.language())
     {
-        return Some(Typ::Int);
+        match node_txt(src, ty) {
+            "int" => return Some(Typ::Int),
+            "String" | "java.lang.String" => return Some(Typ::String),
+            _ => {}
+        }
     }
     for kind in shape.type_kinds {
         let mut hits = Vec::new();
@@ -2274,6 +2276,21 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
                 break;
             }
         }
+    }
+    if call.kind() == "method_invocation"
+        && let Some(object) = call.child_by_field_name("object")
+        && let Expr::Ident(name) = &callee
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*call.language())
+        && name == "equals"
+        && args.len() == 1
+        && super::java::string_expr(src, object)
+        && super::java::string_expr(src, call.child_by_field_name("arguments")?.named_child(0)?)
+    {
+        args.insert(0, ast_expr(src, object, shape)?);
+        return Some(Expr::Call {
+            callee: Box::new(Expr::Ident("str-eq".into())),
+            args,
+        });
     }
     Some(Expr::Call {
         callee: Box::new(callee),

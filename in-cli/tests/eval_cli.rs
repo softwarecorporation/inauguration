@@ -214,6 +214,16 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_java_string_equality() {
+    check_integer_answers(&[(
+        "text.java",
+        "class Sample { static int answer() { String a = \"xy\"; if (a.equals(\"xyz\")) return 2; if ((a + \"z\").equals(\"xyz\")) return 7; return 3; } }",
+        7,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_go_array_and_slice_indices() {
     check_integer_answers(&[
         (

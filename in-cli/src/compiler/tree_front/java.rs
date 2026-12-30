@@ -99,6 +99,45 @@ pub(super) fn extract_java_with_classes(src: &[u8], root: Node<'_>) -> Result<Ve
     Ok(decls)
 }
 
+fn local_type<'a>(src: &'a [u8], id: Node<'a>) -> Option<&'a str> {
+    let mut node = id;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "block" {
+            while let Some(prev) = node.prev_named_sibling() {
+                node = prev;
+                if prev.kind() == "local_variable_declaration"
+                    && let Some(var) = prev.child_by_field_name("declarator")
+                    && node_txt(src, var.child_by_field_name("name")?) == node_txt(src, id)
+                {
+                    return Some(node_txt(src, prev.child_by_field_name("type")?));
+                }
+            }
+        }
+        if parent.kind() == "method_declaration" {
+            break;
+        }
+        node = parent;
+    }
+    None
+}
+
+pub(super) fn string_expr(src: &[u8], node: Node<'_>) -> bool {
+    match node.kind() {
+        "string_literal" => true,
+        "identifier" => matches!(local_type(src, node), Some("String" | "java.lang.String")),
+        "parenthesized_expression" => node.named_child(0).is_some_and(|n| string_expr(src, n)),
+        "binary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "+")
+                && ["left", "right"].iter().all(|side| {
+                    node.child_by_field_name(*side)
+                        .is_some_and(|n| string_expr(src, n))
+                })
+        }
+        _ => false,
+    }
+}
+
 fn nested_in_type_decl(mut n: Node<'_>) -> bool {
     while let Some(p) = n.parent() {
         if p.kind() == "class_declaration" || p.kind() == "interface_declaration" {
