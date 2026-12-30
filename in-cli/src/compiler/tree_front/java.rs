@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, ast_body, ast_defined_body, ast_expr, collect_kinds, first_named, named_descendant,
-    node_txt, normalize_entry,
+    AstShape, ast_body, ast_defined_body, ast_expr, collect_kinds, first_named, java_int_literal,
+    named_descendant, node_txt, normalize_entry,
 };
 use crate::core_ir::{Decl, Expr, MethodSig, Stmt, Typ, Visibility};
 use tree_sitter::Node;
@@ -46,7 +46,7 @@ const JAVA_AST: AstShape = AstShape {
     strict_args: true,
     binary_precedence: None,
     string_decoder: Some(java_string_literal),
-    number_decoder: None,
+    number_decoder: Some(java_number_literal),
 };
 
 fn java_string_literal(raw: &str) -> Option<String> {
@@ -55,6 +55,19 @@ fn java_string_literal(raw: &str) -> Option<String> {
     }
     let quote = raw.chars().next().filter(|c| matches!(c, '"' | '\''))?;
     Some(raw.strip_prefix(quote)?.strip_suffix(quote)?.into())
+}
+
+fn java_number_literal(raw: &str) -> Option<Expr> {
+    let digits = raw.trim_end_matches(['l', 'L']).replace('_', "");
+    if digits.starts_with('0') && digits.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        let n = if raw.ends_with(['l', 'L']) {
+            u64::from_str_radix(&digits, 8).ok()? as i64
+        } else {
+            i64::from(u32::from_str_radix(&digits, 8).ok()? as i32)
+        };
+        return Some(Expr::IntLit(n));
+    }
+    java_int_literal(raw).map(Expr::IntLit)
 }
 
 #[cfg_attr(not(feature = "parse-extended"), allow(dead_code))]

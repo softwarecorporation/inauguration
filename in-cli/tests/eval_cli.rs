@@ -93,6 +93,16 @@ fn polyglot_java_escaped_equals() {
 }
 
 #[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_octal_literals() {
+    check_integer_answers(&[(
+        "octal.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(012); return a.get(0); } }",
+        10,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {
