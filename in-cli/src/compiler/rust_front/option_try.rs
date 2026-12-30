@@ -919,6 +919,22 @@ impl Lowering<'_> {
         if let Some(index) = self.parse_index(expr, locals, false) {
             return index;
         }
+        // Stored Results have an initialized scalar success slot even on Err.
+        // Only project a stable binding: a call must run once under its handler.
+        if let Some([receiver @ Expr::Ident(local)]) = method_args(expr, "ok")
+            && let Some(Carrier::StoredResult(success, _)) = locals.get(local)
+            && let Typ::Named(name) = rust_options::typ(success.clone())
+        {
+            let field = |name: &str| Expr::Field {
+                base: Box::new(receiver.clone()),
+                name: name.into(),
+            };
+            *expr = Expr::StructInit {
+                name,
+                fields: vec![("tag".into(), field("_0")), ("value".into(), field("_1"))],
+            };
+            return Carrier::Owned(Some(success.clone()));
+        }
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
             && (name == FORMAT_VALUE || crate::core_ir::receiver_name(name) == Some("to_string"))

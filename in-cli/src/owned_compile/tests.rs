@@ -4058,6 +4058,15 @@ fn rust_index_parsing_retains_the_target_width_and_eager_option_argument() {
 }
 
 #[test]
+fn rust_stored_result_ok_propagates_only_the_success_value() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(value:Result<i64,i64>)->Option<i64>{let n=value.ok()?;Some(n+1)}
+           fn main()->i64{if read(Err(41)).is_none(){read(Ok(41)).unwrap_or(3)}else{0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_result_ok_catches_the_receiver_but_not_its_arguments() {
     check_rust_execution_cases(&[
         (
