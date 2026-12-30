@@ -947,12 +947,6 @@ pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
     current().map(|frame| frame.generics(generics).enter())
 }
 
-pub(super) fn parameter_scope() -> Option<Guard> {
-    let mut frame = current()?;
-    Rc::make_mut(frame.locals.last_mut()?).parameter_type = true;
-    Some(frame.enter())
-}
-
 /// Nested payloads and unit variants need the owner before the impl rewrite.
 pub(super) fn inherent_scope(implementation: &syn::ItemImpl) -> Option<Guard> {
     let mut frame = current()?;
@@ -976,9 +970,22 @@ pub(super) fn inherent_scope(implementation: &syn::ItemImpl) -> Option<Guard> {
     Some(frame.enter())
 }
 
-/// Give the existing output lookup the signature's input owners. The guard
-/// restores the original generic frame before any body annotations resolve.
-pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]) -> Option<Guard> {
+pub(super) enum SignaturePart<'a> {
+    Inputs,
+    Output(&'a [(String, Typ)]),
+}
+
+/// Inputs borrow caller storage. Output lookup gets only the proven input
+/// owners, and neither scope extends to annotations inside the body.
+pub(super) fn signature_scope(
+    signature: &syn::Signature,
+    part: SignaturePart<'_>,
+) -> Option<Guard> {
+    let SignaturePart::Output(params) = part else {
+        let mut frame = current()?;
+        Rc::make_mut(frame.locals.last_mut()?).parameter_type = true;
+        return Some(frame.enter());
+    };
     // A single, non-generic borrowed input supplies the lifetime of an
     // anonymous nominal result. A second borrow (even inside an alias) may
     // make that choice ambiguous, so require a proven plain referent.
