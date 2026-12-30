@@ -34,6 +34,7 @@ mod vector_borrows;
 
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
+pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -5702,6 +5703,68 @@ fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
     }
 }
 
+fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Option<Expr> {
+    let mut args = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+        .parse2(mac.tokens.clone())
+        .ok()?
+        .into_iter();
+    let syn::Expr::Lit(first) = args.next()? else {
+        return None;
+    };
+    let syn::Lit::Str(template) = first.lit else {
+        return None;
+    };
+    let template = template.value();
+    let mut rest = template.as_str();
+    let mut text = String::new();
+    let mut parts = Vec::new();
+    while let Some(at) = rest.find(['{', '}']) {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            text.push_str(&rest[..1]);
+            rest = &rest[2..];
+            continue;
+        }
+        let (field, tail) = rest.strip_prefix('{')?.split_once('}')?;
+        rest = tail;
+        let value = if field.is_empty() {
+            let arg = args.next()?;
+            if matches!(arg, syn::Expr::Assign(_)) {
+                return None;
+            }
+            lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace)
+        } else {
+            // Do not turn a format specifier, malformed brace, or expression
+            // into literal output. A capture names one lexical binding.
+            let ident = syn::parse_str::<syn::Ident>(field).ok()?;
+            if ident != field || field.starts_with("r#") {
+                return None;
+            }
+            Expr::Ident(field.into())
+        };
+        // Even a single capture must produce fresh owned text.
+        if parts.is_empty() || !text.is_empty() {
+            parts.push(Expr::StringLit(std::mem::take(&mut text)));
+        }
+        parts.push(Expr::Call {
+            callee: Box::new(Expr::Ident(FORMAT_VALUE.into())),
+            args: vec![value],
+        });
+    }
+    if args.next().is_some() {
+        return None;
+    }
+    text.push_str(rest);
+    if parts.is_empty() || !text.is_empty() {
+        parts.push(Expr::StringLit(text));
+    }
+    parts.into_iter().reduce(|lhs, rhs| Expr::Call {
+        callee: Box::new(Expr::Ident("str-concat".into())),
+        args: vec![lhs, rhs],
+    })
+}
+
 /// Rust directly cast decimal literals retain target precision, including
 /// parentheses and unary negation. An intervening binding or arithmetic
 /// expression instead has its independently inferred source width.
@@ -5989,41 +6052,17 @@ fn lower_expr_with_types_inner(
                     args: vec![Expr::StringLit(String::new())],
                 })
         }
-        syn::Expr::Macro(mac) if mac.mac.path.is_ident("format") => {
-            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                .parse2(mac.mac.tokens.clone())
-                .ok()
-                .and_then(|items| {
-                    let mut items = items.into_iter();
-                    let syn::Expr::Lit(first) = items.next()? else {
-                        return None;
-                    };
-                    let syn::Lit::Str(template) = first.lit else {
-                        return None;
-                    };
-                    let template = template.value();
-                    let segments: Vec<_> = template.split("{}").collect();
-                    let args: Vec<_> = items.collect();
-                    if segments.len() != args.len() + 1 {
-                        return None;
-                    }
-                    let mut result = Expr::StringLit(segments[0].to_string());
-                    for (arg, suffix) in args.into_iter().zip(segments.into_iter().skip(1)) {
-                        result = Expr::Call {
-                            callee: Box::new(Expr::Ident("str-concat".to_string())),
-                            args: vec![result, lower_expr_with_types(&arg, local_types)],
-                        };
-                        if !suffix.is_empty() {
-                            result = Expr::Call {
-                                callee: Box::new(Expr::Ident("str-concat".to_string())),
-                                args: vec![result, Expr::StringLit(suffix.to_string())],
-                            };
-                        }
-                    }
-                    Some(result)
-                })
-                .unwrap_or_else(|| Expr::Ident(mac.to_token_stream().to_string()))
-        }
+        syn::Expr::Macro(mac) if mac.mac.path.is_ident("format") => lower_format(
+            &mac.mac,
+            local_types,
+        )
+        .unwrap_or_else(|| {
+            Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust format! requires a literal template with plain captures or {} arguments",
+                ),
+            )
+        }),
         syn::Expr::Macro(mac) => opaque_macro_dependencies(&mac.mac, local_types),
         syn::Expr::Closure(closure) => {
             if closure.asyncness.is_some() {

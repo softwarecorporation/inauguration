@@ -215,6 +215,7 @@ pub(super) fn lower(
                     || calls.contains(MAP_TRIM)
                     || calls.contains(MAP_OWNED)
                     || calls.contains(MAP_TRAIT)
+                    || calls.contains(FORMAT_VALUE)
                     || calls.contains(INTO_ERROR)
                     || calls.iter().any(|name| {
                         matches!(signatures.get(*name), Some((Carrier::ResultCall { source_error, .. }, _)) if source_owned_string(source_error))
@@ -326,8 +327,10 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     }
     let mut calls = HashSet::new();
     let propagates = crate::core_effects::scan_body(body, &mut calls, false);
-    let maps_text =
-        calls.contains(MAP_TRIM) || calls.contains(MAP_OWNED) || calls.contains(MAP_TRAIT);
+    let maps_text = calls.contains(MAP_TRIM)
+        || calls.contains(MAP_OWNED)
+        || calls.contains(MAP_TRAIT)
+        || calls.contains(FORMAT_VALUE);
     let checked = calls.iter().any(|name| checked_method(name));
     let converts_result = calls
         .iter()
@@ -906,7 +909,7 @@ impl Lowering<'_> {
         }
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
-            && crate::core_ir::receiver_name(name) == Some("to_string")
+            && (name == FORMAT_VALUE || crate::core_ir::receiver_name(name) == Some("to_string"))
             && let [receiver] = args.as_mut_slice()
         {
             if matches!(self.expression(receiver, locals), Carrier::Integer(kind) if kind == "#rust-integer-usize")

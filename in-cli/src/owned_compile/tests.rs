@@ -3947,6 +3947,38 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
 }
 
 #[test]
+fn rust_format_captures_read_text_and_unsigned_indices() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"const PREFIX:&str="array-copy:";
+               fn operation(count:usize)->String{format!("{PREFIX}{count}")}
+               fn main()->i64{
+                   if operation(42)=="array-copy:42" && operation(usize::MAX)=="array-copy:18446744073709551615" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn describe(s:String,n:usize)->i64{
+                   let text=format!("λ{{{s}}}:{}:{s}",n);
+                   if text=="λ{ok}:7:ok" && s=="ok" {42}else{0}
+               }
+               fn main()->i64{describe(String::from("ok"),7)}"#,
+        ),
+        (false, r#"fn main()->i64{let text=format!("{missing}");42}"#),
+        (false, r#"fn main()->i64{let text=format!("broken {");42}"#),
+        (
+            false,
+            r#"fn main()->i64{let n=2usize;let text=format!("{n:04x}");42}"#,
+        ),
+        (
+            false,
+            r#"struct String{n:usize}fn main()->i64{let x=String{n:1};let s=format!("{x}");42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_index_parsing_retains_the_target_width_and_eager_option_argument() {
     check_rust_execution_cases(&[
         (
