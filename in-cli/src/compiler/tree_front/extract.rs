@@ -613,34 +613,55 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
-/// Only the common decimal integer subset has the same syntax and precedence
-/// as .in. Do not interpret language-specific operators or identifiers here.
+/// A closed decimal expression needs no module, statement or closure parser.
+/// Check every intermediate value and require the entire input to be consumed.
 pub(super) fn integer_arithmetic(text: &str) -> Option<Expr> {
-    fn checked(expr: &Expr) -> Option<i64> {
-        match expr {
-            Expr::IntLit(n) => Some(*n),
-            Expr::Binary { op, lhs, rhs } => match op.as_str() {
-                "+" => checked(lhs)?.checked_add(checked(rhs)?),
-                "-" => checked(lhs)?.checked_sub(checked(rhs)?),
-                "*" => checked(lhs)?.checked_mul(checked(rhs)?),
-                _ => None,
-            },
-            _ => None,
+    fn parse(input: &mut &str, minimum: u8) -> Option<i64> {
+        *input = input.trim_start();
+        let mut value = if let Some(rest) = input.strip_prefix('(') {
+            *input = rest;
+            let n = parse(input, 0)?;
+            *input = input.strip_prefix(')')?;
+            n
+        } else if let Some(rest) = input.strip_prefix('-') {
+            *input = rest;
+            parse(input, 3)?.checked_neg()?
+        } else {
+            let rest = input.trim_start_matches(|c: char| c.is_ascii_digit());
+            let digits = &input[..input.len() - rest.len()];
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            *input = rest;
+            digits.parse::<i64>().ok()?
+        };
+        loop {
+            *input = input.trim_start();
+            let op = input.as_bytes().first();
+            let rank = match op {
+                Some(b'+' | b'-') => 1,
+                Some(b'*') => 2,
+                _ => break,
+            };
+            if rank < minimum {
+                break;
+            }
+            *input = &input[1..];
+            let rhs = parse(input, rank + 1)?;
+            value = match op {
+                Some(b'+') => value.checked_add(rhs)?,
+                Some(b'-') => value.checked_sub(rhs)?,
+                _ => value.checked_mul(rhs)?,
+            };
         }
+        Some(value)
     }
-    if !text
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace() || b"()+-*".contains(&b))
-        || text.matches(['(', '+', '-', '*']).count() > 64
-        || text
-            .split(|c: char| !c.is_ascii_digit())
-            .any(|digits| digits.len() > 1 && digits.starts_with('0'))
-    {
+    if text.matches(['(', '+', '-', '*']).count() > 64 {
         return None;
     }
-    let expr = crate::in_lang_parse::expr::parse_module_expr(text);
-    checked(&expr)?;
-    Some(expr)
+    let mut rest = text;
+    let value = parse(&mut rest, 0)?;
+    rest.is_empty().then_some(Expr::IntLit(value))
 }
 
 pub(super) fn integer_return(src: &[u8], value: Node<'_>) -> Option<Stmt> {
@@ -661,11 +682,11 @@ fn clojure_integer(text: &str) -> Option<Expr> {
         return Some(Expr::IntLit(n));
     }
     let inner = text.strip_prefix('(')?.strip_suffix(')')?.trim();
-    let (op, args) = inner.split_once(char::is_whitespace)?;
+    let op = inner.split_whitespace().next()?;
     if !matches!(op, "+" | "-" | "*") {
         return None;
     }
-    let args = args.trim();
+    let args = inner.strip_prefix(op)?.trim();
     let mut depth = 0usize;
     for (i, c) in args.char_indices() {
         match c {
@@ -708,7 +729,9 @@ fn textual_integer_return(id: ParserId, source: &str) -> Option<Expr> {
             if !header.starts_with("function ") || !header.ends_with("() as integer") {
                 return None;
             }
-            let (keyword, value) = lines.next()?.split_once(char::is_whitespace)?;
+            let line = lines.next()?;
+            let keyword = line.split_whitespace().next()?;
+            let value = line.strip_prefix(keyword)?.trim();
             if !keyword.eq_ignore_ascii_case("return")
                 || !lines.next()?.eq_ignore_ascii_case("end function")
             {
