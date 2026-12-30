@@ -101,6 +101,9 @@ fn derives(expr: &syn::Expr, tied: &HashSet<String>) -> bool {
             "trim" | "lines" | "next" | "iter" | "rev" => {
                 c.args.is_empty() && derives(&c.receiver, tied)
             }
+            "unwrap_or" => {
+                c.args.len() == 1 && derives(&c.receiver, tied) && derives(&c.args[0], tied)
+            }
             "strip_prefix" | "strip_suffix" | "skip" => {
                 c.args.len() == 1
                     && derives(&c.receiver, tied)
@@ -180,6 +183,63 @@ fn preserves(f: &syn::ItemFn, index: usize) -> Option<()> {
         tied.insert(id.ident.to_string());
     }
     derives(result, &tied).then_some(())
+}
+
+// A single shared input determines the elided lifetime. An explicit 'static
+// or a type alias in the output cannot establish this link by storage alone.
+pub(super) fn elided_return(file: &syn::File, mut function: &str) -> bool {
+    use type_aliases::Presence;
+    // Free functions have already acquired their module prefixes. The same
+    // spelling in another module says nothing about the returned borrow.
+    let mut items = file.items.as_slice();
+    while let Some((module, rest)) = function.split_once("::") {
+        let mut owners = items.iter().filter(|item| {
+            matches!(item, syn::Item::Mod(m) if m.ident == module)
+                && type_aliases::item_presence(item) != Presence::Inactive
+        });
+        let Some(owner @ syn::Item::Mod(m)) = owners.next() else {
+            return false;
+        };
+        let Some((_, children)) = &m.content else {
+            return false;
+        };
+        if owners.next().is_some() || type_aliases::item_presence(owner) != Presence::Active {
+            return false;
+        }
+        items = children;
+        function = rest;
+    }
+    let mut candidates = items.iter().filter(|item| {
+        matches!(item, syn::Item::Fn(f) if f.sig.ident == function)
+            && type_aliases::item_presence(item) != Presence::Inactive
+    });
+    let Some(item @ syn::Item::Fn(f)) = candidates.next() else {
+        return false;
+    };
+    let Some(syn::FnArg::Typed(arg)) = f.sig.inputs.first() else {
+        return false;
+    };
+    let syn::ReturnType::Type(_, output) = &f.sig.output else {
+        return false;
+    };
+    let syn::Type::Path(path) = output.as_ref() else {
+        return false;
+    };
+    let Some(owner) = path.path.segments.last() else {
+        return false;
+    };
+    let syn::PathArguments::AngleBracketed(args) = &owner.arguments else {
+        return false;
+    };
+    candidates.next().is_none()
+        && type_aliases::item_presence(item) == Presence::Active
+        && f.sig.generics.params.is_empty()
+        && owner.ident == "Option"
+        && matches!(arg.pat.as_ref(), syn::Pat::Ident(id)
+            if id.by_ref.is_none() && id.subpat.is_none() && id.mutability.is_none())
+        && matches!(args.args.first(), Some(syn::GenericArgument::Type(syn::Type::Reference(view)))
+            if view.lifetime.is_none() && view.mutability.is_none())
+        && preserves(f, 0).is_some()
 }
 
 fn promoted(arg: &Expr) -> bool {

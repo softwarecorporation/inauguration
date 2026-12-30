@@ -50,7 +50,7 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
     exit 1
   fi
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if docker run --rm --platform linux/arm64 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /bin/sh -c "exit 42" >/dev/null 2>&1; then
+  if docker run --rm --platform linux/arm64 alpine:3.20 /bin/true >/dev/null 2>&1; then
     set +e
     docker run --rm --platform linux/arm64 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /work/answer-aarch64
     code=$?
@@ -77,7 +77,7 @@ if command -v qemu-arm >/dev/null 2>&1; then
     exit 1
   fi
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if docker run --rm --platform linux/arm/v7 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /bin/sh -c "exit 42" >/dev/null 2>&1; then
+  if docker run --rm --platform linux/arm/v7 alpine:3.20 /bin/true >/dev/null 2>&1; then
     set +e
     docker run --rm --platform linux/arm/v7 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /work/answer-armv7
     code=$?

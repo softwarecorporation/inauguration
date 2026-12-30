@@ -320,8 +320,9 @@ import sys
 report = json.load(open(sys.argv[1]))
 assert report.get("success") and not report.get("degradations"), report
 # Nothing is allocated: the code calls no function outside itself.
-undefined = [line for line in subprocess.run(["nm", sys.argv[2]], capture_output=True, text=True).stdout.splitlines() if line.startswith("                 U ")]
-assert not undefined, undefined
+undefined = subprocess.check_output(["nm", "-u", sys.argv[2]], text=True).strip()
+if undefined:
+    raise SystemExit(f"lends.o has undefined symbols:\n{undefined}")
 PYREPORT
 cc -O1 -ffp-contract=off -static "$TMP/lends-harness.c" "$TMP/lends.o" -o "$TMP/lends-harness"
 "$TMP/lends-harness"
