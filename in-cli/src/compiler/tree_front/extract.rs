@@ -2081,11 +2081,17 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
     if expr.kind() == "ternary_expression"
         && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
     {
-        let lower = |field| ast_expr(src, expr.child_by_field_name(field)?, shape).map(Box::new);
+        let lower = |field| {
+            Box::new(
+                expr.child_by_field_name(field)
+                    .and_then(|node| ast_expr(src, node, shape))
+                    .unwrap_or_else(|| refused_expr("unsupported Java ternary operand")),
+            )
+        };
         return Some(Expr::Conditional {
-            cond: lower("condition")?,
-            then_expr: lower("consequence")?,
-            else_expr: lower("alternative")?,
+            cond: lower("condition"),
+            then_expr: lower("consequence"),
+            else_expr: lower("alternative"),
         });
     }
     if expr.kind() == "composite_literal"
