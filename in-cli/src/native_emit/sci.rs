@@ -63,7 +63,10 @@ pub(crate) fn emit_package_image(
     // First pass: determine code size so the data section can be placed after it.
     let mut result = lower_sci_module(module, entry, code_base, code_base)?;
     if let Some(package) = package {
-        package.link_sci(&mut result)?;
+        package.link_sci(
+            &mut result,
+            &crate::package_rust::extern_declarations(module),
+        )?;
     }
     let code_size = result.code.len();
     let code_end = code_base

@@ -105,6 +105,7 @@ impl From<CachedOwnedCompileReport> for OwnedCompileReport {
             package_name: cached.package_name,
             rust_crate: false,
             wide_externs: Vec::new(),
+            extern_declarations: Vec::new(),
             target: cached.target,
             target_triple: cached.target_triple,
             entry: cached.entry,
@@ -413,6 +414,7 @@ mod tests {
             package_name: None,
             rust_crate: false,
             wide_externs: Vec::new(),
+            extern_declarations: Vec::new(),
             module_identity: Some(crate::core_ir::ModuleIdentityReport {
                 package: Some("agents.video".to_string()),
                 module: Some("agents.video.main".to_string()),

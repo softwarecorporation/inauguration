@@ -116,6 +116,10 @@ pub struct OwnedCompileReport {
     /// Neither a reference nor a provider is implied by a declaration.
     #[serde(skip)]
     pub wide_externs: Vec<(String, usize)>,
+    /// The C declarations of a program with Rust dependencies, for the linker
+    /// to check against the exports of those dependencies.
+    #[serde(skip)]
+    pub extern_declarations: Vec<crate::package_rust::ExternDeclaration>,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -814,6 +818,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 report.wide_externs.push((name.clone(), params.len()));
             }
         }
+        report.extern_declarations = crate::package_rust::extern_declarations(&module);
     }
     if reuse_cache
         && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
@@ -842,6 +847,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 cached.cache_hit = true;
                 cached.rust_crate = report.rust_crate;
                 cached.wide_externs = report.wide_externs;
+                cached.extern_declarations = report.extern_declarations;
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
