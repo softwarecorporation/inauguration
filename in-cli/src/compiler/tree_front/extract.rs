@@ -15,6 +15,7 @@ use super::elixir::extract_elixir;
 use super::erlang::extract_erlang;
 #[cfg(feature = "parse-extended")]
 use super::fsharp::extract_fsharp;
+#[cfg(test)]
 use super::go::{go_body, go_params, go_return_type};
 #[cfg(feature = "parse-extended")]
 use super::haskell::extract_haskell;
@@ -392,30 +393,7 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
                 )
             })?,
             src,
-            |b, r| {
-                extract_fn_nodes(
-                    b,
-                    r,
-                    &["function_declaration", "method_declaration"],
-                    |src, n| {
-                        let name_n = n.child_by_field_name("name")?;
-                        let name = normalize_entry(node_txt(src, name_n).trim());
-                        let params = go_params(src, n);
-                        let ret = go_return_type(src, n).unwrap_or(Typ::Void);
-                        let body = n
-                            .child_by_field_name("body")
-                            .map(|b| go_body(src, b))
-                            .unwrap_or_default();
-                        Some(Decl::Function {
-                            name,
-                            params,
-                            ret,
-                            body,
-                            type_params: vec![],
-                        })
-                    },
-                )
-            },
+            super::go::extract_go,
         ),
         ParserId::Rust => parse_lang(
             try_lang_for(ParserId::Rust).ok_or_else(|| {
@@ -1364,18 +1342,27 @@ fn ast_assignment(
     if is_javascript(shape) {
         return Some(js_assignment(src, expr, shape));
     }
+    let go_field = expr.child_by_field_name("left").filter(|left| {
+        left.kind() == "expression_list"
+            && first_named(*left, "selector_expression").is_some()
+            && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    });
     if let Some(left) = expr.child_by_field_name("left")
-        && left.kind() == "navigation_expression"
-        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())
+        && (go_field.is_some()
+            || (left.kind() == "navigation_expression"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())))
     {
         let right = expr.child_by_field_name("right")?;
+        if go_field.is_some() && (left.named_child_count() != 1 || right.named_child_count() != 1) {
+            return Some(refused_stmt(expr.kind()));
+        }
         let value = match node_txt(src, expr.child_by_field_name("operator")?) {
             "=" => ast_expr(src, right, shape),
             "+=" | "-=" | "*=" => compound_value(src, expr, left, right, shape),
             _ => None,
         };
         if let (Some(Expr::Field { base, name }), Some(value)) = (ast_expr(src, left, shape), value)
-            && matches!(base.as_ref(), Expr::Ident(id) if id == "this")
+            && matches!(base.as_ref(), Expr::Ident(id) if go_field.is_some() || id == "this")
         {
             return Some(Stmt::FieldAssign {
                 base: *base,
@@ -1733,6 +1720,11 @@ fn ast_stmt_or_body(
 }
 
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
+    if expr.kind() == "composite_literal"
+        && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    {
+        return super::go::struct_literal(src, expr);
+    }
     if expr.kind() == "print_intrinsic" {
         let inner = expr.named_child(0)?;
         return Some(Expr::Call {

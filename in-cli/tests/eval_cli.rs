@@ -55,6 +55,25 @@ fn methods_update_receiver_fields_without_capturing_parameters() {
     let mut results = Vec::new();
     for (file, source) in [
         (
+            "counter.go",
+            r"package main
+type Counter struct { total int }
+func (c *Counter) Add(self int) int {
+    c.total += self
+    return c.total
+}
+func (c *Counter) Subtract(total int) int {
+    c.total = c.total - total
+    return total
+}
+func answer() int {
+    counter := Counter{total: 7}
+    sum := counter.Add(8)
+    amount := counter.Subtract(4)
+    return sum * 100 + amount * 10 + counter.total
+}",
+        ),
+        (
             "Counter.kt",
             r"class Counter {
     var total: Int = 7
