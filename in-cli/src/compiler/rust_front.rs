@@ -5969,6 +5969,13 @@ fn lower_expr_with_types_inner(
         }
         syn::Expr::Macro(mac) => opaque_macro_dependencies(&mac.mac, local_types),
         syn::Expr::Closure(closure) => {
+            if closure.asyncness.is_some() {
+                return Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                        "Rust async closure returns a future, not the body value",
+                    ),
+                );
+            }
             // A callback can be folded even when its receiver is None. Resolve
             // reference annotations before map_type erases their lifetimes.
             if type_aliases::current().is_some() {

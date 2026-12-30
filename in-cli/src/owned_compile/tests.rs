@@ -2238,6 +2238,87 @@ fn rust_checked_offsets_use_the_source_width_and_signedness() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"const INVALID: u32 = 1;
+               fn range(start: usize, len: usize, base: usize, size: usize) -> Result<u32,u32> {
+                   let offset = start.checked_sub(base).ok_or(INVALID)?;
+                   if offset.checked_add(len).is_none_or(|end| end > size) || offset > u32::MAX as usize {
+                       return Err(INVALID);
+                   }
+                   Ok(offset as u32)
+               }
+               fn main() -> i64 {
+                   let a = match range(47, 2, 7, 42) { Ok(x) => x, Err(_) => 0 };
+                   let b = match range(6, 0, 7, 42) { Ok(_) => 0, Err(e) => e };
+                   let c = match range(8, usize::MAX, 7, 42) { Ok(_) => 0, Err(e) => e };
+                   (a + b + c) as i64
+               }"#,
+        ),
+        (
+            true,
+            r#"static mut TRACE: i64 = 0;
+               fn input() -> Option<i64> { unsafe { TRACE = TRACE * 10 + 4; } Some(7) }
+               fn code() -> u32 { unsafe { TRACE = TRACE * 10 + 2; } 13 }
+               fn f() -> Result<i64,u32> { input().ok_or(code()) }
+               fn main() -> i64 { match f() { Ok(n) => if n == 7 { unsafe { TRACE } } else { 1 }, Err(_) => 2 } }"#,
+        ),
+        (
+            false,
+            "fn get()->Result<u32,u32>{Ok(42)}
+             fn f(n:Option<u32>)->Result<u32,u32>{let x=n.ok_or(get())?;Ok(x)}
+             fn main()->i64{match f(Some(42)){Ok(n)=>n as i64,Err(_)=>2}}",
+        ),
+        (
+            true,
+            r#"fn size(start: usize, value: &str, extra: &[u8]) -> Option<usize> {
+                   start.checked_add(extra.len()).and_then(|n| n.checked_add(value.len()))
+               }
+               fn main() -> i64 {
+                   if size(usize::MAX - 1, "λ", &[]).is_some() { return 1; }
+                   size(37, "λ", &[1,2,3]).unwrap_or(0) as i64
+               }"#,
+        ),
+        (
+            false,
+            r#"fn size(start: u64, text: &str) -> Option<u64> { start.checked_add(text.len()) }
+               fn main() -> i64 { size(40, "λ").unwrap_or(0) as i64 }"#,
+        ),
+        (
+            true,
+            r#"fn end(start: usize, value: &str) -> Option<usize> {
+                   start.checked_add(value.len()).and_then(|n| n.checked_add(7)).map(|n| n & !7)
+               }
+               fn main() -> i64 {
+                   if end(usize::MAX - 7, "x").is_some() { return 1; }
+                   (end(31, "λ").unwrap_or(0) + 2) as i64
+               }"#,
+        ),
+        (
+            false,
+            "fn f(n:Option<usize>)->Option<usize>{n.map(|x| !7u32 & x)}
+             fn main()->i64{let _=f(None);42}",
+        ),
+        (
+            true,
+            r#"fn fits(count: usize, limit: usize) -> bool {
+                   count.checked_mul(8).and_then(|slots| slots.checked_add(16))
+                       .is_some_and(|end| end <= limit)
+               }
+               fn main() -> i64 {
+                   if fits(4,47) || !fits(4,48) || fits(usize::MAX/8, usize::MAX) { return 1; }
+                   if 0usize.checked_sub(1).is_none_or(|n| n > 8) &&
+                      !40usize.checked_add(2).is_none_or(|n| n > 42) { 42 } else { 2 }
+               }"#,
+        ),
+        (
+            false,
+            "fn f(x:Option<usize>)->bool{x.is_none_or(|n|n>1u64)}fn main()->i64{let _=f(None);42}",
+        ),
+        (
+            false,
+            "fn f(x:Option<u8>)->Option<u8>{x.and_then(|n|n+1)}fn main()->i64{let _=f(None);42}",
+        ),
+        (
+            true,
             r#"fn align_up(addr: u64, alignment: u64) -> Option<u64> {
                    addr.checked_add(alignment - 1).map(|value| value & !(alignment - 1))
                }
@@ -2251,6 +2332,10 @@ fn rust_checked_offsets_use_the_source_width_and_signedness() {
         (
             false,
             "fn f(x:Option<u8>)->Option<u8>{x.map(|v:u16|v as u8)}fn main()->i64{let _=f(None);42}",
+        ),
+        (
+            false,
+            "fn f(x:Option<u8>)->Option<u8>{x.map(async |v|v+1)}fn main()->i64{let _=f(None);42}",
         ),
         (
             true,
