@@ -358,7 +358,7 @@ fn rust_generic_mutable_record_visitors() {
             r#"struct Node{value:i64}
                fn repeat<F:FnMut(&mut Node)>(node:&mut Node,f:&mut F,depth:i64){f(node);if depth>0{repeat(node,f,depth-1);}}
                fn add(node:&mut Node){node.value+=2;}
-               fn main()->i64{let mut n=Node{value:40};let mut f=add;repeat(&mut n,&mut f,1);n.value}"#,
+               fn main()->i64{let mut n=Node{value:38};let mut f=add;repeat(&mut n,&mut f,1);n.value}"#,
         ),
         (
             false,
