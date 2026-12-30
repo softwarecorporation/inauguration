@@ -650,8 +650,11 @@ fn lower_module_impl(
             None => break,
         };
         let func = &functions[&name];
-        // Skip extern functions (empty body) — they become undefined syms
+        // A linker can supply an extern, but a JIT entry needs its own body.
         if func.body.is_empty() {
+            if runtime == RuntimeAbi::Jit && name == entry {
+                return Err(format!("x86_64-lower: missing entry function `{entry}`"));
+            }
             continue;
         }
         if x86_64::is_32bit() {
@@ -9258,6 +9261,13 @@ mod empty_definition_export_tests {
         assert!(lowered.exports.iter().any(|(name, _)| name == "main"));
         assert!(lowered.exports.iter().any(|(name, _)| name == "helper"));
         assert!(!lowered.exports.iter().any(|(name, _)| name == "external"));
+        let error = lower_jit_module(&module, "external")
+            .err()
+            .expect("a declaration cannot serve as the JIT entry");
+        assert!(
+            error.contains("missing entry function `external`"),
+            "{error}"
+        );
     }
 }
 
