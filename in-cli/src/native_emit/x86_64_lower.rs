@@ -1374,11 +1374,10 @@ fn lower_function(
     // Pre-allocate locals for let bindings
     alloc_declared_locals(&mut ctx, &func.body)?;
 
+    // Expression blocks allocate their bindings later, in lexical order.
     for name in crate::core_effects::error_bindings(&func.body) {
-        if ctx.locals.contains_key(&name) {
-            let offset = ctx.alloc_slot();
-            ctx.error_types.insert(name, offset);
-        }
+        let offset = ctx.alloc_slot();
+        ctx.error_types.insert(name, offset);
     }
     ctx.error_flag_offset = ctx.frame_size;
     ctx.error_value_offset = ctx.frame_size + 8;
@@ -6860,12 +6859,6 @@ where
             let empty = ctx.empty_struct_bases.clone();
             let lowered = (|| {
                 for stmt in body {
-                    if let Stmt::Declare(name, _) = stmt {
-                        ctx.locals.remove(name);
-                        ctx.receiver_pointers.remove(name);
-                        ctx.empty_struct_bases.remove(name);
-                        alloc_declared_locals(ctx, std::slice::from_ref(stmt))?;
-                    }
                     if let Stmt::Let(name, typ, value) = stmt {
                         let resolved = typ
                             .clone()
@@ -6875,6 +6868,13 @@ where
                         ctx.receiver_pointers.remove(name);
                         ctx.empty_struct_bases.remove(name);
                         ctx.alloc_local(name, &resolved)?;
+                    } else {
+                        if let Stmt::Declare(name, _) = stmt {
+                            ctx.locals.remove(name);
+                            ctx.receiver_pointers.remove(name);
+                            ctx.empty_struct_bases.remove(name);
+                        }
+                        alloc_declared_locals(ctx, std::slice::from_ref(stmt))?;
                     }
                     lower_stmt(emitter, ctx, stmt, pending_calls)?;
                 }
