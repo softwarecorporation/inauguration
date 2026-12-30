@@ -107,17 +107,93 @@ pub(super) fn go_return_type(src: &[u8], func: Node<'_>) -> Option<Typ> {
     None
 }
 
+fn composite_integer(src: &[u8], node: Node<'_>) -> Option<i128> {
+    match node.kind() {
+        "parenthesized_expression" => composite_integer(src, node.named_child(0)?),
+        "unary_expression" => {
+            let value = composite_integer(src, node.child_by_field_name("operand")?)?;
+            match node_txt(src, node.child_by_field_name("operator")?) {
+                "+" => Some(value),
+                "-" => value.checked_neg(),
+                _ => None,
+            }
+        }
+        "int_literal" => {
+            let raw = node_txt(src, node).replace('_', "").to_ascii_lowercase();
+            let (digits, radix) = if let Some(digits) = raw.strip_prefix("0x") {
+                (digits, 16)
+            } else if let Some(digits) = raw.strip_prefix("0b") {
+                (digits, 2)
+            } else if let Some(digits) = raw.strip_prefix("0o") {
+                (digits, 8)
+            } else if raw.starts_with('0') && raw.len() > 1 {
+                (raw.as_str(), 8)
+            } else {
+                (raw.as_str(), 10)
+            };
+            i128::from_str_radix(digits, radix).ok()
+        }
+        _ => None,
+    }
+}
+
+fn composite_element(src: &[u8], node: Node<'_>, ty: &str) -> Option<Expr> {
+    if node.has_error() || node.is_missing() {
+        return None;
+    }
+    if node.kind() == "parenthesized_expression" {
+        return composite_element(src, node.named_child(0)?, ty);
+    }
+    match ty {
+        "string"
+            if matches!(
+                node.kind(),
+                "interpreted_string_literal" | "raw_string_literal"
+            ) =>
+        {
+            ast_expr(src, node, GO_AST)
+        }
+        "bool" if matches!(node.kind(), "true" | "false") => ast_expr(src, node, GO_AST),
+        _ => {
+            // Core IR erases Go integer widths, so check constant fit before lowering.
+            let (min, max) = match ty {
+                "int8" => (i8::MIN as i128, i8::MAX as i128),
+                "int16" => (i16::MIN as i128, i16::MAX as i128),
+                "int32" | "rune" => (i32::MIN as i128, i32::MAX as i128),
+                "int" | "int64" => (i64::MIN as i128, i64::MAX as i128),
+                "uint8" | "byte" => (0, u8::MAX as i128),
+                "uint16" => (0, u16::MAX as i128),
+                "uint32" => (0, u32::MAX as i128),
+                "uint" | "uint64" => (0, u64::MAX as i128),
+                // Identifiers, calls, and other expressions need Go type information.
+                _ => return None,
+            };
+            let value = composite_integer(src, node)?;
+            if !(min..=max).contains(&value) {
+                return None;
+            }
+            // Wider unsigned constants cannot be represented by this literal IR.
+            Some(Expr::IntLit(i64::try_from(value).ok()?))
+        }
+    }
+}
+
 pub(super) fn composite_literal(src: &[u8], node: Node<'_>) -> Option<Expr> {
     let ty = node.child_by_field_name("type")?;
     let body = node.child_by_field_name("body")?;
     let mut cursor = body.walk();
     if matches!(ty.kind(), "array_type" | "slice_type") {
+        let element_type = node_txt(src, ty.child_by_field_name("element")?).trim();
         let mut items = Vec::new();
         for element in body.named_children(&mut cursor).filter(|n| !n.is_extra()) {
             if element.kind() != "literal_element" {
                 return None;
             }
-            items.push(ast_expr(src, element.named_child(0)?, GO_AST)?);
+            items.push(composite_element(
+                src,
+                element.named_child(0)?,
+                element_type,
+            )?);
         }
         // Short fixed literals need implicit zero values, unlike slices.
         if ty.kind() == "array_type"
