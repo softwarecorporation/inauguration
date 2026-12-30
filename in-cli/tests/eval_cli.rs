@@ -214,6 +214,16 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_typescript_inferred_instance_method() {
+    check_integer_answers(&[(
+        "method.ts",
+        "class Point { x = 7; scale(n: number) { return this.x*n; } } function answer(): number { let p = new Point(); return p.scale(3); }",
+        21,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_typescript_recursive_strict_comparison() {
     check_integer_answers(&[(
         "recur.ts",

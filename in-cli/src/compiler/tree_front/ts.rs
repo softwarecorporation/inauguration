@@ -2,19 +2,21 @@ use super::extract::{
     collect_kinds, decl_fn, first_named, named_descendant, node_txt, normalize_entry,
 };
 use super::js::{
-    js_body, resolve_template_substitutions, rewrite_constructor_calls,
+    js_body, js_return_type, resolve_template_substitutions, rewrite_constructor_calls,
     rewrite_this_receiver_in_body,
 };
-use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
+use crate::core_ir::{Decl, Expr, MethodSig, Stmt, Typ, Visibility};
+use std::collections::HashMap;
 use tree_sitter::Node;
 
 pub(super) fn extract_ts_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
 
+    let mut defaults = HashMap::new();
     let mut class_nodes = Vec::new();
     collect_kinds(root, &["class_declaration"], &mut class_nodes);
     for c in class_nodes {
-        if let Some(d) = ts_class_decl(src, c) {
+        if let Some(d) = ts_class_decl(src, c, &mut defaults) {
             decls.push(d);
         }
     }
@@ -74,11 +76,15 @@ pub(super) fn extract_ts_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<
         }
     }
 
-    rewrite_constructor_calls(&mut decls);
+    rewrite_constructor_calls(&mut decls, &defaults);
     Ok(decls)
 }
 
-fn ts_class_decl<'a>(src: &[u8], class_node: Node<'a>) -> Option<Decl> {
+fn ts_class_decl(
+    src: &[u8],
+    class_node: Node<'_>,
+    defaults: &mut HashMap<(String, String), Expr>,
+) -> Option<Decl> {
     let name_n = class_node.child_by_field_name("name")?;
     let name = node_txt(src, name_n).trim().to_string();
     let body = class_node.child_by_field_name("body")?;
@@ -99,6 +105,15 @@ fn ts_class_decl<'a>(src: &[u8], class_node: Node<'a>) -> Option<Decl> {
             .or_else(|| first_named(f, "property_identifier"));
         if let Some(field_name_n) = field_name_n {
             let field_name = node_txt(src, field_name_n).trim().to_string();
+            if let Some(value) = f.child_by_field_name("value")
+                && value.kind() == "number"
+                && let Ok(n) = node_txt(src, value).parse()
+                && !f
+                    .children(&mut f.walk())
+                    .any(|child| child.kind() == "static")
+            {
+                defaults.insert((name.clone(), field_name.clone()), Expr::IntLit(n));
+            }
             let field_ty = f
                 .child_by_field_name("type")
                 .and_then(|t| {
@@ -159,9 +174,13 @@ fn ts_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
         .or_else(|| first_named(m, "property_identifier"))?;
     let name = node_txt(src, name_n).trim().to_string();
     let params = ts_params(src, m);
-    let ret = ts_return_type(src, m);
     let mut body = ts_body(src, m, &params);
     rewrite_this_receiver_in_body(&mut body);
+    let ret = if name != "constructor" && m.child_by_field_name("return_type").is_none() {
+        js_return_type(&body, &params)
+    } else {
+        ts_return_type(src, m)
+    };
     Some(Decl::Function {
         name,
         params,
