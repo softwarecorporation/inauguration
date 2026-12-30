@@ -637,6 +637,17 @@ fn polyglot_dart_integer_operators() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_clojure_integer_forms() {
+    check_integer_answers(&[
+        ("sum.clj", "(defn answer [] (+ 4 6 9))", 19),
+        ("negate.clj", "(defn answer [] (- 13))", -13),
+        ("choice.clj", "(defn answer [] (if (< 3 1) 5 7))", 7),
+        ("binding.clj", "(defn answer [] (let [n 7] (* n 4)))", 28),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_d_benchmark_answer() {
     let sample =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/polyglot-sample/sample.d");

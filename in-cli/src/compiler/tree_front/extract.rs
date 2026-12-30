@@ -776,35 +776,83 @@ pub(super) fn integer_return(src: &[u8], value: Node<'_>) -> Option<Stmt> {
 }
 
 fn clojure_integer(text: &str) -> Option<Expr> {
-    let text = text.trim();
-    let digits = text.trim_start_matches(['+', '-']);
-    if let Ok(n) = text.parse()
-        && (digits == "0" || !digits.starts_with('0'))
-    {
-        return Some(Expr::IntLit(n));
-    }
-    let inner = text.strip_prefix('(')?.strip_suffix(')')?.trim();
-    let op = inner.split_whitespace().next()?;
-    if !matches!(op, "+" | "-" | "*") {
-        return None;
-    }
-    let args = inner.strip_prefix(op)?.trim();
-    let mut depth = 0usize;
-    for (i, c) in args.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.checked_sub(1)?,
-            c if depth == 0 && c.is_whitespace() => {
-                return Some(Expr::Binary {
-                    op: op.into(),
-                    lhs: Box::new(clojure_integer(&args[..i])?),
-                    rhs: Box::new(clojure_integer(&args[i..])?),
-                });
+    fn read<'a>(
+        tokens: &mut std::iter::Peekable<std::str::SplitWhitespace<'a>>,
+        local: Option<(&'a str, i64)>,
+    ) -> Option<i64> {
+        let token = tokens.next()?;
+        if token != "(" {
+            if let Some((name, n)) = local
+                && name == token
+            {
+                return Some(n);
             }
-            _ => {}
+            let digits = token.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            return token.parse().ok();
         }
+        let op = tokens.next()?;
+        let result = match op {
+            "let" => {
+                tokens.next_if_eq(&"[")?;
+                let name = tokens.next()?;
+                if !name.bytes().all(|b| b.is_ascii_alphabetic())
+                    || matches!(name, "nil" | "true" | "false")
+                {
+                    return None;
+                }
+                let n = read(tokens, local)?;
+                tokens.next_if_eq(&"]")?;
+                read(tokens, Some((name, n)))?
+            }
+            "if" => {
+                tokens.next_if_eq(&"(")?;
+                let comparison = tokens.next()?;
+                let a = read(tokens, local)?;
+                let b = read(tokens, local)?;
+                tokens.next_if_eq(&")")?;
+                let yes = read(tokens, local)?;
+                let no = read(tokens, local)?;
+                let take = match comparison {
+                    "<" => a < b,
+                    ">" => a > b,
+                    "<=" => a <= b,
+                    ">=" => a >= b,
+                    "=" => a == b,
+                    _ => return None,
+                };
+                if take { yes } else { no }
+            }
+            "+" | "-" | "*" => {
+                let mut n = read(tokens, local)?;
+                if op == "-" && tokens.peek() == Some(&")") {
+                    n = n.checked_neg()?;
+                }
+                while tokens.peek() != Some(&")") {
+                    let rhs = read(tokens, local)?;
+                    n = match op {
+                        "+" => n.checked_add(rhs)?,
+                        "-" => n.checked_sub(rhs)?,
+                        _ => n.checked_mul(rhs)?,
+                    };
+                }
+                n
+            }
+            _ => return None,
+        };
+        tokens.next_if_eq(&")")?;
+        Some(result)
     }
-    None
+    let spaced = text
+        .replace('(', " ( ")
+        .replace(')', " ) ")
+        .replace('[', " [ ")
+        .replace(']', " ] ");
+    let mut tokens = spaced.split_whitespace().peekable();
+    let n = read(&mut tokens, None)?;
+    tokens.next().is_none().then_some(Expr::IntLit(n))
 }
 
 fn textual_integer_return(id: ParserId, source: &str) -> Option<Expr> {
