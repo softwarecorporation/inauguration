@@ -291,6 +291,47 @@ fn ts_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     })
 }
 
+pub(super) fn update_binding<'a>(src: &[u8], target: Node<'a>) -> Result<Node<'a>, &'static str> {
+    let name = node_txt(src, target);
+    let mut node = target;
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "statement_block" {
+            while let Some(prev) = node.prev_named_sibling() {
+                node = prev;
+                if !matches!(prev.kind(), "lexical_declaration" | "variable_declaration") {
+                    continue;
+                }
+                for var in prev.named_children(&mut prev.walk()) {
+                    if var
+                        .child_by_field_name("name")
+                        .is_some_and(|id| node_txt(src, id) == name)
+                    {
+                        if prev
+                            .child_by_field_name("kind")
+                            .is_some_and(|k| k.kind() == "const")
+                        {
+                            return Err("cannot update a TypeScript const binding");
+                        }
+                        return Ok(var);
+                    }
+                }
+            }
+        }
+        if !matches!(
+            parent.kind(),
+            "statement_block"
+                | "if_statement"
+                | "else_clause"
+                | "expression_statement"
+                | "update_expression"
+        ) {
+            break;
+        }
+        node = parent;
+    }
+    Err("unproven TypeScript update binding")
+}
+
 /// A template substitution is kept where TypeScript declared a string
 /// parameter. Anything else stays as an explicit refusal.
 fn ts_body(src: &[u8], fun: Node<'_>, params: &[(String, Typ)]) -> Vec<Stmt> {
