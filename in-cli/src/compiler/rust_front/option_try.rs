@@ -1367,14 +1367,46 @@ impl Lowering<'_> {
 
     fn statements(&mut self, body: &mut Vec<Stmt>, locals: &mut Locals) {
         let returns_option = matches!(self.result, Carrier::Owned(_));
-        let mut statements = std::mem::take(body).into_iter().peekable();
+        let returns_index = matches!(self.result, Carrier::Owned(Some(Typ::Named(name))) if name == "#rust-integer-usize");
+        let mut statements = std::mem::take(body).into_iter();
         while let Some(mut stmt) = statements.next() {
-            let index_destination = matches!(&stmt, Stmt::Let(_, Some(Typ::Named(name)), _)
-                if name == "#rust-integer-usize")
-                && matches!(statements.peek(), Some(Stmt::Propagate));
+            let index_destination = match (&stmt, statements.as_slice()) {
+                (Stmt::Let(_, Some(Typ::Named(name)), _), [Stmt::Propagate, ..]) => {
+                    name == "#rust-integer-usize"
+                }
+                // Only the immediately returned binding can carry this type back
+                // through `?` without crossing a possible reassignment or shadow.
+                (
+                    Stmt::Let(local, None, _),
+                    [
+                        Stmt::Propagate,
+                        Stmt::Return(Some(Expr::Call { callee, args })),
+                        ..,
+                    ],
+                ) if returns_index => match (callee.as_ref(), args.as_slice()) {
+                    (Expr::Ident(name), [Expr::Ident(value)]) => {
+                        name == rust_options::SOME && value == local
+                    }
+                    (Expr::Ident(name), [condition, Expr::Ident(value)])
+                        if crate::core_ir::receiver_name(name) == Some("then_some")
+                            && value == local =>
+                    {
+                        match condition {
+                            Expr::BoolLit(_) => true,
+                            Expr::Ident(id) => matches!(locals.get(id), Some(Carrier::Boolean)),
+                            Expr::Binary { op, .. } => {
+                                matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
             match &mut stmt {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
-                    let mut carrier = if matches!(statements.peek(), Some(Stmt::Propagate))
+                    let mut carrier = if matches!(statements.as_slice(), [Stmt::Propagate, ..])
                         && let Some(payload) = self.option_result(value, locals, body, true)
                     {
                         statements.next();
@@ -1386,9 +1418,8 @@ impl Lowering<'_> {
                     } else {
                         self.expression(value, locals)
                     };
-                    if matches!(statements.peek(), Some(Stmt::Propagate))
-                        && let Carrier::StoredResult(success, error) = &carrier
-                    {
+                    let propagates = matches!(statements.as_slice(), [Stmt::Propagate, ..]);
+                    if propagates && let Carrier::StoredResult(success, error) = &carrier {
                         statements.next();
                         if self.result_error == Some(error) {
                             let temp = format!("#result-try-{}", body.len());
@@ -1419,8 +1450,7 @@ impl Lowering<'_> {
                             )));
                             carrier = Carrier::Other;
                         }
-                    } else if matches!(statements.peek(), Some(Stmt::Propagate))
-                        && (matches!(carrier, Carrier::Owned(_)) || returns_option)
+                    } else if propagates && (matches!(carrier, Carrier::Owned(_)) || returns_option)
                     {
                         statements.next();
                         // Only a stable shared place can be projected twice.
@@ -1492,8 +1522,7 @@ impl Lowering<'_> {
                             )));
                             carrier = Carrier::Other;
                         }
-                    } else if matches!(statements.peek(), Some(Stmt::Propagate)) && self.check_error
-                    {
+                    } else if propagates && self.check_error {
                         match &carrier {
                             Carrier::ResultCall {
                                 source_ok,
@@ -1528,7 +1557,7 @@ impl Lowering<'_> {
                             }
                         }
                     } else if !self.in_try_body
-                        && !matches!(statements.peek(), Some(Stmt::Propagate))
+                        && !propagates
                         && (self.check_error
                             && matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)
                             || matches!(&carrier, Carrier::ResultCall { source_error, .. } if source_owned_string(source_error)))
@@ -1611,7 +1640,7 @@ impl Lowering<'_> {
                         continue;
                     }
                     let direct_call = matches!(value, Expr::Call { .. });
-                    let carrier = if matches!(self.result, Carrier::Owned(Some(Typ::Named(name))) if name == "#rust-integer-usize")
+                    let carrier = if returns_index
                         && let Some(index) = self.parse_index(value, locals, true)
                     {
                         index

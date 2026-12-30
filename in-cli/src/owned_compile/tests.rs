@@ -3951,6 +3951,26 @@ fn rust_index_parsing_retains_the_target_width_and_eager_option_argument() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn read(s:&str)->Option<usize>{let n=s.parse().ok()?; Some(n)}
+               fn canonical(s:&str)->Option<usize>{let n=s.parse().ok()?; (s==n.to_string()).then_some(n)}
+               fn main()->i64{
+                   let a=match read("+17"){Some(n)=>n as i64,None=>1};
+                   let b=match canonical("25"){Some(n)=>n as i64,None=>2};
+                   if canonical("025").is_none(){a+b}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn read(s:&str)->Option<usize>{let n=s.parse::<u32>().ok()?; Some(n)}
+               fn main()->i64{let n=read("42");42}"#,
+        ),
+        (
+            false,
+            r#"fn read(s:&str)->Option<usize>{let n=s.parse().ok()?; let n=42usize; Some(n)}
+               fn main()->i64{let n=read("42");42}"#,
+        ),
+        (
+            true,
             r#"fn length(op:&str)->Option<usize>{
                    let digits=op.strip_prefix("array:")?;
                    let n:usize=digits.parse().ok()?;
