@@ -83,7 +83,8 @@ echo "  metadata sidecar exists: $META"
 
 # Validate JSON keys
 echo "[2] Validating metadata keys..."
-python3 -c "
+# Keep assertions active even when the caller sets PYTHONOPTIMIZE.
+python3 -I -c "
 import json, sys
 with open(sys.argv[1]) as f:
     d = json.load(f)
