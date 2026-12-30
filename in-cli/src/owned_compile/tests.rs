@@ -4379,6 +4379,77 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
 }
 
 #[test]
+fn rust_optional_borrow_of_lifetime_record_preserves_mutability() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Control<'a> { source: &'a i64, n: i64 }
+            fn apply(input: Option<&mut Control<'_>>) -> i64 {
+                match input { Some(c) => { c.n += 2; c.n }, None => 9 }
+            }
+            fn main() -> i64 {
+                let value = 7i64; let mut c = Control { source: &value, n: 19 };
+                let changed = apply(Some(&mut c)); changed + c.n
+            }",
+        ),
+        (
+            false,
+            "struct Control<'a> { source: &'a i64, n: i64 }
+            fn apply(input: Option<&mut Control<'_>>) -> i64 { 42 }
+            fn main() -> i64 {
+                let value = 7i64; let c = Control { source: &value, n: 19 };
+                apply(Some(&c))
+            }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_optional_borrows_preserve_record_owners() {
+    check_rust_execution_cases(&[
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "struct Row { n: i64 }
+            type Item = Row;
+            fn score(input: Option<&[Item]>) -> i64 {
+                match input { Some(rows) => rows[0].n + rows[1].n, None => 9 }
+            }
+            fn read(rows: &[Item]) -> i64 { score(Some(rows)) }
+            fn main() -> i64 { read(&[Row { n: 17 }, Row { n: 25 }]) }",
+        ),
+        (
+            false,
+            "struct Row { n: i64 } struct Other { n: i64 }
+            type Item = Row;
+            fn score(input: Option<&[Item]>) -> i64 { 42 }
+            fn read(rows: &[Other]) -> i64 { score(Some(rows)) }
+            fn main() -> i64 { read(&[Other { n: 17 }]) }",
+        ),
+        (
+            true,
+            "mod syntax { pub struct Name { pub n: i64 } pub struct Expr { pub n: i64 } }
+            fn score(pair: Option<(&syntax::Name, &syntax::Expr)>) -> i64 {
+                match pair { Some(p) => p.0.n + p.1.n, None => 9 }
+            }
+            fn main() -> i64 {
+                let name = syntax::Name { n: 17 }; let expr = syntax::Expr { n: 25 };
+                score(Some((&name, &expr)))
+            }",
+        ),
+        (
+            false,
+            "mod syntax { pub struct Name { pub n: i64 } pub struct Expr { pub n: i64 } }
+            fn score(pair: Option<(&syntax::Name, &syntax::Expr)>) -> i64 { 42 }
+            fn main() -> i64 {
+                let name = syntax::Name { n: 17 }; let expr = syntax::Expr { n: 25 };
+                score(Some((&expr, &name)))
+            }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_optional_shared_slice_preserves_alias_element_widths() {
     check_rust_execution_cases(&[
         #[cfg(target_arch = "aarch64")]
@@ -4386,7 +4457,15 @@ fn rust_optional_shared_slice_preserves_alias_element_widths() {
             true,
             "type Item = Option<i64>;
             fn score(resolved: Option<&[Item]>) -> i64 {
-                match resolved { Some(items) => items.len() as i64 + 40, None => 9 }
+                match resolved {
+                    Some(items) => {
+                        if items.len() != 2 { return 8; }
+                        let first = match items[0] { Some(n) => n, None => 0 };
+                        let second = match items[1] { Some(n) => n, None => 0 };
+                        if first == 19 && second == 23 { first + second } else { 7 }
+                    }
+                    None => 9,
+                }
             }
             fn read(items: &[Item]) -> i64 { score(Some(items)) }
             fn main() -> i64 { read(&[Some(19i64), Some(23i64)]) }",
@@ -4407,6 +4486,13 @@ fn rust_optional_shared_slice_preserves_alias_element_widths() {
             fn score(resolved: Option<&[Item]>) -> i64 { 42 }
             fn read(items: &[u8]) -> i64 { score(Some(items)) }
             fn main() -> i64 { read(&[19u8, 23u8]) }",
+        ),
+        (
+            false,
+            "type Item = Option<u16>;
+            fn score(resolved: Option<&[Item]>) -> i64 { 42 }
+            fn read(items: &[Option<u8>]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[Some(19u8), Some(23u8)]) }",
         ),
         (
             false,

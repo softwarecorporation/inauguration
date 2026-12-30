@@ -2497,6 +2497,8 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             let _length_shadows = LengthShadowScope::new(&signature_locals);
             // Trait methods retain their receiver/trait namespace.
             let method_name = impl_method_symbol(i, &f.sig.ident);
+            let input_scope =
+                type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Inputs);
             // Prepend self param if present
             let params: Vec<(String, Typ)> = f
                 .sig
@@ -2535,10 +2537,14 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     }
                 })
                 .collect();
+            drop(input_scope);
             let ret = match &f.sig.output {
                 syn::ReturnType::Default => Typ::Void,
                 syn::ReturnType::Type(_, ty) => {
-                    let _inputs = type_aliases::return_inputs(&f.sig, &params);
+                    let _inputs = type_aliases::signature_scope(
+                        &f.sig,
+                        type_aliases::SignaturePart::Output(&params),
+                    );
                     map_type(ty)
                 }
             };
@@ -2869,6 +2875,7 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
     );
     let mut local_types = signature_length_locals(&f.sig);
     let _length_shadows = LengthShadowScope::new(&local_types);
+    let input_scope = type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Inputs);
     let params: Vec<_> = f
         .sig
         .inputs
@@ -2885,8 +2892,10 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
         })
         .collect();
+    drop(input_scope);
     let (ret, signature) = {
-        let _inputs = type_aliases::return_inputs(&f.sig, &params);
+        let _inputs =
+            type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Output(&params));
         let ret = match &f.sig.output {
             syn::ReturnType::Default => Typ::Void,
             syn::ReturnType::Type(_, ty) => map_type(ty),

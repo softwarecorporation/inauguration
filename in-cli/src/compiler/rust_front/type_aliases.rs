@@ -272,6 +272,7 @@ struct Scope {
     inherent_owner: Option<String>,
     input_owners: Vec<Typ>,
     elided_output: bool,
+    parameter_type: bool,
     parameters: bool,
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
@@ -969,9 +970,22 @@ pub(super) fn inherent_scope(implementation: &syn::ItemImpl) -> Option<Guard> {
     Some(frame.enter())
 }
 
-/// Give the existing output lookup the signature's input owners. The guard
-/// restores the original generic frame before any body annotations resolve.
-pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]) -> Option<Guard> {
+pub(super) enum SignaturePart<'a> {
+    Inputs,
+    Output(&'a [(String, Typ)]),
+}
+
+/// Inputs borrow caller storage. Output lookup gets only the proven input
+/// owners, and neither scope extends to annotations inside the body.
+pub(super) fn signature_scope(
+    signature: &syn::Signature,
+    part: SignaturePart<'_>,
+) -> Option<Guard> {
+    let SignaturePart::Output(params) = part else {
+        let mut frame = current()?;
+        Rc::make_mut(frame.locals.last_mut()?).parameter_type = true;
+        return Some(frame.enter());
+    };
     // A single, non-generic borrowed input supplies the lifetime of an
     // anonymous nominal result. A second borrow (even inside an alias) may
     // make that choice ambiguous, so require a proven plain referent.
@@ -1865,10 +1879,7 @@ fn resolve_parts(
             Binding::Nominal(generics)
                 if parts.len() == 1
                     && depth == 0
-                    && generics.where_clause.is_none()
-                    && generics.params.len() == 1
-                    && matches!(generics.params.first(), Some(syn::GenericParam::Lifetime(p))
-                        if p.bounds.is_empty() && attrs_presence(&p.attrs) == Presence::Active)
+                    && single_unbounded_lifetime(&generics)
                     && context.arguments.is_some_and(|(args, caller)| {
                         caller.locals.last().is_some_and(|scope| scope.elided_output)
                             && match args {
@@ -2118,6 +2129,13 @@ fn runtime_map(
     Ok(Some(
         Resolved::Type(storage).with_dependencies(dependencies),
     ))
+}
+
+fn single_unbounded_lifetime(generics: &syn::Generics) -> bool {
+    generics.where_clause.is_none()
+        && generics.params.len() == 1
+        && matches!(generics.params.first(), Some(syn::GenericParam::Lifetime(p))
+            if p.bounds.is_empty() && attrs_presence(&p.attrs) == Presence::Active)
 }
 
 fn nominal_runtime_type(obligations: &[NominalObligation]) -> Option<Typ> {
@@ -3468,6 +3486,20 @@ mod tests {
         assert!(!proofs.contains_key("empty"), "{proofs:?}");
         assert!(!proofs.contains_key("strings"), "{proofs:?}");
         assert!(!proofs.contains_key("bytes"), "{proofs:?}");
+    }
+
+    #[test]
+    fn borrowed_record_input_does_not_prove_static_slice_return_storage() {
+        let source = "struct Row { n: i64 }
+            fn rows(input: Option<&[Row]>) -> Option<&'static [Row]> {
+                Some(&[Row { n: 42 }])
+            }";
+        let parsed = super::super::parse_rust_artifact_source(source, "rows").unwrap();
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&parsed.semantic.decls);
+        assert!(
+            matches!(proofs.get("rows"), Some(Failure::Unsupported(_))),
+            "{proofs:?}"
+        );
     }
 
     #[test]
