@@ -214,6 +214,16 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_typescript_recursive_strict_comparison() {
+    check_integer_answers(&[(
+        "recur.ts",
+        "function sum(n: number, acc: number): number { if (n === 0) return acc; return sum(n-1, acc+n); } function answer(): number { return sum(4, 2); }",
+        12,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_java_integer_list_reads() {
     check_integer_answers(&[(
         "list.java",

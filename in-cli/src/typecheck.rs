@@ -98,6 +98,7 @@ fn resolved_closure_type(typ: &Typ) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResolvePolicy {
     Ordinary,
+    TypeScript,
     ClosureInfer,
     ClosureValidate,
     CValues,
@@ -2042,6 +2043,13 @@ impl TypeChecker {
                     context: operand,
                 },
             );
+            if policy == ResolvePolicy::TypeScript
+                && matches!(op.as_str(), "===" | "!==")
+                && left.typ == Some(Typ::Int)
+                && right.typ == Some(Typ::Int)
+            {
+                op.pop();
+            }
             if policy == ResolvePolicy::RustGenericArguments && matches!(op.as_str(), "==" | "!=") {
                 use crate::core_ir::rust_references::TextPlace::{self, Str, StrRef, StringRef};
                 let infer = |value: &Expr| self.expr_type(value, facts, env);
@@ -6982,6 +6990,14 @@ pub fn normalize_module_with_semantics(
         .collect();
     let mut normalized = UnifiedModule::with_identity(decls, module.identity.clone());
     normalized.regions.clone_from(&module.regions);
+    if parser_id == ParserId::TypeScript {
+        let _ = TypeChecker::new().resolve_typed_operators(
+            &mut normalized,
+            ResolvePolicy::TypeScript,
+            None,
+            None,
+        );
+    }
     if parser_id == ParserId::Lua {
         crate::core_opt::map_decl_exprs_mut(&mut normalized.decls, &mut |expr| {
             match expr {
