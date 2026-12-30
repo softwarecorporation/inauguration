@@ -2817,7 +2817,7 @@ impl TypeChecker {
                 };
             } else if let Some(
                 method @ ("starts_with" | "ends_with" | "contains" | "strip_prefix"
-                | "strip_suffix" | "split_once" | "rsplit_once"),
+                | "strip_suffix" | "trim_end_matches" | "split_once" | "rsplit_once"),
             ) = core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
@@ -2830,6 +2830,25 @@ impl TypeChecker {
                         "Rust str::{method} requires one borrowed string or character literal"
                     ))
                     .symbol();
+                } else if method == "trim_end_matches" {
+                    let typ = rust_references::shared_str();
+                    if receiver != &typ {
+                        *name = ResolutionFailure::unsupported_symbol(
+                            "Rust str::trim_end_matches requires a borrowed str receiver",
+                        );
+                    } else if context.destination()
+                        && let Some(failure) =
+                            rust_generics::proven_operator_result_failure(&typ, expected)
+                    {
+                        *name = failure.symbol();
+                    } else {
+                        *name = crate::compiler::rust_front::integer_parse::TRIM_END_MATCHES.into();
+                    }
+                    return ResolvedValue {
+                        typ: Some(typ),
+                        c_kind,
+                        values: None,
+                    };
                 } else if matches!(method, "split_once" | "rsplit_once") {
                     let typ = rust_options::typ(rust_options::split_pair());
                     if context.destination()

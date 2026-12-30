@@ -6373,6 +6373,7 @@ fn lower_expr_with_types_inner(
                 || m.method == "contains"
                 || m.method == "strip_prefix"
                 || m.method == "strip_suffix"
+                || m.method == "trim_end_matches"
                 || m.method == "split_once"
                 || m.method == "rsplit_once";
             let shared = m.method == "len"

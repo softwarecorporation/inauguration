@@ -6,6 +6,7 @@ pub(super) const USIZE_OPTION: &str = "#rust-parse-usize-option";
 pub(super) const USIZE_TEXT: &str = "#rust-format-usize";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
 pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
+pub(crate) const TRIM_END_MATCHES: &str = "#rust-str-trim-end-matches";
 pub(crate) const REPLACE: &str = "#rust-str-replace";
 pub(crate) const FIRST_LINE: &str = "#rust-str-first-line";
 
@@ -77,6 +78,7 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut parse_index = false;
     let mut format_index = false;
     let mut split = false;
+    let mut trim_end = false;
     let mut replace = false;
     let mut first_line = false;
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
@@ -86,13 +88,37 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
             parse_index |= name == USIZE_OPTION;
             format_index |= name == USIZE_TEXT;
             replace |= crate::core_ir::receiver_name(name) == Some("replace");
-            split |= matches!(
-                crate::core_ir::receiver_name(name)
-                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
-                Some("split_once" | "rsplit_once")
-            );
+            let pattern = crate::core_ir::receiver_name(name)
+                .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN));
+            split |= matches!(pattern, Some("split_once" | "rsplit_once"));
+            trim_end |= pattern == Some("trim_end_matches");
         }
     });
+    if trim_end {
+        // Only remove a complete UTF-8 suffix, so end stays on a scalar boundary.
+        add_helper(
+            module,
+            TRIM_END_MATCHES,
+            r#"
+        fn trim_end<'a>(text: &'a str, pattern: &str) -> &'a str {
+            let width = pattern.len();
+            if width == 0 { return text; }
+            let mut end = text.len();
+            while end >= width {
+                let start = end - width;
+                let mut i: usize = 0;
+                while i < width {
+                    if __in_str_byte(text, start+i) != __in_str_byte(pattern, i) { break; }
+                    i += 1;
+                }
+                if i != width { break; }
+                end = start;
+            }
+            &text[..end]
+        }
+        "#,
+        )?;
+    }
     if first_line {
         add_helper(
             module,
