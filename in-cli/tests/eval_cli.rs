@@ -143,6 +143,16 @@ fn polyglot_ruby_compounds_and_groovy_branch() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_base_case_only_returns_when_true() {
+    check_integer_answers(&[(
+        "control.go",
+        "package main\nfunc sum(n int, acc int) int { if n == 0 { return acc }; return sum(n-1, acc+n) }\nfunc answer() int { return sum(4, 2) }\n",
+        12,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_assignment_reads_previous_local() {
     check_integer_answers(&[
         (

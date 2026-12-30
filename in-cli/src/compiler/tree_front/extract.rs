@@ -1656,7 +1656,9 @@ fn ast_if(src: &[u8], stmt: Node<'_>, shape: AstShape, locals: &HashSet<String>)
         .and_then(|n| ast_else_node(n, shape))
         .map(|n| ast_stmt_or_body(src, n, shape, &mut else_locals))
         .unwrap_or_default();
-    if else_body.is_empty() {
+    // With a named consequence, a second nested block can still belong to
+    // the true arm (for example Go's statement_list inside a block).
+    if else_body.is_empty() && stmt.child_by_field_name("consequence").is_none() {
         let mut bodies = Vec::new();
         collect_kinds(stmt, shape.block_kinds, &mut bodies);
         if let Some(n) = bodies.into_iter().nth(1) {
