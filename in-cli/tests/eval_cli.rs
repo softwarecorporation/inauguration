@@ -121,6 +121,28 @@ fn polyglot_dart_bitwise_expressions() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_ruby_compounds_and_groovy_branch() {
+    check_integer_answers(&[
+        (
+            "add.rb",
+            "def answer\n  x = 13\n    x += 5\n    return x\nend\n",
+            18,
+        ),
+        (
+            "multiply.rb",
+            "def answer\n  x = 13\n    x *= 3\n    return x\nend\n",
+            39,
+        ),
+        (
+            "branch.groovy",
+            "class Sample { static int answer() { int x = 13; if (x > 2) { x = 7; } else { x = 9; }\n return x } }\n",
+            7,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(

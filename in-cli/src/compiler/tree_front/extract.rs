@@ -1794,7 +1794,12 @@ fn ast_stmt_or_body(
     locals: &mut HashSet<String>,
 ) -> Vec<Stmt> {
     let n = ast_else_node(n, shape).unwrap_or(n);
-    if ast_body_node(n, shape).is_some() {
+    // Groovy can label a braced if arm as a closure instead of a block.
+    let groovy_arm = n.kind() == "closure"
+        && n.parent()
+            .is_some_and(|parent| parent.kind() == "if_statement")
+        && try_lang_for(ParserId::Groovy).as_ref() == Some(&*n.language());
+    if groovy_arm || ast_body_node(n, shape).is_some() {
         ast_body_with_locals(src, n, shape, locals)
     } else {
         ast_stmt(src, n, shape, locals).into_iter().collect()

@@ -72,6 +72,10 @@ fn ruby_stmt(src: &[u8], stmt: Node<'_>, locals: &mut HashSet<String>) -> Option
     match stmt.kind() {
         "return" => ruby_return_expr(src, stmt).map(Stmt::Return),
         "assignment" => ruby_assignment(src, stmt, locals),
+        "operator_assignment" => Some(
+            ruby_assignment(src, stmt, locals)
+                .unwrap_or_else(|| super::extract::refused_stmt(stmt.kind())),
+        ),
         "call" => ruby_expr(src, stmt).map(Stmt::Expr),
         _ => ruby_expr(src, stmt).map(Stmt::Expr),
     }
@@ -99,6 +103,20 @@ fn ruby_assignment(src: &[u8], expr: Node<'_>, locals: &mut HashSet<String>) -> 
     }
     let name = node_txt(src, left).trim().to_string();
     let value = ruby_expr(src, right)?;
+    if expr.kind() == "operator_assignment" {
+        let op = node_txt(src, expr.child_by_field_name("operator")?).strip_suffix('=')?;
+        if !matches!(op, "+" | "-" | "*") {
+            return None;
+        }
+        return Some(Stmt::Assign(
+            name.clone(),
+            Expr::Binary {
+                op: op.into(),
+                lhs: Box::new(Expr::Ident(name)),
+                rhs: Box::new(value),
+            },
+        ));
+    }
     if locals.insert(name.clone()) {
         Some(Stmt::Let(name, None, value))
     } else {
