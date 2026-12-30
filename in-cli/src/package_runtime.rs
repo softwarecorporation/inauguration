@@ -47,6 +47,11 @@ pub(crate) fn record_invocation_error(message: String) {
     });
 }
 
+pub(crate) fn load_installed_metadata(install_path: &Path) -> Option<InstalledPackageMetadata> {
+    let source = std::fs::read_to_string(install_path.join(INSTALLED_PACKAGE_METADATA)).ok()?;
+    serde_json::from_str(&source).ok()
+}
+
 pub fn collect_package_exports_for_source(
     source_path: &Path,
 ) -> BTreeMap<String, PackageExportRuntime> {
@@ -70,11 +75,7 @@ pub fn collect_package_exports_for_manifest(
         else {
             continue;
         };
-        let metadata_path = install_path.join(INSTALLED_PACKAGE_METADATA);
-        let Ok(source) = std::fs::read_to_string(&metadata_path) else {
-            continue;
-        };
-        let Ok(metadata) = serde_json::from_str::<InstalledPackageMetadata>(&source) else {
+        let Some(metadata) = load_installed_metadata(&install_path) else {
             continue;
         };
         for binding in metadata.bindings {
@@ -178,20 +179,6 @@ pub fn binding_return_type(binding: &PackageExportBinding) -> Option<crate::core
         "void" => Some(crate::core_ir::Typ::Void),
         _ => None,
     }
-}
-
-pub(crate) fn binding_params(
-    binding: &PackageExportBinding,
-) -> Option<Vec<(String, crate::core_ir::Typ)>> {
-    binding
-        .params
-        .iter()
-        .enumerate()
-        .map(|(index, ty)| match ty.as_str() {
-            "string" | "String" => Some((format!("argument_{index}"), crate::core_ir::Typ::String)),
-            _ => None,
-        })
-        .collect()
 }
 
 pub(crate) fn lower_string_adapter(

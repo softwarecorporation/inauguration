@@ -405,10 +405,8 @@ pub(super) fn compile_jit_with_execution_state(
         let raw = unsafe { rt.invoke(&resolved_entry, &[]) }.ok_or_else(|| {
             format!("jit-invocation-failed: entry `{resolved_entry}` could not be invoked")
         })?;
-        if let Some(value) = rt.invocation_error() {
-            let value = if rt.invocation_error_type()
-                == crate::core_effects::error_type_tag(&crate::core_ir::Typ::String)
-            {
+        if let Some((value, tag)) = rt.invocation_error() {
+            let value = if tag == crate::core_effects::STRING_ERROR_TAG {
                 decode_jit_string(value).ok_or_else(|| {
                     format!("jit-string-error-invalid: entry `{resolved_entry}` threw an invalid string reference")
                 })?

@@ -4,11 +4,11 @@ use std::path::Path;
 use crate::core_ir::Decl;
 use crate::in_lang_parse::InExternBinding;
 use crate::in_lang_parse::surface::binding_decl;
-use crate::package_install::{INSTALLED_PACKAGE_METADATA, InstalledPackageMetadata};
 use crate::package_lock::PackageLock;
 use crate::package_manifest::{
     PackageDependency, PackageManifest, PackageSemanticImport, resolve_dependency_install_path,
 };
+use crate::package_runtime::load_installed_metadata;
 
 pub fn extern_language_for_ecosystem(ecosystem: &str) -> &'static str {
     match ecosystem {
@@ -26,14 +26,9 @@ pub fn extern_language_for_ecosystem(ecosystem: &str) -> &'static str {
 }
 
 pub fn load_installed_exports(install_path: &Path) -> Vec<String> {
-    let metadata_path = install_path.join(INSTALLED_PACKAGE_METADATA);
-    let Ok(source) = fs::read_to_string(&metadata_path) else {
-        return Vec::new();
-    };
-    let Ok(metadata) = serde_json::from_str::<InstalledPackageMetadata>(&source) else {
-        return Vec::new();
-    };
-    metadata.exports
+    load_installed_metadata(install_path)
+        .map(|metadata| metadata.exports)
+        .unwrap_or_default()
 }
 
 pub fn export_symbols_for_resolved_import(
@@ -252,11 +247,7 @@ fn bindings_for_install_path(
     dependency_key: &str,
     dependency: &PackageDependency,
 ) -> Vec<InExternBinding> {
-    let metadata_path = install_path.join(INSTALLED_PACKAGE_METADATA);
-    let metadata = match fs::read_to_string(&metadata_path)
-        .ok()
-        .and_then(|source| serde_json::from_str::<InstalledPackageMetadata>(&source).ok())
-    {
+    let metadata = match load_installed_metadata(install_path) {
         Some(metadata) => metadata,
         None => {
             let package_ref =
@@ -286,6 +277,13 @@ fn bindings_for_install_path(
         .bindings
         .iter()
         .filter_map(|binding| {
+            let mut params = Vec::with_capacity(binding.params.len());
+            for (index, ty) in binding.params.iter().enumerate() {
+                if !matches!(ty.as_str(), "string" | "String") {
+                    return None;
+                }
+                params.push((format!("argument_{index}"), crate::core_ir::Typ::String));
+            }
             // Only an adapter that runs a program needs a capability to invoke it.
             let required_capabilities = if binding.invoke.is_some() {
                 vec!["package.invoke".to_string()]
@@ -295,7 +293,7 @@ fn bindings_for_install_path(
             Some(InExternBinding {
                 language: extern_language_for_ecosystem(&metadata.ecosystem).to_string(),
                 name: binding.symbol.clone(),
-                params: crate::package_runtime::binding_params(binding)?,
+                params,
                 required_capabilities,
                 ret: crate::package_runtime::binding_return_type(binding),
             })
@@ -306,8 +304,9 @@ fn bindings_for_install_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core_ir::Typ;
     use crate::package_install::INSTALLED_PACKAGE_METADATA;
-    use crate::package_manifest::PACKAGE_MANIFEST_FILE;
+    use crate::package_manifest::{PACKAGE_MANIFEST_FILE, resolve_semantic_imports};
 
     #[test]
     fn maps_ecosystem_to_extern_language() {
@@ -324,11 +323,11 @@ mod tests {
         assert_eq!(extern_language_for_ecosystem(""), "package");
     }
 
-    #[test]
-    fn synthesizes_bindings_from_installed_metadata() {
+    fn import_flask(metadata: &str) -> (Vec<String>, Vec<InExternBinding>) {
         let temp = std::env::temp_dir().join(format!(
-            "package-extern-{}-{}",
+            "package-extern-{}-{:?}-{}",
             std::process::id(),
+            std::thread::current().id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
@@ -336,11 +335,7 @@ mod tests {
         ));
         let install_path = temp.join("vendor/pypi/flask");
         fs::create_dir_all(&install_path).expect("vendor dir");
-        fs::write(
-            install_path.join(INSTALLED_PACKAGE_METADATA),
-            r#"{"ecosystem":"pypi","name":"flask","version":"vendor","registry":"path","install_path":"vendor/pypi/flask","exports":["flask_greet","env-temp-dir","read-file"],"bindings":[{"symbol":"flask_greet","returns":"string","invoke":{"program":"python3","args":["-c","from greet import greet; import sys; sys.stdout.write(greet())"]}},{"symbol":"env-temp-dir","returns":"int","invoke":{"program":"python3","args":["-c","print(42)"]}},{"symbol":"read-file","returns":"bool","invoke":{"program":"python3","args":["-c","print(True)"]}}]}"#,
-        )
-        .expect("metadata");
+        fs::write(install_path.join(INSTALLED_PACKAGE_METADATA), metadata).expect("metadata");
         fs::write(
             install_path.join("greet.py"),
             "def greet():\n    return 'flask'\n",
@@ -352,8 +347,19 @@ mod tests {
         )
         .expect("manifest");
         let manifest = crate::package_manifest::load_package_manifest(&temp).expect("manifest");
+        let imports = resolve_semantic_imports(&["pip:flask".into()], Some(&manifest));
+        let exports = export_symbols_for_resolved_import(&imports[0], &temp, &manifest, None);
         let bindings =
             package_import_bindings_for_semantic_import("pip:flask", &temp, &manifest, None);
+        let _ = fs::remove_dir_all(temp);
+        (exports, bindings)
+    }
+
+    #[test]
+    fn synthesizes_bindings_from_installed_metadata() {
+        let (_, bindings) = import_flask(
+            r#"{"ecosystem":"pypi","name":"flask","version":"vendor","registry":"path","install_path":"vendor/pypi/flask","exports":["flask_greet","env-temp-dir","read-file"],"bindings":[{"symbol":"flask_greet","returns":"string","invoke":{"program":"python3","args":["-c","from greet import greet; import sys; sys.stdout.write(greet())"]}},{"symbol":"env-temp-dir","returns":"int","invoke":{"program":"python3","args":["-c","print(42)"]}},{"symbol":"read-file","returns":"bool","invoke":{"program":"python3","args":["-c","print(True)"]}}]}"#,
+        );
         assert_eq!(bindings.len(), 3);
         assert_eq!(bindings[0].name, "flask_greet");
         assert_eq!(bindings[0].language, "python");
@@ -369,6 +375,61 @@ mod tests {
                 "{binding:?}"
             );
         }
-        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn malformed_metadata_falls_back_to_dependency_binding() {
+        let (exports, bindings) = import_flask(r#"{"exports":["stale"],"bindings":["#);
+        assert!(exports.is_empty());
+        assert_eq!(
+            bindings,
+            [InExternBinding {
+                language: "python".into(),
+                name: "pypi_flask".into(),
+                params: vec![],
+                required_capabilities: vec!["package.invoke".into()],
+                ret: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn unsupported_params_skip_only_the_affected_binding() {
+        let (exports, bindings) = import_flask(
+            r#"{
+                "ecosystem":"pypi", "name":"flask", "version":"vendor",
+                "registry":"path", "install_path":"vendor/pypi/flask",
+                "exports":["join", "repeat", "is_empty"],
+                "bindings":[
+                    {"symbol":"join", "params":["string", "String"], "returns":"string",
+                     "invoke":{"program":"echo", "args":[]}},
+                    {"symbol":"repeat", "params":["string", "int", "String"], "returns":"string"},
+                    {"symbol":"is_empty", "params":["String"], "returns":"bool"}
+                ]
+            }"#,
+        );
+        assert_eq!(exports, ["join", "repeat", "is_empty"]);
+        assert_eq!(
+            bindings,
+            [
+                InExternBinding {
+                    language: "python".into(),
+                    name: "join".into(),
+                    params: vec![
+                        ("argument_0".into(), Typ::String),
+                        ("argument_1".into(), Typ::String),
+                    ],
+                    required_capabilities: vec!["package.invoke".into()],
+                    ret: Some(Typ::String),
+                },
+                InExternBinding {
+                    language: "python".into(),
+                    name: "is_empty".into(),
+                    params: vec![("argument_0".into(), Typ::String)],
+                    required_capabilities: vec![],
+                    ret: Some(Typ::Bool),
+                },
+            ]
+        );
     }
 }
