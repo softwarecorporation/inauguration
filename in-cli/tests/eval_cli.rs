@@ -68,6 +68,20 @@ fn polyglot_unproven_collection_indices() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_refused_composite_argument() {
+    check_diagnostic(
+        "argument.go",
+        "package main\nfunc f(n int, a []string) int { return n }\nfunc answer() int { return f(11, []string{7}) }\n",
+        "composite literal",
+    );
+    check_refused(
+        "extra.go",
+        "package main\nfunc f(n int) int { return n }\nfunc answer() int { return f(11, []string{7}) }\n",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_go_composite_element_types() {
     check_refused(
         "type.go",
@@ -563,7 +577,7 @@ fn polyglot_go_proven_unsigned_updates() {
     for ty in ["uint", "uint64", "uintptr"] {
         check_integer_answers(&[
             (
-                "fits.go",
+                "unsigned-fits.go",
                 &format!(
                     "package main\nfunc answer() {ty} {{ var n {ty} = 7; n += 3; return n }}\n"
                 ),
