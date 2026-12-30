@@ -6,6 +6,57 @@
 use std::process::Command;
 
 #[cfg(feature = "parse-extended")]
+fn check_refused(file: &str, source: &str) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{file}: {}",
+        report["eval_result"]
+    );
+    assert!(report["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(report["eval_result"].is_null());
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_unproven_collection_indices() {
+    check_refused(
+        "bounds.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(8,2); int i = 2; return a.get(i); } }",
+    );
+    for ty in ["[2]int", "[]int"] {
+        check_refused(
+            "bounds.go",
+            &format!(
+                "package main\nfunc answer() int {{ a := {ty}{{8,2}}; i := 2; return a[i] }}\n"
+            ),
+        );
+    }
+    check_refused(
+        "changed.go",
+        "package main\nfunc answer() int { a := []int{8,2}; i := 1; i += 1; return a[i] }\n",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {

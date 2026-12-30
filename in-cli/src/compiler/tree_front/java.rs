@@ -186,10 +186,7 @@ pub(super) fn qualified_call(
         let base = Box::new(ast_expr(src, object, JAVA_AST)?);
         match (ty, name, args.len()) {
             ("java.util.List<Integer>", "get", 1) => {
-                return Some(Expr::Index {
-                    base,
-                    index: Box::new(args.pop()?),
-                });
+                return Some(super::extract::checked_index(src, call, *base, args.pop()?));
             }
             ("java.util.List<Integer>", "size", 0) => {
                 args.push(*base);
