@@ -127,11 +127,11 @@ fn ruby_assignment(src: &[u8], expr: Node<'_>, locals: &mut HashSet<String>) -> 
 fn ruby_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
     match expr.kind() {
         "identifier" => Some(Expr::Ident(node_txt(src, expr).trim().to_string())),
-        "integer" => node_txt(src, expr)
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .map(Expr::IntLit),
+        "integer" => Some(
+            ruby_integer(node_txt(src, expr))
+                .map(Expr::IntLit)
+                .unwrap_or_else(|| super::extract::refused_expr("a Ruby integer outside i64")),
+        ),
         "string" => Some(Expr::StringLit(
             node_txt(src, expr)
                 .trim()
@@ -148,6 +148,24 @@ fn ruby_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
         "unary" => ruby_unary_expr(src, expr),
         _ => None,
     }
+}
+
+fn ruby_integer(text: &str) -> Option<i64> {
+    let text = text.trim().replace('_', "");
+    let (radix, digits) = if text.starts_with("0x") || text.starts_with("0X") {
+        (16, &text[2..])
+    } else if text.starts_with("0b") || text.starts_with("0B") {
+        (2, &text[2..])
+    } else if text.starts_with("0o") || text.starts_with("0O") {
+        (8, &text[2..])
+    } else if text.starts_with("0d") || text.starts_with("0D") {
+        (10, &text[2..])
+    } else if text.len() > 1 && text.starts_with('0') {
+        (8, &text[1..])
+    } else {
+        (10, text.as_str())
+    };
+    i64::from_str_radix(digits, radix).ok()
 }
 
 fn ruby_binary_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
