@@ -1121,6 +1121,11 @@ fn ast_expr_statement(
         if target.kind() != "identifier" {
             return Some(refused_stmt(expr.kind()));
         }
+        if try_lang_for(ParserId::TypeScript).as_ref() == Some(&*expr.language())
+            && let Err(reason) = super::ts::update_binding(src, target)
+        {
+            return Some(refused_stmt(reason));
+        }
         let name = node_txt(src, target);
         return Some(Stmt::Assign(
             name.into(),
