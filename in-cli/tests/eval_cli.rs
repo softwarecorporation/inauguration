@@ -386,6 +386,16 @@ fn polyglot_go_legacy_octal() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_ruby_octal_update() {
+    check_integer_answers(&[(
+        "octal.rb",
+        "def answer\n x = 3\n x += 012\n return x\nend\n",
+        13,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(
