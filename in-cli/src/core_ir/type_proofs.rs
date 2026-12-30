@@ -14,11 +14,13 @@ impl ResolutionFailure {
         Typ::Named(self.symbol())
     }
     pub(crate) fn symbol(&self) -> String {
-        let (kind, message) = match self {
-            Self::Invalid(message) => ("invalid:", message),
-            Self::Unsupported(message) => ("unsupported:", message),
-        };
-        format!("{PREFIX}{kind}{message}")
+        match self {
+            Self::Invalid(message) => format!("{PREFIX}invalid:{message}"),
+            Self::Unsupported(message) => Self::unsupported_symbol(message),
+        }
+    }
+    pub(crate) fn unsupported_symbol(message: &str) -> String {
+        format!("{PREFIX}unsupported:{message}")
     }
     pub(crate) fn is_invalid(&self) -> bool {
         matches!(self, Self::Invalid(_))

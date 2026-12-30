@@ -1550,7 +1550,7 @@ impl TypeChecker {
     ) -> bool {
         // A mutable reference grants write access without `let mut`. A shared
         // reference anywhere along the dereferenced path forbids it, even on `mut b`.
-        let mut deref_limit = Some(adjustment / 3 + usize::from(adjustment % 3 == 0));
+        let mut deref_limit = Some(adjustment / 3 + usize::from(adjustment.is_multiple_of(3)));
         let mut current = Some(place);
         while let Some(projection) = current {
             let mut typ = self.expr_type(projection, facts, env);
@@ -2619,10 +2619,9 @@ impl TypeChecker {
                 *expr = copy;
             } else {
                 // Keep the operands so their independent source errors survive.
-                *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "Rust range indexing requires source-owned slice views".into(),
-                )
-                .symbol();
+                *name = crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust range indexing requires source-owned slice views",
+                );
             }
         }
         // A vec! binding can still be Vec<_> until ordinary vector inference.
@@ -2639,10 +2638,9 @@ impl TypeChecker {
                 .and_then(|base| crate::core_ir::rust_arrays::slice_type(name, base))
                 .is_none()
         {
-            *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                "Rust range indexing requires source-owned slice views".into(),
-            )
-            .symbol();
+            *name = crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                "Rust range indexing requires source-owned slice views",
+            );
         }
         // Generic calls need the shared str proof before source types are erased.
         // A generic receiver may only become concrete after specialization.
