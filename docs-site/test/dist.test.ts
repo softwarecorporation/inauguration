@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { env, rows } from "../../docs/benchmarks/polyglot-compilers.json";
 import { buildSite } from "../src/build";
 
 const outDir = await mkdtemp(join(tmpdir(), "inauguration-docs-dist-"));
@@ -45,10 +46,46 @@ test("homepage is moonshine landing HTML with softwarecorporation GitHub links",
     "THE STACK: INLANG + CREPUSCULARITYUltrafast compiler pipeline",
   );
   expect(homepage).toContain("flex-1 max-w-2xl flex flex-col");
-  expect(homepage).toContain("https://github.com/softwarecorporation/inauguration");
+  expect(homepage).toContain(
+    "https://github.com/softwarecorporation/inauguration",
+  );
   expect(homepage).not.toContain(
     "https://github.com/semitechnological/inauguration",
   );
+});
+
+test("homepage shows exact winning medians with object rows first", () => {
+  const cells: string[] = [];
+  new HTMLRewriter()
+    .on("#benchmarks tbody tr > *", {
+      element() {
+        cells.push("");
+      },
+      text(chunk) {
+        cells[cells.length - 1] += chunk.text;
+      },
+    })
+    .transform(homepage);
+
+  const wins = rows.filter(
+    (r) => r.native_ok && r.in_ok && r.in_ms < r.native_ms,
+  );
+  expect(cells).toHaveLength(wins.length * 5);
+  expect(wins.find((row) => row.language === cells[0])?.mode).toBe("object");
+  for (const row of wins) {
+    const index = cells.indexOf(row.language);
+    expect(cells.slice(index, index + 4)).toEqual([
+      row.language,
+      row.compiler,
+      String(row.native_ms),
+      String(row.in_ms),
+    ]);
+    const speedup = Number.parseFloat(cells[index + 4]);
+    expect(speedup).toBeLessThanOrEqual(row.native_ms / row.in_ms);
+    expect(speedup + 0.1).toBeGreaterThan(row.native_ms / row.in_ms);
+  }
+  expect(homepage).toContain(env.generated_at_utc.slice(0, 10));
+  expect(homepage).toContain(env.cpu);
 });
 
 test("docs HTML is generated documentation, not the homepage", () => {

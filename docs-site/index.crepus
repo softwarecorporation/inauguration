@@ -28,7 +28,7 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 				h1 block text-2xl sm:text-3xl font-semibold text-zinc-100 tracking-tight leading-snug mb-4
 					"Ultrafast compiler pipeline for OOP and systems languages"
 				p text-zinc-400 leading-relaxed mb-6
-					"A single unified Core IR → MIR → native JIT emitter. No LLVM, no bytecode VM. Experience sub-millisecond compile loops, live code injection, and seamless GUI integration using the "
+					"A single unified Core IR → MIR → native JIT emitter. No LLVM, no bytecode VM. Use hot reload and live code injection with the "
 					span text-zinc-200 font-semibold
 						"inlang (.in)"
 					" systems language coupled with "
@@ -87,7 +87,12 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 					div text-zinc-100 font-semibold text-xs mb-2 uppercase tracking-wide
 						"3. Native JIT Emitters"
 					p text-zinc-400 text-xs leading-relaxed m-0
-						"Direct machine code emission for AArch64 (ARM64) and x86_64. Native page allocation maps binary targets to executable memory, running JIT compiles in microseconds."
+						"Direct machine code emission for AArch64 (ARM64) and x86_64. Native page allocation maps binary targets to executable memory."
+
+		section id="benchmarks" border-t border-zinc-800 pt-8 crepus-entrance crepus-e4
+			"BENCHMARK_TABLE"
+			a href="./docs/benchmarks/polyglot-compilers.html" inline-block mt-4 text-xs text-blue-400 hover:text-white transition-colors
+				"Full results and methodology →"
 
 		# Docs Directory
 		section border-t border-zinc-800 pt-8 crepus-entrance crepus-e4
