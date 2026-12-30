@@ -268,7 +268,16 @@ fn lower_file_items_at(
             _ => None,
         })
         .collect();
+    let mut self_functions = HashMap::new();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        // Resolve self::f with the lexical bindings below so a local f cannot capture it.
+        if let Expr::Ident(name) = expr
+            && let Some(local) = name.strip_prefix("self::")
+            && !local.contains("::")
+            && declared.contains(local)
+        {
+            self_functions.insert(name.clone(), local.to_owned());
+        }
         // Keep a proven crate-relative target out of module-local name rewrites.
         if let Expr::Ident(name) = expr
             && let Some(target) = name.strip_prefix(option_try::STR_CALLBACK)
@@ -303,6 +312,7 @@ fn lower_file_items_at(
             _ => None,
         })
         .flatten()
+        .chain(self_functions)
         .collect();
     rewrite_global_references(&mut module.decls, &references, file);
     let references = module

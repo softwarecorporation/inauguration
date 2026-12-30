@@ -18791,6 +18791,10 @@ fn rust_nested_function_aliases_preserve_lexical_callable_identity() {
             "fn selected()->i64{7}mod outer{fn helper()->i64{42}pub fn run(helper:fn()->i64)->i64{self::helper()}}fn main()->i64{outer::run(selected)}",
         ),
         (
+            "root-self-ignores-local",
+            "fn operation(n:usize)->usize{n+2}fn count(operation:usize)->usize{self::operation(operation)}fn main()->i64{count(40) as i64}",
+        ),
+        (
             "closure-capture-shadow",
             "fn selected()->i64{42}mod outer{fn helper()->i64{7}pub fn run(helper:fn()->i64)->i64{let pick=||helper();pick()}}fn main()->i64{outer::run(selected)}",
         ),
