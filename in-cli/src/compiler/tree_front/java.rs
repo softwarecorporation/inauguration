@@ -88,6 +88,44 @@ pub(super) fn extract_java_with_classes(src: &[u8], root: Node<'_>) -> Result<Ve
 
     let mut class_nodes = Vec::new();
     collect_kinds(root, &["class_declaration"], &mut class_nodes);
+    let mut constructions = Vec::new();
+    collect_kinds(root, &["object_creation_expression"], &mut constructions);
+    for class in &class_nodes {
+        let mut cursor = class.walk();
+        let is_abstract = class.named_children(&mut cursor).any(|child| {
+            child.kind() == "modifiers" && {
+                let mut modifiers = child.walk();
+                child
+                    .children(&mut modifiers)
+                    .any(|m| m.kind() == "abstract")
+            }
+        });
+        if !is_abstract {
+            continue;
+        }
+        let Some(name) = class.child_by_field_name("name") else {
+            continue;
+        };
+        for construction in &constructions {
+            if first_named(*construction, "class_body").is_some() {
+                continue;
+            }
+            let Some(ty) = construction.child_by_field_name("type") else {
+                continue;
+            };
+            let ty = if ty.kind() == "generic_type" {
+                ty.named_child(0).unwrap_or(ty)
+            } else {
+                ty
+            };
+            if node_txt(src, ty) == node_txt(src, name) {
+                return Err(format!(
+                    "cannot directly instantiate abstract Java class `{}`",
+                    node_txt(src, name)
+                ));
+            }
+        }
+    }
     for c in class_nodes {
         if let Some(d) = java_class_decl(src, c) {
             decls.push(d);
