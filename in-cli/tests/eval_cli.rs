@@ -112,6 +112,15 @@ fn polyglot_standalone_updates() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_dart_bitwise_expressions() {
+    check_integer_answers(&[
+        ("bits.dart", "int answer() { return 13 ^ 6; }\n", 11),
+        ("shiftop.dart", "int answer() { return 3 << 2; }\n", 12),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(

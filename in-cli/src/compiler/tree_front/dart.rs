@@ -20,6 +20,10 @@ const DART_AST: AstShape = AstShape {
     binary_kinds: &[
         "additive_expression",
         "multiplicative_expression",
+        "shift_expression",
+        "bitwise_and_expression",
+        "bitwise_xor_expression",
+        "bitwise_or_expression",
         "relational_expression",
     ],
     unary_kinds: &["unary_expression"],
