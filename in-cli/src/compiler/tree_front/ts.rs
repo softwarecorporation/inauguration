@@ -297,6 +297,41 @@ pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'stati
     let mut steps = 1u64;
     let unknown = "cannot prove exact TypeScript Number update";
     while let Some(parent) = node.parent() {
+        if parent.kind() == "while_statement" {
+            // A single unit step toward a strict, exact bound cannot overshoot it.
+            let cond = parent
+                .child_by_field_name("condition")
+                .and_then(|n| first_named(n, "binary_expression"))
+                .ok_or(unknown)?;
+            let op = cond.child_by_field_name("operator").ok_or(unknown)?;
+            let update = target.parent().ok_or(unknown)?;
+            let step = update.child_by_field_name("operator").ok_or(unknown)?;
+            let bound = cond.child_by_field_name("right").ok_or(unknown)?;
+            let mut writes = Vec::new();
+            collect_kinds(
+                parent,
+                &[
+                    "assignment_expression",
+                    "augmented_assignment_expression",
+                    "update_expression",
+                    "call_expression",
+                ],
+                &mut writes,
+            );
+            if writes != [update]
+                || node_txt(src, cond.child_by_field_name("left").ok_or(unknown)?) != name
+                || !matches!((op.kind(), step.kind()), ("<", "++") | (">", "--"))
+                || node_txt(src, bound)
+                    .parse::<i64>()
+                    .map_err(|_| unknown)?
+                    .unsigned_abs()
+                    > 1 << 53
+            {
+                return Err(unknown);
+            }
+            node = parent;
+            continue;
+        }
         if parent.kind() == "statement_block" {
             while let Some(prev) = node.prev_named_sibling() {
                 node = prev;
