@@ -1,8 +1,8 @@
 use super::extract::{
-    AstShape, ast_body, ast_defined_body, collect_kinds, first_named, named_descendant, node_txt,
-    normalize_entry,
+    AstShape, ast_body, ast_defined_body, ast_expr, collect_kinds, first_named, named_descendant,
+    node_txt, normalize_entry,
 };
-use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
+use crate::core_ir::{Decl, Expr, MethodSig, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
 const JAVA_AST: AstShape = AstShape {
@@ -121,7 +121,74 @@ fn local_type<'a>(src: &'a [u8], id: Node<'a>) -> Option<&'a str> {
     None
 }
 
-pub(super) fn string_expr(src: &[u8], node: Node<'_>) -> bool {
+pub(super) fn implicit_instance(src: &[u8], expr: Node<'_>, name: &str) -> Option<Expr> {
+    let root = std::iter::successors(Some(expr), |n| n.parent()).last()?;
+    let mut cursor = root.walk();
+    let class = root.named_children(&mut cursor).find(|c| {
+        c.kind() == "class_declaration"
+            && c.child_by_field_name("name")
+                .is_some_and(|id| node_txt(src, id) == name)
+    })?;
+    if java_extends(src, class).is_some() || first_named(expr, "class_body").is_some() {
+        return None;
+    }
+    let body = class.child_by_field_name("body")?;
+    let mut fields = Vec::new();
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor).filter(|n| !n.is_extra()) {
+        match member.kind() {
+            "method_declaration" => continue,
+            "field_declaration" if !node_is_static(src, member) => {}
+            _ => return None,
+        }
+        let mut vars = member.walk();
+        for var in member.children_by_field_name("declarator", &mut vars) {
+            let id = node_txt(src, var.child_by_field_name("name")?);
+            let value = var.child_by_field_name("value")?;
+            // Check syntax before lowering: an initializer can construct this class again.
+            if !JAVA_AST.int_kinds.contains(&value.kind())
+                && !matches!(value.kind(), "string_literal" | "true" | "false")
+            {
+                return None;
+            }
+            fields.push((id.into(), ast_expr(src, value, JAVA_AST)?));
+        }
+    }
+    Some(Expr::StructInit {
+        name: name.into(),
+        fields,
+    })
+}
+
+pub(super) fn qualified_call(
+    src: &[u8],
+    call: Node<'_>,
+    object: Node<'_>,
+    name: &str,
+    mut args: Vec<Expr>,
+) -> Option<Expr> {
+    let callee = if name == "equals"
+        && args.len() == 1
+        && string_expr(src, object)
+        && string_expr(src, call.child_by_field_name("arguments")?.named_child(0)?)
+    {
+        args.insert(0, ast_expr(src, object, JAVA_AST)?);
+        Expr::Ident("str-eq".into())
+    } else if object.kind() == "identifier" && local_type(src, object).is_some() {
+        Expr::Field {
+            base: Box::new(ast_expr(src, object, JAVA_AST)?),
+            name: name.into(),
+        }
+    } else {
+        Expr::Ident(name.into())
+    };
+    Some(Expr::Call {
+        callee: Box::new(callee),
+        args,
+    })
+}
+
+fn string_expr(src: &[u8], node: Node<'_>) -> bool {
     match node.kind() {
         "string_literal" => true,
         "identifier" => matches!(local_type(src, node), Some("String" | "java.lang.String")),

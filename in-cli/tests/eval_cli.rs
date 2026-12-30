@@ -214,6 +214,16 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_java_implicit_constructor() {
+    check_integer_answers(&[(
+        "method.java",
+        "class Sample { int x = 7; int scale(int n) { return x*n; } static int answer() { Sample p = new Sample(); return p.scale(3); } }",
+        21,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_java_string_equality() {
     check_integer_answers(&[(
         "text.java",

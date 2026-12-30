@@ -2097,6 +2097,12 @@ fn ast_new_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
             break;
         }
     }
+    if args.is_empty()
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+        && let Some(init) = super::java::implicit_instance(src, expr, class_name)
+    {
+        return Some(init);
+    }
     Some(Expr::Call {
         callee: Box::new(Expr::Ident(format!("__new__{class_name}"))),
         args,
@@ -2281,16 +2287,8 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
         && let Some(object) = call.child_by_field_name("object")
         && let Expr::Ident(name) = &callee
         && try_lang_for(ParserId::Java).as_ref() == Some(&*call.language())
-        && name == "equals"
-        && args.len() == 1
-        && super::java::string_expr(src, object)
-        && super::java::string_expr(src, call.child_by_field_name("arguments")?.named_child(0)?)
     {
-        args.insert(0, ast_expr(src, object, shape)?);
-        return Some(Expr::Call {
-            callee: Box::new(Expr::Ident("str-eq".into())),
-            args,
-        });
+        return super::java::qualified_call(src, call, object, name, args);
     }
     Some(Expr::Call {
         callee: Box::new(callee),
