@@ -30,7 +30,7 @@ pub(crate) fn first_line_source(expr: &mut Expr) -> Option<&mut Expr> {
     Some(call)
 }
 
-/// Only a typed destination of `?` can supply an omitted parse argument here.
+/// A typed `?` binding or an `Option<usize>` return can supply the parse argument.
 pub(super) fn usize_source(expr: &mut Expr, inferred: bool) -> Option<&mut Expr> {
     let Expr::Call { callee, args } = expr else {
         return None;

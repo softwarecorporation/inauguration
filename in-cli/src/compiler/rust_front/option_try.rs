@@ -292,7 +292,7 @@ pub(super) fn lower(
             receiver_fields: HashMap::new(),
             shared_fields: HashMap::new(),
             self_i64_sources: HashSet::new(),
-            returns_option: matches!(result, Carrier::Owned(_)),
+            result,
             source_ok,
             source_error,
             result_error,
@@ -329,8 +329,12 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     let maps_text =
         calls.contains(MAP_TRIM) || calls.contains(MAP_OWNED) || calls.contains(MAP_TRAIT);
     let checked = calls.iter().any(|name| checked_method(name));
+    let converts_result = calls
+        .iter()
+        .any(|name| crate::core_ir::receiver_name(name) == Some("ok"));
     if !(maps_text
-        || (propagates || checked) && matches!(Carrier::from_type(ret), Carrier::Owned(_)))
+        || (propagates || checked || converts_result)
+            && matches!(Carrier::from_type(ret), Carrier::Owned(_)))
     {
         return;
     }
@@ -349,9 +353,9 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
     let syn::ReturnType::Type(_, output) = &method.sig.output else {
         return;
     };
-    let returns_option = type_aliases::source_signature_type(output)
-        .is_ok_and(|source| matches!(Carrier::source(&source, ret), Carrier::Owned(_)));
-    if method.sig.asyncness.is_some() || !returns_option && !maps_text {
+    let result = type_aliases::source_signature_type(output)
+        .map_or(Carrier::Other, |source| Carrier::source(&source, ret));
+    if method.sig.asyncness.is_some() || !matches!(result, Carrier::Owned(_)) && !maps_text {
         return;
     }
     let mut locals = Locals::new();
@@ -445,7 +449,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         receiver_fields,
         shared_fields,
         self_i64_sources,
-        returns_option,
+        result: &result,
         source_ok: None,
         source_error: None,
         result_error: None,
@@ -462,7 +466,7 @@ struct Lowering<'a> {
     receiver_fields: HashMap<String, Typ>,
     shared_fields: HashMap<String, Typ>,
     self_i64_sources: HashSet<String>,
-    returns_option: bool,
+    result: &'a Carrier,
     source_ok: Option<&'a Typ>,
     source_error: Option<&'a Typ>,
     result_error: Option<&'a Typ>,
@@ -1361,6 +1365,7 @@ impl Lowering<'_> {
     }
 
     fn statements(&mut self, body: &mut Vec<Stmt>, locals: &mut Locals) {
+        let returns_option = matches!(self.result, Carrier::Owned(_));
         let mut statements = std::mem::take(body).into_iter().peekable();
         while let Some(mut stmt) = statements.next() {
             let index_destination = matches!(&stmt, Stmt::Let(_, Some(Typ::Named(name)), _)
@@ -1414,7 +1419,7 @@ impl Lowering<'_> {
                             carrier = Carrier::Other;
                         }
                     } else if matches!(statements.peek(), Some(Stmt::Propagate))
-                        && (matches!(carrier, Carrier::Owned(_)) || self.returns_option)
+                        && (matches!(carrier, Carrier::Owned(_)) || returns_option)
                     {
                         statements.next();
                         // Only a stable shared place can be projected twice.
@@ -1433,7 +1438,7 @@ impl Lowering<'_> {
                             ));
                         }
                         if let Carrier::Owned(payload) = carrier
-                            && self.returns_option
+                            && returns_option
                         {
                             if let Some(count) = self.propagated.as_deref_mut() {
                                 *count += 1;
@@ -1605,7 +1610,13 @@ impl Lowering<'_> {
                         continue;
                     }
                     let direct_call = matches!(value, Expr::Call { .. });
-                    let carrier = self.expression(value, locals);
+                    let carrier = if matches!(self.result, Carrier::Owned(Some(Typ::Named(name))) if name == "#rust-integer-usize")
+                        && let Some(index) = self.parse_index(value, locals, true)
+                    {
+                        index
+                    } else {
+                        self.expression(value, locals)
+                    };
                     if self.check_error {
                         let valid = if ok_wrapped {
                             !matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)

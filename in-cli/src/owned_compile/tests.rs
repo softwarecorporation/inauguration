@@ -3913,6 +3913,24 @@ fn rust_index_parsing_retains_the_target_width_and_eager_option_argument() {
         ),
         (
             true,
+            r#"const PREFIX:&str="arity:";
+               fn decode(op:&str)->Option<usize>{op.strip_prefix(PREFIX)?.parse().ok()}
+               fn score(op:&str)->i64{match decode(op){Some(n)=>n as i64,None=>3}}
+               fn main()->i64{score("arity:+36")+score("other:1")+score("arity:-1")}"#,
+        ),
+        (
+            true,
+            r#"struct Reader{base:i64}
+               impl Reader { fn read(&self,s:&str)->Option<usize>{s.parse().ok()} }
+               fn main()->i64{let r=Reader{base:2};match r.read("40"){Some(n)=>r.base+n as i64,None=>0}}"#,
+        ),
+        (
+            false,
+            r#"fn read(s:&str)->Option<usize>{s.parse::<u32>().ok()}
+               fn main()->i64{let n=read("42");42}"#,
+        ),
+        (
+            true,
             r#"static mut TRACE:i64=0;
                fn flag()->bool{unsafe{TRACE=TRACE*10+4;}false}
                fn arg()->i64{unsafe{TRACE=TRACE*10+2;}7}
