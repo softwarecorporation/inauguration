@@ -4884,6 +4884,22 @@ fn rust_and_then_preserves_borrowed_strip_results_for_format() {
 }
 
 #[test]
+fn rust_format_displays_buffers_from_borrowed_text() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn show(text:&str)->String{let path=PathBuf::from(text);format!("read {}",path.display())}
+               fn main()->i64{if show("dir//π")=="read dir//π"{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::PathBuf::from(1);let s=format!("{}",p.display());42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_displays_standard_paths_without_normalizing() {
     check_rust_execution_cases(&[
         (

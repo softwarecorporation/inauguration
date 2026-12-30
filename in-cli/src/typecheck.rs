@@ -2723,6 +2723,20 @@ impl TypeChecker {
                     )
                     .symbol();
                 }
+            } else if name == rust_references::PATH_BUFFER {
+                if resolved_arguments.as_deref().is_some_and(borrowed_string) {
+                    *name = rust_arrays::SLICE_FROM.into();
+                    args.push(Expr::IntLit(0));
+                    *expr = Expr::Unary {
+                        op: rust_references::PATH_BUFFER.into(),
+                        expr: Box::new(std::mem::replace(expr, Expr::UnitLit)),
+                    };
+                } else {
+                    *name = ResolutionFailure::Unsupported(
+                        "PathBuf::from requires proven borrowed text".into(),
+                    )
+                    .symbol();
+                }
             } else if name == crate::compiler::rust_front::STRING_FROM {
                 // Preserve From<T> for T as a move. A shared input instead
                 // needs the same fresh string storage as str::to_string.
@@ -6265,6 +6279,10 @@ impl TypeChecker {
                     }
                 };
                 Some(crate::core_ir::rust_arrays::typ(element, length))
+            }
+            Expr::Unary { op, expr } if op == crate::core_ir::rust_references::PATH_BUFFER => {
+                (self.expr_type(expr, facts, env)? == Typ::String)
+                    .then(|| Typ::Named(crate::core_ir::source_types::PATH_BUF.into()))
             }
             Expr::Unary { op, .. } if op == crate::core_ir::rust_references::PATH_VIEW => {
                 crate::core_ir::rust_references::value_type(

@@ -3227,24 +3227,6 @@ fn rust_integer_path(path: &syn::Path) -> Option<&str> {
     }
 }
 
-fn source_member_owner(path: &syn::ExprPath) -> Option<Typ> {
-    let mut owner = path.path.clone();
-    owner.segments.pop()?;
-    owner.segments.pop_punct();
-    if path.qself.is_some()
-        || owner.segments.is_empty()
-        || (owner.leading_colon.is_some() && owner.segments.len() == 1)
-        || ambiguous_primitive_root(&owner)
-    {
-        return None;
-    }
-    let source = syn::Type::Path(syn::TypePath {
-        qself: None,
-        path: owner,
-    });
-    type_aliases::source_signature_type(&source).ok()
-}
-
 fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> {
     let mut owner = path.clone();
     let member = owner.segments.pop()?.into_value();
@@ -6174,24 +6156,49 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
-            // A string literal proves both UTF-8 storage and a static lifetime.
-            // Other AsRef<OsStr> conversions still need ordinary call resolution.
             if c.args.len() == 1
-                && let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(text),
-                    ..
-                }) = unparenthesized(&c.args[0])
                 && let syn::Expr::Path(path) = unparenthesized(&c.func)
+                && path.qself.is_none()
+                && path.path.segments.len() >= 2
+                && !(path.path.leading_colon.is_some() && path.path.segments.len() == 2)
+                && !ambiguous_primitive_root(&path.path)
                 && let Some(member) = path.path.segments.last()
-                && member.ident == "new"
+                && (member.ident == "new" || member.ident == "from")
                 && matches!(member.arguments, syn::PathArguments::None)
-                && let Some(Typ::Named(name)) = source_member_owner(path)
-                && name == crate::core_ir::source_types::PATH
             {
-                return Expr::Unary {
-                    op: crate::core_ir::rust_references::PATH_VIEW.into(),
-                    expr: Box::new(Expr::StringLit(text.value())),
-                };
+                use crate::core_ir::{rust_references, source_types};
+                let mut owner = path.path.clone();
+                owner.segments.pop();
+                owner.segments.pop_punct();
+                let source = syn::Type::Path(syn::TypePath {
+                    qself: None,
+                    path: owner,
+                });
+                if let Ok(Typ::Named(name)) = type_aliases::source_signature_type(&source) {
+                    // A literal proves both UTF-8 storage and a static lifetime.
+                    if name == source_types::PATH
+                        && member.ident == "new"
+                        && let syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(text),
+                            ..
+                        }) = unparenthesized(&c.args[0])
+                    {
+                        return Expr::Unary {
+                            op: rust_references::PATH_VIEW.into(),
+                            expr: Box::new(Expr::StringLit(text.value())),
+                        };
+                    }
+                    if name == source_types::PATH_BUF
+                        && member.ident == "from"
+                        && type_aliases::current()
+                            .is_some_and(|frame| frame.standard_conversion("from"))
+                    {
+                        return Expr::Call {
+                            callee: Box::new(Expr::Ident(rust_references::PATH_BUFFER.into())),
+                            args: vec![lower_expr_with_types(&c.args[0], local_types)],
+                        };
+                    }
+                }
             }
             let mut callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
             if c.args.is_empty() && matches!(&callee, Expr::Ident(name) if name == STRING_NEW) {
