@@ -304,6 +304,21 @@ fn polyglot_arithmetic_precedence() {
 fn polyglot_standalone_updates() {
     check_integer_answers(&[
         (
+            "postfix.js",
+            "function answer() { let x = 1; x++; return x; }",
+            2,
+        ),
+        (
+            "increment.js",
+            "function answer() { let x = 13; x++; return x; }",
+            14,
+        ),
+        (
+            "decrement.js",
+            "function answer() { let x = 13; --x; return x; }",
+            12,
+        ),
+        (
             "increment.java",
             "class Sample { static int answer() { int x = 13; x++; return x; } }\n",
             14,
@@ -344,6 +359,21 @@ fn polyglot_standalone_updates() {
             12,
         ),
     ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_javascript_update_limits() {
+    check_diagnostic(
+        "constant.js",
+        "function answer() { const x = 4; --x; return x; }",
+        "const binding",
+    );
+    check_diagnostic(
+        "precision.js",
+        "function answer() { let x = 9007199254740992; x++; return x; }",
+        "Number",
+    );
 }
 
 #[cfg(feature = "parse-extended")]

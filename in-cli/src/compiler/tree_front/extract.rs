@@ -1411,6 +1411,7 @@ fn ast_expr_statement(
             ParserId::Groovy,
             ParserId::CSharp,
             ParserId::Dart,
+            ParserId::JavaScript,
             ParserId::TypeScript,
         ]
         .into_iter()
@@ -1427,7 +1428,7 @@ fn ast_expr_statement(
         if target.kind() != "identifier" {
             return Some(refused_stmt(expr.kind()));
         }
-        if try_lang_for(ParserId::TypeScript).as_ref() == Some(&*expr.language())
+        if is_javascript(shape)
             && let Err(reason) = super::ts::update_binding(src, target)
         {
             return Some(refused_stmt(reason));
@@ -5455,11 +5456,6 @@ class Counter {
     #[test]
     fn js_statement_the_front_cannot_lower_is_refused_by_name() {
         for (source, syntax) in [
-            // `x++` was read as `x`.
-            (
-                "function main() { let x = 1; x++; return x; }",
-                "expression_statement",
-            ),
             (
                 "function main() { for (let i = 0; i < 3; i++) {} return 0; }",
                 "for_statement",

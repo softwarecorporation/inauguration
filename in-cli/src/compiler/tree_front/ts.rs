@@ -295,7 +295,7 @@ pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'stati
     let name = node_txt(src, target);
     let mut node = target;
     let mut steps = 1u64;
-    let unknown = "cannot prove exact TypeScript Number update";
+    let unknown = "cannot prove exact Number update";
     while let Some(parent) = node.parent() {
         if parent.kind() == "while_statement" {
             // A single unit step toward a strict, exact bound cannot overshoot it.
@@ -343,7 +343,7 @@ pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'stati
                             .is_some_and(|id| node_txt(src, id) == name)
                     })
                 {
-                    return Err("TypeScript update before declaration");
+                    return Err("update before declaration");
                 }
             }
             while let Some(prev) = node.prev_named_sibling() {
@@ -369,7 +369,7 @@ pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'stati
                             .child_by_field_name("kind")
                             .is_some_and(|k| k.kind() == "const")
                         {
-                            return Err("cannot update a TypeScript const binding");
+                            return Err("cannot update a const binding");
                         }
                         // Count both directions conservatively. Every intermediate
                         // integer in [-2^53, 2^53] is exactly representable.
