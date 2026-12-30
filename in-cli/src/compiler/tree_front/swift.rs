@@ -267,8 +267,24 @@ mod tests {
         let disjoint = overloaded
             .replace("Int64", "Int")
             .replace("`pick`(_", "`pick`(other");
-        parse(&disjoint).unwrap();
-        for params in ["_ x: Int, y: Int = 2", "_ x: Int..."] {
+        let expected = parse(&disjoint).unwrap();
+        for params in [
+            "other x: Int, y: Int = 2",
+            "other x: Int, rest: Int...",
+            "y: Int = 2, other x: Int",
+        ] {
+            let alt = disjoint.replace("other x: Int", params);
+            assert_eq!(
+                parse(&alt).unwrap(),
+                expected,
+                "disjoint overload with {params}"
+            );
+        }
+        for params in [
+            "_ x: Int, y: Int = 2",
+            "_ x: Int...",
+            "y: Int = 2, _ x: Int",
+        ] {
             let alt = overloaded.replace(
                 "`pick`(_ x: Int) -> Int { n + x }",
                 &format!("`pick`({params}) -> Int {{ 5 }}"),
@@ -339,7 +355,9 @@ mod tests {
         let disjoint = src
             .replace("init(n: Int64)", "init(other n: Int64)")
             .replace("_ x: Int64", "_ x: Int");
-        parse(&disjoint).unwrap();
+        let with_default = disjoint.replace("other n: Int64", "other n: Int64, y: Int = 2");
+        assert_eq!(parse(&with_default).unwrap(), parse(&disjoint).unwrap());
+        assert!(parse(&src.replace("init(n: Int64)", "init(n: Int64, y: Int = 2)")).is_err());
     }
 
     #[test]

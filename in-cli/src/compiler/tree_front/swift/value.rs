@@ -23,14 +23,48 @@ fn parameters(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     children(n).filter(|c| c.kind() == "parameter")
 }
 
-fn parameter_labels<'a>(src: &'a [u8], n: Node<'a>) -> impl Iterator<Item = &'a str> {
-    parameters(n).map(move |p| {
-        identifier(
-            field(src, p, "external_name")
-                .or_else(|| field(src, p, "name"))
-                .unwrap_or("_"),
-        )
-    })
+fn parameter_label<'a>(src: &'a [u8], p: Node<'a>) -> &'a str {
+    identifier(
+        field(src, p, "external_name")
+            .or_else(|| field(src, p, "name"))
+            .unwrap_or("_"),
+    )
+}
+
+fn overlaps_call(src: &[u8], decl: Node<'_>, labels: &[&str]) -> bool {
+    if !matches!(decl.kind(), "function_declaration" | "init_declaration") {
+        return true;
+    }
+    if decl.child_by_field_name("default_value").is_none()
+        && !parameters(decl).any(|p| node_txt(src, p).ends_with("..."))
+    {
+        return parameters(decl)
+            .map(|p| parameter_label(src, p))
+            .eq(labels.iter().copied());
+    }
+
+    // A default or a variadic may consume no arguments. Keep every possible
+    // prefix so skipping one cannot hide an overload with the same next label.
+    let mut matched = vec![false; labels.len() + 1];
+    matched[0] = true;
+    for p in parameters(decl) {
+        let label = parameter_label(src, p);
+        let variadic = node_txt(src, p).ends_with("...");
+        let mut next = vec![false; matched.len()];
+        for (i, &arg) in labels.iter().enumerate() {
+            next[i + 1] = (matched[i] && arg == label) || (variadic && next[i] && arg == "_");
+        }
+        // The Swift grammar puts `= expr` beside the parameter, not inside it.
+        let following =
+            std::iter::successors(p.next_sibling(), |n| n.next_sibling()).find(|n| !n.is_extra());
+        if variadic || following.is_some_and(|n| n.kind() == "=") {
+            for (slot, prior) in next.iter_mut().zip(&matched) {
+                *slot |= prior;
+            }
+        }
+        matched = next;
+    }
+    matched[labels.len()]
 }
 
 // Int and Int64 both become Typ::Int. Keep the Swift distinction until dispatch is settled.
@@ -243,7 +277,7 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             Some(ty) => format!("{ty}__{name}"),
             None => name.to_string(),
         });
-        let labels = parameter_labels(src, node).collect();
+        let labels = parameters(node).map(|p| parameter_label(src, p)).collect();
         let key = (owner, identifier(name));
         if !symbols.insert(symbol.clone()) || module.functions.contains_key(&key) {
             return Err(format!(
@@ -464,12 +498,7 @@ impl Module<'_> {
                     }
                     _ => return None,
                 };
-                let overlaps = |decl: Node<'_>| {
-                    !matches!(decl.kind(), "function_declaration" | "init_declaration")
-                        || decl.child_by_field_name("default_value").is_some()
-                        || parameters(decl).any(|p| node_txt(src, p).ends_with("..."))
-                        || parameter_labels(src, decl).eq(labels.iter().copied())
-                };
+                let overlaps = |decl| overlaps_call(src, decl, &labels);
                 if let Some((base, ty)) = receiver {
                     let field = self.field_type(ty, name);
                     let mut extensions = self.extension_members(ty, name);
