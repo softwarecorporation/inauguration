@@ -287,7 +287,13 @@ fn run_pipeline_for_path(
         }
         if let Some((package, lock)) = prepared {
             package
-                .link(&lock, &out_path, release, &report.wide_externs)
+                .link(
+                    &lock,
+                    &out_path,
+                    release,
+                    &report.wide_externs,
+                    &report.extern_declarations,
+                )
                 .map_err(InError::Message)?;
         }
         if verbose {
