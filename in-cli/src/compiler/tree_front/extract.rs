@@ -1389,6 +1389,33 @@ fn ast_expr_statement(
     ast_expr(src, expr, shape).map(Stmt::Expr)
 }
 
+pub(super) fn checked_integer(expr: &Expr, unsigned: Option<(&str, i64)>) -> Option<i64> {
+    let result = match expr {
+        Expr::IntLit(n) => *n,
+        Expr::Ident(id) => unsigned.filter(|(name, _)| id == name)?.1,
+        Expr::Unary { op, expr } if op == "-" => checked_integer(expr, unsigned)?.checked_neg()?,
+        Expr::Binary { op, lhs, rhs } => {
+            let a = checked_integer(lhs, unsigned)?;
+            let b = checked_integer(rhs, unsigned)?;
+            match op.as_str() {
+                "+" => a.checked_add(b)?,
+                "-" => a.checked_sub(b)?,
+                "*" => a.checked_mul(b)?,
+                "/" if unsigned.is_some() => a.checked_div(b)?,
+                "%" if unsigned.is_some() => a.checked_rem(b)?,
+                "&" => a & b,
+                "|" => a | b,
+                "^" => a ^ b,
+                "<<" if (0..64).contains(&b) => i64::try_from(i128::from(a) << b).ok()?,
+                ">>" if (0..64).contains(&b) => a >> b,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (unsigned.is_none() || result >= 0).then_some(result)
+}
+
 // Recover the storage width before the front erases it to Core Int.
 fn update_value(src: &[u8], target: Node<'_>, value: Expr) -> Expr {
     let Some(parser) = [ParserId::Java, ParserId::CSharp, ParserId::Go]
@@ -1454,6 +1481,11 @@ fn update_value(src: &[u8], target: Node<'_>, value: Expr) -> Expr {
         (ParserId::Go, Some("int32" | "rune")) => "int-cast-i32",
         (ParserId::Go, Some("uint32")) => "int-cast-u32",
         (ParserId::Go, Some("uint" | "uint64" | "uintptr")) => {
+            if ty.and_then(|t| super::go::unsigned_update_fits(src, target, t, &value))
+                == Some(true)
+            {
+                return value;
+            }
             return refused_expr("unsigned Go assignment");
         }
         _ => return value,
@@ -1565,6 +1597,29 @@ fn template_escape(raw: &str) -> Option<String> {
 }
 
 fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
+    if decl.kind() == "var_declaration"
+        && let Some(spec) = first_named(decl, "var_spec")
+        && let Some(ty) = spec.child_by_field_name("type")
+        && matches!(node_txt(src, ty), "uint" | "uint64" | "uintptr")
+    {
+        if decl.named_child_count() != 1
+            || spec
+                .children_by_field_name("name", &mut spec.walk())
+                .count()
+                != 1
+        {
+            return Some(unsupported_body_stmt());
+        }
+        let name = node_txt(src, spec.child_by_field_name("name")?);
+        let value = match spec.child_by_field_name("value") {
+            Some(v) if v.named_child_count() == 1 && v.named_child(0)?.kind() == "int_literal" => {
+                ast_expr(src, v.named_child(0)?, shape)?
+            }
+            None => Expr::IntLit(0),
+            _ => return Some(unsupported_body_stmt()),
+        };
+        return Some(Stmt::Let(name.into(), Some(Typ::Int), value));
+    }
     // Read the owned RHS without discarding extra bindings or effects.
     let owned_assignment = first_named(decl, "assignment_statement")
         .filter(|assignment| kind_in(*assignment, shape.assignment_kinds));
