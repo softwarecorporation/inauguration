@@ -171,6 +171,26 @@ fn scalar_compound_assignments_keep_the_previous_value() {
             "sample.dart",
             "int answer() { int x = 13; x += 3; x *= 4; x -= 5; return x; }",
         ),
+        (
+            "bits.dart",
+            "int answer() { int x = 13; x += 3; x *= 4; x -= 5; x ^= 6; x <<= 2; return x; }",
+        ),
+        (
+            "Sample.java",
+            "class Sample { static int answer() { int x = 13; x += 3; x *= 4; x -= 5; x %= 17; x ^= 6; x <<= 2; return x; } }",
+        ),
+        (
+            "Sample.groovy",
+            "class Sample { static int answer() { int x = 13; x += 3; x *= 4; x -= 5; x %= 17; x ^= 6; x <<= 2; return x } }",
+        ),
+        (
+            "Program.cs",
+            "class Program { public static int answer() { int x = 13; x += 3; x *= 4; x -= 5; x %= 17; x ^= 6; x <<= 2; return x; } }",
+        ),
+        (
+            "sample.zig",
+            "fn answer() i32 { var x: i32 = 13; x += 3; x *= 4; x -= 5; return x; }",
+        ),
     ] {
         std::fs::write(root.join(file), source).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_in"))
@@ -194,7 +214,11 @@ fn scalar_compound_assignments_keep_the_previous_value() {
         results.push(report["eval_result"]["Int"].as_i64().unwrap());
     }
     std::fs::remove_dir_all(root).unwrap();
-    assert_eq!(results, [59; 4], "Go, V, Kotlin, Dart");
+    assert_eq!(
+        results,
+        [59, 59, 59, 59, 244, 56, 56, 56, 59],
+        "Go, V, Kotlin, Dart, Dart bits, Java, Groovy, C#, Zig"
+    );
 }
 
 #[test]
