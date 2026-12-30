@@ -87,6 +87,18 @@ fn polyglot_java_unsupported_ternary_condition() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_typescript_const_updates() {
+    for update in ["x++", "--x"] {
+        check_diagnostic(
+            "constant.ts",
+            &format!("function answer(): number {{ const x = 4; {update}; return x; }}"),
+            "const binding",
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_arithmetic_precedence() {
     check_integer_answers(&[
         (
