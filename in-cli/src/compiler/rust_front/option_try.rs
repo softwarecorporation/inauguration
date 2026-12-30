@@ -925,13 +925,19 @@ impl Lowering<'_> {
             && let Some(Carrier::StoredResult(success, _)) = locals.get(local)
             && let Typ::Named(name) = rust_options::typ(success.clone())
         {
+            // Each block owns a fresh binding. Moving the whole Result consumes
+            // a non-Copy error even when only the success slot is projected.
+            let temp = "#rust-ok-receiver";
             let field = |name: &str| Expr::Field {
-                base: Box::new(receiver.clone()),
+                base: Box::new(Expr::Ident(temp.into())),
                 name: name.into(),
             };
-            *expr = Expr::StructInit {
-                name,
-                fields: vec![("tag".into(), field("_0")), ("value".into(), field("_1"))],
+            *expr = Expr::Block {
+                body: vec![Stmt::Let(temp.into(), None, receiver.clone())],
+                result: Some(Box::new(Expr::StructInit {
+                    name,
+                    fields: vec![("tag".into(), field("_0")), ("value".into(), field("_1"))],
+                })),
             };
             return Carrier::Owned(Some(success.clone()));
         }

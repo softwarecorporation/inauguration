@@ -4067,6 +4067,31 @@ fn rust_stored_result_ok_propagates_only_the_success_value() {
 }
 
 #[test]
+fn rust_stored_result_ok_moves_string_errors() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn once(r:Result<i64,String>)->Option<i64>{let a=r.ok()?;Some(a+21)}
+               fn main()->i64{once(Ok(21)).unwrap_or(0)}"#,
+        ),
+        (
+            false,
+            r#"fn twice(r:Result<i64,String>)->Option<i64>{let a=r.ok()?;let b=r.ok()?;Some(a+b)}
+               fn main()->i64{twice(Ok(21)).unwrap_or(0)}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_stored_result_ok_preserves_copy_reuse() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn twice(r:Result<i64,i64>)->Option<i64>{let a=r.ok()?;let b=r.ok()?;Some(a+b)}
+           fn main()->i64{twice(Ok(21)).unwrap_or(0)}"#,
+    )]);
+}
+
+#[test]
 fn rust_result_ok_catches_the_receiver_but_not_its_arguments() {
     check_rust_execution_cases(&[
         (
