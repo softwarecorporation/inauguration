@@ -1972,6 +1972,111 @@ fn ast_stmt_or_body(
     }
 }
 
+/// Until the runtime can throw or panic, only read a known literal collection
+/// through an index proved in range in the same straight-line block.
+pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr) -> Expr {
+    fn offset(expr: &Expr, base: &Expr, len: i64, locals: &HashMap<&str, i64>) -> Option<i64> {
+        match expr {
+            Expr::IntLit(i) => Some(*i),
+            Expr::Ident(name) => locals.get(name.as_str()).copied(),
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(f) if f == "len" || f == "array-len")
+                    && args.as_slice() == std::slice::from_ref(base) =>
+            {
+                Some(len)
+            }
+            Expr::Binary { lhs, op, rhs } => {
+                let a = offset(lhs, base, len, locals)?;
+                let b = offset(rhs, base, len, locals)?;
+                match op.as_str() {
+                    "+" => a.checked_add(b),
+                    "-" => a.checked_sub(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let mut locals = HashMap::new();
+    let mut length = None;
+    let mut stmt = read;
+    while let Some(parent) = stmt.parent() {
+        if matches!(parent.kind(), "block" | "statement_list") {
+            break;
+        }
+        stmt = parent;
+    }
+    if !matches!(
+        stmt.kind(),
+        "return_statement" | "short_var_declaration" | "local_variable_declaration"
+    ) {
+        return refused_expr("collection index not proven in bounds");
+    }
+    while let Some(prev) = stmt.prev_named_sibling() {
+        stmt = prev;
+        if prev.is_extra() {
+            continue;
+        }
+        let binding = match prev.kind() {
+            "short_var_declaration" => prev
+                .child_by_field_name("left")
+                .zip(prev.child_by_field_name("right")),
+            "local_variable_declaration" => {
+                prev.child_by_field_name("declarator").and_then(|var| {
+                    var.child_by_field_name("name")
+                        .zip(var.child_by_field_name("value"))
+                })
+            }
+            _ => None,
+        };
+        let Some((name, value)) = binding else { break };
+        let name = node_txt(src, name);
+        let value = if value.kind() == "expression_list" && value.named_child_count() == 1 {
+            value.named_child(0).unwrap()
+        } else {
+            value
+        };
+        if matches!(&base, Expr::Ident(id) if id == name) {
+            length = match value.kind() {
+                "composite_literal" => value.child_by_field_name("body"),
+                "method_invocation"
+                    if value
+                        .child_by_field_name("object")
+                        .is_some_and(|n| node_txt(src, n) == "java.util.List")
+                        && value
+                            .child_by_field_name("name")
+                            .is_some_and(|n| node_txt(src, n) == "of") =>
+                {
+                    value.child_by_field_name("arguments")
+                }
+                _ => None,
+            }
+            .map(|items| {
+                items
+                    .named_children(&mut items.walk())
+                    .filter(|n| !n.is_extra())
+                    .count() as i64
+            });
+        } else if matches!(value.kind(), "int_literal" | "decimal_integer_literal")
+            && let Ok(n) = node_txt(src, value).parse::<i32>()
+        {
+            locals.insert(name, i64::from(n));
+        } else {
+            break;
+        }
+    }
+    if let Some(len) = length
+        && offset(&index, &base, len, &locals).is_some_and(|i| (0..len).contains(&i))
+    {
+        Expr::Index {
+            base: Box::new(base),
+            index: Box::new(index),
+        }
+    } else {
+        refused_expr("collection index not proven in bounds")
+    }
+}
+
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
     if expr.kind() == "ternary_expression"
         && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
@@ -2106,6 +2211,16 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
         let index = expr
             .child_by_field_name("index")
             .or_else(|| expr.named_child(1))?;
+        if expr.kind() == "index_expression"
+            && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+        {
+            return Some(checked_index(
+                src,
+                expr,
+                ast_expr(src, base, shape)?,
+                ast_expr(src, index, shape)?,
+            ));
+        }
         return Some(Expr::Index {
             base: Box::new(ast_expr(src, base, shape)?),
             index: Box::new(ast_expr(src, index, shape)?),
