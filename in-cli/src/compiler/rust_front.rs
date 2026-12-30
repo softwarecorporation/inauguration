@@ -2869,6 +2869,7 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
     );
     let mut local_types = signature_length_locals(&f.sig);
     let _length_shadows = LengthShadowScope::new(&local_types);
+    let input_scope = type_aliases::parameter_scope();
     let params: Vec<_> = f
         .sig
         .inputs
@@ -2885,6 +2886,7 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
         })
         .collect();
+    drop(input_scope);
     let (ret, signature) = {
         let _inputs = type_aliases::return_inputs(&f.sig, &params);
         let ret = match &f.sig.output {
