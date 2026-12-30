@@ -6,6 +6,64 @@
 use std::process::Command;
 
 #[cfg(feature = "parse-extended")]
+fn check_integer_answers(cases: &[(&str, &str, i64)]) {
+    let mut failures = Vec::new();
+    for &(file, source, expected) in cases {
+        let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .args(["compile", "--path"])
+            .arg(&path)
+            .args([
+                "--entry",
+                "answer",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let actual = &report["eval_result"]["Int"];
+        if !output.status.success() || actual != expected {
+            failures.push(format!(
+                "{file}: expected {expected}, got {actual}: {}",
+                report["error"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_arithmetic_precedence() {
+    check_integer_answers(&[
+        (
+            "precedence.cr",
+            "def answer : Int\n  return 9 + 4 * 3\nend\n",
+            21,
+        ),
+        (
+            "negative.cr",
+            "def answer : Int\n  return 7 - 3 * 5\nend\n",
+            -8,
+        ),
+        (
+            "precedence.scala",
+            "def answer(): Int = { 9 + 4 * 3 }\n",
+            21,
+        ),
+        ("negative.scala", "def answer(): Int = { 7 - 3 * 5 }\n", -8),
+        ("precedence.hc", "I64 answer() { return 9 + 4 * 3; }\n", 21),
+        ("negative.hc", "I64 answer() { return 7 - 3 * 5; }\n", -8),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
 #[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));

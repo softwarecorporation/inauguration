@@ -255,23 +255,21 @@ fn holyc_expr(src: &[u8], node: Node<'_>) -> Option<Expr> {
                 rhs: Box::new(rhs),
             })
         }
-        "binary_expression" => {
-            let lhs = node
-                .child_by_field_name("left")
-                .or_else(|| node.named_child(0))?;
-            let rhs = node
-                .child_by_field_name("right")
-                .or_else(|| node.named_child(node.named_child_count().saturating_sub(1) as u32))?;
-            let op = std::str::from_utf8(src.get(lhs.end_byte()..rhs.start_byte())?)
-                .ok()?
-                .trim()
-                .to_string();
-            Some(Expr::Binary {
-                op,
-                lhs: Box::new(holyc_expr(src, lhs)?),
-                rhs: Box::new(holyc_expr(src, rhs)?),
-            })
-        }
+        "binary_expression" => super::extract::ast_precedence_binary(
+            src,
+            node,
+            &["binary_expression"],
+            |op| match op {
+                "||" => Some(1),
+                "&&" => Some(2),
+                "==" | "!=" => Some(3),
+                "<" | "<=" | ">" | ">=" => Some(4),
+                "+" | "-" => Some(5),
+                "*" | "/" | "%" => Some(6),
+                _ => None,
+            },
+            |operand| holyc_expr(src, operand),
+        ),
         "parenthesized_expression" => {
             let mut w = node.walk();
             node.named_children(&mut w)

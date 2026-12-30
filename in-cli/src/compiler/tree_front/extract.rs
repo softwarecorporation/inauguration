@@ -2005,8 +2005,10 @@ fn ast_new_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
 fn ast_binary_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
     if let Some(precedence) = shape.binary_precedence {
         return Some(
-            ast_precedence_binary(src, expr, shape, precedence)
-                .unwrap_or_else(|| Expr::Ident("#unsupported-binary-expression".into())),
+            ast_precedence_binary(src, expr, shape.binary_kinds, precedence, |node| {
+                ast_expr(src, node, shape)
+            })
+            .unwrap_or_else(|| Expr::Ident("#unsupported-binary-expression".into())),
         );
     }
     let (lhs, op, rhs) = ast_binary_parts(src, expr)?;
@@ -2038,24 +2040,25 @@ fn ast_binary_parts<'a>(src: &[u8], expr: Node<'a>) -> Option<(Node<'a>, String,
 
 /// Rebuild only a contiguous binary AST chain. Explicit grouping is opaque
 /// until its operand is lowered, so parentheses can never be flattened away.
-fn ast_precedence_binary(
+pub(super) fn ast_precedence_binary<'a>(
     src: &[u8],
-    node: Node<'_>,
-    shape: AstShape,
+    node: Node<'a>,
+    binary_kinds: &[&str],
     precedence: fn(&str) -> Option<u8>,
+    operand: impl Fn(Node<'a>) -> Option<Expr>,
 ) -> Option<Expr> {
     fn collect<'a>(
         src: &[u8],
         node: Node<'a>,
-        shape: AstShape,
+        binary_kinds: &[&str],
         values: &mut Vec<Node<'a>>,
         ops: &mut Vec<String>,
     ) -> Option<()> {
-        if kind_in(node, shape.binary_kinds) {
+        if kind_in(node, binary_kinds) {
             let (lhs, op, rhs) = ast_binary_parts(src, node)?;
-            collect(src, lhs, shape, values, ops)?;
+            collect(src, lhs, binary_kinds, values, ops)?;
             ops.push(op);
-            collect(src, rhs, shape, values, ops)?;
+            collect(src, rhs, binary_kinds, values, ops)?;
         } else {
             values.push(node);
         }
@@ -2074,9 +2077,9 @@ fn ast_precedence_binary(
     }
     let mut nodes = Vec::new();
     let mut ops = Vec::new();
-    collect(src, node, shape, &mut nodes, &mut ops)?;
+    collect(src, node, binary_kinds, &mut nodes, &mut ops)?;
     let mut nodes = nodes.into_iter();
-    let mut values = vec![ast_expr(src, nodes.next()?, shape)?];
+    let mut values = vec![operand(nodes.next()?)?];
     let mut stack = Vec::<String>::new();
     for (op, node) in ops.into_iter().zip(nodes) {
         let rank = precedence(&op)?;
@@ -2087,7 +2090,7 @@ fn ast_precedence_binary(
             reduce(&mut values, &mut stack)?;
         }
         stack.push(op);
-        values.push(ast_expr(src, node, shape)?);
+        values.push(operand(node)?);
     }
     while !stack.is_empty() {
         reduce(&mut values, &mut stack)?;
