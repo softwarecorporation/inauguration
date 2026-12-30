@@ -171,6 +171,20 @@ fn check_diagnostic(file: &str, source: &str, reason: &str) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_java_ternary_update_operand() {
+    for update in ["n++", "--n"] {
+        check_diagnostic(
+            "operand.java",
+            &format!(
+                "class Sample {{ static int answer() {{ int n = 4; if (true ? {update} > 0 : false) return n; return 1; }} }}"
+            ),
+            "update",
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_java_unsupported_ternary_condition() {
     for keyword in ["if", "while"] {
         check_diagnostic(
