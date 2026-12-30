@@ -768,6 +768,55 @@ fn file_import_merges_local_in_declarations() {
 }
 
 #[test]
+fn parallel_imports_keep_the_interrupt_abi_in_the_root_and_its_dependencies() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "in-interrupt-imports-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("plain.in"), "fn plain() -> void { return; }\n").unwrap();
+    fs::write(
+        dir.join("irq.in"),
+        "interrupt fn imported_irq() -> void { return; }\n",
+    )
+    .unwrap();
+    let main = dir.join("main.in");
+    fs::write(
+        &main,
+        "import \"./plain.in\";\nimport \"./irq.in\";\n\
+         interrupt fn root_irq() -> void { return; }\nfn main() -> void { return; }\n",
+    )
+    .unwrap();
+    let module = parse_in_file(&main).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let lowered = crate::native_emit::x86_64_lower::lower_native_module(&module, "main").unwrap();
+    for (name, interrupt) in [
+        ("root_irq", true),
+        ("imported_irq", true),
+        ("plain", false),
+        ("main", false),
+    ] {
+        let mut exports = lowered.exports.iter().skip_while(|(n, _)| n != name);
+        let start = exports.next().unwrap().1 as usize;
+        let end = exports
+            .next()
+            .map_or(lowered.code.len(), |(_, n)| *n as usize);
+        let code = &lowered.code[start..end];
+        // Only an interrupt handler saves RAX on entry and returns with IRETQ.
+        assert_eq!(code.starts_with(&[0x50]), interrupt, "{name}");
+        assert_eq!(
+            code.windows(2).any(|op| op == [0x48, 0xcf]),
+            interrupt,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn file_diagnostics_prioritize_surface_then_imports_then_declarations() {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

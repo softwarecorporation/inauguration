@@ -12,6 +12,12 @@ pub(super) use objc::extract_objc;
 // A header supplies external signatures, never definitions or storage. Structs
 // stay opaque: only their addresses cross the word-based native boundary.
 pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModule, String> {
+    // A macro defined inside an opaque struct still affects later prototypes.
+    fn has_nested_directive(node: Node<'_>) -> bool {
+        node.named_children(&mut node.walk())
+            .any(|child| child.kind().starts_with("preproc_") || has_nested_directive(child))
+    }
+
     super::extract::parse_lang(tree_sitter_c::LANGUAGE.into(), source, |src, root| {
         if root.has_error() {
             return Err("invalid C header syntax".into());
@@ -21,7 +27,12 @@ pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModu
         let mut cursor = root.walk();
         for node in root.named_children(&mut cursor) {
             match node.kind() {
-                "comment" | "struct_specifier" | "preproc_include" => continue,
+                "comment" | "preproc_include" => continue,
+                "preproc_call" if node_txt(src, node).trim() == "#pragma once" => continue,
+                _ if has_nested_directive(node) => {
+                    return Err("unsupported nested C header directive".into());
+                }
+                "struct_specifier" => continue,
                 "type_definition" => {
                     // We do not resolve typedefs. A local alias must not change
                     // the ABI of a name we otherwise treat as a machine word.
@@ -37,7 +48,6 @@ pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModu
                     }
                     continue;
                 }
-                "preproc_call" if node_txt(src, node).trim() == "#pragma once" => continue,
                 "declaration" => {}
                 kind => return Err(format!("unsupported C header item: {kind}")),
             }
@@ -157,6 +167,8 @@ fn c_header_rejects_non_prototypes_and_unsupported_abis() {
         "long draw(long x) __asm__(\"actual_f\");",
         "typedef double ssize_t; ssize_t measure(ssize_t x);",
         "typedef double Other, size_t; size_t measure(void);",
+        "struct Surface {\n#define long double\nlong field;\n};\nlong identity(long value);",
+        "typedef struct {\n#define draw(x) other(x)\nlong field;\n} Surface;\nlong draw(long x);",
         "long draw(long (*callback)(long));",
         "long draw(void *(*callback)(long));",
         "long draw(void *(*)(long));",
@@ -172,6 +184,7 @@ fn c_header_accepts_word_spacing_and_plain_pointer_chains() {
     for source in [
         "unsigned  long draw(unsigned  long x);",
         "unsigned /*word*/ long draw(unsigned /*word*/ long);",
+        "#pragma once\n#include <stddef.h>\ntypedef struct { /* #define */ long n; } S;\nlong draw(S *);",
         "long draw(void **data, const struct Surface **);",
     ] {
         parse_c_header(source).unwrap_or_else(|err| panic!("{source}: {err}"));

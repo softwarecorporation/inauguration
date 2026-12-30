@@ -24,6 +24,7 @@ struct ParsedInModule {
     module: UnifiedModule,
     pending_globals: HashSet<String>,
     empty_brace_fns: HashSet<String>,
+    interrupt_fns: Vec<String>,
     /// Each name this file received from a package its `use` lines import,
     /// with the import that provided it.
     package_decls: HashMap<String, String>,
@@ -46,6 +47,7 @@ fn parse_module_from_blocks<'a>(
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
+    let mut interrupt_fns = Vec::new();
     for (start_line, block) in blocks {
         let before = decls.len();
         let line = trim(block);
@@ -58,9 +60,9 @@ fn parse_module_from_blocks<'a>(
             if has_empty_braces(block) {
                 body.clear();
             }
-            crate::core_ir::register_interrupt_fn(&name);
+            interrupt_fns.push(name.clone());
             decls.push(Decl::Function {
-                name: name.clone(),
+                name,
                 params,
                 ret,
                 body,
@@ -200,6 +202,7 @@ fn parse_module_from_blocks<'a>(
         module: UnifiedModule::new(decls),
         pending_globals,
         empty_brace_fns,
+        interrupt_fns,
         package_decls: HashMap::new(),
     })
 }
@@ -235,6 +238,7 @@ fn parse_in_module_from_items(
         mut module,
         pending_globals,
         empty_brace_fns,
+        interrupt_fns,
         ..
     } = parse_module_from_blocks(
         items.iter().filter(|(_, text)| is_core_decl_item(text)),
@@ -311,6 +315,7 @@ fn parse_in_module_from_items(
         pending_globals,
         package_decls,
         empty_brace_fns,
+        interrupt_fns,
     })
 }
 
@@ -320,6 +325,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
         mut module,
         mut pending_globals,
         empty_brace_fns,
+        interrupt_fns,
         ..
     } = parsed;
     if module
@@ -405,6 +411,10 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
     inline_const_values(&mut module);
     super::record_view::lower(&mut module)?;
     validate_module(&module, require_main)?;
+    // Native lowering reads a thread-local registry, not the parser workers' copies.
+    for name in interrupt_fns {
+        crate::core_ir::register_interrupt_fn(&name);
+    }
     Ok(module)
 }
 
@@ -615,6 +625,7 @@ fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
                         module,
                         pending_globals: HashSet::new(),
                         empty_brace_fns: HashSet::new(),
+                        interrupt_fns: Vec::new(),
                         package_decls: HashMap::new(),
                     })
                 }
@@ -661,6 +672,7 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
+    let mut interrupt_fns = root.interrupt_fns;
     for parsed in files {
         for decl in parsed.module.decls {
             let name = declaration_name(&decl).unwrap_or("").to_string();
@@ -680,6 +692,7 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
         }
         pending_globals.extend(parsed.pending_globals);
         empty_brace_fns.extend(parsed.empty_brace_fns);
+        interrupt_fns.extend(parsed.interrupt_fns);
     }
     decls.extend(root.module.decls);
     pending_globals.extend(root.pending_globals);
@@ -688,6 +701,7 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
         module: UnifiedModule::with_identity(decls, identity),
         pending_globals,
         empty_brace_fns,
+        interrupt_fns,
         package_decls,
     })
 }
