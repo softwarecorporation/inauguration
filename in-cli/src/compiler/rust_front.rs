@@ -35,6 +35,7 @@ mod vector_borrows;
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
+pub(crate) const COPIED_PREFIX: &str = "#rust-copied-prefix";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -6217,6 +6218,11 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::MethodCall(m) => {
+            if m.method == "collect"
+                && let Some(prefix) = collections::copied_prefix(m, local_types)
+            {
+                return prefix;
+            }
             if let Some(value) = integer_try::consumer(m, local_types) {
                 return value;
             }

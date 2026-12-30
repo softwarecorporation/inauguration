@@ -2469,12 +2469,15 @@ fn source_constructor(path: &syn::Path) -> Option<Typ> {
     Some(source)
 }
 
-pub(super) fn standard_pair_map(owner: &syn::Path) -> bool {
-    matches!(source_constructor(owner), Some(Typ::Named(name)) if name == "#rust-source-signature:std:collections:HashMap")
+pub(super) fn standard_collection(owner: &syn::Path, constructor: &str, methods: &[&str]) -> bool {
+    matches!(source_constructor(owner), Some(Typ::Named(name)) if name == constructor)
         && current().is_some_and(|frame| {
             frame.catalog.owns_crate_root
                 && frame.implicit_prelude()
-                && frame.catalog.trait_statics.uncontested_iterator(&frame)
+                && frame
+                    .catalog
+                    .trait_statics
+                    .uncontested_iterator(&frame, methods)
         })
 }
 

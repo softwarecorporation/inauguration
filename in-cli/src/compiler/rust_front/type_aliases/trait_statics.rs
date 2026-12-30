@@ -223,7 +223,7 @@ impl Index {
         Ok(visible)
     }
 
-    pub(super) fn uncontested_iterator(&self, frame: &Frame) -> bool {
+    pub(super) fn uncontested_iterator(&self, frame: &Frame, methods: &[&str]) -> bool {
         // An anonymous trait import has no path for visible_traits to query.
         if frame
             .locals
@@ -253,10 +253,8 @@ impl Index {
             item.items.iter().all(|member| match member {
                 syn::TraitItem::Fn(method) => {
                     use syn::ext::IdentExt;
-                    !matches!(
-                        method.sig.ident.unraw().to_string().as_str(),
-                        "iter" | "cloned" | "collect"
-                    ) || attrs_presence(&method.attrs) == Presence::Inactive
+                    !methods.contains(&method.sig.ident.unraw().to_string().as_str())
+                        || attrs_presence(&method.attrs) == Presence::Inactive
                 }
                 syn::TraitItem::Macro(_) => false,
                 _ => true,

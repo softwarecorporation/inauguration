@@ -1641,6 +1641,46 @@ fn rust_box_as_ref_borrows_only_known_records() {
 }
 
 #[test]
+fn rust_collect_copied_prefix_infers_vector_items_and_clamps_take() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main() -> i64 {
+            const SHOWN: usize = 2;
+            let items = vec![19i64, 23i64, 8i64];
+            let shown = items.iter().take(SHOWN).copied().collect::<Vec<_>>();
+            if shown.len() == 2 { shown[0] + shown[1] } else { 9 }
+        }",
+        ),
+        (
+            true,
+            "fn main() -> i64 {
+            let items = vec![19i64, 23i64];
+            let mut shown = items.iter().take(4).copied().collect::<Vec<_>>();
+            shown[0] = 5;
+            if shown.len() == 2 { items[0] + shown[1] } else { 9 }
+        }",
+        ),
+        (
+            false,
+            "fn main() -> i64 { let items = vec![42i64];
+                let shown = items.iter().take(1u8).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
+            "struct Vec<T> { value: T }
+            fn main() -> i64 { let items = [42i64];
+                let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
+            "fn main() -> i64 { let items = vec![String::from(\"text\")];
+            let shown = items.iter().take(1).copied().collect::<Vec<_>>(); 42 }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_grouped_module_imports_preserve_integer_parameter_widths() {
     check_rust_execution_cases(&[
         (
