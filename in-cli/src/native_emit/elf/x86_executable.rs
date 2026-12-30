@@ -67,6 +67,7 @@ fn lower_executable(
             "@rt_in_str_ends_with" => linux_str_match(StringMatch::Suffix),
             "@rt_in_print" => linux_print(),
             "@rt_in_print_int" => linux_print_int(),
+            "@rt_in_int_to_string" => linux_int_to_string(),
             // SysV memcpy returns its original destination and clears DF.
             "memcpy" => vec![0x48, 0x89, 0xf8, 0x48, 0x89, 0xd1, 0xfc, 0xf3, 0xa4, 0xc3],
             "abort" => vec![
@@ -421,6 +422,7 @@ pub(crate) fn linux_runtime_builtin(wrapper: &str) -> Option<&'static str> {
         "in_str_ends_with" => Some("@rt_in_str_ends_with"),
         "in_print" => Some("@rt_in_print"),
         "in_print_int" => Some("@rt_in_print_int"),
+        "in_int_to_string" => Some("@rt_in_int_to_string"),
         _ => None,
     }
 }
@@ -666,12 +668,11 @@ fn emit_print_payload(e: &mut crate::native_emit::x86_64::CodeEmitter) -> (Vec<u
     (silent, emit_utf8_check(e))
 }
 
-/// `print-int` takes the signed integer in RDI and writes its decimal form to
-/// stdout, as the JIT's `in_print_int` wrapper does. The magnitude is divided
-/// as an unsigned value, which also gets `i64::MIN` right.
-fn linux_print_int() -> Vec<u8> {
-    use crate::native_emit::x86_64::{self as x, CodeEmitter};
-    let mut e = CodeEmitter::new();
+/// Format signed RDI into 32 bytes of stack space the caller must release.
+/// RSI points to the digits (including any sign), RDX holds the byte length.
+/// Unsigned division also handles the magnitude of `i64::MIN`.
+fn emit_decimal(e: &mut crate::native_emit::x86_64::CodeEmitter) {
+    use crate::native_emit::x86_64 as x;
     e.emit_insns(&x::sub_rsp_i8(32));
     e.emit_insns(&x::lea_rsp_disp(x::RSI, 32)); // one past the last digit
     e.emit_insns(&x::mov_rr(8, x::RDI)); // keep the sign
@@ -698,6 +699,45 @@ fn linux_print_int() -> Vec<u8> {
     e.patch_u32(positive + 2, e.len() - positive - 6);
     e.emit_insns(&x::lea_rsp_disp(x::RDX, 32));
     e.emit_insns(&x::sub_rr(x::RDX, x::RSI));
+}
+
+fn linux_int_to_string() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    e.emit_insns(&x::push_r(x::RDI)); // preserve input and align for malloc
+    e.emit_insns(&x::load_i64(x::RDI, 8 + 20)); // header and up to 20 signed bytes
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::pop_r(x::RDI));
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    let failed = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_rr(x::R9, x::RAX));
+    emit_decimal(&mut e);
+    e.emit_insns(&x::mov_rr(x::RAX, x::R9));
+    e.emit_insns(&x::mov_m_r(x::RAX, 0, x::RDX));
+    e.emit_insns(&x::mov_rr(x::RDI, x::RAX));
+    e.emit_insns(&x::add_rmi8(x::RDI, 8));
+    e.emit_insns(&x::mov_rr(x::RCX, x::RDX));
+    e.emit_insns(&[0xfc, 0xf3, 0xa4]); // cld; rep movsb
+    e.emit_insns(&x::add_rmi8(x::RSP, 32));
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(failed + 2, e.len() - failed - 6);
+    e.emit_insns(&x::load_i64(
+        x::RDI,
+        i64::from(crate::inrt::INRT_TRAP_EXIT_CODE),
+    ));
+    e.emit_insns(&x::load_i64(x::RAX, 231)); // exit_group
+    e.emit_insns(&[0x0f, 0x05, 0x0f, 0x0b]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
+}
+
+fn linux_print_int() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    emit_decimal(&mut e);
     e.emit_insns(&x::load_i64(x::RDI, 1)); // stdout
     e.emit_insns(&linux_write_all());
     e.emit_insns(&x::add_rmi8(x::RSP, 32));
@@ -1042,6 +1082,26 @@ mod tests {
                         "{separator:?} {count}"
                     );
                 }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn int_to_string_agrees_with_the_jit_wrapper() {
+        let format: unsafe extern "C" fn(i64) -> *const u8 =
+            unsafe { std::mem::transmute(routine(&linux_int_to_string())) };
+        for value in [i64::MIN, -10, -1, 0, 9, 10, i64::MAX] {
+            let actual = unsafe { format(value) };
+            let expected = unsafe { crate::native_stdlib::in_int_to_string(value) };
+            assert!(!actual.is_null());
+            unsafe {
+                let size = expected.cast::<u64>().read() as usize + 8;
+                assert_eq!(
+                    std::slice::from_raw_parts(actual, size),
+                    std::slice::from_raw_parts(expected, size),
+                    "{value}"
+                );
             }
         }
     }
