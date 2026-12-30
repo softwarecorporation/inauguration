@@ -29,6 +29,7 @@ const DART_AST: AstShape = AstShape {
     unary_kinds: &["unary_expression"],
     int_kinds: &[
         "decimal_integer_literal",
+        "hex_integer_literal",
         "integer_literal",
         "number_literal",
     ],

@@ -1880,7 +1880,7 @@ fn ast_assignment(
         match node_txt(src, operator) {
             "=" if matches!(parser, ParserId::Go | ParserId::V) => {}
             "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {}
-            "%=" if parser != ParserId::Dart => {}
+            "%=" => {}
             "/=" if !matches!(parser, ParserId::Dart | ParserId::Groovy) => {}
             _ => return Some(refused_stmt(expr.kind())),
         }
@@ -1900,6 +1900,23 @@ fn ast_assignment(
         {
             let value = if node_txt(src, operator) == "=" {
                 ast_expr(src, right, shape)
+            } else if parser == ParserId::Dart && node_txt(src, operator) == "%=" {
+                // Normalize a signed remainder to [0, m). The bound keeps
+                // the intermediate sum below 2^63 even when the remainder is positive.
+                let Some(m) = ast_expr(src, right, shape)
+                    .and_then(|rhs| checked_integer(&rhs, None))
+                    .and_then(i64::checked_abs)
+                    .filter(|m| (1..=1 << 62).contains(m))
+                else {
+                    return Some(refused_stmt("Dart modulo divisor"));
+                };
+                let apply = |op: &str, value| Expr::Binary {
+                    op: op.into(),
+                    lhs: Box::new(value),
+                    rhs: Box::new(Expr::IntLit(m)),
+                };
+                let rem = apply("%", Expr::Ident(node_txt(src, left).into()));
+                Some(apply("%", apply("+", rem)))
             } else {
                 compound_value(src, operator, left, right, shape)
             };

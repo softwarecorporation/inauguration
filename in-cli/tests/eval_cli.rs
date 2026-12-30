@@ -615,6 +615,28 @@ fn polyglot_integer_comparison_ternaries() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_dart_integer_operators() {
+    check_integer_answers(&[
+        ("hex.dart", "int answer() { return 0x2a + 1; }", 43),
+        (
+            "remainder.dart",
+            "int answer() { int n = 17; n %= 6; return n; }",
+            5,
+        ),
+        (
+            "negative.dart",
+            "int answer() { int n = -17; n %= 6; return n; }",
+            1,
+        ),
+    ]);
+    check_refused(
+        "zero.dart",
+        "int answer() { int n = 17; n %= 0; return n; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_d_benchmark_answer() {
     let sample =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/polyglot-sample/sample.d");
