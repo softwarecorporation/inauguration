@@ -700,11 +700,49 @@ fn pattern_state<'a>(
         None => untyped_bindings(&pattern),
     };
     let mut result = state.clone();
+    // A binding of a borrowed scrutinee keeps that borrow until its arm
+    // ends, as a `let` of the same view would. Moving the owner then
+    // invalidates the binding.
+    let loans = pattern_loans(scrutinee, state);
     for (name, typ) in bindings {
         result.flow.unreadable.remove(&name);
-        result.types.insert(name, typ);
+        result.types.insert(name, typ.clone());
+        if matches!(typ, Typ::Named(name) if rust_references::decode(name).is_some_and(|view| !view.mutable))
+        {
+            result.flow.loans.extend(loans.iter().map(|loan| Loan {
+                holder: name.clone(),
+                ..loan.clone()
+            }));
+        }
     }
     Ok(result)
+}
+
+/// The loans a pattern's bindings inherit: a view of an owned String
+/// borrows that owner, and a scrutinee variable lends its own loans.
+fn pattern_loans(scrutinee: &Expr, state: &State) -> Vec<Loan> {
+    if let Expr::Unary { op, expr } = scrutinee
+        && op == crate::core_ir::rust_references::SHARED_VALUE
+        && let Some((root, field)) = borrowed_place(expr)
+        && matches!(state.types.get(root), Some(Typ::String))
+    {
+        return vec![Loan {
+            source: root.into(),
+            field: field.map(str::to_owned),
+            holder: String::new(),
+            exclusive: false,
+        }];
+    }
+    let Some((root, _)) = borrowed_place(scrutinee) else {
+        return Vec::new();
+    };
+    state
+        .flow
+        .loans
+        .iter()
+        .filter(|loan| loan.holder == root)
+        .cloned()
+        .collect()
 }
 
 /// The variables a pattern binds, each with an unknown type.
