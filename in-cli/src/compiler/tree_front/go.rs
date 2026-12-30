@@ -56,15 +56,17 @@ pub(super) fn go_params(src: &[u8], func: Node<'_>) -> Vec<(String, Typ)> {
             if ch.kind() != "parameter_declaration" {
                 continue;
             }
-            let name = first_named(ch, "identifier")
-                .map(|n| node_txt(src, n).trim().to_string())
-                .unwrap_or_else(|| "_".to_string());
-            let ty = first_named(ch, "type_identifier")
-                .or_else(|| first_named(ch, "pointer_type"))
-                .or_else(|| first_named(ch, "type"))
+            let ty = ch
+                .child_by_field_name("type")
                 .map(|t| norm_go_type(node_txt(src, t).trim()))
                 .unwrap_or(Typ::Named("Any".into()));
-            out.push((name, ty));
+            let mut cursor = ch.walk();
+            let mut names = ch.children_by_field_name("name", &mut cursor).peekable();
+            if names.peek().is_none() {
+                out.push(("_".into(), ty));
+            } else {
+                out.extend(names.map(|n| (node_txt(src, n).into(), ty.clone())));
+            }
         }
     }
     out

@@ -153,6 +153,23 @@ fn polyglot_go_base_case_only_returns_when_true() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_go_grouped_parameters() {
+    check_integer_answers(&[
+        (
+            "recur.go",
+            "package main\nfunc sum(n, acc int) int { if n == 0 { return acc }; return sum(n-1, acc+n) }\nfunc answer() int { return sum(4, 2) }\n",
+            12,
+        ),
+        (
+            "mixed.go",
+            "package main\nfunc mix(a, b int, c int) int { return a-b*c }\nfunc answer() int { return mix(31, 7, 3) }\n",
+            10,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_assignment_reads_previous_local() {
     check_integer_answers(&[
         (
