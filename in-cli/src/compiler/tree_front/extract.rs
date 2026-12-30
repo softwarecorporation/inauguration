@@ -1089,6 +1089,7 @@ fn ast_expr_statement(
             ParserId::Groovy,
             ParserId::CSharp,
             ParserId::Dart,
+            ParserId::TypeScript,
         ]
         .into_iter()
         .filter_map(try_lang_for)

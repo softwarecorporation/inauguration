@@ -192,6 +192,28 @@ fn polyglot_java_conditional_values() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_typescript_update_statements() {
+    check_integer_answers(&[
+        (
+            "increment.ts",
+            "function answer(): number { let x = 13; x++; return x; }\n",
+            14,
+        ),
+        (
+            "decrement.ts",
+            "function answer(): number { let x = 13; --x; return x; }\n",
+            12,
+        ),
+        (
+            "nested.ts",
+            "function answer(): number { let a = 9; if (a > 4) { --a; } return a * 2; }\n",
+            16,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_assignment_reads_previous_local() {
     check_integer_answers(&[
         (
