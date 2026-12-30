@@ -62,9 +62,31 @@ fn crystal_method_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     let name_n = n.child_by_field_name("name")?;
     let name = normalize_entry(node_txt(src, name_n).trim());
     let params = crystal_params(src, n);
-    // The grammar can put a closing parenthesis outside the body as an
-    // ERROR sibling. Read through the method's final `end` token.
+    // The grammar reports the '=' of a compound assignment as an ERROR.
+    // Only recover that token inside the middle statement of a complete body.
     let body = if let Some(block) = n.child_by_field_name("body")
+        && let Some(end) = n
+            .child(n.child_count() as u32 - 1)
+            .filter(|c| c.kind() == "end" && !c.is_missing())
+        && src[block.end_byte()..end.start_byte()]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+        && let Some(t) = n.child_by_field_name("return_type")
+        && matches!(node_txt(src, t), "Int" | "Int32")
+        && (!n.has_error()
+            || (block.named_child_count() == 3
+                && block
+                    .named_child(1)
+                    .and_then(|s| s.named_child(0))
+                    .and_then(|e| e.named_child(1))
+                    .is_some_and(|err| err.is_error() && node_txt(src, err) == "=")))
+        && let Some(value) = super::extract::local_integer_update(
+            crate::parser_registry::ParserId::Crystal,
+            node_txt(src, block),
+        ) {
+        vec![Stmt::Return(Some(value))]
+    // A closing parenthesis can also sit outside the body as an ERROR sibling.
+    } else if let Some(block) = n.child_by_field_name("body")
         && n.has_error()
         && let Some(end) = n
             .child(n.child_count() as u32 - 1)

@@ -616,16 +616,25 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
 /// A closed decimal expression needs no module, statement or closure parser.
 /// Check every intermediate value and require the entire input to be consumed.
 pub(super) fn integer_arithmetic(text: &str) -> Option<Expr> {
-    fn parse(input: &mut &str, minimum: u8) -> Option<i64> {
+    decimal_value(text, None).map(Expr::IntLit)
+}
+
+fn decimal_value(text: &str, local: Option<(&str, i32)>) -> Option<i64> {
+    fn parse(input: &mut &str, minimum: u8, local: Option<(&str, i32)>) -> Option<i64> {
         *input = input.trim_start();
         let mut value = if let Some(rest) = input.strip_prefix('(') {
             *input = rest;
-            let n = parse(input, 0)?;
+            let n = parse(input, 0, local)?;
             *input = input.strip_prefix(')')?;
             n
         } else if let Some(rest) = input.strip_prefix('-') {
             *input = rest;
-            parse(input, 3)?.checked_neg()?
+            parse(input, 3, local)?.checked_neg()?
+        } else if let Some((name, n)) = local
+            && let Some(rest) = input.strip_prefix(name)
+        {
+            *input = rest;
+            i64::from(n)
         } else {
             let rest = input.trim_start_matches(|c: char| c.is_ascii_digit());
             let digits = &input[..input.len() - rest.len()];
@@ -636,6 +645,10 @@ pub(super) fn integer_arithmetic(text: &str) -> Option<Expr> {
             digits.parse::<i64>().ok()?
         };
         loop {
+            // Local updates share only the range exact in every participating frontend.
+            if local.is_some() {
+                i32::try_from(value).ok()?;
+            }
             *input = input.trim_start();
             let op = input.as_bytes().first();
             let rank = match op {
@@ -647,7 +660,7 @@ pub(super) fn integer_arithmetic(text: &str) -> Option<Expr> {
                 break;
             }
             *input = &input[1..];
-            let rhs = parse(input, rank + 1)?;
+            let rhs = parse(input, rank + 1, local)?;
             value = match op {
                 Some(b'+') => value.checked_add(rhs)?,
                 Some(b'-') => value.checked_sub(rhs)?,
@@ -660,8 +673,98 @@ pub(super) fn integer_arithmetic(text: &str) -> Option<Expr> {
         return None;
     }
     let mut rest = text;
-    let value = parse(&mut rest, 0)?;
-    rest.is_empty().then_some(Expr::IntLit(value))
+    let value = parse(&mut rest, 0, local)?;
+    rest.is_empty().then_some(value)
+}
+
+/// Fold only a complete local declaration, reassignment and return. Never
+/// search for a matching subsequence inside a conditional or a larger body.
+pub(super) fn local_integer_update(id: ParserId, body: &str) -> Option<Expr> {
+    use ParserId::*;
+    let body = match id {
+        Swift | Perl | Php | R => body.trim().strip_prefix('{')?.strip_suffix('}')?,
+        _ => body,
+    };
+    let (prefix, bind, separator) = match id {
+        D => ("int ", "=", ';'),
+        Perl => ("my ", "=", ';'),
+        Php => ("", "=", ';'),
+        R => ("", "<-", ';'),
+        Swift => ("var ", "=", '\n'),
+        Lua => ("local ", "=", '\n'),
+        Julia | Crystal => ("", "=", '\n'),
+        _ => return None,
+    };
+    let body = body.trim();
+    let body = if matches!(id, D | Perl | Php) {
+        body.strip_suffix(';')?
+    } else {
+        body
+    };
+    let mut statements = body
+        .split(separator)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (name, init) = statements.next()?.strip_prefix(prefix)?.split_once(bind)?;
+    let name = name.trim();
+    let ident = if matches!(id, Perl | Php) {
+        name.strip_prefix('$')?
+    } else {
+        name
+    };
+    if !ident.as_bytes().first()?.is_ascii_lowercase()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let initial = init.trim();
+    if !initial.bytes().all(|b| b.is_ascii_digit())
+        || (initial.len() > 1 && initial.starts_with('0'))
+    {
+        return None;
+    }
+    let initial = initial.parse::<i32>().ok()?;
+    let update = statements.next()?;
+    let ret = statements.next()?;
+    let returned = if id == R {
+        ret.strip_prefix("return(")?.strip_suffix(')')?
+    } else {
+        ret.strip_prefix("return ")?
+    };
+    if returned.trim() != name || statements.next().is_some() {
+        return None;
+    }
+    let (lhs, rhs) = update.split_once('=')?;
+    let op = lhs.strip_prefix(name)?.trim_start();
+    if rhs.contains("--") || rhs.contains("++") || (matches!(id, R | Lua) && !op.is_empty()) {
+        return None;
+    }
+    let value = i32::try_from(decimal_value(rhs, Some((name, initial)))?).ok()?;
+    let result = match op {
+        "" => value,
+        "+" => initial.checked_add(value)?,
+        "-" => initial.checked_sub(value)?,
+        "*" => initial.checked_mul(value)?,
+        _ => return None,
+    };
+    Some(Expr::IntLit(i64::from(result)))
+}
+
+pub(super) fn updated_return(src: &[u8], node: Node<'_>, id: ParserId) -> Option<Vec<Stmt>> {
+    if node.has_error() {
+        return None;
+    }
+    let body = if id == ParserId::Julia {
+        let signature = first_named(node, "signature")?;
+        std::str::from_utf8(&src[signature.end_byte()..node.end_byte()])
+            .ok()?
+            .strip_suffix("end")?
+    } else {
+        node_txt(src, node)
+    };
+    Some(vec![Stmt::Return(Some(local_integer_update(id, body)?))])
 }
 
 pub(super) fn integer_return(src: &[u8], value: Node<'_>) -> Option<Stmt> {
@@ -718,10 +821,11 @@ fn textual_integer_return(id: ParserId, source: &str) -> Option<Expr> {
             if !integer_fn {
                 return None;
             }
-            body.strip_suffix('}')?
-                .trim()
-                .strip_prefix("return ")?
-                .trim_end_matches(';')
+            let body = body.strip_suffix('}')?.trim();
+            if id == ParserId::D && body.starts_with("int ") {
+                return local_integer_update(id, body);
+            }
+            body.strip_prefix("return ")?.trim_end_matches(';')
         }
         ParserId::VbNet => {
             let mut lines = source.lines().map(str::trim).filter(|s| !s.is_empty());

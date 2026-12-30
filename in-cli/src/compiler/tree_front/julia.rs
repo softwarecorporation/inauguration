@@ -159,11 +159,13 @@ fn julia_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
 
     let params = julia_params(src, &sig);
 
-    let body = n
-        .child_by_field_name("body")
-        .or_else(|| first_named(n, "block"))
-        .or_else(|| last_named(n).filter(|child| child.kind() != "signature"))
-        .map(|b| julia_body(src, b))
+    let body = super::extract::updated_return(src, n, crate::parser_registry::ParserId::Julia)
+        .or_else(|| {
+            n.child_by_field_name("body")
+                .or_else(|| first_named(n, "block"))
+                .or_else(|| last_named(n).filter(|child| child.kind() != "signature"))
+                .map(|b| julia_body(src, b))
+        })
         .unwrap_or_default();
     let ret = infer_julia_ret(&body);
 

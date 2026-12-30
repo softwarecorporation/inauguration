@@ -129,7 +129,11 @@ fn perl_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     let block = n
         .child_by_field_name("body")
         .or_else(|| first_named(n, "block"));
-    let (ret, body) = if let Some(b) = block
+    let (ret, body) = if let Some(stmts) = block.and_then(|b| {
+        super::extract::updated_return(src, b, crate::parser_registry::ParserId::Perl)
+    }) {
+        (Typ::Int, stmts)
+    } else if let Some(b) = block
         && !b.has_error()
         && b.named_child_count() == 1
         && let Some(ret) = first_named(b, "return_expression")

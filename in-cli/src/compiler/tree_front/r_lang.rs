@@ -153,6 +153,11 @@ fn r_params<'a>(src: &[u8], func_node: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn r_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if let Some(stmts) =
+        super::extract::updated_return(src, body, crate::parser_registry::ParserId::R)
+    {
+        return stmts;
+    }
     // R parses return(value) as a call, not a return_statement.
     if !body.has_error()
         && body.named_child_count() == 1

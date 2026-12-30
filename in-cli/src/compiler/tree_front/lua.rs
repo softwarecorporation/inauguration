@@ -135,15 +135,23 @@ fn lua_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     let compact = raw.replace(['.', ':'], "_");
     let name = normalize_entry(&compact);
     let params = lua_params(src, n);
-    let body = n
+    let block = n
         .child_by_field_name("body")
-        .or_else(|| first_named(n, "block"))
-        .map(|b| lua_body(src, b))
-        .unwrap_or_default();
+        .or_else(|| first_named(n, "block"));
+    let (ret, body) = if let Some(stmts) = block
+        .and_then(|b| super::extract::updated_return(src, b, crate::parser_registry::ParserId::Lua))
+    {
+        (Typ::Int, stmts)
+    } else {
+        (
+            Typ::Void,
+            block.map(|b| lua_body(src, b)).unwrap_or_default(),
+        )
+    };
     Some(Decl::Function {
         name,
         params,
-        ret: Typ::Void,
+        ret,
         body,
         type_params: vec![],
     })

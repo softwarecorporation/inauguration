@@ -396,6 +396,58 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_local_integer_updates() {
+    for (file, template) in [
+        (
+            "local.cr",
+            "def answer : Int32\n  total = 7\n  total UPDATE\n  return total\nend\n",
+        ),
+        (
+            "local.d",
+            "int answer() { int total = 7; total UPDATE; return total; }",
+        ),
+        (
+            "local.jl",
+            "function answer()\n  total = 7\n  total UPDATE\n  return total\nend\n",
+        ),
+        (
+            "local.swift",
+            "func answer() -> Int { var total = 7\n total UPDATE\n return total }",
+        ),
+        (
+            "local.pl",
+            "sub answer { my $total = 7; $total UPDATE; return $total; }",
+        ),
+        (
+            "local.php",
+            "<?php function answer(): int { $total = 7; $total UPDATE; return $total; }",
+        ),
+        (
+            "local.lua",
+            "function answer()\n local total = 7\n total UPDATE\n return total\nend",
+        ),
+        (
+            "local.r",
+            "answer <- function() { total <- 7; total UPDATE; return(total) }",
+        ),
+    ] {
+        let assign = if template.contains('$') {
+            "= $total * 5 - 3"
+        } else {
+            "= total * 5 - 3"
+        };
+        check_integer_answers(&[(file, &template.replace("UPDATE", assign), 32)]);
+        if !matches!(file, "local.lua" | "local.r") {
+            check_integer_answers(&[
+                (file, &template.replace("UPDATE", "+= 4"), 11),
+                (file, &template.replace("UPDATE", "*= 6"), 42),
+            ]);
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_grouping_and_precedence() {
     for (file, template) in [
         ("expr.cr", "def answer : Int32\n  return EXPR\nend\n"),
