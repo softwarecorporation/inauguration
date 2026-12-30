@@ -4827,6 +4827,29 @@ fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
 }
 
 #[test]
+fn rust_and_then_preserves_borrowed_strip_results_for_format() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn render(code:&str)->String {
+                   let trimmed=code.trim();
+                   if let Some(inner)=trimmed.strip_prefix("print(").and_then(|rest|rest.strip_suffix(')')) {
+                       return format!("print {}",inner.trim());
+                   }
+                   trimmed.to_string()
+               }
+               fn main()->i64{
+                   if render(" print( π ) ")=="print π" && render("print(x")=="print(x" && render("x)")=="x)" {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let x="a".strip_prefix("b").and_then(|s|s.strip_suffix(1));42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
         (
