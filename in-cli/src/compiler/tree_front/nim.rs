@@ -268,9 +268,13 @@ fn nim_return_child<'a>(src: &[u8], node: Node<'a>) -> Option<(Node<'a>, bool)> 
     let value = node
         .named_children(&mut cursor)
         .find(|child| child.kind() != "comment")?;
-    // An inline procedure body puts return after its header on the same line.
+    Some((value, nim_attached_operand(src, node, value)))
+}
+
+fn nim_attached_operand(src: &[u8], node: Node<'_>, value: Node<'_>) -> bool {
+    // An inline procedure body puts the keyword after its header on the same line.
     // Continuation indentation is relative to that physical line's leading
-    // whitespace, not the return token's potentially much larger column.
+    // whitespace, not the keyword's potentially much larger column.
     let physical_line_start = |at: usize| {
         src[..at]
             .iter()
@@ -283,8 +287,7 @@ fn nim_return_child<'a>(src: &[u8], node: Node<'a>) -> Option<(Node<'a>, bool)> 
         .iter()
         .take_while(|byte| **byte == b' ' || **byte == b'\t')
         .count();
-    let operand = value_line_start == line_start || value.start_byte() - value_line_start > indent;
-    Some((value, operand))
+    value_line_start == line_start || value.start_byte() - value_line_start > indent
 }
 
 fn nim_prepare_return_tail(
@@ -332,6 +335,18 @@ fn nim_stmt(
         }
     });
     Some(statement)
+}
+
+// The bundled grammar emits `discard f()` as two expression statements.
+// A bare discard on its own line must not consume the next implicit result.
+fn nim_discard(src: &[u8], node: Node<'_>) -> bool {
+    node.kind() == "expression_statement" && node_txt(src, node) == "discard"
+}
+
+fn nim_discard_operand(src: &[u8], nodes: &[Node<'_>], index: usize) -> bool {
+    index > 0
+        && nim_discard(src, nodes[index - 1])
+        && nim_attached_operand(src, nodes[index - 1], nodes[index])
 }
 
 fn nim_proc_body(
@@ -388,6 +403,9 @@ fn nim_proc_body(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, child) in children.iter().copied().enumerate() {
+        if nim_discard(src, child) {
+            continue;
+        }
         let Some(detached) =
             nim_prepare_return_tail(src, child, facts, &env, value_result, result_shadowed)
         else {
@@ -523,7 +541,11 @@ fn nim_proc_body(
                     nim_result_expr(value, result_shadowed);
                 }
                 let typ = nim_prepare_expr(value, facts, &env);
-                if index + 1 == children.len() && value_result && typ != Some(Typ::Void) {
+                if nim_discard_operand(src, &children, index) {
+                    if matches!(typ, None | Some(Typ::Void)) {
+                        return unsupported("discard-operand");
+                    }
+                } else if index + 1 == children.len() && value_result && typ != Some(Typ::Void) {
                     if implicit_result_assigned {
                         return unsupported("discarded-value");
                     }
@@ -1111,6 +1133,9 @@ fn nim_auto_return(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, node) in children.iter().copied().enumerate() {
+        if nim_discard(src, node) {
+            continue;
+        }
         let detached = nim_prepare_return_tail(src, node, facts, &env, false, result_shadowed)?;
         let detached_result = if let Some((_, actual)) = detached {
             if actual != Typ::Void {
@@ -1179,7 +1204,11 @@ fn nim_auto_return(
             }
             Stmt::Expr(value) => {
                 let actual = nim_known_type(&value, facts, &env)?;
-                if index + 1 == children.len() && actual != Typ::Void {
+                if nim_discard_operand(src, &children, index) {
+                    if actual == Typ::Void {
+                        return None;
+                    }
+                } else if index + 1 == children.len() && actual != Typ::Void {
                     // Explicit implicit-result assignment disables expression
                     // body inference, even after a local shadows its spelling.
                     if result.is_some() {

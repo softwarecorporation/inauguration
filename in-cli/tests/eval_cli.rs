@@ -5,6 +5,48 @@
 
 use std::process::Command;
 
+#[cfg(feature = "parse-extended")]
+#[test]
+fn nim_discard_runs_calls_once_and_preserves_result() {
+    let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
+    std::fs::write(
+        &path,
+        r"proc report(x: int): int =
+  echo x
+  99
+proc noop() = discard
+proc run() =
+  noop()
+  discard report(17)
+proc answer(): int =
+  run()
+  result = 42
+  discard report(23)
+",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(stdout.strip_prefix("17\n23\n").unwrap()).unwrap();
+    assert_eq!(report["eval_result"]["Int"], 42);
+}
+
 #[test]
 fn invalid_source_utf8_seed_build_reports_path_and_byte() {
     use std::fs;
