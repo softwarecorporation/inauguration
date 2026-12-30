@@ -76,9 +76,11 @@ pub(super) fn consumer(
         }
         let error = match unparenthesized(&map.body) {
             syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(_),
-                ..
-            }) => lower_expr_with_types(&map.body, locals),
+                lit: syn::Lit::Str(text),
+                attrs,
+            }) if attrs.is_empty() && text.suffix().is_empty() => {
+                lower_expr_with_types(&map.body, locals)
+            }
             other => literal_string_error(other, locals, "to_string")?,
         };
         vec![lower_expr_with_types(&call.args[0], locals), error]

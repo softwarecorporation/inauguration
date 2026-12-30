@@ -47,10 +47,13 @@ def require(condition, message):
 
 require(data.get("owned") is True, "compile report owned was not true")
 require(data.get("external_invocations") == [], "external_invocations was not empty")
-if status == 1 and sys.argv[5] == "allow-refusal" and data.get("success") is False:
+expected = sys.argv[5]
+if status == 1 and expected != "required" and data.get("success") is False:
     reason = data.get("reason_code")
-    require(reason == "native-lowering-failed" or str(reason).startswith("verify-"),
-            f"unexpected compiler failure: {reason}")
+    require(reason == expected, f"expected {expected}, got {reason}: {data.get('reason')}")
+    if reason == "native-lowering-failed":
+        require("missing entry function `answer`" in (data.get("reason") or ""),
+                f"unexpected lowering failure: {data.get('reason')}")
     require(not binary.exists(), "refused compile left an executable")
     print(f"native answer refused: {path} ({reason})")
     sys.exit(0)
@@ -76,16 +79,16 @@ check_answer apps/polyglot-sample/sample.rb
 check_answer apps/polyglot-sample/sample.ts
 check_answer apps/polyglot-sample/sample.go
 check_answer apps/polyglot-sample/sample.nim
-# Some builds omit extended parsers; other fronts can extract declarations
-# without a runnable body. Every successful compile must still run correctly.
-check_answer apps/polyglot-sample/Sample.kt allow-refusal
-check_answer apps/polyglot-sample/Program.cs allow-refusal
-check_answer apps/polyglot-sample/sample.v allow-refusal
-check_answer apps/polyglot-sample/sample.odin allow-refusal
-check_answer apps/polyglot-sample/sample.ha allow-refusal
-check_answer apps/polyglot-sample/sample.d allow-refusal
-check_answer apps/polyglot-sample/sample.cr allow-refusal
-check_answer apps/polyglot-sample/sample.clj allow-refusal
+# The default and extended builds both include these parsers.
+check_answer apps/polyglot-sample/Sample.kt
+check_answer apps/polyglot-sample/Program.cs
+check_answer apps/polyglot-sample/sample.v
+# Only the known diagnostic for each incomplete front is acceptable.
+check_answer apps/polyglot-sample/sample.odin verify-return-type-mismatch
+check_answer apps/polyglot-sample/sample.ha verify-return-type-mismatch
+check_answer apps/polyglot-sample/sample.d native-lowering-failed
+check_answer apps/polyglot-sample/sample.cr verify-missing-return
+check_answer apps/polyglot-sample/sample.clj native-lowering-failed
 check_answer apps/polyglot-sample/sample.hc
 check_answer apps/polyglot-sample/sample.swift
 check_answer apps/polyglot-sample/sample.zig

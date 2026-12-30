@@ -4060,6 +4060,27 @@ fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
 fn rust_checked_string_errors_keep_the_conversion_and_propagation_boundaries() {
     check_rust_execution_cases(&[
         (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range"tag)?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range"tag.to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|#[unknown] "range")?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
             true,
             r#"fn byte(n:usize)->Result<u8,String>{
                    let b=u8::try_from(n).map_err(|_|"too large".to_string())?;

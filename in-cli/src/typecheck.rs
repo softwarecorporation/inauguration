@@ -2740,6 +2740,27 @@ impl TypeChecker {
                 .symbol();
             }
         }
+        // unwrap_or needs the borrowed payload now. Leave pattern validation and
+        // lowering to the callable pass, which also checks competing methods.
+        if policy == ResolvePolicy::RustGenericArguments
+            && let Expr::Call { callee, .. } = expr
+            && let Expr::Ident(name) = callee.as_ref()
+            && matches!(
+                crate::core_ir::receiver_name(name)
+                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
+                Some("strip_prefix" | "strip_suffix")
+            )
+            && let Some([Some(receiver), _]) = resolved_arguments.as_deref()
+            && crate::core_ir::string_view(receiver)
+        {
+            return ResolvedValue {
+                typ: Some(rust_options::typ(
+                    crate::core_ir::rust_references::shared_str(),
+                )),
+                c_kind,
+                values: None,
+            };
+        }
         // Resolve while arguments still retain their source references, before place spills.
         if let ResolvePolicy::RustCallables {
             lower: false,
@@ -6335,6 +6356,17 @@ impl TypeChecker {
                         .get(name)
                         .or_else(|| facts.array_constraints.borrow().get(name))
                         .unwrap_or_else(|| original.clone())
+                })
+                .or_else(|| {
+                    // Resolve the source type before the integer pass folds the
+                    // constant. BITS is always u32, even for a pointer-sized owner.
+                    let (owner, member) = name.rsplit_once("::")?;
+                    crate::core_ir::rust_integer_type_name(owner)?;
+                    match member {
+                        "MIN" | "MAX" => Some(Typ::Named(owner.into())),
+                        "BITS" => Some(Typ::Named("#rust-integer-u32".into())),
+                        _ => None,
+                    }
                 })
                 .or_else(|| rust_callables::function_value_type(name, facts))
                 .or_else(|| facts.functions.contains_key(name).then_some(Typ::Int))

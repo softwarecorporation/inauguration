@@ -328,6 +328,9 @@ fn collect_body_strings(body: &[Stmt], values: &mut Vec<String>) {
             } => {
                 collect_expr_strings(scrutinee, values);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        collect_expr_strings(guard, values);
+                    }
                     collect_body_strings(&arm.body, values);
                     collect_pattern_strings(&arm.pattern, values);
                 }
@@ -360,6 +363,7 @@ fn collect_expr_strings(expr: &Expr, values: &mut Vec<String>) {
         Expr::MatchValue { scrutinee, arms } => {
             collect_expr_strings(scrutinee, values);
             for arm in arms {
+                collect_pattern_strings(&arm.pattern, values);
                 if let Some(guard) = &arm.guard {
                     collect_expr_strings(guard, values);
                 }

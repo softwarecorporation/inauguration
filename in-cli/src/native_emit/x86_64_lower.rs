@@ -1172,6 +1172,9 @@ fn collect_strings_from_expr(expr: &Expr, out: &mut Vec<String>) {
         Expr::MatchValue { scrutinee, arms } => {
             collect_strings_from_expr(scrutinee, out);
             for arm in arms {
+                if let Some(value) = parse_string_match_pattern(&arm.pattern) {
+                    out.push(value);
+                }
                 if let Some(guard) = &arm.guard {
                     collect_strings_from_expr(guard, out);
                 }
@@ -1271,6 +1274,9 @@ fn collect_strings_from_stmt(stmt: &Stmt, out: &mut Vec<String>) {
             for arm in arms {
                 if let Some(value) = parse_string_match_pattern(&arm.pattern) {
                     out.push(value);
+                }
+                if let Some(guard) = &arm.guard {
+                    collect_strings_from_expr(guard, out);
                 }
                 for s in &arm.body {
                     collect_strings_from_stmt(s, out);

@@ -3677,9 +3677,13 @@ fn signature_length_locals(signature: &syn::Signature) -> HashMap<String, String
                     && p.subpat.is_none()
                     && let syn::Type::Reference(r) = argument.ty.as_ref()
                     && r.mutability.is_some()
-                    && matches!(r.elem.as_ref(), syn::Type::Array(_))
                 {
-                    locals.insert(format!("#rust-array:1:{}", p.ident), String::new());
+                    if matches!(r.elem.as_ref(), syn::Type::Array(_)) {
+                        locals.insert(format!("#rust-array:1:{}", p.ident), String::new());
+                    }
+                    if p.mutability.is_none() {
+                        locals.insert(format!("{LENGTH_LOCAL}{}", p.ident), "mut-ref".into());
+                    }
                 }
                 locals
             }
@@ -3687,11 +3691,12 @@ fn signature_length_locals(signature: &syn::Signature) -> HashMap<String, String
                 if receiver.reference.is_some() && receiver.mutability.is_some() {
                     locals.insert("#rust-mut-self".into(), String::new());
                 }
-                let mutable = receiver.reference.is_none() && receiver.mutability.is_some();
-                locals.insert(
-                    format!("{LENGTH_LOCAL}self"),
-                    if mutable { "mut".into() } else { String::new() },
-                );
+                let mode = match (&receiver.reference, &receiver.mutability) {
+                    (Some(_), Some(_)) => "mut-ref",
+                    (None, Some(_)) => "mut",
+                    _ => "",
+                };
+                locals.insert(format!("{LENGTH_LOCAL}self"), mode.into());
                 locals
             }
         })
@@ -5600,9 +5605,9 @@ fn literal_string_error(
         || !matches!(
             unparenthesized(&convert.receiver),
             syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(_),
-                ..
-            })
+                lit: syn::Lit::Str(text),
+                attrs,
+            }) if attrs.is_empty() && text.suffix().is_empty()
         )
     {
         return None;
@@ -5946,7 +5951,7 @@ fn lower_expr_with_types_inner(
             syn::Lit::Bool(b) => Expr::BoolLit(b.value),
             // Rust literals are borrowed str values, not owned String values.
             // Preserve that source identity until reference ABI erasure.
-            syn::Lit::Str(s) => Expr::Unary {
+            syn::Lit::Str(s) if l.attrs.is_empty() && s.suffix().is_empty() => Expr::Unary {
                 op: crate::core_ir::rust_references::SHARED_VALUE.into(),
                 expr: Box::new(Expr::StringLit(s.value())),
             },
@@ -6500,7 +6505,11 @@ fn lower_expr_with_types_inner(
                 && let Some(root) = crate::core_opt::place_root(&args[0])
                 && local_types
                     .get(&format!("{LENGTH_LOCAL}{root}"))
-                    .is_some_and(|mode| mode == "mut")
+                    .is_some_and(|mode| {
+                        // A mutable reference permits writes through the reference,
+                        // not reassignment of the parameter itself.
+                        mode == "mut" || mode == "mut-ref" && matches!(args[0], Expr::Field { .. })
+                    })
             {
                 name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
             }
@@ -7598,6 +7607,25 @@ fn main() -> Result<i64, i64> {
         assert!(
             matches!(body.first(), Some(Stmt::Let(_, _, Expr::Closure { params, body, .. })) if params == &vec![("value".to_string(), Typ::Named("#rust-integer-i64".into()))] && matches!(body.last(), Some(Stmt::Return(Some(Expr::Binary { .. })))))
         );
+    }
+
+    #[test]
+    fn vector_field_extension_distinguishes_parameter_and_pointee_mutability() {
+        for (parameter, writable) in [("&mut Compiler", true), ("&Compiler", false)] {
+            let sig: syn::Signature = syn::parse_str(&format!("fn emit(c: {parameter})")).unwrap();
+            let mut locals = signature_length_locals(&sig);
+            let expr = syn::parse_quote!(c.code.extend_from_slice(&[OP_NOT, OP_NOT]));
+            let Expr::Call { callee, .. } = lower_expr_with_types(&expr, &mut locals) else {
+                panic!("expected a method call");
+            };
+            let Expr::Ident(method) = *callee else {
+                panic!()
+            };
+            assert_eq!(
+                method.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE),
+                writable
+            );
+        }
     }
 
     #[test]
