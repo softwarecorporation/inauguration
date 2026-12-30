@@ -84,6 +84,15 @@ fn polyglot_typescript_inexact_numbers() {
 }
 
 #[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_escaped_equals() {
+    check_refused(
+        "escape.java",
+        r#"class Sample { static int answer() { String a = "\141"; if (a.equals("a")) return 7; return 3; } }"#,
+    );
+}
+
+#[cfg(feature = "parse-extended")]
 fn check_integer_answers(cases: &[(&str, &str, i64)]) {
     let mut failures = Vec::new();
     for &(file, source, expected) in cases {

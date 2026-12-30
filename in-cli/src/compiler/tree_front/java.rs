@@ -45,9 +45,17 @@ const JAVA_AST: AstShape = AstShape {
     first_assignment_is_let: false,
     strict_args: true,
     binary_precedence: None,
-    string_decoder: None,
+    string_decoder: Some(java_string_literal),
     number_decoder: None,
 };
+
+fn java_string_literal(raw: &str) -> Option<String> {
+    if raw.contains('\\') || raw.starts_with("\"\"\"") {
+        return None;
+    }
+    let quote = raw.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    Some(raw.strip_prefix(quote)?.strip_suffix(quote)?.into())
+}
 
 #[cfg_attr(not(feature = "parse-extended"), allow(dead_code))]
 pub(super) fn extract_java_style_methods(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
