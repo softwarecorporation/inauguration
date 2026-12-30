@@ -29,6 +29,17 @@ pub(crate) fn flat_record_fields(
         .collect()
 }
 
+pub(crate) fn arm_array_field_element(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    elem: &Typ,
+) -> bool {
+    match elem.canonical() {
+        Typ::Int | Typ::Bool | Typ::String | Typ::Float => true,
+        Typ::Named(name) => flat_record_fields(structs, &name).is_ok(),
+        _ => false,
+    }
+}
+
 fn is_tagged_record(fields: &[(String, Typ)]) -> bool {
     matches!(fields.first(), Some((field, Typ::Int)) if field == "__discriminant")
 }
@@ -143,10 +154,7 @@ fn fields(
                 }
                 Typ::Array(item)
                     if matches!(layout, FieldLayout::Arm)
-                        && matches!(
-                            item.canonical(),
-                            Typ::Int | Typ::Bool | Typ::String | Typ::Float
-                        ) =>
+                        && arm_array_field_element(structs, &item) =>
                 {
                     out.push((format!("{field}.ptr"), Typ::Int));
                     out.push((format!("{field}.len"), Typ::Int));

@@ -4379,6 +4379,46 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
 }
 
 #[test]
+fn rust_optional_shared_slice_preserves_alias_element_widths() {
+    check_rust_execution_cases(&[
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "type Item = Option<i64>;
+            fn score(resolved: Option<&[Item]>) -> i64 {
+                match resolved { Some(items) => items.len() as i64 + 40, None => 9 }
+            }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[Some(19i64), Some(23i64)]) }",
+        ),
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "type Item = i64;
+            fn score(resolved: Option<&[Item]>) -> i64 {
+                match resolved { Some(items) => items[0] + items[1], None => 9 }
+            }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[19i64, 23i64]) }",
+        ),
+        (
+            false,
+            "type Item = u16;
+            fn score(resolved: Option<&[Item]>) -> i64 { 42 }
+            fn read(items: &[u8]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[19u8, 23u8]) }",
+        ),
+        (
+            false,
+            "type Item = i64;
+            fn score(resolved: Option<&mut [Item]>) -> i64 { 42 }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[19i64, 23i64]) }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_borrowed_slices_preserve_lengths_and_element_values() {
     let mut sources = vec![
         "const NAMES:&[&str]=&[\"four\",\"π\"];fn main()->i64{(NAMES[0].len()*10+NAMES[1].len())as i64}",

@@ -568,7 +568,13 @@ pub(super) fn rhs_type(
             )
         }
         syn::Type::Reference(reference) => {
-            let value = rhs_type(&reference.elem, frame, active)?;
+            // A shared slice has a length-bearing runtime header. A bare slice
+            // still has no by-value layout, and a mutable view needs exclusivity.
+            let slice = match reference.elem.as_ref() {
+                syn::Type::Slice(slice) if reference.mutability.is_none() => Some(slice),
+                _ => None,
+            };
+            let value = rhs_type(slice.map_or(&reference.elem, |s| &s.elem), frame, active)?;
             let dependencies = value.dependencies();
             if reference
                 .lifetime
@@ -583,17 +589,24 @@ pub(super) fn rhs_type(
                 ))
                 .with_dependencies(dependencies));
             }
-            let referent = concrete(&value)
-                .filter(|typ| {
-                    matches!(
-                        typ.canonical(),
-                        Typ::Int | Typ::Bool | Typ::Float | Typ::String
-                    )
-                })
-                .or_else(|| match value.clone().visibility().0 {
-                    Resolved::Nominal(obligations) => nominal_runtime_type(&obligations),
-                    _ => None,
-                });
+            let referent = if slice.is_some() {
+                concrete(&value)
+                    .filter(|element| crate::core_ir::rust_arrays::scalar(element)
+                        || matches!(element, Typ::Named(name) if crate::core_ir::rust_options::payload(name).is_some()))
+                    .map(|element| Typ::Array(Box::new(element)))
+            } else {
+                concrete(&value)
+                    .filter(|typ| {
+                        matches!(
+                            typ.canonical(),
+                            Typ::Int | Typ::Bool | Typ::Float | Typ::String
+                        )
+                    })
+                    .or_else(|| match value.clone().visibility().0 {
+                        Resolved::Nominal(obligations) => nominal_runtime_type(&obligations),
+                        _ => None,
+                    })
+            };
             if let Some(typ) = referent {
                 let runtime = crate::core_ir::rust_references::erase_type(typ.clone());
                 return Ok(Resolved::Type(crate::core_ir::rust_references::typ(
