@@ -552,6 +552,31 @@ fn polyglot_grouping_and_precedence() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_integer_comparison_ternaries() {
+    for (file, template) in [
+        ("select.c", "int answer(void) { return EXPR; }"),
+        ("select.cpp", "int answer() { return EXPR; }"),
+        (
+            "select.cs",
+            "class Program { public static int answer() { return EXPR; } }",
+        ),
+        (
+            "select.groovy",
+            "class Sample { static int answer() { return EXPR } }",
+        ),
+        ("select.js", "function answer() { return EXPR; }"),
+        ("select.ts", "function answer(): number { return EXPR; }"),
+        ("select.dart", "int answer() { return EXPR; }"),
+    ] {
+        check_integer_answers(&[
+            (file, &template.replace("EXPR", "4 > 9 ? 13 : 21"), 21),
+            (file, &template.replace("EXPR", "4 < 9 ? 13 : 21"), 13),
+        ]);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_d_benchmark_answer() {
     let sample =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/polyglot-sample/sample.d");

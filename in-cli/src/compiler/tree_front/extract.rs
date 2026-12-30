@@ -2341,6 +2341,42 @@ pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr)
     }
 }
 
+// The common subset has no truthiness conversion, numeric promotion or
+// side effects. Require both arms even when the comparison is constant.
+pub(super) fn integer_choice(src: &[u8], node: Node<'_>) -> Option<Expr> {
+    let number = |n| {
+        let text = node_txt(src, n);
+        if text.len() > 1 && text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<i32>().ok().map(|v| Expr::IntLit(v.into()))
+    };
+    let condition = node
+        .child_by_field_name("condition")
+        .or_else(|| node.named_child(0))?;
+    if node.has_error()
+        || !matches!(
+            condition.kind(),
+            "binary_expression" | "relational_expression"
+        )
+    {
+        return None;
+    }
+    let (left, op, right) = ast_binary_parts(src, condition)?;
+    if !matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "!=") {
+        return None;
+    }
+    Some(Expr::Conditional {
+        cond: Box::new(Expr::Binary {
+            op,
+            lhs: Box::new(number(left)?),
+            rhs: Box::new(number(right)?),
+        }),
+        then_expr: Box::new(number(node.child_by_field_name("consequence")?)?),
+        else_expr: Box::new(number(node.child_by_field_name("alternative")?)?),
+    })
+}
+
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
     // Statement updates are lowered separately. In value position unwrapping
     // the single named child would silently discard the write.
@@ -2364,6 +2400,20 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
             then_expr: lower("consequence"),
             else_expr: lower("alternative"),
         });
+    }
+    if matches!(expr.kind(), "conditional_expression" | "ternary_expression")
+        && [
+            ParserId::JavaScript,
+            ParserId::TypeScript,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Dart,
+        ]
+        .into_iter()
+        .filter_map(try_lang_for)
+        .any(|lang| lang == *expr.language())
+    {
+        return integer_choice(src, expr);
     }
     if expr.kind() == "composite_literal"
         && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())

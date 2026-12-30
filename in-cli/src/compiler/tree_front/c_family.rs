@@ -859,6 +859,7 @@ fn c_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
             .or_else(|| expr.named_child(0))
             .and_then(|value| c_expr(src, value)),
         "cast_expression" => c_cast_expr(src, expr),
+        "conditional_expression" => super::extract::integer_choice(src, expr),
         "binary_expression" => c_binary_expr(src, expr),
         "unary_expression" => c_unary_expr(src, expr),
         "call_expression" => c_call_expr(src, expr),
