@@ -9,6 +9,7 @@ pub(super) const MAP_OWNED: &str = "#rust-map-owned-text";
 pub(super) const MAP_TRAIT: &str = "#rust-map-str-trait";
 pub(super) const STR_CALLBACK: &str = "#rust-str-callback:";
 pub(super) const OK_RETURN: &str = "#rust-ok-return";
+pub(super) const INTO_ERROR: &str = "#rust-option-into-error";
 
 #[derive(Clone, PartialEq)]
 enum Carrier {
@@ -210,6 +211,7 @@ pub(super) fn lower(
                     || calls.contains(MAP_TRIM)
                     || calls.contains(MAP_OWNED)
                     || calls.contains(MAP_TRAIT)
+                    || calls.contains(INTO_ERROR)
                     || calls.iter().any(|name| {
                         matches!(signatures.get(*name), Some((Carrier::ResultCall { source_error, .. }, _)) if source_owned_string(source_error))
                             || checked_method(name)
@@ -746,6 +748,39 @@ impl Lowering<'_> {
             name: name.into(),
         };
         let (cond, fallback) = match (method, params.as_slice()) {
+            ("map", [(binding, annotation)])
+                if (annotation == &inferred || annotation == payload)
+                    && (ret == &inferred || ret == payload) =>
+            {
+                let integer @ Carrier::Integer(_) = Carrier::from_type(payload) else {
+                    return None;
+                };
+                let mut scope = locals.clone();
+                scope.insert(binding.clone(), integer.clone());
+                let mut mapped = value.clone();
+                if self.expression(&mut mapped, &scope) != integer {
+                    return None;
+                }
+                // A same-width map can forward the original None. Keep both
+                // the payload projection and the callback inside the Some arm.
+                (
+                    Expr::Unary {
+                        op: "!".into(),
+                        expr: Box::new(field("tag")),
+                    },
+                    Expr::Block {
+                        body: vec![Stmt::Let(
+                            binding.clone(),
+                            Some(payload.clone()),
+                            field("value"),
+                        )],
+                        result: Some(Box::new(Expr::Call {
+                            callee: Box::new(Expr::Ident(rust_options::SOME.into())),
+                            args: vec![mapped],
+                        })),
+                    },
+                )
+            }
             ("or_else", []) if ret == &inferred || ret == &option => {
                 let mut fallback = value.clone();
                 self.expression(&mut fallback, locals);
@@ -843,6 +878,14 @@ impl Lowering<'_> {
         {
             let text = rust_references::shared_str();
             let carrier = self.expression(receiver, locals);
+            if let Carrier::Owned(Some(payload)) = &carrier
+                && crate::core_ir::receiver_name(name) == Some("map")
+                && let [mapper] = callback
+                && let Some(mapped) = self.lazy_option("map", receiver, payload, mapper, locals)
+            {
+                *expr = mapped;
+                return carrier;
+            }
             if carrier != Carrier::Owned(Some(text.clone())) {
                 return Carrier::Other;
             }
@@ -1022,6 +1065,33 @@ impl Lowering<'_> {
         }
         match expr {
             Expr::Ident(name) => return locals.get(name).cloned().unwrap_or(Carrier::Other),
+            Expr::Unary { op, expr } if op == "complement" => {
+                return match self.expression(expr, locals) {
+                    integer @ Carrier::Integer(_) => integer,
+                    _ => Carrier::Other,
+                };
+            }
+            Expr::Binary { op, lhs, rhs }
+                if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") =>
+            {
+                let left = self.expression(lhs, locals);
+                let right = self.expression(rhs, locals);
+                // Context can supply an integer literal's width, never that
+                // of a different primitive or a projected Result payload.
+                return match (left, right) {
+                    (a @ Carrier::Integer(_), b)
+                        if a == b || rust_options::unsuffixed_integer_literal(rhs) =>
+                    {
+                        a
+                    }
+                    (_, b @ Carrier::Integer(_))
+                        if rust_options::unsuffixed_integer_literal(lhs) =>
+                    {
+                        b
+                    }
+                    _ => Carrier::Other,
+                };
+            }
             Expr::Unary { op, expr }
                 if op == rust_references::SHARED_VALUE
                     && matches!(expr.as_ref(), Expr::StringLit(_)) =>
@@ -1117,6 +1187,75 @@ impl Lowering<'_> {
         Carrier::Other
     }
 
+    fn option_result(
+        &mut self,
+        value: &mut Expr,
+        locals: &Locals,
+        body: &mut Vec<Stmt>,
+        propagate: bool,
+    ) -> Option<Carrier> {
+        if !self.source_error.is_some_and(source_owned_string) {
+            return None;
+        }
+        let Expr::Call { callee, args } = value else {
+            return None;
+        };
+        let Expr::Ident(name) = callee.as_ref() else {
+            return None;
+        };
+        // `?` converts a literal &str via From. With no `?`, the return
+        // type must supply String to an explicit conversion in the closure.
+        if (propagate && crate::core_ir::receiver_name(name) != Some("ok_or"))
+            || (!propagate && name != INTO_ERROR)
+        {
+            return None;
+        }
+        let [receiver, message @ Expr::Unary { op, expr }] = args.as_slice() else {
+            return None;
+        };
+        if op != rust_references::SHARED_VALUE || !matches!(expr.as_ref(), Expr::StringLit(_)) {
+            return None;
+        }
+        let mut input = receiver.clone();
+        let Carrier::Owned(Some(payload)) = self.expression(&mut input, locals) else {
+            return None;
+        };
+        if !rust_options::copy_scalar(&payload) || !propagate && self.source_ok != Some(&payload) {
+            return None;
+        }
+        let local = format!("#option-result-{}", body.len());
+        let field = |name: &str| Expr::Field {
+            base: Box::new(Expr::Ident(local.clone())),
+            name: name.into(),
+        };
+        body.push(Stmt::Let(
+            local.clone(),
+            Some(rust_options::typ(payload.clone())),
+            input,
+        ));
+        let error = "#rust-error-payload";
+        body.push(Stmt::If {
+            cond: Expr::Unary {
+                op: "!".into(),
+                expr: Box::new(field("tag")),
+            },
+            then_body: vec![
+                Stmt::Let(
+                    error.into(),
+                    Some(Typ::String),
+                    Expr::Call {
+                        callee: Box::new(Expr::Ident(STRING_FROM.into())),
+                        args: vec![message.clone()],
+                    },
+                ),
+                Stmt::Throw(Expr::Ident(error.into())),
+            ],
+            else_body: vec![],
+        });
+        *value = field("value");
+        Some(Carrier::from_type(&payload))
+    }
+
     fn statements(&mut self, body: &mut Vec<Stmt>, locals: &mut Locals) {
         let mut statements = std::mem::take(body).into_iter().peekable();
         while let Some(mut stmt) = statements.next() {
@@ -1125,7 +1264,12 @@ impl Lowering<'_> {
                 && matches!(statements.peek(), Some(Stmt::Propagate));
             match &mut stmt {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
-                    let mut carrier = if index_destination
+                    let mut carrier = if matches!(statements.peek(), Some(Stmt::Propagate))
+                        && let Some(payload) = self.option_result(value, locals, body, true)
+                    {
+                        statements.next();
+                        payload
+                    } else if index_destination
                         && let Some(index) = self.parse_index(value, locals, true)
                     {
                         index
@@ -1344,6 +1488,10 @@ impl Lowering<'_> {
                             false
                         }
                     };
+                    if !ok_wrapped && self.option_result(value, locals, body, false).is_some() {
+                        body.push(stmt);
+                        continue;
+                    }
                     let direct_call = matches!(value, Expr::Call { .. });
                     let carrier = self.expression(value, locals);
                     if self.check_error {

@@ -398,7 +398,7 @@ impl Scope {
                         let name = name.unraw().to_string();
                         if matches!(
                             name.as_str(),
-                            "try_from" | "from" | "to_owned" | "to_string"
+                            "try_from" | "from" | "into" | "to_owned" | "to_string"
                         ) && attrs_presence(attrs) != Presence::Inactive
                         {
                             scope.conversion_members.insert(name);

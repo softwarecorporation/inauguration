@@ -48,11 +48,14 @@ pub(super) fn scalar_payload(typ: &Typ) -> bool {
 pub(super) fn payloads(typ: &Typ) -> Option<(Typ, Typ)> {
     let Typ::Named(name) = typ else { return None };
     let fields = collections::result_fields(name)?;
-    // No layout or ownership assumptions about inactive reference/record slots.
-    if !fields[1..].iter().all(|(_, typ)| scalar_payload(typ)) {
+    let success = &fields[1].1;
+    let error = &fields[2].1;
+    // Only an owned String can cross the error slot. A borrowed str has
+    // the same runtime representation but cannot outlive its owner.
+    if !scalar_payload(success) || !(scalar_payload(error) || *error == Typ::String) {
         return None;
     }
-    Some((fields[1].1.clone(), fields[2].1.clone()))
+    Some((success.clone(), error.clone()))
 }
 
 fn record(typ: &Typ, ok: bool, value: Expr) -> Option<Expr> {
@@ -184,8 +187,14 @@ pub(super) fn matched(
     // A direct wildcard catch uses the same Option as Result::ok().
     let discard = typ.is_none() && err_name.is_none();
     let tag = if discard { "tag" } else { "_0" };
+    // A wildcard leaves the owned error in place. The only supported Ok
+    // bindings are Copy, so no temporary needs to move the scrutinee.
+    let (mut body, subject) = match input {
+        Expr::Ident(name) if err_name.is_none() => (Vec::new(), name),
+        _ => (vec![Stmt::Let(MATCHED.into(), typ, input)], MATCHED.into()),
+    };
     let field = |name: &str| Expr::Field {
-        base: Box::new(Expr::Ident(MATCHED.into())),
+        base: Box::new(Expr::Ident(subject.clone())),
         name: name.into(),
     };
     let branch = |arm: &syn::Arm, binding: Option<String>, ok: bool| {
@@ -220,7 +229,6 @@ pub(super) fn matched(
     } else {
         (right, left)
     };
-    let mut body = vec![Stmt::Let(MATCHED.into(), typ, input)];
     let result = if matches!(position, Position::Value) {
         Some(Box::new(Expr::Conditional {
             cond: Box::new(field(tag)),

@@ -1,6 +1,7 @@
 //! Source-local initialization proof for explicit declarations and Rust moves.
 //! This is separate from type inference and from MIR register definition checks.
 use super::*;
+use crate::compiler::rust_front::result_fields;
 use crate::core_ir::{MatchPattern, rust_options, rust_references};
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -371,6 +372,27 @@ fn expression(
         Expr::Ident(name) => {
             read(name, state, owner)?;
             state.access(name, None, false);
+        }
+        Expr::StructInit { name, fields }
+            if state.moving_calls.is_some()
+                && let Some(shape) = result_fields(name) =>
+        {
+            // Constructing Err(s) transfers s before the next argument runs.
+            for ((_, value), (field, typ)) in fields.iter().zip(shape) {
+                if !expression(
+                    value,
+                    state,
+                    context,
+                    owner,
+                    loop_control.as_deref_mut(),
+                    memo,
+                )? {
+                    return Ok(false);
+                }
+                if consumes_value(&typ, context.facts) {
+                    state.transfer(&field, None, value, false, context.facts);
+                }
+            }
         }
         Expr::Call { callee, args }
             if let Expr::Ident(name) = callee.as_ref()
@@ -1144,6 +1166,9 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     };
     if let Some(payload) = rust_options::payload(name) {
         return !copy_payload(&payload, facts);
+    }
+    if let Some(fields) = result_fields(name) {
+        return fields.iter().any(|(_, field)| !copy_payload(field, facts));
     }
     matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
         && !copy_payload(typ, facts)

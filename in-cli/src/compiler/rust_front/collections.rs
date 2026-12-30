@@ -154,7 +154,7 @@ fn pair(name: &str) -> Option<Typ> {
     (crate::core_ir::tuples::fields(pair)?.len() == 2).then(|| Typ::Named(pair.into()))
 }
 
-pub(super) fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
+pub(crate) fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
     let fields = crate::core_ir::tuples::fields(name.strip_prefix(RESULT)?)?;
     (fields.len() == 3 && fields[0].1 == Typ::Bool).then_some(fields)
 }

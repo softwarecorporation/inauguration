@@ -32,7 +32,9 @@ mod type_aliases;
 mod unary_methods;
 mod vector_borrows;
 
+pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
+const STRING_NEW: &str = "#rust-string-new";
 
 type RustLayoutSpecs = HashMap<String, (BoundaryRepr, Vec<(String, syn::Type)>)>;
 
@@ -3222,14 +3224,18 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
             || crate::typecheck::rust_integers::wrapping_operator(&member.ident.to_string())
                 .is_some());
     let owner_type = type_aliases::resolve_value_owner(&owner);
-    if known_method
-        && member.ident == "from"
+    if call_target
+        && matches!(member.arguments, syn::PathArguments::None)
         && matches!(owner_type, Ok(Some(Typ::String)))
         && !ambiguous_primitive_root(&owner)
         && !(owner.leading_colon.is_some() && owner.segments.len() == 1)
-        && type_aliases::current()?.standard_conversion("from")
     {
-        return Some(STRING_FROM.into());
+        if member.ident == "new" {
+            return Some(STRING_NEW.into());
+        }
+        if member.ident == "from" && type_aliases::current()?.standard_conversion("from") {
+            return Some(STRING_FROM.into());
+        }
     }
     if call_target
         && matches!(member.arguments, syn::PathArguments::None)
@@ -4808,7 +4814,14 @@ fn lower_block_inner_with_types_go(
                         );
                         continue;
                     }
-                    // Plain binding lowering follows after unsupported destructuring.
+                    // Unlike a named `_unused` binding, a wildcard does not take
+                    // ownership of an existing place.
+                    if matches!(local.pat, syn::Pat::Wild(_))
+                        && matches!(unparenthesized(&init.expr), syn::Expr::Path(_))
+                    {
+                        out.push(Stmt::Expr(lower_expr_with_types(&init.expr, local_types)));
+                        continue;
+                    }
                     let is_simple = pattern_name(&local.pat).is_some();
                     let name = if is_simple {
                         pattern_name(&local.pat).unwrap_or_else(|| "_pat".to_string())
@@ -6041,6 +6054,9 @@ fn lower_expr_with_types_inner(
         }
         syn::Expr::Call(c) => {
             let mut callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
+            if c.args.is_empty() && matches!(&callee, Expr::Ident(name) if name == STRING_NEW) {
+                return Expr::StringLit(String::new());
+            }
             if c.args.len() != 1
                 && let Expr::Ident(name) = &mut callee
                 && name
@@ -6089,6 +6105,37 @@ fn lower_expr_with_types_inner(
         syn::Expr::MethodCall(m) => {
             if let Some(value) = integer_try::consumer(m, local_types) {
                 return value;
+            }
+            // Only a direct Result return supplies the target for `.into()`.
+            // Keep the lexical trait proof until we know the receiver and E.
+            if fallible_result
+                && m.method == "ok_or_else"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Closure(f) = unparenthesized(&m.args[0])
+                && f.asyncness.is_none()
+                && f.inputs.is_empty()
+                && matches!(f.output, syn::ReturnType::Default)
+                && let syn::Expr::MethodCall(convert) = unparenthesized(&f.body)
+                && convert.method == "into"
+                && convert.args.is_empty()
+                && convert.turbofish.is_none()
+                && matches!(
+                    unparenthesized(&convert.receiver),
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(_),
+                        ..
+                    })
+                )
+                && type_aliases::current().is_some_and(|scope| scope.standard_conversion("into"))
+            {
+                return Expr::Call {
+                    callee: Box::new(Expr::Ident(option_try::INTO_ERROR.into())),
+                    args: vec![
+                        lower_expr_with_types(&m.receiver, local_types),
+                        lower_expr_with_types(&convert.receiver, local_types),
+                    ],
+                };
             }
             // Resolve the item in its lexical scope before lowering the
             // receiver. A nominal type named String can provide its own from.

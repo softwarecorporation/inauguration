@@ -2238,6 +2238,22 @@ fn rust_checked_offsets_use_the_source_width_and_signedness() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn align_up(addr: u64, alignment: u64) -> Option<u64> {
+                   addr.checked_add(alignment - 1).map(|value| value & !(alignment - 1))
+               }
+               fn main() -> i64 {
+                   if align_up(u64::MAX, 8).is_some() { return 1; }
+                   let Some(a) = align_up(33, 8) else { return 2; };
+                   let Some(b) = align_up(2, 2) else { return 3; };
+                   (a + b) as i64
+               }"#,
+        ),
+        (
+            false,
+            "fn f(x:Option<u8>)->Option<u8>{x.map(|v:u16|v as u8)}fn main()->i64{let _=f(None);42}",
+        ),
+        (
+            true,
             r#"fn end(base: usize, count: usize) -> Option<usize> {
                    let bytes = count.checked_mul(8)?;
                    base.checked_add(bytes)
@@ -3488,6 +3504,24 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn end(base: u64, size: u64) -> Result<u64, String> {
+                   let addr = base.checked_add(size).ok_or("end overflow")?;
+                   addr.checked_add(7).map(|v| v & !7u64).ok_or_else(|| "align overflow".into())
+               }
+               fn main() -> i64 {
+                   let a = match end(30, 3) { Ok(v) => v, Err(_) => 0 };
+                   let b = match end(u64::MAX, 1) { Ok(_) => 0, Err(_) => 1 };
+                   let c = match end(u64::MAX, 0) { Ok(_) => 0, Err(_) => 1 };
+                   a as i64 + b + c
+               }"#,
+        ),
+        (
+            false,
+            r#"fn read(x:Option<u8>)->Result<u8,String>{x.ok_or("borrowed")}
+               fn main()->i64{match read(Some(42)){Ok(n)=>n as i64,Err(_)=>1}}"#,
+        ),
+        (
+            true,
             r#"type Answer = Result<bool, String>;
                fn plan(h: Option<&str>) -> Answer { Ok(h.is_some()) }
                fn pass(h: Option<String>) -> Result<bool, String> { plan(h.as_deref()) }
@@ -3549,7 +3583,7 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
                }"#,
         ),
         (
-            false,
+            true,
             r#"fn plan(h: Option<&str>) -> Result<i64, String> {
                    if h.is_some() { Ok(40) } else { Err("no".to_string()) }
                }
@@ -3559,21 +3593,51 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
                }"#,
         ),
         (
-            false,
+            true,
             r#"fn plan(h: Option<&str>) -> Result<i64, String> { Err("no".to_string()) }
                fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
                fn main() -> i64 { match pass(None) { Ok(_) => 13, Err(_e) => 42 } }"#,
         ),
         (
-            false,
+            true,
             r#"fn main() -> i64 {
                    let r: Result<i64, String> = Ok(42);
                    match r { Ok(n) => n, Err(_) => 8 }
                }"#,
         ),
         (
-            false,
+            true,
             r#"fn step(r: Result<i64, String>) -> Result<i64, String> { Ok(r?) }
+               fn main() -> i64 { match step(Ok(42)) { Ok(n) => n, Err(_) => 8 } }"#,
+        ),
+        (
+            true,
+            r#"fn step(r: Result<i64, String>) -> Result<i64, String> { Ok(r?) }
+               fn main() -> i64 {
+                   let r: Result<i64, String> = Err(String::new());
+                   let _ = r;
+                   let n = match r { Ok(_) => 1, Err(_) => 17 };
+                   match step(r) { Err(s) => if s == "" { n+25 } else { 2 }, Ok(_) => 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main() -> i64 {
+                   let r: Result<i64, String> = Err(String::from("used"));
+                   let n = match r { Ok(n) => n, Err(_s) => 42 };
+                   let moved = r; n
+               }"#,
+        ),
+        (
+            false,
+            r#"fn pair(a: Result<i64, String>, b: Result<i64, String>) -> i64 { 42 }
+               fn main() -> i64 { let s = String::from("a"); pair(Err(s), Err(s)) }"#,
+        ),
+        (
+            false,
+            r#"fn step(r: Result<i64, String>) -> Result<i64, String> {
+                   let n = r?; let moved = r; Ok(n)
+               }
                fn main() -> i64 { match step(Ok(42)) { Ok(n) => n, Err(_) => 8 } }"#,
         ),
         (
