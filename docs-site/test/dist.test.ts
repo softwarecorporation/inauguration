@@ -43,7 +43,7 @@ test("homepage is moonshine landing HTML with softwarecorporation GitHub links",
   expect(homepage).toContain('src="/static/page-switcher.js" defer');
   expect(homepage).toContain("DOCUMENTATION DIRECTORY");
   expect(homepage).not.toContain(
-    "THE STACK: INLANG + CREPUSCULARITYUltrafast compiler pipeline",
+    "THE STACK: INLANG + CREPUSCULARITYNative compiler pipeline",
   );
   expect(homepage).toContain("flex-1 max-w-2xl flex flex-col");
   expect(homepage).toContain(
@@ -54,7 +54,11 @@ test("homepage is moonshine landing HTML with softwarecorporation GitHub links",
   );
 });
 
-test("homepage shows exact winning medians with object rows first", () => {
+test("homepage shows only correct native-code wins with disjoint ranges", async () => {
+  const matrix = Bun.file(
+    join(outDir, "docs/benchmarks/polyglot-compilers.json"),
+  );
+  expect(await matrix.json()).toMatchObject({ env, rows });
   const cells: string[] = [];
   new HTMLRewriter()
     .on("#benchmarks tbody tr > *", {
@@ -68,10 +72,14 @@ test("homepage shows exact winning medians with object rows first", () => {
     .transform(homepage);
 
   const wins = rows.filter(
-    (r) => r.native_ok && r.in_ok && r.in_ms < r.native_ms,
+    (r) =>
+      r.mode === "object" &&
+      r.status === "ok" &&
+      r.native_answer === r.expected &&
+      r.in_answer === r.expected &&
+      Math.max(...r.in_samples_ms) < Math.min(...r.native_samples_ms),
   );
   expect(cells).toHaveLength(wins.length * 5);
-  expect(wins.find((row) => row.language === cells[0])?.mode).toBe("object");
   for (const row of wins) {
     const index = cells.indexOf(row.language);
     expect(cells.slice(index, index + 4)).toEqual([
@@ -86,6 +94,7 @@ test("homepage shows exact winning medians with object rows first", () => {
   }
   expect(homepage).toContain(env.generated_at_utc.slice(0, 10));
   expect(homepage).toContain(env.cpu);
+  expect(homepage).toContain(env.version);
 });
 
 test("docs HTML is generated documentation, not the homepage", () => {
