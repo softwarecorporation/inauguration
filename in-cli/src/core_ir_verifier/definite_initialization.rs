@@ -705,10 +705,10 @@ fn pattern_state<'a>(
     // invalidates the binding.
     let loans = pattern_loans(scrutinee, state);
     for (name, typ) in bindings {
+        let shared_view = matches!(&typ, Typ::Named(view) if rust_references::decode(view).is_some_and(|view| !view.mutable));
         result.flow.unreadable.remove(&name);
-        result.types.insert(name, typ.clone());
-        if matches!(typ, Typ::Named(name) if rust_references::decode(name).is_some_and(|view| !view.mutable))
-        {
+        result.types.insert(name.clone(), typ);
+        if shared_view {
             result.flow.loans.extend(loans.iter().map(|loan| Loan {
                 holder: name.clone(),
                 ..loan.clone()
