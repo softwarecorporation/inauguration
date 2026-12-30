@@ -1960,6 +1960,13 @@ fn ast_stmt_or_body(
 }
 
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
+    // Statement updates are lowered separately. In value position unwrapping
+    // the single named child would silently discard the write.
+    if expr.kind() == "update_expression"
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+    {
+        return Some(refused_expr("unsupported Java update operand"));
+    }
     if expr.kind() == "ternary_expression"
         && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
     {
