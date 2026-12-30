@@ -377,6 +377,30 @@ fn rust_generic_mutable_record_visitors() {
 }
 
 #[test]
+fn rust_box_borrow_deref_coerces_at_visitor_calls() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Node{value:i64}
+               fn walk(node:&mut Box<Node>,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut b=Box::new(Node{value:40});walk(&mut b,&mut |x|x.value+=2);b.as_ref().value}"#,
+        ),
+        (
+            false,
+            r#"struct Node{value:i64}
+               fn walk(node:&Box<Node>,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let b=Box::new(Node{value:40});walk(&b,&mut |x|x.value+=2);b.as_ref().value}"#,
+        ),
+        (
+            false,
+            r#"struct Node{value:i64} struct Other{value:i64}
+               fn walk(node:&mut Box<Other>,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut b=Box::new(Other{value:40});walk(&mut b,&mut |x|x.value+=2);b.as_ref().value}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
         (

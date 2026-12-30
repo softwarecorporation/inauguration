@@ -165,7 +165,27 @@ pub(crate) fn constructor(
 }
 
 /// A borrow coercion projects the existing allocation, not a copied pointee.
+/// The payload a borrowed `Box` argument deref-coerces to, when the expected
+/// reference borrows exactly that payload.
+pub(crate) fn deref_payload(expected: &Typ, actual: &Typ) -> Option<Typ> {
+    let (Typ::Named(expected), Typ::Named(actual)) = (expected, actual) else {
+        return None;
+    };
+    let (Some(expected), Some(actual)) = (references::decode(expected), references::decode(actual))
+    else {
+        return None;
+    };
+    let Typ::Named(owner) = &actual.referent else {
+        return None;
+    };
+    let payload = payload(owner)?;
+    references::same_source_type(&payload, &expected.referent).then_some(payload)
+}
+
 pub(crate) fn coerce(expr: &mut Expr, expected: &Typ, actual: &Typ) -> bool {
+    let Some(payload) = deref_payload(expected, actual) else {
+        return false;
+    };
     let (Typ::Named(expected), Typ::Named(actual)) = (expected, actual) else {
         return false;
     };
@@ -173,15 +193,6 @@ pub(crate) fn coerce(expr: &mut Expr, expected: &Typ, actual: &Typ) -> bool {
     else {
         return false;
     };
-    let Typ::Named(owner) = &actual.referent else {
-        return false;
-    };
-    let Some(payload) = payload(owner) else {
-        return false;
-    };
-    if !references::same_source_type(&payload, &expected.referent) {
-        return false;
-    }
     if expected.mutable && !actual.mutable {
         *expr = Expr::Ident(
             super::type_proofs::ResolutionFailure::Invalid(
