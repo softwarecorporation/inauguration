@@ -2317,7 +2317,11 @@ pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr)
                     .filter(|n| !n.is_extra())
                     .count() as i64
             });
-        } else if matches!(value.kind(), "int_literal" | "decimal_integer_literal")
+        } else if value.kind() == "int_literal"
+            && let Some(Expr::IntLit(n)) = super::go::go_integer(node_txt(src, value))
+        {
+            locals.insert(name, n);
+        } else if value.kind() == "decimal_integer_literal"
             && let Ok(n) = node_txt(src, value).parse::<i32>()
         {
             locals.insert(name, i64::from(n));
