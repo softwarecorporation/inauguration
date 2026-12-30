@@ -3629,29 +3629,22 @@ fn lower_builtin_call(
             if scalar_expr_type(&args[0], ctx).map(|typ| typ.canonical()) != Some(Typ::Int) {
                 return Err("x86_64-lower: vector allocation capacity must be an integer".into());
             }
-            if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
+            if !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+                || x86_64::is_32bit()
+                || ctx.is_interrupt
+            {
                 return Err(
-                    "x86_64-lower: vector allocation requires the 64-bit JIT runtime".into(),
+                    "x86_64-lower: vector allocation requires a hosted 64-bit runtime".into(),
                 );
             }
             lower_expr_into(emitter, ctx, &args[0], RSI, pending_calls)?;
-            emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
-            emitter.emit_insns(&x86_64::load_i64(
-                RAX,
-                crate::jit_runtime::reserve_array as *const () as i64,
-            ));
-            emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
-            emitter.emit_insns(&x86_64::load_i64(10, -16));
-            emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
-            emitter.emit_insns(&x86_64::sub_rsp_i8(16));
-            emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-            emitter.emit_insns(&[0xFF, 0xD0]);
-            emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
-            emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
-            let valid = emitter.len();
-            emitter.emit_insns(&x86_64::jcc_near(0x05, 0));
-            emit_failure_return(emitter, ctx)?;
-            emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+            emit_vector_call(
+                emitter,
+                ctx,
+                pending_calls,
+                crate::jit_runtime::reserve_array as *const () as *const u8,
+                "@rt_in_vec_reserve",
+            )?;
             if target_reg != RAX {
                 emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
             }
@@ -4581,6 +4574,34 @@ fn emit_aligned_register_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut 
     emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
 }
 
+/// Both runtimes return a replacement header, or null on allocation failure.
+fn emit_vector_call(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    pending_calls: &mut Vec<PendingCall>,
+    jit: *const u8,
+    linux: &str,
+) -> Result<(), String> {
+    if ctx.runtime == RuntimeAbi::Jit {
+        emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
+        emit_aligned_host_call(emitter, jit);
+    } else {
+        emit_aligned_register_call(emitter, |e| {
+            pending_calls.push(PendingCall {
+                site: e.len(),
+                target: linux.into(),
+            });
+            e.emit_insns(&x86_64::call_rel32(0));
+        });
+    }
+    emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
+    let valid = emitter.len();
+    emitter.emit_insns(&x86_64::jcc_near(5, 0));
+    emit_failure_return(emitter, ctx)?;
+    emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+    Ok(())
+}
+
 fn lower_call_expr(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
@@ -4805,8 +4826,11 @@ fn lower_call_expr(
         {
             return Err("x86_64-lower: vector mutation requires matching scalar elements".into());
         }
-        if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
-            return Err("x86_64-lower: vector mutation requires the 64-bit JIT runtime".into());
+        if !matches!(ctx.runtime, RuntimeAbi::Jit | RuntimeAbi::Linux)
+            || x86_64::is_32bit()
+            || ctx.is_interrupt
+        {
+            return Err("x86_64-lower: vector mutation requires a hosted 64-bit runtime".into());
         }
         let (root, path) = crate::native_emit::lower::field_path(vector)
             .ok_or("x86_64-lower: vector mutation requires addressable storage")?;
@@ -4843,27 +4867,18 @@ fn lower_call_expr(
         lower_expr_into(emitter, ctx, &args[1], RDX, pending_calls)?;
         emitter.emit_insns(&x86_64::ldr64(RSI, saved as u16));
         emitter.emit_insns(&x86_64::mov_r_m(RSI, RSI, 0));
-        emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
-        emitter.emit_insns(&x86_64::load_i64(
-            RAX,
-            if target_name == "vector-extend" {
-                crate::jit_runtime::extend_array as *const () as i64
-            } else {
-                crate::jit_runtime::push_array as *const () as i64
-            },
-        ));
-        emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
-        emitter.emit_insns(&x86_64::load_i64(10, -16));
-        emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
-        emitter.emit_insns(&x86_64::sub_rsp_i8(16));
-        emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-        emitter.emit_insns(&[0xFF, 0xD0]);
-        emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
-        emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
-        let valid = emitter.len();
-        emitter.emit_insns(&x86_64::jcc_near(0x05, 0));
-        emit_failure_return(emitter, ctx)?;
-        emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+        let (jit, linux) = if target_name == "vector-extend" {
+            (
+                crate::jit_runtime::extend_array as *const (),
+                "@rt_in_vec_extend",
+            )
+        } else {
+            (
+                crate::jit_runtime::push_array as *const (),
+                "@rt_in_vec_push",
+            )
+        };
+        emit_vector_call(emitter, ctx, pending_calls, jit.cast(), linux)?;
         emitter.emit_insns(&x86_64::ldr64(RCX, saved as u16));
         emitter.emit_insns(&x86_64::mov_m_r(RCX, 0, RAX));
         emitter.emit_insns(&x86_64::zero_reg(target_reg));

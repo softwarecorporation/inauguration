@@ -60,6 +60,9 @@ fn lower_executable(
     for symbol in &lowered.externs {
         let code = match symbol.as_str() {
             "malloc" => linux_malloc(),
+            "@rt_in_vec_reserve" => linux_vec_reserve(),
+            "@rt_in_vec_push" => linux_vec_append(false),
+            "@rt_in_vec_extend" => linux_vec_append(true),
             "@rt_in_vec_join" => linux_vec_join(),
             crate::inrt::INRT_STR_CONCAT | "@rt_in_str_concat" => linux_str_concat(),
             "@rt_in_str_contains" => linux_str_match(StringMatch::Contains),
@@ -240,6 +243,123 @@ fn linux_malloc() -> Vec<u8> {
         0x0f, 0x05, 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0x72, 2, 0x31, 0xc0, 0xc3,
     ]);
     code
+}
+
+/// Same word layout and capacity limit as jit_runtime::reserve_array. The
+/// anonymous mapping starts zeroed, including the length at offset zero.
+fn linux_vec_reserve() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter, RAX, RDI, RSI};
+    let mut e = CodeEmitter::new();
+    e.emit_insns(&x::load_i64(RDI, 1 << 59));
+    e.emit_insns(&x::cmp_rr(RSI, RDI));
+    let too_large = e.len();
+    e.emit_insns(&x::jcc_near(3, 0));
+    e.emit_insns(&x::mov_rr(RDI, RSI));
+    e.emit_insns(&x::shl_reg_imm(RDI, 3));
+    e.emit_insns(&x::add_rmi8(RDI, 16));
+    e.emit_insns(&x::push_r(RSI));
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::pop_r(RSI));
+    e.emit_insns(&x::test_rr(RAX, RAX));
+    let failed = e.len();
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_m_r(RAX, 8, RSI));
+    e.emit_insns(&[0xc3]);
+    for site in [too_large, failed] {
+        e.patch_u32(site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::zero_reg(RAX));
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
+}
+
+/// RSI is the destination header and RDX is a word or a source header.
+/// Compute the capacity repeated pushes would reach, then copy at most once.
+fn linux_vec_append(extend: bool) -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter, R8, R9, RAX, RCX, RDI, RDX, RSI};
+    let mut e = CodeEmitter::new();
+    let mut failures = Vec::new();
+    let mut fail_if = |e: &mut CodeEmitter, cond| {
+        failures.push(e.len());
+        e.emit_insns(&x::jcc_near(cond, 0));
+    };
+    e.emit_insns(&x::test_rr(RSI, RSI));
+    fail_if(&mut e, 4);
+    e.emit_insns(&x::mov_r_m(R8, RSI, 0));
+    e.emit_insns(&x::mov_r_m(R9, RSI, 8));
+    e.emit_insns(&x::cmp_rr(R8, R9));
+    fail_if(&mut e, 7); // length above capacity
+    if extend {
+        e.emit_insns(&x::test_rr(RDX, RDX));
+        fail_if(&mut e, 4);
+        e.emit_insns(&x::mov_r_m(RCX, RDX, 0));
+        e.emit_insns(&x::mov_r_m(RDI, RDX, 8));
+        e.emit_insns(&x::cmp_rr(RCX, RDI));
+        fail_if(&mut e, 7);
+        e.emit_insns(&x::add_rr(R8, RCX));
+    } else {
+        e.emit_insns(&x::add_rmi8(R8, 1));
+    }
+    fail_if(&mut e, 2); // length addition carried
+    e.emit_insns(&x::load_i64(RDI, 1 << 59));
+    e.emit_insns(&x::cmp_rr(R8, RDI));
+    fail_if(&mut e, 3);
+    e.emit_insns(&x::mov_rr(RAX, RSI));
+    e.emit_insns(&x::cmp_rr(R8, R9));
+    let fits = e.len();
+    e.emit_insns(&x::jcc_near(6, 0));
+    e.emit_insns(&x::cmp_rmi8(R9, 2));
+    let large = e.len();
+    e.emit_insns(&x::jcc_near(3, 0));
+    e.emit_insns(&x::load_i64(R9, 2));
+    e.patch_u32(large + 2, e.len() - large - 6);
+    let grow = e.len();
+    e.emit_insns(&x::add_rr(R9, R9));
+    e.emit_insns(&x::cmp_rr(R9, R8));
+    e.emit_insns(&x::jcc_near(2, grow as i32 - e.len() as i32 - 6));
+    for reg in [RSI, RDX, R8] {
+        e.emit_insns(&x::push_r(reg));
+    }
+    e.emit_insns(&x::mov_rr(RSI, R9));
+    let reserve = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    for reg in [R8, RDX, RSI] {
+        e.emit_insns(&x::pop_r(reg));
+    }
+    e.emit_insns(&x::test_rr(RAX, RAX));
+    fail_if(&mut e, 4);
+    e.emit_insns(&x::mov_r_m(RCX, RSI, 0));
+    e.emit_insns(&x::mov_m_r(RAX, 0, RCX));
+    e.emit_insns(&x::add_rmi8(RSI, 16));
+    e.emit_insns(&x::mov_rr(RDI, RAX));
+    e.emit_insns(&x::add_rmi8(RDI, 16));
+    e.emit_insns(&[0xfc, 0xf3, 0x48, 0xa5]); // cld; rep movsq
+    e.patch_u32(fits + 2, e.len() - fits - 6);
+    e.emit_insns(&x::mov_r_m(RDI, RAX, 0));
+    e.emit_insns(&x::shl_reg_imm(RDI, 3));
+    e.emit_insns(&x::add_rr(RDI, RAX));
+    if extend {
+        e.emit_insns(&x::mov_r_m(RCX, RDX, 0));
+        e.emit_insns(&x::mov_rr(RSI, RDX));
+        e.emit_insns(&x::add_rmi8(RSI, 16));
+        e.emit_insns(&x::add_rmi8(RDI, 16));
+        e.emit_insns(&[0xfc, 0xf3, 0x48, 0xa5]);
+    } else {
+        e.emit_insns(&x::mov_m_r(RDI, 16, RDX));
+    }
+    e.emit_insns(&x::mov_m_r(RAX, 0, R8));
+    e.emit_insns(&[0xc3]);
+    for site in failures {
+        e.patch_u32(site + 2, e.len() - site - 6);
+    }
+    e.emit_insns(&x::zero_reg(RAX));
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(reserve + 1, e.len() - reserve - 5);
+    e.emit_insns(&linux_vec_reserve());
+    e.bytes
 }
 
 /// SysV in_vec_join(slots, count, separator). Size first, then copy into one mapping.
