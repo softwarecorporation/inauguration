@@ -4087,6 +4087,22 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
 }
 
 #[test]
+fn rust_format_captures_trimmed_suffix_views() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn label(rest: &str) -> String {
+               let name = rest.trim_end_matches(';').trim();
+               format!("<{name}>")
+           }
+           fn main() -> i64 {
+               let tail = "λβλλ".trim_end_matches('λ');
+               if label(" a;b ;;;") == "<a;b>" && label(";;") == "<>"
+                   && label("a") == "<a>" && tail == "λβ" {42} else {0}
+           }"#,
+    )]);
+}
+
+#[test]
 fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (
