@@ -2,7 +2,7 @@ use super::extract::{
     AstShape, ast_defined_body, ast_expr, collect_kinds, extract_fn_nodes, first_named, last_named,
     named_descendant, node_txt, normalize_entry,
 };
-use crate::core_ir::{Decl, Expr, Stmt, Typ};
+use crate::core_ir::{Decl, Stmt, Typ};
 use tree_sitter::Node;
 
 const DART_AST: AstShape = AstShape {
@@ -65,10 +65,11 @@ pub(super) fn extract_dart(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, Stri
         let count = node
             .child_by_field_name("right")
             .or_else(|| last_named(node))
-            .and_then(|rhs| ast_expr(src, rhs, DART_AST));
-        if !matches!(count, Some(Expr::IntLit(0..=63))) {
+            .and_then(|rhs| ast_expr(src, rhs, DART_AST))
+            .and_then(|expr| super::extract::checked_integer(&expr, None));
+        if !matches!(count, Some(0..=63)) {
             return Err(
-                "unsupported Dart shift count: expected an integer literal in 0..64".into(),
+                "unsupported Dart shift count: expected a constant integer in 0..64".into(),
             );
         }
     }
