@@ -845,6 +845,7 @@ fn c_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
     match expr.kind() {
         "identifier" => Some(Expr::Ident(node_txt(src, expr).trim().to_string())),
         "number_literal" => c_number_literal(node_txt(src, expr)),
+        "char_literal" => c_char_literal(node_txt(src, expr)),
         "string_literal" => Some(Expr::StringLit(
             node_txt(src, expr).trim().trim_matches('"').to_string(),
         )),
@@ -1008,6 +1009,31 @@ fn c_peel_statement_shell<'a>(n: Node<'a>) -> Option<Node<'a>> {
         }
         _ => Some(n),
     }
+}
+
+fn c_char_literal(text: &str) -> Option<Expr> {
+    // Ordinary ASCII values promote to int regardless of target char signedness.
+    let body = text.strip_prefix('\'')?.strip_suffix('\'')?;
+    let byte = match body.as_bytes() {
+        [b'\\', ch @ (b'\'' | b'"' | b'?' | b'\\')] => *ch,
+        b"\\a" => 7,
+        b"\\b" => 8,
+        b"\\f" => 12,
+        b"\\n" => b'\n',
+        b"\\r" => b'\r',
+        b"\\t" => b'\t',
+        b"\\v" => 11,
+        [b'\\', b'x', digits @ ..] if digits.iter().all(u8::is_ascii_hexdigit) => {
+            u8::from_str_radix(&body[2..], 16).ok()?
+        }
+        [b'\\', b'0'..=b'7', ..] if body.len() <= 4 => u8::from_str_radix(&body[1..], 8).ok()?,
+        [ch] if !matches!(ch, b'\\' | b'\'' | b'\n' | b'\r') => *ch,
+        _ => return None,
+    };
+    byte.is_ascii().then(|| Expr::Unary {
+        op: "c-integer-literal-i32".into(),
+        expr: Box::new(Expr::IntLit(i64::from(byte))),
+    })
 }
 
 // Source integer kinds survive until C promotion resolution. Keep the value

@@ -6,6 +6,44 @@
 use std::process::Command;
 
 #[test]
+fn c_family_ascii_character_literals_preserve_values() {
+    let root = std::env::temp_dir().join(format!("in-char-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for file in ["main.c", "main.cpp"] {
+        std::fs::write(
+            root.join(file),
+            r"int main(void) {
+                int c = ' ';
+                while (c == ' ' || c == '\t' || c == '\r') c = '7';
+                if (c < '0' || c > '9') return 1;
+                if ('\'' != 39 || '\\' != 92 || '\0' != 0) return 2;
+                if ('\101' != 'A' || '\x7f' != 127) return 3;
+                return (c - '0') * 10 + '\n';
+            }",
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["eval_result"]["Int"], 80, "{file}: {report}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn human_and_canonical_sources_share_imports_types_and_results() {
     use std::fs;
     let root = std::env::temp_dir().join(format!("in-human-{}", std::process::id()));
