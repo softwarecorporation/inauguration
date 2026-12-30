@@ -1894,6 +1894,22 @@ fn rust_option_text_only_requires_borrows_on_live_payloads() {
             false,
             "fn main()->i64{let s=String::new(); let x:Option<(&String,)>=Some((s,));42}",
         ),
+        (
+            true,
+            r#"fn place(s: &str) -> Option<(&str, Option<&str>)> {
+                   if s.is_empty() { None } else { Some((s, None)) }
+               }
+               fn main() -> i64 {
+                   if place("").is_none() && place("root").is_some() { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn place(s: &str) -> Option<(&str, Option<&str>)> {
+                   Some((s, Some(String::new())))
+               }
+               fn main() -> i64 { if place("root").is_some() { 42 } else { 0 } }"#,
+        ),
     ]);
 }
 

@@ -43,18 +43,36 @@ pub(crate) fn inactive_borrow(name: &str, fields: &[(String, Expr)]) -> Option<T
         return None;
     }
     let item = payload(name)?;
-    // The zero initializer of a tuple contains storage, not source borrows.
+    // Only bare borrows need storage here. A nested Option retains its
+    // source identity and projects its own inactive payload at its tag.
     if let Expr::StructInit { name, .. } = value
         && matches!(&item, Typ::Named(shape) if shape == name)
-        && tuples::fields(name).is_some()
     {
-        return Some(rust_references::erase_type(item));
+        return inactive_tuple(name);
     }
     let view = reference(&item)?;
     if rust_references::aggregate_referent(&item).is_some() {
         return matches!(value, Expr::IntLit(0)).then_some(Typ::Int);
     }
     Some(view.runtime)
+}
+
+fn inactive_tuple(name: &str) -> Option<Typ> {
+    let fields = tuples::fields(name)?
+        .into_iter()
+        .map(|(_, field)| {
+            if let Typ::Named(name) = &field
+                && let Some(tuple) = inactive_tuple(name)
+            {
+                return tuple;
+            }
+            if rust_references::preserves_view_identity(&field) {
+                return rust_references::erase_type(field);
+            }
+            field
+        })
+        .collect::<Vec<_>>();
+    Some(tuples::typ(&fields))
 }
 
 /// Resolve only value tails. Rechecking a block would lose its local bindings
