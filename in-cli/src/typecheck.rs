@@ -2710,7 +2710,7 @@ impl TypeChecker {
                     *expr = args.remove(0);
                 } else {
                     *name = ResolutionFailure::Unsupported(
-                        "Rust format! requires a proven text or usize operand".into(),
+                        format!("Rust format! requires a proven text or usize operand FORMAT_TYPE={resolved_arguments:?} ARG={args:?}"),
                     )
                     .symbol();
                 }
