@@ -1078,8 +1078,8 @@ pub(crate) fn lower_stdlib_call(
     // Recognize std::env / std::fs wrappers first, before generic suffix matching.
     let cleaned: String = target.chars().filter(|&c| c != ' ').collect();
     // Inlang uses kebab-case; Rust/polyglot fronts still emit snake_case method
-    // names. Normalize bare surface names (not `std::…` paths) for matching.
-    let cleaned_kebab = if cleaned.contains("::") {
+    // names. Preserve qualified paths and exact package runtime symbols.
+    let cleaned_kebab = if cleaned.contains("::") || cleaned.starts_with("__in_package_") {
         cleaned.clone()
     } else {
         cleaned.replace('_', "-")
@@ -1109,8 +1109,9 @@ pub(crate) fn lower_stdlib_call(
     } else {
         crate::native_emit::stdlib_wrappers::wrapper(&cleaned_kebab)
     };
-    #[cfg(feature = "inuit")]
-    if let Some(wrapper) = selected.filter(|name| name.starts_with("inuit_")) {
+    if let Some(wrapper) =
+        selected.filter(|name| name.starts_with("inuit_") || name.starts_with("__in_package_"))
+    {
         emit_stdlib_wrapper_call(
             emitter,
             ctx,
