@@ -628,6 +628,24 @@ fn polyglot_fixed_width_updates() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_holyc_mixed_initializer_precedence() {
+    for (expr, expected) in [
+        ("1 + 4 & 2", 1),
+        ("2 << 1 * 3", 12),
+        ("7 ^ 3 & 1", 6),
+        ("1 | 2 + 1", 4),
+        ("8 >> 1 + 1", 5),
+    ] {
+        check_integer_answers(&[(
+            "mixed.hc",
+            &format!("I64 answer() {{ I64 x = {expr}; return x; }}"),
+            expected,
+        )]);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_holyc_bitwise_initializers() {
     check_integer_answers(&[
         ("bit.hc", "I64 answer() { I64 x = 13 & 6; return x; }", 4),
