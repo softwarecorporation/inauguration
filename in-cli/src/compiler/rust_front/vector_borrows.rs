@@ -143,6 +143,23 @@ fn helper(decl: &Decl, file: &syn::File, records: &HashSet<&str>) -> Option<(Str
     let syn::FnArg::Typed(arg) = f.sig.inputs.get(index)? else {
         return None;
     };
+    // Only project callers of aggregate helpers with a direct header read or
+    // forwarding call. An iterator or whole-vector replacement still needs the
+    // original contract, even if its signature alone looks like a header borrow.
+    if !core_ir::rust_arrays::scalar(&element) {
+        let [syn::Stmt::Expr(expr, _)] = f.block.stmts.as_slice() else {
+            return None;
+        };
+        let expr = match expr {
+            syn::Expr::Return(ret) => ret.expr.as_deref()?,
+            expr => expr,
+        };
+        match expr {
+            syn::Expr::MethodCall(call) if call.method == "len" || call.method == "capacity" => {}
+            syn::Expr::Call(_) => {}
+            _ => return None,
+        }
+    }
     (matches!(f.vis, syn::Visibility::Inherited)
         && f.sig.constness.is_none()
         && matches!(&*arg.pat, syn::Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none()))

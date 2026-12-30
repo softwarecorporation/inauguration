@@ -7699,6 +7699,11 @@ fn rust_vector_helpers_forward_record_headers() {
             fn count(out:&mut Vec<Stmt>)->usize { out.len() }
             fn relay(out:&mut Vec<Stmt>)->usize { count(out) }
             fn main()->i64 { let mut v:Vec<Stmt>=vec![Stmt{n:7},Stmt{n:9}]; 40+relay(&mut v) as i64 }"),
+        (true, "enum Stmt { Declare(i64), Continue }
+            fn size(body:&mut Vec<Stmt>)->usize { body.capacity() }
+            fn relay(body:&mut Vec<Stmt>)->usize { size(body) }
+            fn main()->i64 { let mut body:Vec<Stmt>=Vec::with_capacity(12);
+                if relay(&mut body)>=12 {42} else {1} }"),
         (false, "struct A { n:i64 } struct B { n:i64 }
             fn count(out:&mut Vec<A>)->usize { out.len() }
             fn main()->i64 { let mut v:Vec<B>=vec![B{n:7}]; 41+count(&mut v) as i64 }"),
