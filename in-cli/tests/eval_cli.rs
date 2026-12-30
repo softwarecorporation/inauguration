@@ -143,6 +143,23 @@ fn polyglot_ruby_compounds_and_groovy_branch() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_assignment_reads_previous_local() {
+    check_integer_answers(&[
+        (
+            "assign.go",
+            "package main\nfunc answer() int { x := 13; x = x * 3 + 2; return x }\n",
+            41,
+        ),
+        (
+            "assign.v",
+            "module main\nfn answer() int { mut x := 13\n    x = x * 3 + 2\n    return x }\n",
+            41,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(

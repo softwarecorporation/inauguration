@@ -1441,7 +1441,7 @@ fn ast_assignment(
         )
     };
     if let Some(operator) = operator
-        && node_txt(src, operator) != "="
+        && (node_txt(src, operator) != "=" || left.is_some_and(|n| n.kind() == "expression_list"))
         && let Some(parser) = [
             ParserId::Go,
             ParserId::V,
@@ -1458,6 +1458,7 @@ fn ast_assignment(
         // Never fall through to plain assignment for an unsupported operator.
         // Dart's modulo is Euclidean; its division and Groovy's need non-integer semantics.
         match node_txt(src, operator) {
+            "=" if matches!(parser, ParserId::Go | ParserId::V) => {}
             "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {}
             "%=" if parser != ParserId::Dart => {}
             "/=" if !matches!(parser, ParserId::Dart | ParserId::Groovy) => {}
@@ -1476,9 +1477,15 @@ fn ast_assignment(
         }
         if let (Some(left), Some(right)) = (left.and_then(scalar), right.and_then(scalar))
             && left.kind() == "identifier"
-            && let Some(value) = compound_value(src, operator, left, right, shape)
         {
-            return Some(Stmt::Assign(node_txt(src, left).into(), value));
+            let value = if node_txt(src, operator) == "=" {
+                ast_expr(src, right, shape)
+            } else {
+                compound_value(src, operator, left, right, shape)
+            };
+            if let Some(value) = value {
+                return Some(Stmt::Assign(node_txt(src, left).into(), value));
+            }
         }
         return Some(refused_stmt(expr.kind()));
     }
