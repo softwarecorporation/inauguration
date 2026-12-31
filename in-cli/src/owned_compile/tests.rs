@@ -3423,6 +3423,24 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_move_and_borrow_controls_execute_with_the_expected_value() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn take(value:String){} fn main()->i64 {let a=String::from("gone"); let b=String::from("hi"); take({a}); b.len() as i64+40}"#,
+        ),
+        (
+            true,
+            "fn relay(x:&i64)->&i64{x} fn main()->i64{let n=42i64; *relay(&n)}",
+        ),
+        (
+            true,
+            "fn add(x:i64)->i64{x+2} fn main()->i64{let n=40u8; add(n as i64)}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
