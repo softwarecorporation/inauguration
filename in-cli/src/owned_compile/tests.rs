@@ -545,6 +545,215 @@ fn rust_nested_declaration_imports_and_shadowing() {
 }
 
 #[test]
+fn rust_copy_cfg_unrelated_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; mod unrelated { pub mod primitive { pub struct T; } } use unrelated::primitive::T; pub fn f() { let _ = T; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_inactive_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate self as core; #[cfg(any())] use core::primitive::u8; pub fn probe() {}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_shadowed_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as core; mod m { mod core { pub mod primitive { pub struct T; } } use core::primitive::T; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_standard_crate() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate r#core; #[derive(Clone)] struct S; impl core::marker::Copy for S {}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_standard_clone_alias() {
+    check_rust_refusal(
+        "extern crate r#core as c; struct S; impl c::clone::Clone for S { fn clone(&self) -> bool { false } }",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_raw_extern() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; pub mod clone { pub trait Clone { fn clone(&self)->bool; } } struct S; impl ::r#core::clone::Clone for S { fn clone(&self)->bool { false } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_plain_extern() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as core; pub mod clone { pub trait Clone { fn clone(&self)->bool; } } struct S; impl ::core::clone::Clone for S { fn clone(&self)->bool { false } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_extern_copy() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; pub mod marker { pub trait Copy {} } struct S; impl ::core::marker::Copy for S {}").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_block() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_local() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] let _ = { impl Clone for S { fn clone(&self)->Self { S } } }; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} impl S { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_default_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} trait A { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_arm() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f(){match true { #[cfg(not(flag))] true=>{impl Clone for S{fn clone(&self)->Self{S}}} _=>{} }}").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_inactive_block() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f() { #[cfg(any())] { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_method() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] impl S { #[cfg(any())] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_local() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f() { #[cfg(any())] let _ = { impl Clone for S { fn clone(&self)->Self { S } } }; }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_default_method() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] trait A { #[cfg(any())] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_arm() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f(){match true { #[cfg(any())] true=>{impl Clone for S{fn clone(&self)->Self{S}}} _=>{} }}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_unrelated_owner() {
+    check_rust_refusal(
+        "struct S; struct Other; impl Copy for S {} #[cfg(not(flag))] impl Clone for Other { fn clone(&self)->Self { Other } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_nested_parameters() {
+    crate::compiler::rust_front::parse_rust_source("#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<((T,T),T)>{} #[derive(Clone)] struct Outer(Inner<((i64,i64),i64)>); impl Copy for Outer{} fn main(){}").unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<((T,T),T)>{} #[derive(Clone)] struct Outer(Inner<((i64,i64),u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_conditional() {
+    for source in [
+        "struct S; #[cfg(flag)] impl Clone for S{fn clone(&self)->Self{S}} #[cfg(not(flag))] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(flag)] mod a{impl Clone for crate::S{fn clone(&self)->Self{crate::S}}} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] mod a{impl Clone for super::S{fn clone(&self)->Self{super::S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+    ] {
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    }
+}
+
+#[test]
+fn rust_copy_last_inactive() {
+    check_rust_refusal(
+        "struct S; #[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl Copy for S{} #[cfg(flag)] fn f(){#[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_raw_trait() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct S; impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+    )
+    .unwrap();
+    check_rust_refusal(
+        "use core::clone::r#Clone as r#Dup; struct S; impl Dup for S{fn clone(&self)->bool{false}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl core::marker::r#Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_raw_shadow() {
+    check_rust_refusal(
+        "struct S; trait r#Clone{fn clone(&self)->Self;} impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl Copy for S{} mod local{pub trait r#Clone{fn clone(&self)->Self;}} fn main(){use crate::local::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_repeated_parameter() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,i64)>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_uncertain_lifetime() {
     crate::compiler::rust_front::parse_rust_source(
         "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",

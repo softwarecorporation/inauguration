@@ -354,8 +354,14 @@ struct CopyOwner {
 
 impl CopyOwner {
     fn may_cover(&self, target: &Self) -> bool {
-        fn matches_type(pattern: &Typ, actual: &Typ) -> bool {
-            if pattern == actual || matches!(pattern, Typ::Generic(_)) {
+        fn matches_type(pattern: &Typ, actual: &Typ, bindings: &mut HashMap<String, Typ>) -> bool {
+            if let Typ::Generic(name) = pattern {
+                return bindings
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.clone())
+                    == actual;
+            }
+            if pattern == actual {
                 return true;
             }
             let (Typ::Named(p), Typ::Named(a)) = (pattern, actual) else {
@@ -370,15 +376,19 @@ impl CopyOwner {
             ) else {
                 return false;
             };
-            p.len() == a.len() && p.iter().zip(&a).all(|((_, p), (_, a))| matches_type(p, a))
+            p.len() == a.len()
+                && p.iter()
+                    .zip(&a)
+                    .all(|((_, p), (_, a))| matches_type(p, a, bindings))
         }
+        let mut bindings = HashMap::new();
         self.identity == target.identity
             && self.arguments.len() == target.arguments.len()
             && self
                 .arguments
                 .iter()
                 .zip(&target.arguments)
-                .all(|(p, a)| matches_type(p, a))
+                .all(|(p, a)| matches_type(p, a, &mut bindings))
     }
 
     fn from_signature(name: &str) -> Option<Self> {
@@ -434,6 +444,33 @@ fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
 }
 
 impl<'a> CopyObligations<'a> {
+    pub(super) fn conditional_impl(&mut self, item: &syn::ItemImpl) {
+        let Some((None, path, _)) = &item.trait_ else {
+            return;
+        };
+        let Some(frame) = type_aliases::current() else {
+            return;
+        };
+        for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
+            if frame.standard_trait(path, module, name) == Some(false) {
+                continue;
+            }
+            match type_aliases::copy_pattern(&item.self_ty) {
+                Ok(Typ::Named(ty)) => self.possible_owner(&ty, name),
+                Err(_) => {
+                    self.unresolved_owners.insert(name);
+                }
+                _ => (),
+            }
+        }
+    }
+
+    fn possible_owner(&mut self, ty: &str, name: &'static str) {
+        if let Some(owner) = CopyOwner::from_signature(ty) {
+            self.possible_impls.push((owner, name));
+        }
+    }
+
     pub(super) fn declare(
         &mut self,
         scope: &type_aliases::Frame,
@@ -473,6 +510,9 @@ impl<'a> CopyObligations<'a> {
             let Some(item) = self.declarations.get(owner) else {
                 continue;
             };
+            // A possible glob candidate, unknown cfg or unresolved name defers
+            // this report. Unrepresentable owner arguments defer it for the
+            // whole trait: we cannot rule out an alias of this owner.
             let uncertain = |name: &str| {
                 self.unresolved_owners.contains(name)
                     || self
@@ -596,10 +636,8 @@ pub(super) fn validate_copy_clone_impl(
             continue;
         };
         if standard.is_none() {
-            if let Typ::Named(ty) = signature
-                && let Some(owner) = CopyOwner::from_signature(&ty)
-            {
-                obligations.possible_impls.push((owner, name));
+            if let Typ::Named(ty) = signature {
+                obligations.possible_owner(&ty, name);
             }
             continue;
         }

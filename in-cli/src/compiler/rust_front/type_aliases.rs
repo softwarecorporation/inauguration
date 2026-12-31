@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod declarations;
+pub(super) use declarations::uses_primitive_namespace;
 mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
@@ -469,18 +470,20 @@ impl Scope {
                     None
                 }
                 syn::Item::ExternCrate(item) => {
+                    use syn::ext::IdentExt;
+                    let source = item.ident.unraw();
                     let name = item
                         .rename
                         .as_ref()
                         .map(|(_, name)| name)
                         .unwrap_or(&item.ident)
+                        .unraw()
                         .to_string();
-                    if presence == Presence::Active
-                        && matches!(item.ident.to_string().as_str(), "std" | "core")
-                    {
+                    let standard = source == "std" || source == "core";
+                    if presence == Presence::Active && standard {
                         scope.standard_externs.insert(name.clone());
                     }
-                    if item.ident == name && matches!(name.as_str(), "std" | "core") {
+                    if source == name && standard {
                         None
                     } else {
                         Some((name, Binding::External))
@@ -659,8 +662,9 @@ impl Catalog {
             if let syn::Item::ExternCrate(ext) = item
                 && item_presence(item) == Presence::Active
             {
+                use syn::ext::IdentExt;
                 let alias = ext.rename.as_ref().map_or(&ext.ident, |(_, name)| name);
-                extern_prelude.insert(alias.to_string(), ext.ident.to_string());
+                extern_prelude.insert(alias.unraw().to_string(), ext.ident.unraw().to_string());
             }
         }
         Rc::new(Self {
@@ -714,7 +718,12 @@ impl Frame {
         if path.segments.iter().any(|s| !s.arguments.is_empty()) {
             return None;
         }
-        let mut parts: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        use syn::ext::IdentExt;
+        let mut parts: Vec<_> = path
+            .segments
+            .iter()
+            .map(|s| s.ident.unraw().to_string())
+            .collect();
         let mut absolute = path.leading_colon.is_some();
         let mut visited = HashSet::new();
         let mut scopes: Vec<_> = self
@@ -725,6 +734,7 @@ impl Frame {
             .chain(&self.locals)
             .collect();
         'lookup: while let Some(first) = parts.first() {
+            let raw = format!("r#{first}");
             let standard = match parts.as_slice() {
                 [_, m, n] if m == module && n == name => Some(true),
                 [_, m, n] if (m == "marker" && n == "Copy") || (m == "clone" && n == "Clone") => {
@@ -737,17 +747,21 @@ impl Frame {
             };
             if !absolute {
                 for (index, scope) in scopes.iter().enumerate().rev() {
-                    if scope.standard_externs.contains(first) {
+                    if scope.standard_externs.contains(first)
+                        || scope.standard_externs.contains(&raw)
+                    {
                         return standard;
                     }
                     if let Some(binding) = scope
                         .bindings
                         .get(first)
-                        .or_else(|| scope.bindings.get(&format!("r#{first}")))
+                        .or_else(|| scope.bindings.get(&raw))
                     {
                         return local(binding);
                     }
-                    if let Some(imports) = scope.imports.get(first) {
+                    if let Some(imports) =
+                        scope.imports.get(first).or_else(|| scope.imports.get(&raw))
+                    {
                         let [Binding::Visible(binding, _)] = imports.as_slice() else {
                             return None;
                         };
@@ -757,7 +771,12 @@ impl Frame {
                         if !visited.insert((index, first.clone())) {
                             return None;
                         }
-                        parts.splice(..1, prefix.iter().cloned());
+                        parts.splice(
+                            ..1,
+                            prefix
+                                .iter()
+                                .map(|s| s.strip_prefix("r#").unwrap_or(s).to_owned()),
+                        );
                         absolute = *rooted;
                         // Resolve an import where it was declared, outside any inner shadows.
                         scopes.truncate(index + 1);
@@ -767,22 +786,29 @@ impl Frame {
                         let mut declared = self.clone();
                         declared.locals.truncate(index);
                         let mut candidates = std::collections::BTreeSet::new();
-                        glob_candidates(
-                            scope,
-                            &declared,
-                            first,
-                            &self.module,
-                            &mut HashSet::new(),
-                            &mut HashSet::new(),
-                            &mut candidates,
-                        )
-                        .ok()?;
+                        for spelling in [first, &raw] {
+                            glob_candidates(
+                                scope,
+                                &declared,
+                                spelling,
+                                &self.module,
+                                &mut HashSet::new(),
+                                &mut HashSet::new(),
+                                &mut candidates,
+                            )
+                            .ok()?;
+                        }
                         if candidates.len() > 1 {
                             return None;
                         }
                         if !candidates.is_empty() {
                             let source = self.catalog.modules.get(candidates.first()?)?;
-                            return local(source.bindings.get(first)?);
+                            return local(
+                                source
+                                    .bindings
+                                    .get(first)
+                                    .or_else(|| source.bindings.get(&raw))?,
+                            );
                         }
                     }
                 }
@@ -803,7 +829,10 @@ impl Frame {
     }
 
     pub(super) fn extern_prelude(&self, name: &str) -> Option<&str> {
-        self.catalog.extern_prelude.get(name).map(String::as_str)
+        self.catalog
+            .extern_prelude
+            .get(name.strip_prefix("r#").unwrap_or(name))
+            .map(String::as_str)
     }
 
     pub(super) fn at_crate_root(&self) -> bool {
