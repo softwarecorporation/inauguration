@@ -426,6 +426,66 @@ fn rust_expression_body_visitors_get_a_function_identity() {
     ]);
 }
 
+// Probe: a valid program that rustc accepts with the result 42.
+#[test]
+fn rust_option_text_probe_as_str() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn pick(s:&String)->Option<&str>{Some(s.as_str())}
+           fn main()->i64{let s=String::from("ab");match pick(&s){Some(t)=>t.len() as i64+40,None=>1}}"#,
+    )]);
+}
+
+// Probe: a valid program that rustc accepts with the result 42.
+#[test]
+fn rust_option_text_probe_borrowed_string() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn pick(s:&String)->Option<&str>{Some(s)}
+           fn main()->i64{let s=String::from("ab");match pick(&s){Some(t)=>t.len() as i64+40,None=>1}}"#,
+    )]);
+}
+
+// Probe: a valid program that rustc accepts with the result 42.
+#[test]
+fn rust_option_text_probe_new_string() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn pick()->Option<String>{Some(String::new())}
+           fn main()->i64{match pick(){Some(t)=>t.len() as i64+42,None=>1}}"#,
+    )]);
+}
+
+// Probe: a valid program that rustc accepts with the result 42.
+#[test]
+fn rust_option_text_probe_to_string() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn pick(s:&str)->Option<String>{Some(s.to_string())}
+           fn main()->i64{match pick("ab"){Some(t)=>t.len() as i64+40,None=>1}}"#,
+    )]);
+}
+
+// Probe: a valid program that rustc accepts with the result 42.
+#[test]
+fn rust_option_text_probe_clone_string() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn pick(s:&String)->Option<String>{Some(s.clone())}
+           fn main()->i64{let s=String::from("ab");match pick(&s){Some(t)=>t.len() as i64+40,None=>1}}"#,
+    )]);
+}
+
+// Probe: a valid program that rustc accepts with the result 42.
+#[test]
+fn rust_option_text_probe_trim() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn pick(t:&str)->Option<&str>{Some(t.trim())}
+           fn main()->i64{match pick(" ab "){Some(t)=>t.len() as i64+40,None=>1}}"#,
+    )]);
+}
+
 #[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
