@@ -545,6 +545,22 @@ fn rust_nested_declaration_imports_and_shadowing() {
 }
 
 #[test]
+fn rust_copy_uncertain_lifetime() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_uncertain_fixed_lifetime() {
+    check_rust_refusal(
+        "struct Inner<T>(T); impl Clone for Inner<&'static i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_lexical_nearest_trait() {
     crate::compiler::rust_front::parse_rust_source(
         "use std::clone::Clone; enum E { A } fn main() { trait Clone {} impl Clone for E {} }",
