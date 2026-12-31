@@ -121,6 +121,10 @@ pub struct OwnedCompileReport {
     /// to check against the exports of those dependencies.
     #[serde(skip)]
     pub extern_declarations: Vec<crate::package_rust::ExternDeclaration>,
+    /// Every name that the program declares or defines, for the package
+    /// linker to keep the bridges it generates apart from them.
+    #[serde(skip)]
+    pub program_names: std::collections::BTreeSet<String>,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -866,6 +870,7 @@ fn compile(
             }
         }
         report.extern_declarations = crate::package_rust::extern_declarations(&module);
+        report.program_names = crate::package_rust::program_names(&module);
         if let Some(names) = extern_names {
             rename_externs(&mut module, names);
         }
@@ -898,6 +903,7 @@ fn compile(
                 cached.rust_crate = report.rust_crate;
                 cached.wide_externs = report.wide_externs;
                 cached.extern_declarations = report.extern_declarations;
+                cached.program_names = std::mem::take(&mut report.program_names);
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
