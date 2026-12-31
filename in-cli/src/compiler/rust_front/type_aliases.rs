@@ -1115,7 +1115,7 @@ enum Resolved {
     Dependencies(Box<Resolved>, generic_aliases::Dependencies),
     Visible(Box<Resolved>, Extent),
     Type(Typ),
-    // Only Option payloads and tuple fields consume this checked element.
+    // Keep the checked element separate until its enclosing storage is known.
     VectorElement(Typ),
     Module(Vec<String>),
     Nominal(Vec<NominalObligation>),
@@ -2291,7 +2291,15 @@ fn runtime_enum(
         }
         let value = value.visibility().0;
         if let Resolved::VectorElement(element) = value {
-            if name != "Option" || (parts.len() == 1 && !frame.implicit_prelude()) {
+            // A direct Result returns the success value through the call ABI.
+            // Nested aliases cannot erase their error slot into a plain vector.
+            let aggregate_success = name == "Result"
+                && index == 0
+                && context.origin == LookupOrigin::Direct
+                && matches!(element.canonical(), Typ::Named(_));
+            if (name != "Option" && !aggregate_success)
+                || (parts.len() == 1 && !frame.implicit_prelude())
+            {
                 return Err(unsupported(
                     "vector aliases require an Option payload or tuple field",
                 ));
@@ -3239,6 +3247,44 @@ mod tests {
             "Option<Vec<(&str, Kind)>>",
             "Option<Vec<(String, Result<u8, bool>)>>",
             "Option<Vec<(String, Missing)>>",
+        ] {
+            assert!(
+                matches!(query(&root, source), Err(Failure::Unsupported(_))),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_aggregate_vector_aliases_preserve_direct_result_success_types() {
+        let root = frame("struct Kind { code: i64 } type Fields = Vec<(String, Kind)>;");
+        let kind = Typ::Named("Kind".into());
+        for (source, item) in [
+            ("Result<Vec<Kind>, String>", kind.clone()),
+            (
+                "Result<Vec<(usize, String)>, String>",
+                crate::core_ir::tuples::typ(&[
+                    Typ::Named("#rust-integer-usize".into()),
+                    Typ::String,
+                ]),
+            ),
+            (
+                "std::result::Result<Fields, String>",
+                crate::core_ir::tuples::typ(&[Typ::String, kind]),
+            ),
+        ] {
+            assert_eq!(
+                query(&root, source),
+                Ok(Some(Typ::Vector(Box::new(item)))),
+                "{source}"
+            );
+        }
+        for source in [
+            "Result<String, Fields>",
+            "Result<Fields, Vec<Kind>>",
+            "Option<Result<Fields, String>>",
+            "Result<Vec<(&str, Kind)>, String>",
+            "Result<Vec<(String, Missing)>, String>",
         ] {
             assert!(
                 matches!(query(&root, source), Err(Failure::Unsupported(_))),
