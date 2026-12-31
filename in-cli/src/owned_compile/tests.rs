@@ -564,6 +564,22 @@ fn rust_copy_last_inactive() {
 }
 
 #[test]
+fn rust_copy_last_raw_trait() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct S; impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_last_raw_shadow() {
+    check_rust_refusal(
+        "struct S; trait r#Clone{fn clone(&self)->Self;} impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_uncertain_lifetime() {
     crate::compiler::rust_front::parse_rust_source(
         "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
