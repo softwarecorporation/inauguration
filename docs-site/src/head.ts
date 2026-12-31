@@ -1,6 +1,6 @@
 export const seoTitle = "inauguration — inlang & hybrid compiler docs";
 export const seoDescription =
-  "Ultrafast Core IR → native JIT pipeline for .in (inlang) and polyglot fronts. Documentation built with crepuscularity.";
+  "Core IR → native JIT pipeline for .in (inlang) and polyglot fronts. Documentation built with crepuscularity.";
 
 export const headHtml = `<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -93,6 +93,10 @@ body {
 .in-docs-page a:focus-visible {
   outline: 2px solid var(--cp-accent);
   outline-offset: 3px;
+}
+@media (max-width: 360px) {
+  #benchmarks { margin-inline: -12px; }
+  #benchmarks td + td { padding-left: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .crepus-entrance { animation: none !important; }

@@ -548,16 +548,7 @@ SRC
 
 env in compile --path "$TMP/lends.in" --target native --target-triple x86_64-unknown-none \
   --linkage static-lib --profile lean --out "$TMP/lends.o" --json > "$TMP/lends.json"
-python3 - "$TMP/lends.json" "$TMP/lends.o" <<'PYREPORT'
-import json
-import subprocess
-import sys
-report = json.load(open(sys.argv[1]))
-assert report.get("success") and not report.get("degradations"), report
-# Nothing is allocated: the code calls no function outside itself.
-undefined = [line for line in subprocess.run(["nm", sys.argv[2]], capture_output=True, text=True).stdout.splitlines() if line.startswith("                 U ")]
-assert not undefined, undefined
-PYREPORT
+python3 scripts/check-native-lends.py "$TMP/lends.json" "$TMP/lends.o"
 cc -O1 -ffp-contract=off -static "$TMP/lends-harness.c" "$TMP/lends.o" -o "$TMP/lends-harness"
 "$TMP/lends-harness"
 

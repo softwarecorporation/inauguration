@@ -45,10 +45,6 @@ require(data.get("success") is True, f"native compile failed: {data.get('reason_
 require(binary.exists(), f"missing native executable: {binary}")
 
 eval_exit = data.get("eval_exit_code")
-if eval_exit == 42:
-    print("native-answer-sample ok: eval_exit_code=42")
-    sys.exit(0)
-
 status = subprocess.run([str(binary)], check=False)
 if status.returncode == 42:
     print("native-answer-sample ok: binary exited 42")
