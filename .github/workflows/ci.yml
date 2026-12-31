@@ -22,6 +22,8 @@ jobs:
           persist-credentials: false
       - name: Test backend differential oracle
         run: bash scripts/test-backend-differential.sh
+      - name: Test native target gates
+        run: bash scripts/test-native-target-gates.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
