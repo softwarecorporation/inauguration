@@ -2521,6 +2521,100 @@ fn rust_option_and_then_checked_neg_requires_the_exact_signed_item() {
     ]);
 }
 
+macro_rules! range_probe {
+    ($name:ident, $($program:item)*) => {
+        #[test]
+        fn $name() {
+            $($program)*
+            assert_eq!(main(), 42);
+            check_rust_execution_cases(&[(true, stringify!($($program)*))]);
+        }
+    };
+}
+
+range_probe!(
+    rangeindex_slice_parameter,
+    fn take(bytes: &[u8], i: usize) -> i64 {
+        let part = &bytes[i..i + 2];
+        part[1] as i64
+    }
+    fn main() -> i64 {
+        take(&[3u8, 7, 42, 9], 1)
+    }
+);
+range_probe!(
+    rangeindex_vector_suffix,
+    fn main() -> i64 {
+        let bytes = vec![3u8, 42, 7];
+        let part = &bytes[1..];
+        part[0] as i64
+    }
+);
+range_probe!(
+    rangeindex_borrowed_writer,
+    const MAGIC: u32 = 0x012a;
+    fn emit(out: &mut Vec<u8>, word: u32) {
+        out.extend_from_slice(&MAGIC.to_le_bytes());
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    fn main() -> i64 {
+        let mut out = Vec::new();
+        emit(&mut out, 41);
+        (out[1] + out[4]) as i64
+    }
+);
+range_probe!(
+    rangeindex_owned_writer,
+    fn word() -> u32 {
+        0x2a01
+    }
+    fn bytes() -> Vec<u8> {
+        let mut code = Vec::with_capacity(4);
+        code.extend_from_slice(&word().to_le_bytes());
+        code
+    }
+    fn main() -> i64 {
+        let code = bytes();
+        code[1] as i64
+    }
+);
+range_probe!(
+    rangeindex_forwarded_writer,
+    fn emit(out: &mut Vec<u8>, word: u32) {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    fn write(out: &mut Vec<u8>) {
+        emit(out, 0x2a01);
+        out.extend_from_slice(&1u32.to_le_bytes());
+    }
+    fn main() -> i64 {
+        let mut out = Vec::new();
+        write(&mut out);
+        out[1] as i64
+    }
+);
+
+#[test]
+fn rangeindex_refuses_dangling_view() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            "fn bad() -> &'static [u8] { &vec![1u8, 42][1..] }
+             fn main() -> i64 { bad()[0] as i64 }",
+        ),
+        (
+            false,
+            "fn bad() -> &'static [u8] { return &vec![1u8, 42][..2][1..]; }
+             fn main() -> i64 { bad()[0] as i64 }",
+        ),
+        (
+            true,
+            "fn take(bytes: &[u8]) -> i64 { bytes[0] as i64 }
+             fn main() -> i64 { take(&vec![1u8, 42][1..]) }",
+        ),
+    ]);
+}
+
 #[test]
 fn rust_vector_word_appends_evaluate_once_and_grow_the_callers_header() {
     check_rust_execution_cases(&[
