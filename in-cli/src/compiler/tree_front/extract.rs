@@ -850,7 +850,7 @@ fn dedup_fns(decls: Vec<Decl>) -> Vec<Decl> {
     out
 }
 
-pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'a>) -> &'a str {
+pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'_>) -> &'a str {
     n.utf8_text(src).unwrap_or("")
 }
 
