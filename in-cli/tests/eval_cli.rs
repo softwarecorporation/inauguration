@@ -91,6 +91,12 @@ func answer() -> Int {
 #[test]
 fn polyglot_kotlin_abstract_receiver() {
     let (ok, report) = polyglot_report(
+        "unused.kt",
+        "abstract class Counter { var total: Int = 7 }\nfun answer(): Int { return 42 }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 42);
+    let (ok, report) = polyglot_report(
         "abstract.kt",
         "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
     );
