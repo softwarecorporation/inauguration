@@ -402,6 +402,31 @@ fn rust_enum_copy_requires_a_valid_clone_signature() {
 }
 
 #[test]
+fn rust_nested_copy_uses_crate_and_module_extern_bindings() {
+    for (prefix, local, root, valid) in [
+        ("", "", "std", true),
+        ("#![no_std]", "", "std", false),
+        ("#![no_std] extern crate std;", "", "std", true),
+        (
+            "#![no_std] extern crate std as library;",
+            "",
+            "library",
+            true,
+        ),
+        ("#![no_std]", "extern crate std;", "std", true),
+        ("#![no_std]", "extern crate std;", "::std", false),
+    ] {
+        let source = format!(
+            "{prefix} mod child {{ {local} #[derive(Clone)] enum Flag {{ On }}
+            impl {root}::marker::Copy for Flag {{}}
+            impl Flag {{ fn take(self)->i64{{42}} fn read(&self)->i64{{self.take()}} }}
+            pub fn run()->i64{{Flag::On.read()}} }} fn main()->i64{{child::run()}}"
+        );
+        check_rust_execution_cases(&[(valid, &source)]);
+    }
+}
+
+#[test]
 fn rust_enum_copy_requires_an_available_crate_under_no_std() {
     for (prefix, root, accepted) in [
         ("", "core", true),

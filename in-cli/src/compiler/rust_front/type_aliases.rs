@@ -526,6 +526,7 @@ impl Scope {
 #[derive(Clone)]
 pub(super) struct Catalog {
     owns_crate_root: bool,
+    extern_prelude: HashMap<String, String>,
     library: Option<String>,
     modules: HashMap<Vec<String>, Rc<Scope>>,
     trait_statics: trait_statics::Index,
@@ -633,7 +634,24 @@ impl Catalog {
             );
             Some(name.to_string())
         });
+        let mut extern_prelude = HashMap::new();
+        if !file.attrs.iter().any(|a| a.path().is_ident("no_core")) {
+            extern_prelude.insert("core".into(), "core".into());
+            if !file.attrs.iter().any(|a| a.path().is_ident("no_std")) {
+                extern_prelude.insert("std".into(), "std".into());
+            }
+        }
+        // Only crate-root extern declarations enter the extern prelude.
+        for item in &file.items {
+            if let syn::Item::ExternCrate(ext) = item
+                && item_presence(item) == Presence::Active
+            {
+                let alias = ext.rename.as_ref().map_or(&ext.ident, |(_, name)| name);
+                extern_prelude.insert(alias.to_string(), ext.ident.to_string());
+            }
+        }
         Rc::new(Self {
+            extern_prelude,
             modules,
             library,
             owns_crate_root,
@@ -648,6 +666,14 @@ pub(super) struct Frame {
     locals: Vec<Rc<Scope>>,
 }
 impl Frame {
+    pub(super) fn extern_prelude(&self, name: &str) -> Option<&str> {
+        self.catalog.extern_prelude.get(name).map(String::as_str)
+    }
+
+    pub(super) fn at_crate_root(&self) -> bool {
+        self.catalog.owns_crate_root && self.module.is_empty()
+    }
+
     pub(super) fn root(catalog: Rc<Catalog>) -> Self {
         Self {
             catalog,
