@@ -53,9 +53,13 @@ pub(super) fn standard_trait(
                     .map(|(_, alias)| alias)
                     .unwrap_or(&value.ident)
                     .to_string();
-                let external = (value.ident == "std" || value.ident == "core")
+                let external = (type_aliases::item_presence(item)
+                    == type_aliases::Presence::Active
+                    && (value.ident == "std" || value.ident == "core"))
                     .then(|| value.ident.to_string());
-                let import = external.as_ref().map(|name| (vec![name.clone()], true));
+                // Resolve the binding itself in the extern prelude. A renamed
+                // `extern crate std` does not make `std` available by name.
+                let import = external.as_ref().map(|_| (vec![alias.clone()], true));
                 // Duplicate imports are ambiguous even if a later extern crate
                 // happens to have a standard-looking spelling.
                 if external_aliases.insert(alias.clone(), external).is_some() {
@@ -86,6 +90,7 @@ pub(super) fn standard_trait(
         let Some(first) = parts.first() else {
             return false;
         };
+        let mut explicit = false;
         if absolute {
             if let Some(root) = external_aliases.get(first) {
                 if imports.get(first).is_some_and(Option::is_none) {
@@ -95,6 +100,7 @@ pub(super) fn standard_trait(
                     return false;
                 };
                 parts[0] = root.clone();
+                explicit = true;
             }
         } else {
             if shadowed.contains(first) {
@@ -119,10 +125,20 @@ pub(super) fn standard_trait(
         if !absolute && glob_import {
             return false;
         }
-        return parts.len() == 3
-            && matches!(parts[0].as_str(), "std" | "core")
-            && parts[1] == module
-            && parts[2] == trait_name;
+        let available = match parts[0].as_str() {
+            "core" => !file
+                .attrs
+                .iter()
+                .any(|attr| attr.path().is_ident("no_core")),
+            "std" => {
+                explicit
+                    || !file.attrs.iter().any(|attr| {
+                        attr.path().is_ident("no_std") || attr.path().is_ident("no_core")
+                    })
+            }
+            _ => false,
+        };
+        return available && parts.len() == 3 && parts[1] == module && parts[2] == trait_name;
     }
 }
 
