@@ -3010,6 +3010,10 @@ fn scalar_expr_type_with_bindings(
                 typ
             }
         }
+        Expr::Unary { op, .. } if op.starts_with(crate::core_ir::rust_arrays::RECORD_CAPACITY) => {
+            let name = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY)?;
+            Some(Typ::Vector(Box::new(Typ::Named(name.into()))))
+        }
         Expr::Unary { op, .. } if op == "!" => Some(Typ::Bool),
         Expr::Unary { op, .. }
             if op == "~"
@@ -5789,6 +5793,24 @@ fn lower_unary_expr(
     expr: &Expr,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
+    if let Some(slot) = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY) {
+        let name = slot
+            .strip_prefix(crate::core_ir::rust_arrays::RECORD_SLOT)
+            .ok_or("x86_64-lower: unproven record slot")?;
+        crate::native_emit::struct_layout::vector_record_fields(ctx.structs, name)?;
+        // The reserve runtime allocates empty word slots, never record bytes.
+        if !lower_builtin_call(
+            emitter,
+            ctx,
+            "vector-with-capacity-int",
+            target_reg,
+            std::slice::from_ref(expr),
+            pending_calls,
+        )? {
+            return Err("x86_64-lower: unavailable record vector allocator".into());
+        }
+        return Ok(());
+    }
     if matches!(
         op,
         crate::core_ir::rust_boxes::DEREF

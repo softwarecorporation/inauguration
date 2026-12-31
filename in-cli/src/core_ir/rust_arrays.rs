@@ -19,6 +19,7 @@ pub(crate) const EXTEND_UTF8: &str = "#rust-extend-utf8";
 pub(crate) const PATCH_BYTES: &str = "#rust-patch-bytes";
 
 pub(crate) const RECORD_SLOT: &str = "#rust-record-slot:";
+pub(crate) const RECORD_CAPACITY: &str = "#rust-record-capacity:";
 
 pub(crate) fn record_slot(item: &Typ) -> Option<&str> {
     let Typ::Named(name) = item else { return None };

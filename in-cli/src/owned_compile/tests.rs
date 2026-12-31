@@ -2228,7 +2228,7 @@ fn rust_aggregate_vector_refuses_invalid_writes() {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn rust_aggregate_vector_checks_length_before_field_access() {
-    for init in ["vec![]", "vec![Row{x:17}]"] {
+    for init in ["vec![]", "vec![Row{x:17}]", "Vec::with_capacity(3)"] {
         let path = temp_path("record-bound.rs");
         let out = temp_path("record-bound-native");
         let source =

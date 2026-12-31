@@ -2201,6 +2201,17 @@ fn check_expr_with_array_borrow(
                     ),
                 ));
             }
+            if let Some(slot) = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY)
+                && (!slot
+                    .strip_prefix(crate::core_ir::rust_arrays::RECORD_SLOT)
+                    .is_some_and(|name| facts.structs.contains_key(name))
+                    || expr_type(expr, facts, env) != Some(Typ::Int))
+            {
+                return Err((
+                    "type-mismatch".into(),
+                    "record capacity requires a known element and integer count".into(),
+                ));
+            }
             if op == "vector-clone"
                 && !matches!(expr_type(expr, facts, env), Some(Typ::Vector(item)) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
             {
@@ -2936,6 +2947,10 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             ) =>
         {
             crate::core_ir::rust_boxes::value_type(op, &expr_type(expr, facts, env)?)
+        }
+        Expr::Unary { op, .. } if op.starts_with(crate::core_ir::rust_arrays::RECORD_CAPACITY) => {
+            let name = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY)?;
+            Some(Typ::Vector(Box::new(Typ::Named(name.into()))))
         }
         Expr::Unary { op, expr, .. } => match op.as_str() {
             "!" => Some(Typ::Bool),

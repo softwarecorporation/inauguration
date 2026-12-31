@@ -434,6 +434,15 @@ fn pattern(source: &mut String, names: &NominalNames<'_>, generics: &HashSet<Str
 fn expr(value: &mut Expr, names: &NominalNames<'_>, generics: &HashSet<String>) {
     match value {
         Expr::Unary { op, .. } => {
+            if let Some(name) = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY) {
+                let mut vector = Typ::Vector(Box::new(Typ::Named(name.into())));
+                typ(&mut vector, names, generics);
+                if let Typ::Vector(item) = vector
+                    && let Typ::Named(name) = *item
+                {
+                    *op = format!("{}{name}", crate::core_ir::rust_arrays::RECORD_CAPACITY);
+                }
+            }
             if let Some(target) = crate::core_ir::rust_callables::decode_alias_origin(op)
                 && let Some(qualified) = (names.value_name)(&target)
             {

@@ -1437,6 +1437,18 @@ impl TypeChecker {
         {
             return false;
         }
+        if let Typ::Vector(item) = expected
+            && let Typ::Named(record) = item.as_ref()
+            && item.canonical() == **item
+            && (facts.structs.contains_key(record)
+                || crate::core_ir::tuples::fields(record).is_some())
+        {
+            *expr = Expr::Unary {
+                op: format!("{}{record}", crate::core_ir::rust_arrays::RECORD_CAPACITY),
+                expr: Box::new(args.remove(0)),
+            };
+            return true;
+        }
         let Some(intrinsic) = expected.vector_allocation_intrinsic() else {
             return false;
         };
@@ -6534,6 +6546,12 @@ impl TypeChecker {
             }
             Expr::Index { base, .. } => {
                 crate::core_ir::rust_arrays::indexed_element(self.expr_type(base, facts, env)?)
+            }
+            Expr::Unary { op, .. }
+                if op.starts_with(crate::core_ir::rust_arrays::RECORD_CAPACITY) =>
+            {
+                let name = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY)?;
+                Some(Typ::Vector(Box::new(Typ::Named(name.into()))))
             }
             Expr::Unary { op, expr } if crate::core_ir::rust_arrays::value_length(op).is_some() => {
                 let length = crate::core_ir::rust_arrays::value_length(op)?;
