@@ -389,6 +389,215 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_call_identity() {
+    // Kotlin 2.1.21: top-level pick returns 41 in either order, member 42, local 43.
+    let top = "fun pick(n: Int): Int { return n }";
+    let member = "class Box { fun pick(n: Int): Int { return n + 1 } }";
+    let local = "fun other(): Int { fun pick(n: Int): Int { return n + 2 }; return pick(41) }";
+    // The same Kotlin result holds even when the member has no body.
+    let abstract_member = "abstract class Box {\n    abstract fun pick(n: Int): Int\n}";
+    for nested in [member, local, abstract_member] {
+        for (a, b) in [(nested, top), (top, nested)] {
+            let source = format!("{a}\n{b}\nfun answer(): Int {{ return pick(41) }}");
+            let (ok, report) = polyglot_report("pick.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], 41, "{source}");
+        }
+    }
+    for (nested, body, expected) in [
+        (local, "return other()", 43),
+        (member, "val b = Box(); return b.pick(41)", 42),
+    ] {
+        let source = format!("{top}\n{nested}\nfun answer(): Int {{ {body} }}");
+        let (ok, report) = polyglot_report("pick.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_class_separators() {
+    // Kotlin 2.1.21 rejects all three missing class braces and prints 2
+    // for compact and multiline classes with a real closing brace.
+    for field in ["2 // }", "2 /* } */", "\"}\""] {
+        let source = format!("class Box {{ var value = {field}\nfun answer(): Int {{ return 41 }}");
+        let (ok, report) = polyglot_report("missing-brace.kt", &source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Kotlin syntax"),
+            "{report}"
+        );
+    }
+    for body in [
+        " var value = 2 ",
+        " var value = 2 /* } */ ",
+        "\n    var value = 2 // }\n",
+    ] {
+        let source =
+            format!("class Box {{{body}}}\nfun answer(): Int {{ val b = Box(); return b.value }}");
+        let (ok, report) = polyglot_report("real-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2);
+    }
+    for body in [
+        " fun read(): Int { val text = \"}\"; return 2 } ",
+        "\n    fun read(): Int {\n        val text = \"}\"\n        return 2\n    }\n",
+    ] {
+        let source = format!("class Box {{{body}}}\nfun answer(): Int {{ return Box().read() }}");
+        let (ok, report) = polyglot_report("string-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_constructor_expressions() {
+    // Kotlin 2.1.21 prints 2 in each context and refuses abstract construction.
+    let class = "class Box { var value: Int = 2; }";
+    for program in [
+        "fun answer(): Int { return Box().value }",
+        "fun answer(): Int { if (true) { val b = Box(); return b.value }; return 0 }",
+        "fun answer(): Int { var n = 0; while (n < 2) { val b = Box(); n = n + b.value }; return n }",
+        "class Reader { fun read(): Int { return Box().value } }\nfun answer(): Int { val r = Reader(); return r.read() }",
+    ] {
+        let source = format!("{class}\n{program}");
+        let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
+    let source = format!("abstract {class}\nfun answer(): Int {{ return Box().value }}");
+    let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot construct abstract Kotlin class: Box"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_class_scope() {
+    // Kotlin 2.1.21 resolves read's parameter to the outer Box and prints 2.
+    let source = "class Box { var value: Int = 2 }
+fun read(b: Box): Int { return b.value }
+fun other(): Int { class Box { var value: Byte = 2 }; return 0 }
+fun answer(): Int { val b = Box(); return read(b) }";
+    let (ok, report) = polyglot_report("class-scope.kt", source);
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2);
+    // Kotlin rejects the reverse: the local constructor produces a Byte field.
+    let (ok, report) = polyglot_report(
+        "class-scope.kt",
+        "class Box { var value: Int = 2 }\nfun answer(): Int { class Box { var value: Byte = 3 }; val b = Box(); return b.value }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected Int, got Byte"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_receiver_dispatch() {
+    // Kotlin 2.1.21 prints 17 and 27 and rejects the duplicate in A.
+    for (extra, call, expected) in [
+        ("", "get", 17),
+        ("; fun twice(): Int { return get() + get() }", "twice", 27),
+    ] {
+        let source = format!(
+            "class A {{ var value = 1; fun get(): Int {{ return value }}{extra} }}\nclass B {{ var value = 7; fun get(): Int {{ return value }} }}\nfun answer(): Int {{ val a = A(); val b = B(); return a.{call}() * 10 + b.get() }}"
+        );
+        let (ok, report) = polyglot_report("dispatch.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+    let (ok, report) = polyglot_report(
+        "dispatch.kt",
+        "class A { var value = 1; fun get(): Int { return value }; fun get(): Int { return 7 } }\nfun answer(): Int { return 42 }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous Kotlin function: get"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_local_classes() {
+    // Kotlin 2.1.21 prints 2 for the local field and 5 for the distinct boxes.
+    for (source, expected) in [
+        (
+            "fun answer(): Byte { class Box { var value: Byte = 2 }; val b = Box(); return b.value }",
+            2,
+        ),
+        (
+            "class Box { var value: Int = 2 }\nfun read(b: Box): Int { return b.value }\nfun other(): Byte { class Box { var value: Byte = 3 }; val b: Box = Box(); return b.value }\nfun answer(): Int { val b = Box(); return read(b) + other() }",
+            5,
+        ),
+    ] {
+        let (ok, report) = polyglot_report("local-class.kt", source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_receiver_widths() {
+    // Kotlin 2.1.21 returns 2 at the declared width and rejects each Int return.
+    for ty in ["Byte", "Short"] {
+        for ret in [ty, "Int"] {
+            for body in [
+                format!(
+                    "fun read(b: Box): {ret} {{ return b.value }}\nfun answer(): {ret} {{ val b = Box(); return read(b) }}"
+                ),
+                format!("fun answer(): {ret} {{ val b = Box(); val c = b; return c.value }}"),
+                format!(
+                    "fun answer(): {ret} {{ val b = Box(); val c = b; val d = c; return d.value }}"
+                ),
+            ] {
+                let source = format!("class Box {{ var value: {ty} = 2 }}\n{body}");
+                let (ok, report) = polyglot_report("receiver-width.kt", &source);
+                if ret == ty {
+                    assert!(ok, "{source}: {report}");
+                    assert_eq!(report["eval_result"]["Int"], 2);
+                } else {
+                    assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+                    assert!(
+                        report["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("expected Int, got {ty}")),
+                        "{report}"
+                    );
+                }
+            }
+        }
+    }
+    // Kotlin 2.1.21 preserves the full Long result across a method call.
+    let (ok, report) = polyglot_report(
+        "receiver-width.kt",
+        "class Box { var value: Long = 2147483648; fun get(): Long { return value } }\nfun answer(): Long { val b = Box(); return b.get() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_integer_boundaries() {
     for ty in ["Byte", "Short"] {
         for body in [
