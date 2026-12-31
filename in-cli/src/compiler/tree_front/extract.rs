@@ -1388,6 +1388,12 @@ fn ast_body_with_locals(
     for ch in block.named_children(&mut w) {
         if let Some(stmt) = ast_stmt(src, ch, shape, locals) {
             out.push(stmt);
+        } else if !ch.is_extra()
+            && ch.kind() != "empty_statement"
+            && try_lang_for(ParserId::Php).as_ref() == Some(&*ch.language())
+        {
+            // A later return cannot replace a statement we failed to lower.
+            out.push(refused_stmt(ch.kind()));
         }
     }
     out
@@ -2816,6 +2822,10 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
                 .find(|child| !child.is_extra() && child.kind() != "type_arguments")
                 .and_then(|operand| ast_expr(src, operand, shape));
         }
+        return None;
+    }
+    // A PHP match subject or closure child is not the expression's value.
+    if try_lang_for(ParserId::Php).as_ref() == Some(&*expr.language()) {
         return None;
     }
     expr.named_child(0).and_then(|n| ast_expr(src, n, shape))

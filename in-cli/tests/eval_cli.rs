@@ -37,6 +37,23 @@ fn check_refused(file: &str, source: &str) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_php_incomplete_expressions() {
+    check_refused(
+        "match.php",
+        "<?php function answer(): int { return match (7) { 7 => 9223372036854775807 + 1 - 9223372036854775807, default => 3 }; }",
+    );
+    check_refused(
+        "closure.php",
+        "<?php function answer(): int { return (function () { return 19 + 23; })(); return 9; }",
+    );
+    check_refused(
+        "partial.php",
+        "<?php function answer(): int { return 1.5; return 9; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_integer_proof_branches_calls_and_signs() {
     check_diagnostic(
         "branch.php",
