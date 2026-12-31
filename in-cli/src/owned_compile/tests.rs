@@ -600,6 +600,30 @@ fn rust_copy_lexical_local_owner() {
 }
 
 #[test]
+fn rust_copy_lexical_applied_field() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone,Copy)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "#[derive(Clone)] struct Inner<T>(T); impl Copy for Inner<i64>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl Copy for Inner<u8>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_scope_block_clone() {
     crate::compiler::rust_front::parse_rust_source(
         "enum E { A } impl Copy for E {} fn main() { impl Clone for E { fn clone(&self) -> Self { E::A } } }",
