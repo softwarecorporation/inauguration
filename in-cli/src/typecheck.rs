@@ -2834,9 +2834,8 @@ impl TypeChecker {
                             || matches!(typ, Typ::Named(name) if crate::core_ir::source_types::uses_string_storage(name))
                     };
                     let owner_of = |typ: &Typ| {
-                        rust_references::receiver_identity(typ)
-                            .and_then(|key| rust_references::receiver_nominal_identity(&key))
-                            .map(str::to_owned)
+                        let key = rust_references::receiver_identity(typ)?;
+                        rust_references::receiver_nominal_identity(&key).map(str::to_owned)
                     };
                     let owner = owner_of(&referent);
                     facts.functions.iter().any(|(target, (params, _))| {
