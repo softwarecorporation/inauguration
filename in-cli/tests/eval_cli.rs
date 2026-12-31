@@ -89,6 +89,55 @@ func answer() -> Int {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_field_boundaries() {
+    for (literal, value) in [("1L", 1_i64), ("2147483648", 2147483648_i64)] {
+        for expr in ["total", "take(total)"] {
+            let source = format!(
+                "fun take(n: Int): Int {{ return n }}\nclass Counter {{ var total = {literal}; fun value(): Int {{ return {expr} }} }}\nfun answer(): Int {{ val c = Counter(); return c.value() }}"
+            );
+            let (ok, report) = polyglot_report("wrong-field.kt", &source);
+            assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Kotlin type mismatch"),
+                "{report}"
+            );
+        }
+        for (param, expr, expected) in [
+            ("Int", "total + 1", value + 1),
+            ("Long", "take(total)", value),
+        ] {
+            let source = format!(
+                "fun take(n: {param}): {param} {{ return n }}\nclass Counter {{ var total = {literal}; fun value(): Long {{ return {expr} }} }}\nfun answer(): Long {{ val c = Counter(); return c.value() }}"
+            );
+            let (ok, report) = polyglot_report("long-use.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], expected);
+        }
+    }
+    for source in [
+        "class Counter { var total = 1L; fun value(): Int { val n = 2; total = n; return 42 } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+        "class Counter { var total = 1L; fun value(): Int { return this.total } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+        "class Counter { var total = 1L }\nfun answer(): Int { val c = Counter(); return c.total }",
+        "class Counter { var total: Short = 2; fun value(): Int { return total } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+    ] {
+        let (ok, report) = polyglot_report("field-type.kt", source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+    for (field, result, expected) in [("Long = 1L", "Long", 2), ("Byte = 2", "Int", 3)] {
+        let source = format!(
+            "class Counter {{ var total: {field}; fun value(): {result} {{ return total + 1 }} }}\nfun answer(): {result} {{ val c = Counter(); return c.value() }}"
+        );
+        let (ok, report) = polyglot_report("field-add.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_inferred_long_fields() {
     for fields in [
         "var total = 1L",

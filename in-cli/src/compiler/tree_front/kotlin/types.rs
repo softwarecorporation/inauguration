@@ -1,7 +1,8 @@
 //! Kotlin integer identity is lost once Core normalizes the native carrier.
 //! Check the source bindings and call signatures before that conversion.
 use super::super::extract::{collect_kinds, first_named, last_named, node_txt};
-use super::int_literal;
+use super::{int_literal, integer_magnitude, local_decl};
+use crate::core_ir::{Decl, Typ};
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -39,6 +40,25 @@ impl Integer {
     }
 }
 
+pub(super) fn field_literal(raw: &str, written: Option<&str>) -> Result<(Typ, i64), String> {
+    let value = integer_magnitude(raw.strip_suffix('L').unwrap_or(raw))
+        .ok_or("invalid Kotlin integer field initializer")?;
+    let expected = written.and_then(Integer::named);
+    let actual = Integer::literal(raw, false, expected);
+    if let Some(name) = written
+        && expected != Some(actual)
+    {
+        return Err(format!("invalid Kotlin {name} field initializer"));
+    }
+    let ty = match actual {
+        Integer::Int => Typ::Int,
+        Integer::Long => Typ::Named("Long".into()),
+        Integer::Byte => Typ::Named("Byte".into()),
+        Integer::Short => Typ::Named("Short".into()),
+    };
+    Ok((ty, value))
+}
+
 struct Signature {
     params: Vec<Option<Integer>>,
     result: Option<Integer>,
@@ -46,6 +66,8 @@ struct Signature {
 
 struct Scope<'s, 'f> {
     src: &'s [u8],
+    owner: Option<&'s str>,
+    fields: &'f HashMap<(&'s str, &'s str), Integer>,
     functions: &'f HashMap<&'s str, Signature>,
     bindings: Vec<(&'s str, Option<Integer>)>,
     result: Option<Integer>,
@@ -55,7 +77,27 @@ fn annotation(src: &[u8], node: Node<'_>) -> Option<Integer> {
     Integer::named(node_txt(src, first_named(node, "user_type")?))
 }
 
-pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
+pub(super) fn check(src: &[u8], root: Node<'_>, decls: &[Decl]) -> Result<(), String> {
+    let mut fields = HashMap::new();
+    for decl in decls {
+        if let Decl::Class {
+            name,
+            fields: members,
+            ..
+        } = decl
+        {
+            for (id, ty) in members {
+                let ty = match ty {
+                    Typ::Int => Some(Integer::Int),
+                    Typ::Named(name) => Integer::named(name),
+                    _ => None,
+                };
+                if let Some(ty) = ty {
+                    fields.insert((name.as_str(), id.as_str()), ty);
+                }
+            }
+        }
+    }
     let mut functions = HashMap::new();
     let mut nodes = Vec::new();
     collect_kinds(root, &["function_declaration"], &mut nodes);
@@ -85,12 +127,19 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
             },
         );
         if let Some(body) = first_named(fun, "function_body") {
-            bodies.push((body, bindings, result));
+            let owner = fun
+                .parent()
+                .filter(|p| p.kind() == "class_body")
+                .and_then(|p| p.parent()?.child_by_field_name("name"))
+                .map(|id| node_txt(src, id));
+            bodies.push((body, bindings, result, owner));
         }
     }
-    for (body, bindings, result) in bodies {
+    for (body, bindings, result, owner) in bodies {
         let mut scope = Scope {
             src,
+            fields: &fields,
+            owner,
             functions: &functions,
             bindings,
             result,
@@ -122,12 +171,29 @@ impl Scope<'_, '_> {
                 }
                 None
             }
-            "identifier" => self
-                .bindings
-                .iter()
-                .rev()
-                .find(|(name, _)| *name == text(node))
-                .and_then(|(_, ty)| *ty),
+            "identifier" => {
+                let id = text(node);
+                match self.bindings.iter().rev().find(|(name, _)| *name == id) {
+                    Some((_, ty)) => *ty,
+                    None => self
+                        .owner
+                        .and_then(|class| self.fields.get(&(class, id)).copied()),
+                }
+            }
+            "navigation_expression" => {
+                let (Some(base), Some(id)) = (node.named_child(0), last_named(node)) else {
+                    return Ok(None);
+                };
+                let class = if text(base) == "this" {
+                    self.owner
+                } else {
+                    local_decl(src, node, text(base))
+                        .and_then(|decl| first_named(decl, "call_expression"))
+                        .and_then(|call| call.named_child(0))
+                        .map(text)
+                };
+                class.and_then(|class| self.fields.get(&(class, text(id))).copied())
+            }
             "number_literal" => Some(Integer::literal(text(node), false, expected)),
             "unary_expression" => {
                 let Some(arg) = node.child_by_field_name("argument") else {
@@ -170,7 +236,12 @@ impl Scope<'_, '_> {
                 let Some(callee) = node.named_child(0) else {
                     return Ok(None);
                 };
-                let function = self.functions.get(text(callee));
+                let name = if callee.kind() == "navigation_expression" {
+                    last_named(callee).unwrap_or(callee)
+                } else {
+                    callee
+                };
+                let function = self.functions.get(text(name));
                 if let Some(args) = first_named(node, "value_arguments") {
                     for (i, arg) in args
                         .named_children(&mut cursor)

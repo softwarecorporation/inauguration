@@ -39,7 +39,6 @@ const KOTLIN_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
-    types::check(src, root)?;
     let mut decls = Vec::new();
     let mut method_names = HashSet::new();
     let mut constructors = HashMap::new();
@@ -97,26 +96,12 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                     if member.child(0).is_none_or(|token| token.kind() != "var")
                         || member.named_child_count() != 2
                         || node_txt(src, id) == "self"
-                        || first_named(var, "user_type")
-                            .is_some_and(|ty| node_txt(src, ty) != "Int")
+                        || (var.named_child_count() > 1 && first_named(var, "user_type").is_none())
                     {
                         return Err(format!("unsupported Kotlin property in {name}"));
                     }
-                    let raw = node_txt(src, literal);
-                    let (ty, value) = if var.named_child_count() == 1 {
-                        let value = integer_magnitude(raw.strip_suffix('L').unwrap_or(raw))
-                            .ok_or("invalid Kotlin integer field initializer")?;
-                        let ty = if raw.ends_with('L') || value > i64::from(i32::MAX) {
-                            Typ::Named("Long".into())
-                        } else {
-                            Typ::Int
-                        };
-                        (ty, value)
-                    } else {
-                        let value = int_literal(raw, false)
-                            .ok_or("invalid Kotlin Int field initializer")?;
-                        (Typ::Int, i64::from(value))
-                    };
+                    let written = first_named(var, "user_type").map(|ty| node_txt(src, ty));
+                    let (ty, value) = types::field_literal(node_txt(src, literal), written)?;
                     let id = node_txt(src, id).to_string();
                     fields.push((id.clone(), ty));
                     initializers.push((id, Expr::IntLit(value)));
@@ -156,6 +141,7 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         });
         constructors.insert(name, (!is_abstract).then_some(initializers));
     }
+    types::check(src, root, &decls)?;
     for decl in &mut decls {
         if let Decl::Function { body, .. } = decl {
             for stmt in body {
