@@ -165,12 +165,12 @@ pub(crate) fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
 /// bool. The resolver keeps this rule to itself, so the storage of a `Vec`
 /// names it here.
 fn owned_vector_scalar(source: Typ) -> Option<Typ> {
-    match source {
+    match &source {
         Typ::Named(name) if name == "#rust-source-signature:std:string:String" => Some(Typ::String),
         Typ::Bool => Some(source),
         Typ::Named(name)
-            if crate::core_ir::rust_integer_type_name(&name).is_some()
-                || crate::core_ir::rust_floats::is_proof(&name) =>
+            if crate::core_ir::rust_integer_type_name(name).is_some()
+                || crate::core_ir::rust_floats::is_proof(name) =>
         {
             Some(source)
         }
