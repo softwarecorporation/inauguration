@@ -406,7 +406,7 @@ impl RustPackage {
         let mut taken = names.clone();
         if let Some(defined) = fs::File::open(&archive)
             .ok()
-            .and_then(|mut file| archive_symbols(&mut file))
+            .and_then(|mut file| archive_symbols(&mut file, target.contains("-apple-")))
         {
             // A bridge of the library as it stands may take its name again.
             for name in defined {
@@ -438,7 +438,7 @@ impl RustPackage {
         } else {
             self.build_crates(lock, dir, target, release, Some(&stated))?
         };
-        let providers = artifact_symbols(&messages);
+        let providers = artifact_symbols(&messages, target.contains("-apple-"));
         Ok(LinkedLibrary {
             archive,
             messages,

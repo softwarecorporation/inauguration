@@ -347,12 +347,16 @@ fn reported(text: &str) -> Option<(&str, &str, &str, &str)> {
 
 /// The names that `ar` lists for the linker at the start of an archive,
 /// where each defined symbol appears once. An archive of GNU `ar` keeps them
-/// in a member `/` with big-endian offsets and a table of strings in `//`. An
-/// archive of BSD `ar`, as on macOS, keeps them in a member `__.SYMDEF`,
-/// with the numbers in the order of the machine that wrote it. Reading the
-/// index needs no tool, so it works where the tools of the host cannot read
-/// the objects that rustc wrote for another machine.
-pub(crate) fn archive_symbols(file: &mut std::fs::File) -> Option<BTreeSet<String>> {
+/// in a member `/` with big-endian numbers. An archive of BSD `ar`, as on
+/// macOS, keeps them in a member `__.SYMDEF`, with the numbers in the order
+/// of the machine that wrote it. Reading the index needs no tool, so it works
+/// where the tools of the host cannot read the objects that rustc wrote for
+/// another machine.
+///
+/// A symbol of Mach-O carries one underscore in front that is no part of its
+/// name. `macho` says whether the archive is one, and only then is that one
+/// underscore left off. An archive of ELF keeps its names as they are.
+pub(crate) fn archive_symbols(file: &mut std::fs::File, macho: bool) -> Option<BTreeSet<String>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut start = [0u8; 8];
     file.read_exact(&mut start).ok()?;
@@ -387,11 +391,22 @@ pub(crate) fn archive_symbols(file: &mut std::fs::File) -> Option<BTreeSet<Strin
         if stored == "/" || stored == "/SYM64/" || stored.starts_with("__.SYMDEF") {
             let mut text = vec![0u8; data];
             file.read_exact(&mut text).ok()?;
-            return match stored.as_str() {
+            let names = match stored.as_str() {
                 "/" => gnu_symbols(&text, 4),
                 "/SYM64/" => gnu_symbols(&text, 8),
                 _ => bsd_symbols(&text),
-            };
+            }?;
+            return Some(if macho {
+                names
+                    .into_iter()
+                    .map(|name| match name.strip_prefix('_') {
+                        Some(name) => name.to_owned(),
+                        None => name,
+                    })
+                    .collect()
+            } else {
+                names
+            });
         }
         // A member ends on an even byte.
         file.seek(SeekFrom::Current((data + data % 2) as i64))
@@ -607,7 +622,7 @@ pub(super) struct LinkedLibrary {
 /// of the library that Cargo names for it in its messages. Cargo identifies
 /// the package there. The objects of a C library that a build script adds
 /// belong to no package, so their symbols are not among these.
-fn artifact_symbols(messages: &[u8]) -> Vec<(String, BTreeSet<String>)> {
+fn artifact_symbols(messages: &[u8], macho: bool) -> Vec<(String, BTreeSet<String>)> {
     let mut providers = Vec::new();
     for line in String::from_utf8_lossy(messages).lines() {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -628,7 +643,7 @@ fn artifact_symbols(messages: &[u8]) -> Vec<(String, BTreeSet<String>)> {
             .filter_map(|file| file.as_str())
         {
             if let Ok(mut library) = fs::File::open(file)
-                && let Some(index) = archive_symbols(&mut library)
+                && let Some(index) = archive_symbols(&mut library, macho)
             {
                 symbols.extend(index);
             }
@@ -1238,9 +1253,10 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
                 self.manifest.name
             ));
         }
+        let macho = host_target()?.contains("-apple-");
         let defined = fs::File::open(&archive)
             .ok()
-            .and_then(|mut file| archive_symbols(&mut file))
+            .and_then(|mut file| archive_symbols(&mut file, macho))
             .map(|defined| {
                 defined
                     .into_iter()
@@ -1698,7 +1714,7 @@ mod tests {
             fs::write(&path, &bytes).unwrap();
             let names = fs::File::open(&path)
                 .ok()
-                .and_then(|mut file| archive_symbols(&mut file))
+                .and_then(|mut file| archive_symbols(&mut file, false))
                 .expect("an index that can be read");
             fs::remove_file(&path).unwrap();
             assert_eq!(names.into_iter().collect::<Vec<_>>(), expected);
@@ -1720,6 +1736,37 @@ mod tests {
             );
             fs::remove_file(&path).unwrap();
         }
+    }
+
+    /// Reads an archive from bytes through the reader, as a file does.
+    fn read_archive(bytes: &[u8], macho: bool) -> Option<BTreeSet<String>> {
+        let path = std::env::temp_dir().join("in-archive-index-read");
+        fs::write(&path, bytes).unwrap();
+        let names = fs::File::open(&path)
+            .ok()
+            .and_then(|mut file| archive_symbols(&mut file, macho));
+        fs::remove_file(&path).unwrap();
+        names
+    }
+
+    #[test]
+    fn an_underscore_is_left_off_a_symbol_of_macho_only() {
+        // Mach-O stores `_shared` for a symbol `shared`, and `__two` for one
+        // that begins with an underscore of its own. An archive of ELF keeps
+        // both as they are.
+        let mut index = 2u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 8]);
+        index.extend_from_slice(b"_shared\0__two\0");
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member("/", &index));
+        assert_eq!(
+            read_archive(&archive, true),
+            Some(BTreeSet::from(["shared".to_owned(), "_two".to_owned()]))
+        );
+        assert_eq!(
+            read_archive(&archive, false),
+            Some(BTreeSet::from(["_shared".to_owned(), "__two".to_owned()]))
+        );
     }
 
     #[test]
