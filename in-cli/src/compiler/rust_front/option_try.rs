@@ -10,6 +10,7 @@ pub(super) const MAP_TRAIT: &str = "#rust-map-str-trait";
 pub(super) const STR_CALLBACK: &str = "#rust-str-callback:";
 pub(super) const OK_RETURN: &str = "#rust-ok-return";
 pub(super) const INTO_ERROR: &str = "#rust-option-into-error";
+pub(super) const STRING_ERROR: &str = "#rust-option-string-error";
 
 #[derive(Clone, PartialEq)]
 enum Carrier {
@@ -18,10 +19,12 @@ enum Carrier {
     Borrowed(Typ),
     View(Typ),
     StoredResult(Typ, Typ),
+    SuccessRecord(Typ),
     ResultCall {
         source_ok: Typ,
         source_error: Typ,
         error: Option<Typ>,
+        record: bool,
     },
     MappedError,
     SharedSlice(Typ),
@@ -32,9 +35,21 @@ enum Carrier {
 }
 
 impl Carrier {
+    fn record_call(&self) -> bool {
+        matches!(self, Self::ResultCall { record: true, .. })
+    }
+
+    fn requires_handling(&self) -> bool {
+        matches!(self, Self::ResultCall { source_error, record, .. }
+            if *record || source_owned_string(source_error))
+    }
+
     fn join(self, other: Self) -> Self {
         match (self, other) {
             (a, b) if a == b => a,
+            // A join cannot hide a call which still needs to be handled.
+            (a, _) if a.record_call() => a,
+            (_, b) if b.record_call() => b,
             (Self::Owned(_), Self::Owned(_)) => Self::Owned(None),
             _ => Self::Other,
         }
@@ -147,11 +162,13 @@ pub(super) fn lower(
                 let result =
                     if let Some((source_ok, source_error)) = source_result(&signature.result) {
                         let error = collections::storage(&source_error);
+                        let record = body.iter().any(record_result_marker);
                         // A wrapper or direct match can forward or discard this call's
                         // error. Seed view-borrowing and captured Result functions, then
                         // close over every reachable Result callee including cold arms.
                         if captured.contains(name)
-                            || (source_scalar_result(&signature.result).is_some()
+                            || record
+                            || (source_direct_result(&signature.result, None).is_some()
                                 && (params.iter().zip(&signature.parameters).any(
                                     |((_, runtime), source)| {
                                         rust_options::text_option(runtime)
@@ -170,6 +187,7 @@ pub(super) fn lower(
                             source_ok,
                             source_error,
                             error,
+                            record,
                         }
                     } else {
                         Carrier::source(&signature.result, ret)
@@ -217,8 +235,12 @@ pub(super) fn lower(
                     || calls.contains(MAP_TRAIT)
                     || calls.contains(FORMAT_VALUE)
                     || calls.contains(INTO_ERROR)
+                    || calls.contains(STRING_ERROR)
                     || calls.iter().any(|name| {
-                        matches!(signatures.get(*name), Some((Carrier::ResultCall { source_error, .. }, _)) if source_owned_string(source_error))
+                        name.starts_with(integer_try::MAPPED)
+                            || signatures
+                                .get(*name)
+                                .is_some_and(|(result, _)| result.requires_handling())
                             || checked_method(name)
                             || matches!(
                                 crate::core_ir::receiver_name(name),
@@ -279,14 +301,30 @@ pub(super) fn lower(
                 source_ok,
                 source_error,
                 error,
+                ..
             } => (Some(source_ok), Some(source_error), error.as_ref()),
             _ => (None, None, None),
         };
         let mut locals: HashMap<_, _> = params
             .iter()
             .zip(sources)
-            .map(|((name, runtime), typ)| (name.clone(), Carrier::source(typ, runtime)))
+            .map(|((name, runtime), typ)| {
+                let carrier = if result.record_call()
+                    && source_ok == Some(typ)
+                    && collections::storage(typ).as_ref() == Some(runtime)
+                {
+                    Carrier::SuccessRecord(typ.clone())
+                } else {
+                    Carrier::source(typ, runtime)
+                };
+                (name.clone(), carrier)
+            })
             .collect();
+        let tied_return = matches!(result, Carrier::Owned(Some(text))
+            if *text == rust_references::shared_str()
+                && matches!(params.as_slice(), [(input, _)]
+                    if matches!(locals.get(input), Some(Carrier::Text(t)) if t == text)))
+            && tied_views::elided_return(file, name);
         Lowering {
             signatures: &signatures,
             constants: &constants,
@@ -294,6 +332,7 @@ pub(super) fn lower(
             shared_fields: HashMap::new(),
             self_i64_sources: HashSet::new(),
             result,
+            tied_return,
             source_ok,
             source_error,
             result_error,
@@ -453,6 +492,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         shared_fields,
         self_i64_sources,
         result: &result,
+        tied_return: false,
         source_ok: None,
         source_error: None,
         result_error: None,
@@ -470,6 +510,7 @@ struct Lowering<'a> {
     shared_fields: HashMap<String, Typ>,
     self_i64_sources: HashSet<String>,
     result: &'a Carrier,
+    tied_return: bool,
     source_ok: Option<&'a Typ>,
     source_error: Option<&'a Typ>,
     result_error: Option<&'a Typ>,
@@ -1011,11 +1052,14 @@ impl Lowering<'_> {
             && let [receiver, fallback] = args.as_mut_slice()
         {
             let owner = self.expression(receiver, locals);
-            self.expression(fallback, locals);
+            let default = self.expression(fallback, locals);
             // Result<Option<T>, E> shares this storage. Require the original
             // Option before the scoped pass verifies both argument types.
             if let Carrier::Owned(Some(payload)) = owner
-                && rust_options::copy_scalar(&payload)
+                && (rust_options::copy_scalar(&payload)
+                    || self.tied_return
+                        && payload == rust_references::shared_str()
+                        && matches!(default, Carrier::Text(text) if text == payload))
             {
                 name.push_str(rust_options::PERMITTED);
                 return Carrier::from_type(&payload);
@@ -1251,13 +1295,26 @@ impl Lowering<'_> {
             Expr::Closure { .. } => return Carrier::Other,
             _ => {}
         }
+        // The wildcard catch wraps its call in Some inside the synthetic Try.
+        // Elsewhere a nested call is still a Result, not its erased record.
+        let capture = self.in_try_body
+            && matches!(expr, Expr::Call { callee, .. }
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::SOME));
         crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
-            self.expression(child, locals);
+            if self.expression(child, locals).record_call() && !capture {
+                *child = Expr::Ident(
+                    ResolutionFailure::Invalid("a Result call is not its success record".into())
+                        .symbol(),
+                );
+            }
         });
-        if let Expr::StructInit { name, .. } = expr
-            && collections::result_fields(name).is_some()
-        {
-            return Carrier::from_type(&Typ::Named(name.clone()));
+        if let Expr::StructInit { name, .. } = expr {
+            if collections::result_fields(name).is_some() {
+                return Carrier::from_type(&Typ::Named(name.clone()));
+            }
+            if self.result.record_call() {
+                return Carrier::SuccessRecord(crate::core_ir::source_types::nominal(name));
+            }
         }
         if let Expr::Call { callee, .. } = expr
             && let Expr::Ident(name) = callee.as_ref()
@@ -1291,7 +1348,8 @@ impl Lowering<'_> {
             return None;
         };
         let eager = crate::core_ir::receiver_name(name) == Some("ok_or");
-        if !eager && name != INTO_ERROR {
+        let target = name.strip_prefix(integer_try::MAPPED);
+        if !eager && name != INTO_ERROR && name != STRING_ERROR && target.is_none() {
             return None;
         }
         let [receiver, argument] = args.as_slice() else {
@@ -1300,17 +1358,13 @@ impl Lowering<'_> {
         let error = "#rust-error-payload";
         let mut argument = argument.clone();
         let binding = if source_owned_string(error_type) {
-            // `?` converts a literal &str via From. With no `?`, the return
-            // type must supply String to an explicit conversion in the closure.
-            if propagate != eager {
+            let literal = matches!(&argument, Expr::Unary { op, expr }
+                if op == rust_references::SHARED_VALUE && matches!(expr.as_ref(), Expr::StringLit(_)));
+            // `?` converts &str via From. It cannot infer the target of `.into()`.
+            if eager && !literal || literal && !propagate || name == INTO_ERROR && propagate {
                 return None;
             }
-            if eager {
-                if !matches!(&argument, Expr::Unary { op, expr }
-                    if op == rust_references::SHARED_VALUE && matches!(expr.as_ref(), Expr::StringLit(_)))
-                {
-                    return None;
-                }
+            if literal {
                 argument = Expr::Call {
                     callee: Box::new(Expr::Ident(STRING_FROM.into())),
                     args: vec![argument],
@@ -1331,8 +1385,13 @@ impl Lowering<'_> {
             return None;
         };
         let mut input = receiver.clone();
-        let Carrier::Owned(Some(payload)) = self.expression(&mut input, locals) else {
-            return None;
+        let payload = match (target, self.expression(&mut input, locals)) {
+            (None, Carrier::Owned(Some(payload))) => payload,
+            (Some(kind), Carrier::Integer(_)) => {
+                input = integer_try::checked_cast(kind, input, None);
+                Typ::Named(format!("#rust-integer-{kind}"))
+            }
+            _ => return None,
         };
         if !rust_options::copy_scalar(&payload) || !propagate && self.source_ok != Some(&payload) {
             return None;
@@ -1526,17 +1585,24 @@ impl Lowering<'_> {
                             );
                             carrier = Carrier::Other;
                         }
-                    } else if propagates && self.check_error {
+                    } else if propagates && (self.check_error || carrier.record_call()) {
                         match &carrier {
                             Carrier::ResultCall {
                                 source_ok,
                                 source_error,
                                 ..
-                            } if self.source_error == Some(source_error) => {
-                                carrier = collections::storage(source_ok)
-                                    .map_or(Carrier::Other, |runtime| {
-                                        Carrier::source(source_ok, &runtime)
-                                    });
+                            } if self.source_error == Some(source_error)
+                                && (!carrier.record_call()
+                                    || matches!(value, Expr::Call { .. })) =>
+                            {
+                                carrier = if carrier.record_call() {
+                                    Carrier::SuccessRecord(source_ok.clone())
+                                } else {
+                                    collections::storage(source_ok)
+                                        .map_or(Carrier::Other, |runtime| {
+                                            Carrier::source(source_ok, &runtime)
+                                        })
+                                };
                             }
                             Carrier::MappedError => {
                                 carrier = Carrier::Other;
@@ -1564,7 +1630,7 @@ impl Lowering<'_> {
                         && !propagates
                         && (self.check_error
                             && matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)
-                            || matches!(&carrier, Carrier::ResultCall { source_error, .. } if source_owned_string(source_error)))
+                            || carrier.requires_handling())
                     {
                         *value = Expr::Ident(
                             ResolutionFailure::Unsupported(
@@ -1602,7 +1668,14 @@ impl Lowering<'_> {
                 Stmt::Throw(value) if self.check_error && !self.in_try_body => {
                     // Check E before it reaches the untyped Core error slot.
                     let carrier = self.expression(value, locals);
-                    if matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError) {
+                    if matches!(carrier, Carrier::SuccessRecord(_)) {
+                        *value = Expr::Ident(
+                            ResolutionFailure::Invalid(
+                                "a success record cannot supply this Err payload".into(),
+                            )
+                            .symbol(),
+                        );
+                    } else if matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError) {
                         *value = Expr::Ident(
                             ResolutionFailure::Invalid(
                                 "Result call cannot supply an Err payload directly".into(),
@@ -1651,8 +1724,12 @@ impl Lowering<'_> {
                     } else {
                         self.expression(value, locals)
                     };
-                    if self.check_error {
-                        let valid = if ok_wrapped {
+                    if self.check_error || carrier.record_call() {
+                        let valid = if ok_wrapped && self.result.record_call() {
+                            // A reference and its pointee can share a canonical
+                            // type, so require a by-value source identity here.
+                            matches!(&carrier, Carrier::SuccessRecord(actual) if self.source_ok == Some(actual))
+                        } else if ok_wrapped {
                             !matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)
                         } else if crate::core_ir::expr_diverges(value) {
                             true
@@ -1664,6 +1741,7 @@ impl Lowering<'_> {
                                     ..
                                 } => {
                                     direct_call
+                                        && self.result.record_call() == carrier.record_call()
                                         && self.source_ok == Some(source_ok)
                                         && self.source_error == Some(source_error)
                                 }
@@ -1684,9 +1762,19 @@ impl Lowering<'_> {
                         }
                     }
                 }
-                Stmt::Assign(_, value) => {
+                Stmt::Assign(name, value) => {
                     let carrier = self.expression(value, locals);
-                    if self.check_error
+                    if self.result.record_call()
+                        && let Some(previous @ Carrier::SuccessRecord(_)) = locals.get(name)
+                        && previous != &carrier
+                    {
+                        *value = Expr::Ident(
+                            ResolutionFailure::Invalid(
+                                "assignment requires the same success record".into(),
+                            )
+                            .symbol(),
+                        );
+                    } else if (self.check_error || carrier.record_call())
                         && !self.in_try_body
                         && matches!(carrier, Carrier::ResultCall { .. } | Carrier::MappedError)
                     {
@@ -1703,7 +1791,14 @@ impl Lowering<'_> {
                     self.expression(value, locals);
                 }
                 Stmt::FieldAssign { base, value, .. } | Stmt::IndexAssign { base, value, .. } => {
-                    self.expression(value, locals);
+                    if self.expression(value, locals).record_call() {
+                        *value = Expr::Ident(
+                            ResolutionFailure::Invalid(
+                                "a Result call is not its success record".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
                     self.expression(base, locals);
                     if let Stmt::IndexAssign { index, .. } = &mut stmt {
                         self.expression(index, locals);

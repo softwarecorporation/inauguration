@@ -190,7 +190,7 @@ pub(crate) fn lower_closures(module: &mut UnifiedModule) {
     crate::typecheck::TypeChecker::new().resolve_closure_calls(module, &closures);
 }
 
-/// A local record literal used only for shared iteration needs no vector ABI.
+/// A local record literal used only for shared iteration and reads needs no vector ABI.
 /// Select fixed storage at construction, never reinterpret an existing vector:
 /// both emitters validate flat array payloads and check each indexed borrow.
 fn lower_shared_record_vectors(body: &mut [Stmt]) {
@@ -211,6 +211,23 @@ fn lower_shared_record_vectors(body: &mut [Stmt]) {
 
     fn expression(expr: &Expr, shared: &mut HashSet<String>, other: &mut HashSet<String>) {
         match expr {
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(name) if name == "array-len")
+                    && matches!(args.as_slice(), [Expr::Ident(_)]) =>
+            {
+                return;
+            }
+            Expr::Field { base, .. } => {
+                // Only the field read is local. The index may still pass the vector on.
+                if let Expr::Index { base, index } = base.as_ref()
+                    && matches!(base.as_ref(), Expr::Ident(_))
+                {
+                    return expression(index, shared, other);
+                }
+            }
+            Expr::Unary { op, .. } if value_kind(op).is_some() => {
+                return crate::core_bindings::reserve_expr(expr, other);
+            }
             Expr::Ident(_) | Expr::Closure { .. } => {
                 crate::core_bindings::reserve_expr(expr, other)
             }

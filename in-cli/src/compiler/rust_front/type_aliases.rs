@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod conversion_imports;
 mod declarations;
 pub(super) use declarations::uses_primitive_namespace;
 mod enum_variants;
@@ -273,6 +274,9 @@ enum Binding {
     UnknownImport,
     Duplicate,
 }
+
+const PRELUDE_MACROS: [&str; 3] = ["assert", "format", "matches"];
+
 #[derive(Clone, Default)]
 struct Scope {
     declaration_block: Option<usize>,
@@ -292,9 +296,11 @@ struct Scope {
     glob_sources: Vec<(Vec<String>, bool, Presence, syn::Visibility)>,
     conditional: bool,
     no_implicit_prelude: bool,
-    may_shadow_assert: bool,
+    shadowed_macros: HashSet<&'static str>,
     unexpanded_items: bool,
     unknown_trait_items: bool,
+    conversion_imports: Vec<String>,
+    non_traits: HashMap<String, Extent>,
     conversion_members: HashSet<String>,
     imports_try_from: bool,
 }
@@ -351,14 +357,27 @@ impl Scope {
                     attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
                 })
             };
-            scope.may_shadow_assert |= match item {
-                syn::Item::Macro(item) => item.ident.as_ref().is_none_or(|id| {
-                    id == "assert" || id == "r#assert" || !item.mac.path.is_ident("macro_rules")
-                }),
-                syn::Item::Mod(item) => may_import(&item.attrs),
-                syn::Item::ExternCrate(item) => may_import(&item.attrs),
-                _ => false,
-            };
+            match item {
+                syn::Item::Macro(syn::ItemMacro {
+                    ident: Some(id),
+                    mac,
+                    ..
+                }) if mac.path.is_ident("macro_rules") => {
+                    use syn::ext::IdentExt;
+                    let id = id.unraw();
+                    scope
+                        .shadowed_macros
+                        .extend(PRELUDE_MACROS.into_iter().filter(|name| id == *name));
+                }
+                syn::Item::Macro(_) => scope.shadowed_macros.extend(PRELUDE_MACROS),
+                syn::Item::Mod(item) if may_import(&item.attrs) => {
+                    scope.shadowed_macros.extend(PRELUDE_MACROS)
+                }
+                syn::Item::ExternCrate(item) if may_import(&item.attrs) => {
+                    scope.shadowed_macros.extend(PRELUDE_MACROS)
+                }
+                _ => {}
+            }
             let named = match item {
                 syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
                     scope.unexpanded_items = true;
@@ -450,10 +469,12 @@ impl Scope {
                         // Conditional imports lose their path below. A standard
                         // import cannot introduce a competing trait in either arm
                         // provided the standard roots are unshadowed at the call.
-                        scope.unknown_trait_items |= !matches!(
+                        if !matches!(
                             &target, Some((path, _))
                                 if matches!(path.first().map(String::as_str), Some("std" | "core"))
-                        );
+                        ) {
+                            scope.conversion_imports.push(name.clone());
+                        }
                         scope.imports_try_from |= presence == Presence::Active
                             && matches!(&target, Some((path, _)) if path == &["std", "convert", "TryFrom"]);
                         let binding = target.map_or(Binding::UnknownImport, |(path, absolute)| {
@@ -590,7 +611,6 @@ impl Catalog {
             scope.enums = derive_macros::enum_items(items);
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
-            modules.insert(module.clone(), Rc::new(scope));
             for source_item in items {
                 let presence = item_presence(source_item);
                 if let syn::Item::Mod(item) = source_item
@@ -613,6 +633,10 @@ impl Catalog {
                     );
                 }
             }
+            if !conditional {
+                scope.non_traits = conversion_imports::non_traits(items, &module, modules);
+            }
+            modules.insert(module, Rc::new(scope));
         }
         let mut modules = HashMap::new();
         let mut trait_statics = trait_statics::Index::default();
@@ -632,7 +656,7 @@ impl Catalog {
             .any(|attr| attr.path().is_ident("no_core") || attr.path().is_ident("cfg_attr"))
             && let Some(root) = modules.get_mut(&Vec::new())
         {
-            Rc::make_mut(root).may_shadow_assert = true;
+            Rc::make_mut(root).shadowed_macros.extend(PRELUDE_MACROS);
         }
         let library = library.and_then(|(name, source)| {
             let root = vec![name.to_string()];
@@ -846,17 +870,18 @@ impl Frame {
             locals: vec![],
         }
     }
-    pub(super) fn standard_assert(&self) -> bool {
+    pub(super) fn standard_macro(&self, name: &str) -> bool {
         if !self.catalog.owns_crate_root || !self.source_is_active() || !self.implicit_prelude() {
             return false;
         }
         // Textual macro definitions reach descendants; ordinary imports do
-        // not. Neither a local value nor a function named `assert` shadows it.
+        // not. Values and functions live in a different namespace.
+        let raw = format!("r#{name}");
         let unbound = |scope: &Rc<Scope>| {
-            !scope.may_shadow_assert
+            !scope.shadowed_macros.contains(name)
                 && !scope.glob
-                && !scope.imports.contains_key("assert")
-                && !scope.imports.contains_key("r#assert")
+                && !scope.imports.contains_key(name)
+                && !scope.imports.contains_key(&raw)
         };
         self.locals.iter().all(unbound)
             && self.catalog.modules.get(&self.module).is_some_and(unbound)
@@ -864,7 +889,7 @@ impl Frame {
                 self.catalog
                     .modules
                     .get(&self.module[..i])
-                    .is_some_and(|scope| !scope.may_shadow_assert)
+                    .is_some_and(|scope| !scope.shadowed_macros.contains(name))
             })
     }
     pub(super) fn source_is_active(&self) -> bool {
@@ -912,6 +937,10 @@ impl Frame {
         {
             if scope.glob
                 || scope.unknown_trait_items
+                || scope
+                    .conversion_imports
+                    .iter()
+                    .any(|name| !self.non_trait_import(scope, name))
                 || scope.conversion_members.contains(method)
                 || method == "try_from" && scope.bindings.contains_key("TryFrom")
                 || scope
@@ -936,7 +965,7 @@ impl Frame {
         }
     }
     pub(super) fn block(&self, block: &syn::Block) -> Self {
-        let mut scope = Scope::items(
+        let scope = Scope::items(
             block.stmts.iter().filter_map(|stmt| {
                 if let syn::Stmt::Item(item) = stmt {
                     Some(item)
@@ -946,12 +975,23 @@ impl Frame {
             }),
             None,
         );
-        scope.may_shadow_assert |= block.stmts.iter().any(|stmt| {
-            matches!(stmt, syn::Stmt::Macro(m) if !m.mac.path.is_ident("assert")
-                && attrs_presence(&m.attrs) != Presence::Inactive)
-        });
         let mut frame = self.clone();
         frame.locals.push(Rc::new(scope));
+        // A standard assertion can contain matches! and precede format!.
+        // An unknown expansion can introduce bindings for any of them.
+        for stmt in &block.stmts {
+            if let syn::Stmt::Macro(m) = stmt
+                && attrs_presence(&m.attrs) != Presence::Inactive
+                && !PRELUDE_MACROS
+                    .into_iter()
+                    .any(|name| m.mac.path.is_ident(name) && frame.standard_macro(name))
+            {
+                Rc::make_mut(&mut frame.locals[self.locals.len()])
+                    .shadowed_macros
+                    .extend(PRELUDE_MACROS);
+                break;
+            }
+        }
         frame
     }
     pub(super) fn generics(&self, generics: &syn::Generics) -> Self {
@@ -1054,17 +1094,31 @@ pub(super) enum VariantUse {
     StructPattern,
 }
 
+pub(super) enum PatternValue {
+    Variant(Box<(String, syn::Variant, i64)>),
+    Text { key: Key, value: String },
+}
+
 pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path, VariantUse::Expression)
+    resolve_enum_variant(path, VariantUse::Expression)
         .ok()
         .flatten()
+}
+
+pub(super) fn resolve_pattern_value(path: &syn::Path) -> Result<Option<PatternValue>, Failure> {
+    enum_variants::resolve(path, VariantUse::ValuePattern)
 }
 
 pub(super) fn resolve_enum_variant(
     path: &syn::Path,
     usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path, usage)
+    match enum_variants::resolve(path, usage)? {
+        Some(PatternValue::Variant(variant)) => Ok(Some(*variant)),
+        // Callers checking whether a name is a binder must not mistake a constant for one.
+        Some(PatternValue::Text { .. }) => Err(unsupported("constant value pattern")),
+        None => Ok(None),
+    }
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
@@ -2274,7 +2328,7 @@ fn vector_numeric_or_bool(typ: &Typ) -> bool {
             || crate::core_ir::rust_floats::is_proof(name))
 }
 
-fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
+pub(super) fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
     match source {
         Typ::Named(name) if name == "#rust-source-signature:std:string:String" => Ok(Typ::String),
         scalar if vector_numeric_or_bool(&scalar) => Ok(scalar),

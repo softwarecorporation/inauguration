@@ -284,16 +284,24 @@ pub(super) fn byte_copy(
         });
     }
     if call.method == "extend_from_slice" {
-        use crate::core_ir::rust_arrays::{EXTEND_LE_BYTES, EXTEND_SLICE};
+        use crate::core_ir::rust_arrays::{EXTEND_LE_BYTES, EXTEND_SLICE, EXTEND_UTF8};
         let (operation, source) = if let Some(word) = little_endian_word(&call.args[0]) {
             (EXTEND_LE_BYTES, word)
+        } else if let syn::Expr::MethodCall(bytes) = ungroup(&call.args[0])
+            && bytes.method == "as_bytes"
+            && bytes.args.is_empty()
+            && bytes.turbofish.is_none()
+            && bytes.attrs.is_empty()
+            && matches!(ungroup(&bytes.receiver), syn::Expr::Path(path) if path.qself.is_none() && path.path.get_ident().is_some())
+        {
+            (EXTEND_UTF8, bytes.receiver.as_ref())
         } else if matches!(ungroup(&call.args[0]), syn::Expr::Path(_)) {
             (EXTEND_SLICE, &call.args[0])
         } else {
             return None;
         };
         let destination = match ungroup(&call.receiver) {
-            syn::Expr::Path(place) if operation == EXTEND_LE_BYTES && place.qself.is_none() => {
+            syn::Expr::Path(place) if operation != EXTEND_SLICE && place.qself.is_none() => {
                 Expr::Ident(place.path.get_ident()?.to_string())
             }
             place if writable_field(place, call, prefix, types) => {

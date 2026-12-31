@@ -15,12 +15,18 @@ pub(crate) const COPY_LE_BYTES: &str = "#rust-copy-le-bytes";
 pub(crate) const COPY_BYTE_STRING: &str = "#rust-copy-byte-string";
 pub(crate) const EXTEND_LE_BYTES: &str = "#rust-extend-le-bytes";
 pub(crate) const EXTEND_SLICE: &str = "#rust-extend-slice";
+pub(crate) const EXTEND_UTF8: &str = "#rust-extend-utf8";
 pub(crate) const PATCH_BYTES: &str = "#rust-patch-bytes";
 
 pub(crate) fn is_byte_copy(name: &str) -> bool {
     matches!(
         name,
-        COPY_LE_BYTES | COPY_BYTE_STRING | EXTEND_LE_BYTES | EXTEND_SLICE | PATCH_BYTES
+        COPY_LE_BYTES
+            | COPY_BYTE_STRING
+            | EXTEND_LE_BYTES
+            | EXTEND_SLICE
+            | EXTEND_UTF8
+            | PATCH_BYTES
     )
 }
 

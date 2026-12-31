@@ -268,9 +268,13 @@ fn nim_return_child<'a>(src: &[u8], node: Node<'a>) -> Option<(Node<'a>, bool)> 
     let value = node
         .named_children(&mut cursor)
         .find(|child| child.kind() != "comment")?;
-    // An inline procedure body puts return after its header on the same line.
+    Some((value, nim_attached_operand(src, node, value)))
+}
+
+fn nim_attached_operand(src: &[u8], node: Node<'_>, value: Node<'_>) -> bool {
+    // An inline procedure body puts the keyword after its header on the same line.
     // Continuation indentation is relative to that physical line's leading
-    // whitespace, not the return token's potentially much larger column.
+    // whitespace, not the keyword's potentially much larger column.
     let physical_line_start = |at: usize| {
         src[..at]
             .iter()
@@ -283,8 +287,22 @@ fn nim_return_child<'a>(src: &[u8], node: Node<'a>) -> Option<(Node<'a>, bool)> 
         .iter()
         .take_while(|byte| **byte == b' ' || **byte == b'\t')
         .count();
-    let operand = value_line_start == line_start || value.start_byte() - value_line_start > indent;
-    Some((value, operand))
+    value_line_start == line_start || value.start_byte() - value_line_start > indent
+}
+
+// The grammar parses `discard` as an expression and can put its operand in
+// the next statement. Only the bare form is a no-op.
+fn nim_bare_discard(src: &[u8], statements: &[Node<'_>], index: usize) -> bool {
+    let node = statements[index];
+    node.kind() == "expression_statement"
+        && node_txt(src, node) == "discard"
+        && (index == 0
+            || src[statements[index - 1].end_byte()..node.start_byte()]
+                .iter()
+                .any(|b| matches!(b, b'\n' | b'\r')))
+        && statements
+            .get(index + 1)
+            .is_none_or(|next| !nim_attached_operand(src, node, *next))
 }
 
 fn nim_prepare_return_tail(
@@ -388,6 +406,9 @@ fn nim_proc_body(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, child) in children.iter().copied().enumerate() {
+        if nim_bare_discard(src, &children, index) {
+            continue;
+        }
         let Some(detached) =
             nim_prepare_return_tail(src, child, facts, &env, value_result, result_shadowed)
         else {
@@ -699,6 +720,10 @@ mod tests {
         );
         for source in [
             "proc main() =\n  3\n",
+            "proc main(): int = discard 42\n",
+            "proc main(): int =\n  discard\n    42\n",
+            "proc main(): int =\n  42\n  discard\n",
+            "proc main() = discarded\n",
             "proc main(): Custom =\n  3\n",
             "proc main(result:int): int =\n  result\n",
         ] {
@@ -1111,6 +1136,9 @@ fn nim_auto_return(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, node) in children.iter().copied().enumerate() {
+        if nim_bare_discard(src, &children, index) {
+            continue;
+        }
         let detached = nim_prepare_return_tail(src, node, facts, &env, false, result_shadowed)?;
         let detached_result = if let Some((_, actual)) = detached {
             if actual != Typ::Void {
@@ -1800,6 +1828,15 @@ mod grouping_tests {
                 "{source} {profile:?}"
             );
         }
+    }
+    #[test]
+    fn bare_discard_preserves_the_next_statement_and_the_result() {
+        executes(
+            "proc empty() = discard\nproc main(): int =\n  empty()\n  42\n",
+            42,
+        );
+        executes("proc main(): auto =\n  discard # no operand\n  42\n", 42);
+        executes("proc main(): int =\n  result = 42\n  discard\n", 42);
     }
     #[test]
     fn grouped_returns_and_explicit_binary_grouping_preserve_values() {

@@ -302,7 +302,9 @@ struct Lower {
 impl Lower {
     fn fresh(&mut self) -> String {
         loop {
-            let name = format!("__array_repeat_{}", self.counter);
+            // A prefix no source variable can have, so later checks can
+            // tell a spilled value from a local.
+            let name = format!("#array-repeat-{}", self.counter);
             self.counter += 1;
             if self.names.insert(name.clone()) {
                 return name;
