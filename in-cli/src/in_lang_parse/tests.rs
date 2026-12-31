@@ -263,12 +263,40 @@ fn human_vector_initializers_use_the_declared_layout() {
         "main:\n  let v: Vec<Int> = [20, 22]\n  return v[0] + v[1]\n",
         "main:\n  return total()\nfn total() -> Int:\n  let v: Vec<Int> = [20, 22]\n  return v[0] + v[1]\n",
     ] {
-        parse_in_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let module = parse_in_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let layout = module.decls.iter().find_map(|decl| {
+            let Decl::Function { body, .. } = decl else {
+                return None;
+            };
+            body.iter().find_map(|stmt| match stmt {
+                Stmt::Let(name, typ, _) if name == "v" => typ.as_ref(),
+                _ => None,
+            })
+        });
+        assert_eq!(layout, Some(&Typ::Vector(Box::new(Typ::Int))));
     }
     let error =
         parse_in_source("main:\n  let a: [Int] = [20, 22]\n  let v: Vec<Int> = a\n  return v[0]\n")
             .unwrap_err();
     assert!(error.contains("type conflict"), "{error}");
+}
+
+#[test]
+fn human_record_literal_uses_vector_field_layout() {
+    let module = parse_in_source("struct Row { Vec<Int> items }\nmain:\n  let row = Row { items: [20, 22] }\n  let v = row.items\n  return v[0] + v[1]\n").unwrap();
+    let Decl::Function { body, .. } = module.decls.last().unwrap() else {
+        panic!()
+    };
+    assert!(
+        matches!(&body[1], Stmt::Let(name, Some(Typ::Vector(item)), _) if name == "v" && **item == Typ::Int)
+    );
+    let array =
+        parse_in_source("main:\n  var a: [Int] = [0, 0]\n  a = [20, 22]\n  return a[0] + a[1]\n")
+            .unwrap();
+    let Decl::Function { body, .. } = &array.decls[0] else {
+        panic!()
+    };
+    assert!(matches!(&body[0], Stmt::Let(_, Some(Typ::Array(item)), _) if **item == Typ::Int));
 }
 
 #[test]
