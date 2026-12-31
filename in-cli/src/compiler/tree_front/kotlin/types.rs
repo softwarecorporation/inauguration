@@ -59,8 +59,15 @@ pub(super) fn field_literal(raw: &str, written: Option<&str>) -> Result<(Typ, i6
     Ok((ty, value))
 }
 
+pub(super) struct Prefix {
+    pub at: usize,
+    pub declaration: usize,
+    pub implicit_receiver: bool,
+}
+
 struct Signature {
-    local: Option<usize>,
+    scoped: Option<usize>,
+    method: bool,
     params: Vec<Option<Integer>>,
     result: Option<Integer>,
 }
@@ -88,7 +95,7 @@ impl Symbols<'_> {
 
 struct Scope<'s, 'f> {
     src: &'s [u8],
-    prefixes: &'f mut Vec<(usize, usize)>,
+    prefixes: &'f mut Vec<Prefix>,
     symbols: &'f Symbols<'s>,
     owner: Option<usize>,
     bindings: Vec<Binding<'s>>,
@@ -99,7 +106,7 @@ fn annotation(src: &[u8], node: Node<'_>) -> Option<Integer> {
     Integer::named(node_txt(src, first_named(node, "user_type")?))
 }
 
-pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<(usize, usize)>, String> {
+pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<Prefix>, String> {
     let mut prefixes = Vec::new();
     let mut symbols = Symbols::default();
     let mut nodes = Vec::new();
@@ -162,16 +169,22 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<(usize, usize)>, S
             }
         }
         let result = annotation(src, fun);
-        let local = (parent.kind() == "block").then_some(name.start_byte());
-        if let Some(id) = local {
-            prefixes.push((name.start_byte(), id));
+        let method = parent.kind() == "class_body" && first_named(fun, "function_body").is_some();
+        let scoped = (method || parent.kind() == "block").then_some(name.start_byte());
+        if let Some(declaration) = scoped {
+            prefixes.push(Prefix {
+                at: declaration,
+                declaration,
+                implicit_receiver: false,
+            });
         }
         if symbols
             .functions
             .insert(
                 (parent.id(), node_txt(src, name)),
                 Signature {
-                    local,
+                    scoped,
+                    method,
                     params: bindings.iter().map(|b| b.integer).collect(),
                     result,
                 },
@@ -313,8 +326,20 @@ impl Scope<'_, '_> {
                     std::iter::successors(node.parent(), |n| n.parent())
                         .find_map(|scope| functions.get(&(scope.id(), text(callee))))
                 };
-                if let Some(id) = function.and_then(|f| f.local) {
-                    self.prefixes.push((callee.start_byte(), id));
+                if let Some(f) = function
+                    && let Some(declaration) = f.scoped
+                {
+                    let qualified = callee.kind() == "navigation_expression";
+                    let name = if qualified {
+                        last_named(callee).ok_or("missing Kotlin method")?
+                    } else {
+                        callee
+                    };
+                    self.prefixes.push(Prefix {
+                        at: name.start_byte(),
+                        declaration,
+                        implicit_receiver: f.method && !qualified,
+                    });
                 }
                 if let Some(args) = first_named(node, "value_arguments") {
                     for (i, arg) in args

@@ -45,16 +45,24 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
     if prefixes.is_empty() {
         return declarations(src, root);
     }
-    prefixes.sort_unstable();
+    prefixes.sort_unstable_by_key(|p| p.at);
     let mut prefix = "__kt_".to_owned();
     while src.windows(prefix.len()).any(|s| s == prefix.as_bytes()) {
         prefix.push('_');
     }
     let mut renamed = Vec::with_capacity(src.len());
     let mut start = 0;
-    for (at, id) in prefixes {
+    for types::Prefix {
+        at,
+        declaration,
+        implicit_receiver,
+    } in prefixes
+    {
         renamed.extend_from_slice(&src[start..at]);
-        renamed.extend_from_slice(format!("{prefix}{id}_").as_bytes());
+        if implicit_receiver {
+            renamed.extend_from_slice(b"this.");
+        }
+        renamed.extend_from_slice(format!("{prefix}{declaration}_").as_bytes());
         start = at;
     }
     renamed.extend_from_slice(&src[start..]);
@@ -70,7 +78,6 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
 
 fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
-    let mut method_names = HashSet::new();
     let mut constructors = HashMap::new();
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
@@ -140,11 +147,8 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
                 }
                 "function_declaration" => {
                     let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
-                    if let Decl::Function { name, .. } = &method
-                        && !method_names.insert(name.clone())
-                    {
-                        return Err(format!("ambiguous Kotlin method: {name}"));
-                    }
+                    // The checker rejected duplicates within this class and
+                    // qualified both calls and methods before Core flattens them.
                     methods.push(method);
                 }
                 _ => return Err(format!("unsupported Kotlin member of {name}")),

@@ -121,6 +121,34 @@ fun answer(): Int { val b = Box(); return read(b) }";
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_receiver_dispatch() {
+    // Kotlin 2.1.21 prints 17 and 27 and rejects the duplicate in A.
+    for (extra, call, expected) in [
+        ("", "get", 17),
+        ("; fun twice(): Int { return get() + get() }", "twice", 27),
+    ] {
+        let source = format!(
+            "class A {{ var value = 1; fun get(): Int {{ return value }}{extra} }}\nclass B {{ var value = 7; fun get(): Int {{ return value }} }}\nfun answer(): Int {{ val a = A(); val b = B(); return a.{call}() * 10 + b.get() }}"
+        );
+        let (ok, report) = polyglot_report("dispatch.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+    let (ok, report) = polyglot_report(
+        "dispatch.kt",
+        "class A { var value = 1; fun get(): Int { return value }; fun get(): Int { return 7 } }\nfun answer(): Int { return 42 }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous Kotlin function: get"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_integer_boundaries() {
     for ty in ["Byte", "Short"] {
         for body in [
