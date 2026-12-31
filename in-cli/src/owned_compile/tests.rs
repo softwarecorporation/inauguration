@@ -545,6 +545,27 @@ fn rust_nested_declaration_imports_and_shadowing() {
 }
 
 #[test]
+fn rust_copy_lexical_nearest_trait() {
+    crate::compiler::rust_front::parse_rust_source(
+        "use std::clone::Clone; enum E { A } fn main() { trait Clone {} impl Clone for E {} }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_lexical_shadow_is_not_evidence() {
+    check_rust_execution_cases(&[(
+        true,
+        "enum E{A} impl Copy for E{} fn main()->i64{use core::clone::Clone as Dup; impl Dup for E{fn clone(&self)->Self{E::A}} 42}",
+    )]);
+    check_rust_refusal(
+        "use std::clone::Clone; enum E{A} impl Copy for E{} fn main(){trait Clone{fn clone(&self)->Self;} impl Clone for E{fn clone(&self)->Self{E::A}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_scope_block_clone() {
     crate::compiler::rust_front::parse_rust_source(
         "enum E { A } impl Copy for E {} fn main() { impl Clone for E { fn clone(&self) -> Self { E::A } } }",
