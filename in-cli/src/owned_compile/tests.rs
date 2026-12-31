@@ -443,6 +443,13 @@ fn an_unrelated_as_str_method_does_not_disable_the_text_check() {
            impl Row{fn as_str(&self)->&str{&self.name}}
            fn main()->i64{let s=String::from("ab");match s.as_str(){"ab"=>42,_=>0}}"#,
     )]);
+    // A trait declaration names Self. Its method belongs to the types that
+    // implement it, not to a String that also lends borrowed text.
+    check_rust_execution_cases(&[(
+        true,
+        r#"trait Own{fn as_str(&self)->&'static str;}
+           fn main()->i64{let s=String::from("ab");match s.as_str(){"ab"=>42,_=>0}}"#,
+    )]);
 }
 
 #[test]
@@ -556,6 +563,14 @@ fn rust_text_scrutinee_bindings_borrow_fields_and_match_results() {
             r#"fn main()->i64{let s=String::from("ab");match s.as_str(){""=>0,t=>match t{"ab"=>t.len() as i64+40,_=>1}}}"#,
         ),
     ]);
+    // The refusal must come from the program's method. Any other refusal
+    // would hide a built-in borrow that returns 0 where rustc returns 42.
+    check_rust_refusals(
+        &[r#"trait Own{fn as_str(self)->&'static str;}
+           impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
+           fn main()->i64{let s=String::from("ab");match s.as_str(){"own"=>42,_=>0}}"#],
+        &["a defined as_str method on a String cannot yet be called for a text match"],
+    );
 }
 
 #[test]

@@ -2821,49 +2821,54 @@ impl TypeChecker {
                 // stands as the scrutinee and resolves as that method.
                 let own_as_str = |receiver: &Expr| {
                     let actual = self.expr_type(receiver, facts, env)?;
-                    let referent = match &actual {
-                        Typ::Named(name) if let Some(view) = rust_references::decode(name) => {
-                            view.referent.clone()
-                        }
-                        other => other.clone(),
-                    };
-                    let is_string = |typ: &Typ| {
-                        typ.canonical() == Typ::String
-                            || matches!(typ, Typ::Named(name) if crate::core_ir::source_types::uses_string_storage(name))
-                    };
+                    let infer = |value: &Expr| self.expr_type(value, facts, env);
+                    // Only a String or a borrowed String can lend borrowed text.
+                    let string_receiver = matches!(
+                        rust_references::TextPlace::operand(receiver, None, &infer),
+                        Some((rust_references::TextPlace::StrRef, _))
+                    );
                     let owner_of = |typ: &Typ| {
                         let key = rust_references::receiver_identity(typ)?;
                         rust_references::receiver_nominal_identity(&key).map(str::to_owned)
                     };
-                    let owner = owner_of(&referent);
-                    facts
-                        .functions
-                        .iter()
-                        .any(|(target, (params, _))| {
-                            let Some((arg, typ)) = params.first() else {
-                                return false;
-                            };
-                            target
-                                .rsplit_once("::")
-                                .is_some_and(|(_, name)| name == "as_str")
-                                && arg == "self"
-                                && (is_string(&referent) && is_string(typ)
-                                    || typ.canonical() == referent.canonical()
-                                    || owner.as_deref().is_some_and(|owner| {
-                                        owner_of(typ).as_deref() == Some(owner)
-                                    })
-                                    || rust_trait_methods::receiver_rank(&actual, typ).is_some())
-                        })
-                        .then_some(referent)
+                    let referent = owner_of(&actual);
+                    let own = facts.functions.iter().any(|(target, (params, _))| {
+                        let Some((arg, typ)) = params.first() else {
+                            return false;
+                        };
+                        if !(target
+                            .rsplit_once("::")
+                            .is_some_and(|(_, name)| name == "as_str")
+                            && arg == "self")
+                        {
+                            return false;
+                        }
+                        match owner_of(typ) {
+                            // The compiler binds a method only for a type the
+                            // module declares, and a trait declaration only
+                            // names Self. Any other method may be the String's
+                            // own, so it must not be replaced by the built-in
+                            // conversion.
+                            None => string_receiver,
+                            Some(owner) if string_receiver => {
+                                owner != "Self" && !facts.structs.contains_key(&owner)
+                            }
+                            Some(owner) => {
+                                typ.canonical() == actual.canonical()
+                                    || referent.as_deref() == Some(owner.as_str())
+                                    || rust_trait_methods::receiver_rank(&actual, typ).is_some()
+                            }
+                        }
+                    });
+                    // True names a String's own method, which cannot be bound
+                    // yet. False leaves the call to another receiver's own type.
+                    own.then_some(string_receiver)
                 };
                 let own_as_str = match args.as_slice() {
                     [receiver] => own_as_str(receiver),
                     _ => None,
                 };
-                if let Some(referent) = &own_as_str
-                    && (referent.canonical() == Typ::String
-                        || matches!(referent, Typ::Named(name) if crate::core_ir::source_types::uses_string_storage(name)))
-                {
+                if own_as_str == Some(true) {
                     // The compiler cannot yet bind a method on the built-in
                     // String type. Refuse rather than use the built-in borrow
                     // in place of the program's own method.
@@ -2872,8 +2877,8 @@ impl TypeChecker {
                             .into(),
                     )
                     .symbol();
-                } else if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
-                    || own_as_str.is_some()
+                } else if own_as_str == Some(false)
+                    || matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
                 {
                     *expr = args.remove(0);
                 } else if let [call @ Expr::Call { .. }] = args.as_slice()
