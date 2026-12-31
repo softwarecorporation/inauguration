@@ -330,6 +330,28 @@ fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
 }
 
 #[test]
+fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main()->i64{let mut calls=0;let n=11i64;(match n{11|11 if {calls+=1;calls==2}=>40,_=>5})+calls}",
+        ),
+        (
+            true,
+            "enum E{L(i64,i64),R(i64,i64),End}fn read(e:E)->i64{match e{E::End=>5,E::L(x,_)|E::R(_,x)=>x}}fn main()->i64{read(E::L(13,7))+read(E::R(8,29))}",
+        ),
+        (
+            false,
+            "enum E{L(i64),R(u8)}fn main()->i64{match E::L(13){E::L(x)|E::R(x)=>42,_=>9}}",
+        ),
+        (
+            false,
+            "enum E{L(i64),R(i64),End}fn main()->i64{match E::R(42){E::L(x)|E::R(x) if x>7=>x,E::End=>9}}",
+        ),
+    ]);
+}
+
+#[test]
 fn invalid_source_utf8_reports_the_byte_after_a_multibyte_prefix() {
     for name in ["bad.in", "bad.rs"] {
         let path = temp_path(name);
@@ -5181,6 +5203,110 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
             r#"fn plan(h: Option<&str>) -> Result<i64, String> { Ok(42) }
                fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
                fn main() -> i64 { let r = pass(None); 42 }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_format_captures_read_text_and_unsigned_indices() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main()->i64{
+                   let mut text="old";
+                   let out=format!("{text}{}", { text="new"; "!" });
+                   if out=="new!" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"const PREFIX:&str="array-copy:";
+               fn operation(count:usize)->String{format!("{PREFIX}{count}")}
+               fn main()->i64{
+                   if operation(42)=="array-copy:42" && operation(usize::MAX)=="array-copy:18446744073709551615" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn describe(s:String,n:usize)->i64{
+                   let text=format!("λ{{{s}}}:{}:{s}",n);
+                   if text=="λ{ok}:7:ok" && s=="ok" {42}else{0}
+               }
+               fn main()->i64{describe(String::from("ok"),7)}"#,
+        ),
+        (false, r#"fn main()->i64{let text=format!("{missing}");42}"#),
+        (false, r#"fn main()->i64{let text=format!("broken {");42}"#),
+        (
+            false,
+            r#"fn main()->i64{let n=2usize;let text=format!("{n:04x}");42}"#,
+        ),
+        (
+            false,
+            r#"struct String{n:usize}fn main()->i64{let x=String{n:1};let s=format!("{x}");42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_format_borrows_span_the_whole_call() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    // Rust borrows each format! argument until every argument has been
+    // evaluated, so a later argument cannot move what an earlier one borrows.
+    for source in [
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let text = format!("{}{}", s, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let r = &s;
+               let text = format!("{}{}", r, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+    ] {
+        check_rust_refusal(
+            source,
+            "format! moves `s` in `main` while an earlier argument still borrows it",
+            false,
+        );
+    }
+    // Formatting borrows, so the String is still readable once the call ends,
+    // also when the call is nested inside a later argument. An owned copy made
+    // before the move is the only formatted value.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main() -> i64 {
+               let s = String::from("hi");
+               let n = 2usize;
+               let text = format!("{}{}", s, n);
+               if text == "hi2" && s == "hi" { 42 } else { 0 }
+           }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let n = 2usize;
+                   let text = format!("{}{}", format!("{}{}", s, n), take(s));
+                   if text == "hi2hi" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let owned = String::from(&s);
+                   let text = format!("{}{}", owned, take(s));
+                   if text == "hihi" { 42 } else { 0 }
+               }"#,
         ),
     ]);
 }

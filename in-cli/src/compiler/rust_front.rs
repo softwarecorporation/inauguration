@@ -38,6 +38,9 @@ pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
 pub(crate) const FORMAT_HEX: &str = "#rust-format-lower-hex";
 pub(crate) const MATCH_TEXT: &str = "#rust-match-text";
+/// Prefix of the binding that holds one explicit `format!` argument from its
+/// evaluation until the call's result has been built.
+pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -5793,13 +5796,6 @@ fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
 }
 
 fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Option<Expr> {
-    if !type_aliases::current().is_some_and(|frame| frame.unshadowed_prelude_name("format")) {
-        return Some(Expr::Ident(
-            crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
-                "Rust format! requires an unshadowed standard macro",
-            ),
-        ));
-    }
     let mut args = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
         .parse2(mac.tokens.clone())
         .ok()?
@@ -5810,9 +5806,6 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
     let syn::Lit::Str(template) = first.lit else {
         return None;
     };
-    if !first.attrs.is_empty() || !template.suffix().is_empty() {
-        return None;
-    }
     let template = template.value();
     let mut rest = template.as_str();
     let mut text = String::new();
@@ -5832,35 +5825,17 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
         }
         let (field, tail) = rest.strip_prefix('{')?.split_once('}')?;
         rest = tail;
-        let (field, width) = match field.split_once(':') {
-            None => (field, None),
-            Some((field, "x" | "0x")) => (field, Some(0)),
-            Some((field, spec)) => {
-                let digits = spec.strip_prefix('0')?.strip_suffix('x')?;
-                if !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                (field, Some(digits.parse::<u16>().ok()?))
-            }
-        };
-        // An explicit argument runs once in source order, before any implicit
-        // capture, even when the capture appears first in the template. It is
-        // bound through the formatter, unless the template gives it a width:
-        // the width is applied where the template stands, so that argument is
-        // bound as it is lowered.
-        let (value, formatted) = if field.is_empty() {
+        let value = if field.is_empty() {
             let arg = args.next()?;
             if matches!(arg, syn::Expr::Assign(_)) {
                 return None;
             }
-            let name = format!("#format-arg-{}", body.len());
+            // Explicit arguments run once in source order, before any implicit
+            // capture, even when the capture appears first in the template.
+            let name = format!("{FORMAT_ARGUMENT}{}", body.len());
             let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
-            let bound = match width {
-                Some(_) => arg,
-                None => format_value(arg),
-            };
-            body.push(Stmt::Let(name.clone(), None, bound));
-            (Expr::Ident(name), width.is_none())
+            body.push(Stmt::Let(name.clone(), None, format_value(arg)));
+            Expr::Ident(name)
         } else {
             // Do not turn a format specifier, malformed brace, or expression
             // into literal output. A capture names one lexical binding.
@@ -5868,21 +5843,13 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if ident != field || field.starts_with("r#") {
                 return None;
             }
-            (Expr::Ident(field.into()), false)
+            format_value(Expr::Ident(field.into()))
         };
         // Even a single capture must produce fresh owned text.
         if parts.is_empty() || !text.is_empty() {
             parts.push(Expr::StringLit(std::mem::take(&mut text)));
         }
-        let part = match width {
-            Some(width) => Expr::Call {
-                callee: Box::new(Expr::Ident(FORMAT_HEX.into())),
-                args: vec![value, rust_integer_literal(width.into(), "usize")],
-            },
-            None if formatted => value,
-            None => format_value(value),
-        };
-        parts.push(part);
+        parts.push(value);
     }
     if args.next().is_some() {
         return None;
