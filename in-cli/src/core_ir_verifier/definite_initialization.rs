@@ -17,6 +17,9 @@ struct State<'a> {
     types: HashMap<String, Typ>,
     moving_calls: Option<&'a HashSet<&'a str>>,
     flow: Flow,
+    // Counts the loans that keep matched text borrowed, so each match in a
+    // line of nesting has a holder no other match releases.
+    text_holders: usize,
 }
 
 #[derive(Clone, Default)]
@@ -646,11 +649,14 @@ fn expression(
                 return Ok(false);
             }
             // The matched text stays borrowed through every guard and arm.
-            hold_scrutinee(scrutinee, state, context.facts);
+            let held = hold_scrutinee(scrutinee, state, context.facts);
             let mut normal = Vec::new();
             let mut results = Vec::new();
             for arm in arms {
-                if scrutinee_replaced(scrutinee, state) {
+                if held
+                    .as_deref()
+                    .is_some_and(|holder| scrutinee_replaced(holder, state))
+                {
                     return Err(format!(
                         "a match arm replaced the text that a later arm still reads in `{owner}`"
                     ));
@@ -722,12 +728,17 @@ fn expression(
                 normal.push(state.clone());
             }
             let joined = join(state, &normal);
-            if scrutinee_replaced(scrutinee, state) {
-                return Err(format!(
-                    "a match arm replaced the text it matched on in `{owner}`"
-                ));
+            if let Some(holder) = &held {
+                if scrutinee_replaced(holder, state) {
+                    return Err(format!(
+                        "a match arm replaced the text it matched on in `{owner}`"
+                    ));
+                }
+                // Release only the loan this match introduced.
+                if holder.starts_with("#text-scrutinee-") {
+                    state.flow.loans.retain(|loan| loan.holder != *holder);
+                }
             }
-            state.flow.loans.retain(|loan| loan.holder != SCRUTINEE);
             return Ok(joined);
         }
         _ => {
@@ -813,8 +824,6 @@ fn pattern_state<'a>(
     }
     Ok(result)
 }
-
-const SCRUTINEE: &str = "#text-scrutinee";
 
 fn shared_text_view(typ: Option<&Typ>) -> bool {
     matches!(typ, Some(Typ::Named(name)) if rust_references::decode(name)
@@ -930,34 +939,29 @@ fn borrowed_from_temporary(scrutinee: &Expr, state: &State, facts: &ModuleFacts<
     }
 }
 
-/// Keep the text a match reads borrowed until the match ends, whatever its
-/// arms bind, so no guard or arm can replace the owner before a later arm
-/// reads it.
-fn hold_scrutinee(scrutinee: &Expr, state: &mut State, facts: &ModuleFacts<'_>) {
-    let Ok(loans) = pattern_loans(scrutinee, state, facts) else {
-        return;
-    };
+/// Keep the text a match reads borrowed while its patterns and guards are
+/// checked. The loan is held under a name that only this match uses, so a
+/// nested match cannot release it.
+fn hold_scrutinee(scrutinee: &Expr, state: &mut State, facts: &ModuleFacts<'_>) -> Option<String> {
+    let loans = pattern_loans(scrutinee, state, facts).ok()?;
     if let Some(loan) = loans.into_iter().find(|loan| loan.holder.is_empty()) {
+        state.text_holders += 1;
+        let holder = format!("#text-scrutinee-{}", state.text_holders);
         let typ = expr_type(scrutinee, facts, &state.types).unwrap_or(Typ::Void);
-        state.types.insert(SCRUTINEE.into(), typ);
+        state.types.insert(holder.clone(), typ);
         state.flow.loans.insert(Loan {
-            holder: SCRUTINEE.into(),
+            holder: holder.clone(),
             ..loan
         });
+        return Some(holder);
     }
+    // A variable that holds the view already carries its owner's loan.
+    borrowed_place(scrutinee).map(|(root, _)| root.to_owned())
 }
 
 /// Whether the owner of the matched text was replaced since the match began.
-fn scrutinee_replaced(scrutinee: &Expr, state: &State) -> bool {
-    if let Expr::Unary { op, .. } = scrutinee
-        && op == crate::core_ir::rust_references::SHARED_VALUE
-    {
-        return state.flow.unreadable.contains(SCRUTINEE);
-    }
-    match borrowed_place(scrutinee) {
-        Some((root, _)) => state.flow.unreadable.contains(root),
-        None => false,
-    }
+fn scrutinee_replaced(holder: &str, state: &State) -> bool {
+    state.flow.unreadable.contains(holder)
 }
 
 /// The variables a pattern binds, each with an unknown type.
@@ -1362,10 +1366,13 @@ fn statement(
                 return Ok(false);
             }
             // The matched text stays borrowed through every guard and arm.
-            hold_scrutinee(scrutinee, state, context.facts);
+            let held = hold_scrutinee(scrutinee, state, context.facts);
             let mut normal = Vec::new();
             for arm in arms {
-                if scrutinee_replaced(scrutinee, state) {
+                if held
+                    .as_deref()
+                    .is_some_and(|holder| scrutinee_replaced(holder, state))
+                {
                     return Err(format!(
                         "a match arm replaced the text that a later arm still reads in `{owner}`"
                     ));
@@ -1417,12 +1424,17 @@ fn statement(
                 normal.push(state.clone());
             }
             let joined = join(state, &normal);
-            if scrutinee_replaced(scrutinee, state) {
-                return Err(format!(
-                    "a match arm replaced the text it matched on in `{owner}`"
-                ));
+            if let Some(holder) = &held {
+                if scrutinee_replaced(holder, state) {
+                    return Err(format!(
+                        "a match arm replaced the text it matched on in `{owner}`"
+                    ));
+                }
+                // Release only the loan this match introduced.
+                if holder.starts_with("#text-scrutinee-") {
+                    state.flow.loans.retain(|loan| loan.holder != *holder);
+                }
             }
-            state.flow.loans.retain(|loan| loan.holder != SCRUTINEE);
             Ok(joined)
         }
     }
