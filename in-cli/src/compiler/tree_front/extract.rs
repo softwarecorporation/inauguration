@@ -2206,21 +2206,10 @@ pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr)
             length = match value.kind() {
                 "composite_literal" => {
                     // A direct return needs no arithmetic. A local, argument or
-                    // larger expression would lose the element width in Core.
+                    // larger expression would lose width or signedness in Core.
                     if let Some(element) = value
                         .child_by_field_name("type")
                         .and_then(|ty| ty.child_by_field_name("element"))
-                        && matches!(
-                            node_txt(src, element),
-                            "int8"
-                                | "int16"
-                                | "int32"
-                                | "rune"
-                                | "uint8"
-                                | "byte"
-                                | "uint16"
-                                | "uint32"
-                        )
                         && !read.parent().is_some_and(|list| {
                             list.kind() == "expression_list"
                                 && list.named_child_count() == 1
@@ -2229,7 +2218,16 @@ pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr)
                                     .is_some_and(|s| s.kind() == "return_statement")
                         })
                     {
-                        return refused_expr("narrow Go collection element arithmetic");
+                        match node_txt(src, element) {
+                            "uint64" | "uint" => {
+                                return refused_expr("unsigned Go collection element arithmetic");
+                            }
+                            "int8" | "int16" | "int32" | "rune" | "uint8" | "byte" | "uint16"
+                            | "uint32" => {
+                                return refused_expr("narrow Go collection element arithmetic");
+                            }
+                            _ => (),
+                        }
                     }
                     value.child_by_field_name("body")
                 }
