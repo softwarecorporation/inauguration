@@ -20354,3 +20354,110 @@ fn hosted_link_calls_the_raw_symbol_again_once_no_bridge_is_left() {
     assert_eq!(exit_code(&folder.join("demo")), Some(42));
     fs::remove_dir_all(folder).unwrap();
 }
+
+/// True when rustc has the standard library of the freestanding target, so
+/// that a crate can be built for it on this machine.
+fn freestanding_target_is_installed() -> bool {
+    let Ok(output) = std::process::Command::new("rustc")
+        .args([
+            "--target",
+            "x86_64-unknown-none",
+            "--print",
+            "target-libdir",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    let Ok(dir) = String::from_utf8(output.stdout) else {
+        return false;
+    };
+    output.status.success() && Path::new(dir.trim_end()).join("lib").is_dir()
+}
+
+#[test]
+fn sci_package_calls_keep_the_calls_of_their_loader() {
+    if !freestanding_target_is_installed() {
+        return;
+    }
+    let folder = temp_path("sci-package-loader-calls");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("adder/src")).unwrap();
+    fs::write(
+        folder.join("adder/Cargo.toml"),
+        "[package]\nname = \"adder\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("adder/src/lib.rs"),
+        "#![no_std]\n#[no_mangle]\npub extern \"C\" fn rust_add(x: i64, y: i64) -> i64 { x + y }\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: kernel\nversion: 0.1.0\ndependencies:\n  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n",
+    )
+    .unwrap();
+    let source = folder.join("library.inx");
+    fs::write(
+        &source,
+        "extern c fn rust_add(x: Int, y: Int) -> Int;\nextern c fn host_hook(x: Int) -> Int;\nrust { fn add(x: i64, y: i64) -> i64 { rust_add(x, y) } }\nfn lib-entry(x: Int) -> Int { return add(x, host_hook(1)); }\n",
+    )
+    .unwrap();
+    let mut request = default_request(source, CompileTarget::Native, Some("lib-entry"), None);
+    request.emit = Some(OwnedEmit::Sci { base: 0x100fc0 });
+    request.target_triple = Some("x86_64-unknown-none".to_string());
+    let out = folder.join("library.sci");
+    request.out = Some(out.clone());
+    let report = compile_owned(&request);
+    assert!(report.success, "{report:?}");
+    let image = fs::read(&out).unwrap();
+    let (_, _, _, _, exported, exports, imported, imports) = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The export the archive supplies is linked. The call that only the
+    // loader can supply stays an import, and no other call does.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["host_hook".to_owned()]
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
+/// its version, its entry, its size, the number of its exports, the place of
+/// its table of exports, the number of its imports and the place of its table
+/// of imports.
+fn parse_sci_header(image: &[u8]) -> [u64; 8] {
+    let field = |at: usize| {
+        u64::from_le_bytes(
+            image[at..at + 8]
+                .try_into()
+                .expect("a field of the SCI header"),
+        )
+    };
+    assert_eq!(field(0), 0x5343490000000002, "the magic of an SCI v2 image");
+    [
+        field(0),
+        field(8),
+        field(16),
+        field(24),
+        field(32),
+        field(40),
+        field(48),
+        field(56),
+    ]
+}
+
+fn sci_names(image: &[u8], table: u64, count: u64) -> Vec<String> {
+    (0..count as usize)
+        .map(|index| {
+            let at = table as usize + 16 * index;
+            let name = u64::from_le_bytes(image[at..at + 8].try_into().unwrap()) as usize;
+            let end = name + image[name..].iter().position(|byte| *byte == 0).unwrap();
+            String::from_utf8_lossy(&image[name..end]).into_owned()
+        })
+        .collect()
+}

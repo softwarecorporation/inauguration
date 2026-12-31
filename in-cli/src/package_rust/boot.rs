@@ -51,8 +51,9 @@ impl RustPackage {
     /// linker binds it to the item rustc checked and not to whichever item
     /// owns the raw name. A boot image reserves `table_size` bytes after its
     /// text for its export table. An SCI image is linked to load at
-    /// `sci_base`; its calls that the archive does not satisfy are left for
-    /// its loader, and it returns with only those calls.
+    /// `sci_base`. Its calls that the archive does not satisfy are no
+    /// references of its object, so that the linker leaves them as
+    /// placeholders for its loader, and the image keeps them as its calls.
     fn link_freestanding(
         &self,
         image: &mut X86_64CompileResult,
@@ -152,11 +153,26 @@ impl RustPackage {
                 ));
             }
         }
-        fs::write(
-            dir.join("kernel.o"),
-            x86_object_bytes(image, &image.exports, true)?,
-        )
-        .map_err(io)?;
+        let object = if sci_base.is_some() {
+            // The loader supplies the calls that the archive does not. They
+            // stay E8 placeholders in the text and are no references of the
+            // object, so that the linker does not look for them.
+            let loader = image
+                .extern_calls
+                .extract_if(.., |(name, _)| !symbols.contains(name))
+                .collect::<Vec<_>>();
+            let imports = image
+                .externs
+                .extract_if(.., |name| !symbols.contains(name))
+                .collect::<Vec<_>>();
+            let object = x86_object_bytes(image, &image.exports, true)?;
+            image.extern_calls = loader;
+            image.externs = imports;
+            object
+        } else {
+            x86_object_bytes(image, &image.exports, true)?
+        };
+        fs::write(dir.join("kernel.o"), object).map_err(io)?;
         for (index, (name, dep)) in self.manifest.dependencies.iter().enumerate() {
             if sci_base.is_some() || dep.kind.as_deref() != Some("cpp") {
                 continue;
@@ -219,15 +235,6 @@ impl RustPackage {
         };
         let code = section(".text")?;
         let data = section(".data")?;
-        if sci_base.is_some() {
-            // Leave the calls the archive did not satisfy as E8 placeholders
-            // for the SCI loader. Only the ELF linker saw relocations for the
-            // others.
-            let _ = image
-                .extern_calls
-                .extract_if(.., |(name, _)| symbols.contains(name));
-            let _ = image.externs.extract_if(.., |name| symbols.contains(name));
-        }
         self.check_manifest()?;
         Ok((code, data))
     }
