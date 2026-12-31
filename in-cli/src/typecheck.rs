@@ -3851,11 +3851,14 @@ impl TypeChecker {
                     **callee = Expr::Ident(target.into());
                     None
                 }
-                RankedProviders::None => Some(
-                    crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                RankedProviders::None => {
+                    if method == "as_deref" {
+                        eprintln!("DEREF {args:?}");
+                    }
+                    Some(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
                         "no implementation in this module provides method `{method}` for type `{owner}`"
-                    )),
-                ),
+                    )))
+                }
                 RankedProviders::Unique { target, adjustment }
                     if facts.takes_mutable_self(target)
                         && !self.mutable_receiver_place(
