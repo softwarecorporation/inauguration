@@ -52,7 +52,9 @@ cat > "$tmp/docker" <<'SH'
 #!/bin/bash
 case ${!#} in
   info) exit 0 ;;
-  'exit 42') exit "${PROBE:-42}" ;;
+  'exit 42')
+    if [[ $4 == linux/arm64 ]]; then exit "${PROBE64:-42}"; fi
+    exit "${PROBE7:-42}" ;;
   /work/answer-aarch64) exit "${ARM64:-42}" ;;
   /work/answer-armv7) exit "$RESULT" ;;
   *) exit 125 ;;
@@ -63,7 +65,11 @@ chmod +x "$tmp"/{in,uname,cc,nm,docker}
 check() {
   local output status=0
   output=$(PATH="$tmp" IN_BIN="$tmp/in" GATE="$1" RESULT="$2" bash "$tmp/scripts/check-native-$1.sh" 2>&1) || status=$?
-  if [[ $status != "$3" || $output != *"$4"* ]]; then
+  if [[ $output == *skipped* && $output == *'checks passed'* ]]; then
+    echo "unexpected pass after skip: $output" >&2
+    exit 1
+  fi
+  if [[ $status != "$3" || $output != *"$4"* || $output != *"${5:-}"* ]]; then
     printf '%s (%s): expected status %s and %s, got %s: %s\n' "$1" "$2" "$3" "$4" "$status" "$output" >&2
     exit 1
   fi
@@ -75,14 +81,18 @@ check linkable-objects corrupt 1 'invalid object'
 check linkable-objects weak 1 'w missing'
 check linkable-objects strong 1 'U missing'
 check linkable-objects clean 0 'object checks passed'
+unset IN_REQUIRE_ARM_LINUX_RUNTIME PROBE64 PROBE7 ARM64
 ARM64=7 check arm-linux-executables 42 1 'linux/arm64 exit mismatch: 7'
 check arm-linux-executables 7 1 'linux/arm/v7 exit mismatch: 7'
-PROBE=0 check arm-linux-executables 42 1 'probe'
-PROBE=125 check arm-linux-executables 42 1 'probe exit mismatch: 125'
+PROBE64=126 ARM64=7 check arm-linux-executables 42 0 'linux/arm64 skipped (Docker probe status 126)' 'linux/arm/v7 ran'
+PROBE7=125 check arm-linux-executables 7 0 'linux/arm/v7 skipped (Docker probe status 125)' 'linux/arm64 ran'
+PROBE64=0 check arm-linux-executables 7 1 'linux/arm/v7 exit mismatch: 7'
+IN_REQUIRE_ARM_LINUX_RUNTIME=1 PROBE7=126 check arm-linux-executables 42 1 'linux/arm/v7 skipped' 'required'
+IN_REQUIRE_ARM_LINUX_RUNTIME=1 check arm-linux-executables 42 0 'executable checks passed'
 check arm-linux-executables 42 0 'executable checks passed'
 rm "$tmp/docker"
-check arm-linux-executables 42 0 'qemu-aarch64 and Docker unavailable'
-check arm-linux-executables 42 0 'qemu-arm and Docker unavailable'
+check arm-linux-executables 42 0 'linux/arm64 skipped' 'linux/arm/v7 skipped'
+IN_REQUIRE_ARM_LINUX_RUNTIME=1 check arm-linux-executables 42 1 'required'
 cat > "$tmp/qemu-arm" <<'SH'
 #!/bin/sh
 exit "$RESULT"
