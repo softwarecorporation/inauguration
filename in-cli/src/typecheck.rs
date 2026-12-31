@@ -1728,7 +1728,7 @@ impl TypeChecker {
             }
             return ResolvedValue {
                 typ: Some(crate::core_ir::rust_references::shared_str()),
-                c_kind,
+                c_kind: None,
                 values: None,
             };
         }
