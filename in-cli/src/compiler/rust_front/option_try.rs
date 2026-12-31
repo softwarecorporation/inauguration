@@ -16,7 +16,10 @@ pub(super) const STRING_ERROR: &str = "#rust-option-string-error";
 enum Carrier {
     // A constructor can be known to be Some/None before its payload is inferred.
     Owned(Option<Typ>),
-    Borrowed(Typ),
+    Borrowed {
+        payload: Typ,
+        mutable: bool,
+    },
     View(Typ),
     StoredResult(Typ, Typ),
     SuccessRecord(Typ),
@@ -86,7 +89,10 @@ impl Carrier {
             && let Typ::Named(owner) = &reference.referent
             && let Some(payload) = rust_options::payload(owner)
         {
-            Self::Borrowed(payload)
+            Self::Borrowed {
+                payload,
+                mutable: reference.mutable,
+            }
         } else if let Some(referent) = rust_references::view_read_type(typ) {
             Self::View(referent)
         } else {
@@ -1300,7 +1306,7 @@ impl Lowering<'_> {
             Expr::Unary { op, expr } if op == "*" || op == rust_references::VIEW_READ => {
                 // The typed resolver still has to prove that the payload is Copy.
                 return match self.expression(expr, locals) {
-                    Carrier::Borrowed(payload) => Carrier::Owned(Some(payload)),
+                    Carrier::Borrowed { payload, .. } => Carrier::Owned(Some(payload)),
                     Carrier::View(referent) => Carrier::from_type(&referent),
                     _ => Carrier::Other,
                 };
@@ -1532,11 +1538,20 @@ impl Lowering<'_> {
                         // Only a stable shared place can be projected twice.
                         // Test its tag before taking the payload's address.
                         let mut view = None;
-                        if let Expr::Call { callee, args } = value
-                            && matches!(callee.as_ref(), Expr::Ident(id) if crate::core_ir::receiver_name(id) == Some("as_ref"))
-                            && let [place @ Expr::Field { base, name }] = args.as_slice()
-                            && matches!(base.as_ref(), Expr::Ident(id) if id == "self")
-                            && let Some(payload) = self.shared_fields.get(name)
+                        if let Some([place]) = method_args(value, "as_ref")
+                            && let Some(payload) = (match place {
+                                Expr::Field { base, name } if matches!(base.as_ref(), Expr::Ident(id) if id == "self") => {
+                                    self.shared_fields.get(name)
+                                }
+                                Expr::Ident(id) => match locals.get(id) {
+                                    Some(Carrier::Borrowed {
+                                        payload,
+                                        mutable: false,
+                                    }) => Some(payload),
+                                    _ => None,
+                                },
+                                _ => None,
+                            })
                         {
                             view = Some(place.clone());
                             carrier = Carrier::Owned(rust_references::value_type(
