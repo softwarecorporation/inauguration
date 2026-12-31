@@ -655,6 +655,23 @@ func answer() -> Int {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_abstract_receiver() {
+    let (ok, report) = polyglot_report(
+        "abstract.kt",
+        "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("abstract Kotlin class: Counter"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn scalar_compound_assignments_keep_the_previous_value() {
     let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -762,6 +779,24 @@ fn c_family_ascii_character_literals_preserve_values() {
         assert_eq!(report["eval_result"]["Int"], 80, "{file}: {report}");
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_compound_width() {
+    for decl in ["var x: Int", "var x"] {
+        let (ok, report) = polyglot_report(
+            "wrap.kt",
+            &format!("fun answer(): Int {{ {decl} = 2147483647; x += 1; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], -2147483648_i64);
+    }
+    let (ok, report) = polyglot_report(
+        "long.kt",
+        "fun answer(): Long { var x: Long = 2147483647; x += 1; return x }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
 }
 
 #[test]
