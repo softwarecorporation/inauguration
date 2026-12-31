@@ -413,6 +413,16 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                     return None;
                 };
                 let receiver = f.sig.receiver()?;
+                let (_, lifetime) = receiver.reference.as_ref()?;
+                let mut params = f.sig.generics.params.iter();
+                let late_bound = match (lifetime, params.next()) {
+                    (None, None) => true,
+                    (Some(lt), None) => lt.ident == "_",
+                    (Some(lt), Some(syn::GenericParam::Lifetime(param))) => {
+                        param.lifetime == *lt && param.bounds.is_empty() && params.next().is_none()
+                    }
+                    _ => false,
+                };
                 if f.sig.ident != "clone"
                     || !matches!(f.vis, syn::Visibility::Inherited)
                     || f.defaultness.is_some()
@@ -421,10 +431,9 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                     || f.sig.unsafety.is_some()
                     || f.sig.abi.is_some()
                     || f.sig.variadic.is_some()
-                    || !f.sig.generics.params.is_empty()
+                    || !late_bound
                     || f.sig.generics.where_clause.is_some()
                     || f.sig.inputs.len() != 1
-                    || !matches!(receiver.reference, Some((_, None)))
                     || receiver.colon_token.is_some()
                     || type_aliases::attrs_presence(&receiver.attrs) != Presence::Active
                     || receiver.mutability.is_some()

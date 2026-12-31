@@ -364,6 +364,15 @@ fn rust_enum_copy_refuses_unsafe_impl() {
 
 #[test]
 fn rust_enum_copy_requires_a_valid_clone_signature() {
+    for signature in ["fn clone(&'_ self)", "fn clone<'a>(&'a self)"] {
+        let source = format!(
+            "enum Flag {{ On }} impl Clone for Flag {{ {signature} -> Self {{ Flag::On }} }}
+             impl Copy for Flag {{}}
+             impl Flag {{ fn take(self) -> i64 {{ 42 }} fn read(&self) -> i64 {{ self.take() }} }}
+             fn main() -> i64 {{ Flag::On.read() }}"
+        );
+        check_rust_execution_cases(&[(true, &source)]);
+    }
     check_rust_execution_cases(&[(
         false,
         r#"enum Flag { On }
