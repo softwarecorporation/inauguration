@@ -21588,8 +21588,8 @@ core::arch::global_asm!(
     ".globl versioned_hook",
     ".symver versioned_hook, hook@@V1",
     "versioned_hook:",
-    "mov %edi, %eax",
-    "add $41, %eax",
+    "mov eax, edi",
+    "add eax, 41",
     "ret",
 );
 "#;
