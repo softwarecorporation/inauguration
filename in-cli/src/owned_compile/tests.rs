@@ -4881,6 +4881,26 @@ fn rust_format_reads_only_standard_path_display_views() {
 }
 
 #[test]
+fn rust_format_preserves_borrowed_path_closure_results() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn label(input:Option<&Path>)->String{
+                   let path=input.unwrap_or_else(|| Path::new("."));
+                   format!("{}",path.display())
+               }
+               fn main()->i64{if label(None)=="." && label(Some(Path::new("ok")))=="ok"{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"use std::path::Path;
+               fn main()->i64{let fallback=|| -> String {Path::new(".")};let s=fallback();42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (
