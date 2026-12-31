@@ -24,7 +24,10 @@ enum Carrier {
         error: Option<Typ>,
     },
     MappedError,
-    SharedSlice(Typ),
+    SharedSlice {
+        source: Typ,
+        item: Typ,
+    },
     Integer(String),
     Boolean,
     Text(Typ),
@@ -57,7 +60,10 @@ impl Carrier {
         } else if let Some((success, error)) = stored_results::payloads(typ) {
             Self::StoredResult(success, error)
         } else if let Some(item) = rust_options::lookup_view(typ) {
-            Self::SharedSlice(item)
+            Self::SharedSlice {
+                source: typ.clone(),
+                item,
+            }
         } else if let Some(reference) = rust_references::decode(name)
             && let Typ::Named(owner) = &reference.referent
             && let Some(payload) = rust_options::payload(owner)
@@ -509,7 +515,7 @@ fn strip_search(expr: &Expr, locals: &Locals) -> Option<Expr> {
     let [Expr::Ident(slice)] = method_args(iterator, "iter")? else {
         return None;
     };
-    let Carrier::SharedSlice(item) = locals.get(slice)? else {
+    let Carrier::SharedSlice { item, .. } = locals.get(slice)? else {
         return None;
     };
     let [(param, annotation)] = params.as_slice() else {
@@ -570,7 +576,7 @@ fn nonempty_text(expr: &Expr, locals: &Locals) -> Option<Expr> {
     let [Expr::Ident(slice)] = method_args(iter, "iter")? else {
         return None;
     };
-    let Carrier::SharedSlice(item) = locals.get(slice)? else {
+    let Carrier::SharedSlice { item, .. } = locals.get(slice)? else {
         return None;
     };
     let text = rust_references::shared_str();
@@ -773,12 +779,34 @@ impl Lowering<'_> {
         }
         let option = rust_options::typ(payload.clone());
         let inferred = Typ::Generic("_".into());
-        let invocation;
         let value = match body.as_slice() {
-            [Stmt::Return(Some(value))] if expression_only(value) => value,
-            _ if method == "or_else" && params.is_empty() && (ret == &inferred || ret == &option) => {
+            [Stmt::Return(Some(value))] if expression_only(value) => value.clone(),
+            _ if method == "or_else"
+                && params.is_empty()
+                && (ret == &inferred || ret == &option) =>
+            {
                 // `?` returns from the callback, not the caller. Keep an actual
                 // closure call on the None branch and give it its own result.
+                let mut assigned = HashSet::new();
+                for stmt in body {
+                    crate::core_opt::collect_assigned_names(stmt, &mut assigned);
+                }
+                // A shared slice can travel as a normal call argument. It must
+                // never be copied into the scalar closure environment.
+                let mut params = vec![];
+                let mut args = vec![];
+                for name in crate::lower_core::collect_free_vars(body, &[]) {
+                    if let Some(Carrier::SharedSlice { source, .. }) = locals.get(&name) {
+                        if assigned.contains(&name) {
+                            return None;
+                        }
+                        params.push((name.clone(), source.clone()));
+                        args.push(Expr::Ident(name));
+                    }
+                }
+                if args.is_empty() {
+                    return None;
+                }
                 let mut body = body.clone();
                 Lowering {
                     signatures: self.signatures,
@@ -793,14 +821,17 @@ impl Lowering<'_> {
                     check_error: false,
                     in_try_body: false,
                     propagated: None,
-                }.statements(&mut body, &mut locals.clone());
-                invocation = Expr::Call {
+                }
+                .statements(&mut body, &mut locals.clone());
+                Expr::Call {
                     callee: Box::new(Expr::Closure {
-                        params: vec![], ret: option.clone(), body, captures: vec![],
+                        params,
+                        ret: option.clone(),
+                        body,
+                        captures: vec![],
                     }),
-                    args: vec![],
-                };
-                &invocation
+                    args,
+                }
             }
             _ => return None,
         };
@@ -822,15 +853,15 @@ impl Lowering<'_> {
                     && *payload == rust_references::shared_str()
                     && annotation == &inferred
                     && ret == &inferred
-                    && matches!(method_args(value, "strip_prefix")
-                        .or_else(|| method_args(value, "strip_suffix")),
+                    && matches!(method_args(&value, "strip_prefix")
+                        .or_else(|| method_args(&value, "strip_suffix")),
                         Some([Expr::Ident(id), _]) if id == binding);
                 if !matches!(input, Carrier::Integer(_)) && !strips_input {
                     return None;
                 }
                 let mut scope = locals.clone();
                 scope.insert(binding.clone(), input.clone());
-                let mut mapped = value.clone();
+                let mut mapped = value;
                 let actual = self.expression(&mut mapped, &scope);
                 // Check the callback even on None, but run it only on Some.
                 // A same-width map or chain can forward the original None.
@@ -868,7 +899,7 @@ impl Lowering<'_> {
                 )
             }
             ("or_else", []) if ret == &inferred || ret == &option => {
-                let mut fallback = value.clone();
+                let mut fallback = value;
                 self.expression(&mut fallback, locals);
                 (field("tag"), original, fallback)
             }
@@ -878,7 +909,7 @@ impl Lowering<'_> {
                 if annotation != &inferred && annotation != &view {
                     return None;
                 }
-                let mut check = value.clone();
+                let mut check = value;
                 deref_filter_methods(&mut check, binding, payload);
                 let mut scope = locals.clone();
                 scope.insert(binding.clone(), Carrier::from_type(&view));
@@ -1152,7 +1183,7 @@ impl Lowering<'_> {
                 self.expression(arg, locals);
             }
             return match (owner, method) {
-                (Carrier::Text(_) | Carrier::SharedSlice(_), "len") if rest.is_empty() => {
+                (Carrier::Text(_) | Carrier::SharedSlice { .. }, "len") if rest.is_empty() => {
                     // The length intrinsics return a machine word. Preserve
                     // usize for the scoped operand check after method lookup.
                     *expr = Expr::Unary {
@@ -1161,7 +1192,7 @@ impl Lowering<'_> {
                     };
                     Carrier::Integer("#rust-integer-usize".into())
                 }
-                (Carrier::SharedSlice(item), "get" | "first") => Carrier::Owned(Some(item)),
+                (Carrier::SharedSlice { item, .. }, "get" | "first") => Carrier::Owned(Some(item)),
                 (Carrier::Text(_), "find") if rest.len() == 1 => {
                     Carrier::Owned(Some(Typ::Named("#rust-integer-usize".into())))
                 }
@@ -1828,7 +1859,7 @@ impl Lowering<'_> {
                     let mut scope = locals.clone();
                     if let LoopKind::For { binding } = kind {
                         let item = match source {
-                            Some(Carrier::SharedSlice(item)) => Carrier::from_type(&item),
+                            Some(Carrier::SharedSlice { item, .. }) => Carrier::from_type(&item),
                             _ => Carrier::Other,
                         };
                         scope.insert(binding.clone(), item);

@@ -4900,17 +4900,21 @@ fn rust_format_displays_buffers_from_borrowed_text() {
 }
 
 #[test]
-fn rust_first_propagates_borrowed_and_cloned_optional_elements() {
-    check_rust_execution_cases(&[
-        (
-            true,
-            r#"fn read(items:&[Option<i64>], prior:Option<i64>)->Option<i64>{
+fn rust_first_propagates_in_or_else_callback() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(items:&[Option<i64>], prior:Option<i64>)->Option<i64>{
                   let result=prior.or_else(||{let n=items.first()?.as_ref()?;Some(*n)});
                   Some(result.unwrap_or(7))
                }
                fn score(items:&[Option<i64>],prior:Option<i64>)->i64{match read(items,prior){Some(n)=>n,None=>1}}
                fn main()->i64{let a:Option<i64>=Some(30);score(&[a],None)+score(&[],None)+score(&[],Some(5))}"#,
-        ),
+    )]);
+}
+
+#[test]
+fn rust_first_propagates_cloned_optional_enums() {
+    check_rust_execution_cases(&[
         (
             true,
             r#"#[derive(Clone)] enum Item { Empty, Number(i64) }
@@ -4924,12 +4928,22 @@ fn rust_first_propagates_borrowed_and_cloned_optional_elements() {
                fn read(items:&[Option<Item>])->Option<i64>{let n=items.first()?.clone()?;match n{Item::Number(i)=>Some(i),_=>None}}
                fn main()->i64{let a:Option<Item>=Some(Item::Number(42));match read(&[a]){Some(n)=>n,None=>1}}"#,
         ),
-        (
-            true,
-            r#"fn read(items:&[Option<i64>])->Option<i64>{let mut n=0;for item in items{let value=item.as_ref()?;n+=*value;}Some(n)}
+    ]);
+}
+
+#[test]
+fn rust_first_propagates_optional_elements_in_iteration() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(items:&[Option<i64>])->Option<i64>{let mut n=0;for item in items{let value=item.as_ref()?;n+=*value;}Some(n)}
                fn score(items:&[Option<i64>])->i64{match read(items){Some(n)=>n,None=>5}}
                fn main()->i64{let a:Option<i64>=Some(37);let b:Option<i64>=None;score(&[a])+score(&[a,b])}"#,
-        ),
+    )]);
+}
+
+#[test]
+fn rust_first_propagates_borrowed_and_cloned_optional_elements() {
+    check_rust_execution_cases(&[
         (
             true,
             r#"fn read(items:&[Option<i64>])->Option<i64>{let n=items.first()?.as_ref()?;Some(*n+1)}
