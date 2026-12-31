@@ -425,7 +425,7 @@ fn expression(
                 )? {
                     return Ok(false);
                 }
-                let Some((_, typ)) = signature.params.get(index) else {
+                let Some((parameter, typ)) = signature.params.get(index) else {
                     continue;
                 };
                 if let Some(mutable) = array_borrow(typ)
@@ -453,12 +453,8 @@ fn expression(
                 }
                 // A by-value argument moves at its evaluation point. Later
                 // arguments in the same call see the updated binding state.
-                if let Expr::Ident(binding) = arg
-                    && state.types.get(binding) == Some(typ)
-                    && consumes_value(typ, context.facts)
-                {
-                    state.access(binding, None, true);
-                    state.flow.unreadable.insert(binding.clone());
+                if consumes_value(typ, context.facts) {
+                    state.transfer(parameter, None, arg, false, context.facts);
                 }
             }
             // An implicit mutable receiver is activated after its arguments.
@@ -1477,6 +1473,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("moved or uninitialized `s`"), "{error}");
+    }
+
+    #[test]
+    fn consuming_arguments_move_the_selected_result() {
+        for argument in [
+            "if flag { s } else { t }",
+            "match flag { true => s, false => t }",
+            "{ s }",
+        ] {
+            let check = |reset: &str| {
+                rust_contract(&format!(
+                    r#"fn take(value:String) {{}}
+                       fn apply(flag:bool, mut s:String, t:String)->i64 {{
+                           take({argument}); {reset} s.len() as i64
+                       }}"#
+                ))
+            };
+            check(r#"s=String::from("new");"#).unwrap();
+            let error = check("").unwrap_err();
+            assert!(
+                error.contains("moved or uninitialized `s`"),
+                "{argument}: {error}"
+            );
+        }
     }
 
     fn function(name: &str, body: Vec<Stmt>) -> Decl {
