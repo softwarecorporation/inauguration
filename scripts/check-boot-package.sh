@@ -386,3 +386,89 @@ fn kernel-entry(x: Int) -> Int { return report(x); }
 EOF
 if build > "$tmp/error" 2>&1; then echo "boot_guest_import: unexpectedly linked" >&2; exit 1; fi
 grep -F 'host_hook' "$tmp/error"
+
+# Two hooks with seven and eight integer arguments place their last argument
+# on the stack. The stubs of their imports must move that argument to the
+# place where the provider reads it, and every other argument must arrive.
+# The providers weigh the arguments unequally, so a misplaced argument shows.
+cat > "$tmp/adder/src/lib.rs" <<'RUST'
+#![no_std]
+extern "C" {
+    #[link_name = "wide-hook-7"]
+    fn loader_hook7(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64;
+    #[link_name = "wide-hook-8"]
+    fn loader_hook8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64;
+}
+#[no_mangle]
+pub extern "C" fn report(x: i64) -> i64 {
+    unsafe {
+        let seven = loader_hook7(1, 2, 3, 4, 5, 6, x);
+        let eight = loader_hook8(10, 20, 30, 40, 50, 60, 70, x);
+        seven + eight - 14 * x - 598
+    }
+}
+RUST
+cat > "$tmp/wide.in" <<'IN'
+extern c fn wide-hook-7(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int;
+extern c fn wide-hook-8(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int;
+extern c fn report(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return report(x); }
+IN
+# The first answers a+b+c+d+e+f+7g. The second answers 8h+7g+f+e.
+cat > "$tmp/provider7.asm" <<'ASM'
+bits 64
+mov rax, rdi
+add rax, rsi
+add rax, rdx
+add rax, rcx
+add rax, r8
+add rax, r9
+mov r10, [rsp+16]
+imul r10, r10, 7
+add rax, r10
+ret
+ASM
+cat > "$tmp/provider8.asm" <<'ASM'
+bits 64
+mov rax, [rsp+24]
+imul rax, rax, 8
+mov r10, [rsp+16]
+imul r10, r10, 7
+add rax, r10
+add rax, r9
+add rax, r8
+ret
+ASM
+nasm -f bin "$tmp/provider7.asm" -o "$tmp/provider7.bin"
+nasm -f bin "$tmp/provider8.asm" -o "$tmp/provider8.bin"
+rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+"$IN" compile --path "$tmp/wide.in" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/wide.sci"
+python3 - "$tmp/wide.sci" "$tmp/trampoline" "$tmp/provider7.bin" "$tmp/provider8.bin" <<'PYTHON'
+import struct, subprocess, sys
+image = bytearray(open(sys.argv[1], 'rb').read())
+magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+def records(offset, count):
+    for i in range(count):
+        name, site = struct.unpack_from('<QQ', image, offset + 16*i)
+        yield image[name:image.index(b'\0', name)], site
+assert sorted(records(exports, ne)) == [(b'kernel-entry', 0)], ne
+sites = dict(records(imports, ni))
+assert sorted(sites) == [b'wide-hook-7', b'wide-hook-8'], sites
+# Play the loader: each provider follows the image, which starts at its base.
+at = entry - 64 + len(image)
+for name, path in [(b'wide-hook-7', sys.argv[3]), (b'wide-hook-8', sys.argv[4])]:
+    site = sites[name]
+    assert image[64+site] == 0xe8, (name, site)
+    code = open(path, 'rb').read()
+    struct.pack_into('<i', image, 65+site, at - (entry + site) - 5)
+    at += len(code)
+    image += code
+open(sys.argv[1] + '.elf', 'wb').write(open(sys.argv[2], 'rb').read() + image[64:])
+guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1] + '.elf', '-m', '32M',
+    '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
+    '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
+assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
+print('QEMU: the stubs of imports with seven and eight arguments forward every argument')
+PYTHON

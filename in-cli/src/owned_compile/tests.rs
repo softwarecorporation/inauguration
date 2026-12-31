@@ -21533,6 +21533,106 @@ fn sci_package_refuses_a_rust_call_to_a_declaration_of_other_types() {
     );
 }
 
+#[test]
+fn sci_package_imports_a_rust_call_under_a_mangled_link_name() {
+    // The linker reports a symbol it can demangle under its demangled name,
+    // unless it is told not to. The link name is the name of the import.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"_Z11tagged_hookl\"]\n    fn tagged_hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_hook(x) }\n}\n";
+    let program = "extern c fn _Z11tagged_hookl(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-mangled", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["_Z11tagged_hookl".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
+    // A folder of the package carries the wording of the report of the linker
+    // in its name. Only the symbol of a diagnostic names an import.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest(
+        "sci-guest-path/undefined reference to `bogus`",
+        &[("guest", guest)],
+        program,
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged-report".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_binds_a_call_to_the_default_version_of_a_symbol() {
+    // A crate defines a symbol under a version that is the default one. The
+    // linker binds a call to the name without the version to it.
+    let guest = r#"#![no_std]
+core::arch::global_asm!(
+    ".globl versioned_hook",
+    ".symver versioned_hook, hook@@V1",
+    "versioned_hook:",
+    "mov %edi, %eax",
+    "add $41, %eax",
+    "ret",
+);
+"#;
+    let program =
+        "extern c fn hook(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return hook(x); }\n";
+    let Some(image) = compile_guest("sci-guest-versioned", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The archive defines the function. The image imports nothing.
+    assert_eq!(sci_names(&image, imports, imported), Vec::<String>::new());
+}
+
+#[test]
+fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
+    // Seven integer arguments place the seventh on the stack. A stub that
+    // returns through a call must keep a frame to move that argument to
+    // where the provider reads it.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"wide-hook\"]\n    fn wide_hook(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { wide_hook(1, 2, 3, 4, 5, 6, x) }\n}\n";
+    let program = "extern c fn wide-hook(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-wide", &[("guest", guest)], program).unwrap() else {
+        return;
+    };
+    let [_, _, _, _, _, _, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["wide-hook".to_owned()]
+    );
+    let [site] = sci_sites(&image, imports, imported)[..] else {
+        panic!("one import record");
+    };
+    let site = site as usize;
+    assert_eq!(image[64 + site], 0xE8);
+    // The stub restores its frame before it returns, instead of only
+    // popping the register of the frame.
+    assert_eq!(&image[69 + site..74 + site], [0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table
