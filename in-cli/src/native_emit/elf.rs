@@ -1102,6 +1102,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn roundtrip_answer_code_layout() {
+        use std::os::unix::fs::DirBuilderExt;
+
         let code = vec![
             0x48, 0xC7, 0xC0, 0x3C, 0x00, 0x00, 0x00, 0x48, 0xC7, 0xC7, 0x2A, 0x00, 0x00, 0x00,
             0x0F, 0x05,
@@ -1110,17 +1112,15 @@ mod tests {
             code,
             entry_offset: 0,
         };
-        let path = std::path::PathBuf::from("/tmp/inauguration-elf-roundtrip");
+        let dir = std::env::temp_dir().join(format!("inauguration-elf-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("answer");
         let mut out = Vec::new();
         write_executable(&exe, &mut out);
-        std::fs::write(&path, &out).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let status = std::process::Command::new(&path).status().expect("run");
-        match status.code() {
-            Some(42) => {}
-            other => panic!("unexpected native exit {other:?}"),
-        }
-        let _ = std::fs::remove_file(path);
+        crate::native_emit::write_executable_file(&path, &out).unwrap();
+        let status = std::process::Command::new(&path).status();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(status.expect("run").code(), Some(42));
     }
 }
