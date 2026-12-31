@@ -53,9 +53,13 @@ pub(super) fn standard_trait(
                     .map(|(_, alias)| alias)
                     .unwrap_or(&value.ident)
                     .to_string();
-                let external = (value.ident == "std" || value.ident == "core")
+                let external = (type_aliases::item_presence(item)
+                    == type_aliases::Presence::Active
+                    && (value.ident == "std" || value.ident == "core"))
                     .then(|| value.ident.to_string());
-                let import = external.as_ref().map(|name| (vec![name.clone()], true));
+                // Resolve the binding itself in the extern prelude. A renamed
+                // `extern crate std` does not make `std` available by name.
+                let import = external.as_ref().map(|_| (vec![alias.clone()], true));
                 // Duplicate imports are ambiguous even if a later extern crate
                 // happens to have a standard-looking spelling.
                 if external_aliases.insert(alias.clone(), external).is_some() {
@@ -86,17 +90,23 @@ pub(super) fn standard_trait(
         let Some(first) = parts.first() else {
             return false;
         };
-        if absolute {
-            if let Some(root) = external_aliases.get(first) {
-                if imports.get(first).is_some_and(Option::is_none) {
-                    return false;
-                }
-                let Some(root) = root else {
-                    return false;
-                };
-                parts[0] = root.clone();
+        let frame = type_aliases::current();
+        let local_extern = !absolute || frame.as_ref().is_none_or(|f| f.at_crate_root());
+        if local_extern && external_aliases.contains_key(first) {
+            if !absolute && shadowed.contains(first) {
+                return false;
             }
-        } else {
+            if imports.get(first).is_some_and(Option::is_none) {
+                return false;
+            }
+            let Some(root) = &external_aliases[first] else {
+                return false;
+            };
+            return parts.len() == 3
+                && matches!(root.as_str(), "core" | "std")
+                && parts[1] == module
+                && parts[2] == trait_name;
+        } else if !absolute {
             if shadowed.contains(first) {
                 return false;
             }
@@ -119,10 +129,22 @@ pub(super) fn standard_trait(
         if !absolute && glob_import {
             return false;
         }
-        return parts.len() == 3
-            && matches!(parts[0].as_str(), "std" | "core")
-            && parts[1] == module
-            && parts[2] == trait_name;
+        let available = if let Some(frame) = frame {
+            matches!(frame.extern_prelude(first), Some("core" | "std"))
+        } else {
+            match parts[0].as_str() {
+                "core" => !file
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("no_core")),
+                "std" => !file
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("no_std") || attr.path().is_ident("no_core")),
+                _ => false,
+            }
+        };
+        return available && parts.len() == 3 && parts[1] == module && parts[2] == trait_name;
     }
 }
 
