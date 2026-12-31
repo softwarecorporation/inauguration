@@ -6408,8 +6408,13 @@ impl TypeChecker {
                     .or_else(|| {
                         // A string literal and borrowed text share storage. When
                         // any arm yields borrowed text, the result is that.
+                        // An arm whose type is unknown is never taken for text.
                         live.iter()
-                            .all(|typ| *typ == Typ::String || crate::core_ir::string_view(typ))
+                            .all(|typ| {
+                                typ.as_ref().is_some_and(|typ| {
+                                    *typ == Typ::String || crate::core_ir::string_view(typ)
+                                })
+                            })
                             .then(crate::core_ir::rust_references::shared_str)
                     })
                     .or_else(|| crate::core_ir::match_value_type(arms, types))
