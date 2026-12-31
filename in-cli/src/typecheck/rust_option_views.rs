@@ -2,8 +2,8 @@
 //! This is intentionally stricter than Rust's general lifetime and move rules.
 use super::{Facts, TypeChecker};
 use crate::core_ir::{
-    BORROW, Decl, Expr, METHOD_MUTABLE_PLACE, METHOD_PREFIX, Stmt, Typ, receiver_name,
-    rust_options, rust_references, tuples,
+    BORROW, Decl, Expr, METHOD_MUTABLE_PLACE, METHOD_PREFIX, RUST_CHAR_PATTERN, Stmt, Typ,
+    receiver_name, rust_options, rust_references, tuples,
 };
 use crate::core_opt::{
     collect_assigned_names, expr_has_effects, map_decl_exprs_mut, map_stmt_exprs_mut,
@@ -133,7 +133,14 @@ fn permit(
                 pending.push(fallback);
             }
             (Some("unwrap_or"), [receiver, fallback]) => {
-                if let Some(text) = rust_options::strip_receiver(receiver) {
+                if let Expr::Call { callee, args } = receiver
+                    && let Expr::Ident(method) = callee.as_ref()
+                    && matches!(
+                        receiver_name(method).or_else(|| method.strip_prefix(RUST_CHAR_PATTERN)),
+                        Some("strip_prefix" | "strip_suffix")
+                    )
+                    && let [text, _] = args.as_slice()
+                {
                     // The pattern is not part of the result. Both possible text
                     // values must live through the consumer or come from its inputs.
                     let live =
@@ -377,6 +384,12 @@ fn prepare_body(
     if !candidate {
         return None;
     }
+    let is_strip = |method: &str| {
+        matches!(
+            receiver_name(method).or_else(|| method.strip_prefix(RUST_CHAR_PATTERN)),
+            Some("strip_prefix" | "strip_suffix")
+        )
+    };
     let mut env: HashMap<_, _> = params.iter().cloned().collect();
     let mut matched = Vec::new();
     let checker = TypeChecker::new();
@@ -446,8 +459,10 @@ fn prepare_body(
                         }
                     }
                 } else if receiver_name(name) == Some("unwrap_or")
-                    && let Some(Expr::Ident(root)) =
-                        args.first().and_then(rust_options::strip_receiver)
+                    && let Some(Expr::Call { callee, args }) = args.first()
+                    && let Expr::Ident(method) = callee.as_ref()
+                    && is_strip(method)
+                    && let [Expr::Ident(root), _] = args.as_slice()
                     && env.get(root) == Some(&Typ::String)
                 {
                     reads.get_mut(root).expect("postorder strip receiver").1 += 1;
@@ -581,10 +596,10 @@ fn prepare_body(
             && reads[id].0 == *count
             && let Expr::Call { callee, args } = value
             && matches!(callee.as_ref(), Expr::Ident(name) if receiver_name(name) == Some("unwrap_or"))
-            && args
-                .first()
-                .and_then(rust_options::strip_receiver)
-                .is_some()
+            && let Some(Expr::Call { callee, args }) = args.first()
+            && let Expr::Ident(method) = callee.as_ref()
+            && is_strip(method)
+            && args.len() == 2
         {
             permit(value, None, &stable, sources);
         }

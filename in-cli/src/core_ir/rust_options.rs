@@ -376,20 +376,6 @@ pub(crate) fn split_pair() -> Typ {
     ])
 }
 
-pub(crate) fn strip_receiver(expr: &Expr) -> Option<&Expr> {
-    let Expr::Call { callee, args } = expr else {
-        return None;
-    };
-    let Expr::Ident(name) = callee.as_ref() else {
-        return None;
-    };
-    let method = super::receiver_name(name).or_else(|| name.strip_prefix(super::RUST_CHAR_PATTERN));
-    match (method, args.as_slice()) {
-        (Some("strip_prefix" | "strip_suffix"), [text, _]) => Some(text),
-        _ => None,
-    }
-}
-
 /// Stage both arguments in source order. Only a matching pattern proves the
 /// byte offset is in bounds and falls on a UTF-8 boundary.
 pub(crate) fn strip_str(prefix: bool, text: Expr, pattern: Expr) -> (Expr, Typ) {

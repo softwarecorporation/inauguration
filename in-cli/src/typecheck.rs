@@ -2694,12 +2694,16 @@ impl TypeChecker {
         // `unwrap_or` consumes its permission during generic inference. Resolve
         // a concrete strip receiver in that pass so it sees Option<&str>.
         // Defer unknown patterns until after generic specialization.
-        if (matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
-            || policy == ResolvePolicy::RustGenericArguments
-                && rust_options::strip_receiver(expr).is_some()
-                && matches!(resolved_arguments.as_deref(), Some([_, Some(pattern)]) if crate::core_ir::string_view(pattern)))
-            && let Expr::Call { callee, args } = expr
+        if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
+            && (matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+                || policy == ResolvePolicy::RustGenericArguments
+                    && matches!(
+                        crate::core_ir::receiver_name(name)
+                            .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
+                        Some("strip_prefix" | "strip_suffix")
+                    )
+                    && matches!(resolved_arguments.as_deref(), Some([_, Some(pattern)]) if crate::core_ir::string_view(pattern)))
         {
             use crate::core_ir::{
                 self, rust_arrays, rust_references, type_proofs::ResolutionFailure,

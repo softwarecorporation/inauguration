@@ -2798,20 +2798,32 @@ fn mark_option_reborrow(
     let Expr::Ident(name) = callee.as_mut() else {
         return;
     };
-    let receiver = match (crate::core_ir::receiver_name(name), args.as_slice()) {
-        (Some("unwrap_or"), [receiver, _]) => receiver,
-        (Some("trim"), [inner]) => {
-            let Some([receiver, _]) = option_try::method_args(inner, "unwrap_or") else {
-                return;
-            };
-            receiver
-        }
-        _ => return,
+    let (method, operands) = if crate::core_ir::receiver_name(name) == Some("trim") {
+        let [Expr::Call { callee, args }] = args.as_slice() else {
+            return;
+        };
+        let Expr::Ident(inner) = callee.as_ref() else {
+            return;
+        };
+        (inner.as_str(), args.as_slice())
+    } else {
+        (name.as_str(), args.as_slice())
     };
-    if *ret != crate::core_ir::rust_references::shared_str()
-        || (crate::core_ir::rust_options::strip_receiver(receiver).is_none()
-            && option_try::method_args(receiver, "as_deref").is_none()
-            && option_try::method_args(receiver, "or").is_none())
+    let [Expr::Call { callee, args }, _] = operands else {
+        return;
+    };
+    let Expr::Ident(source) = callee.as_ref() else {
+        return;
+    };
+    let source_method = crate::core_ir::receiver_name(source);
+    let strip = args.len() == 2
+        && matches!(
+            source_method.or_else(|| source.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
+            Some("strip_prefix" | "strip_suffix")
+        );
+    if crate::core_ir::receiver_name(method) != Some("unwrap_or")
+        || *ret != crate::core_ir::rust_references::shared_str()
+        || !(matches!(source_method, Some("as_deref" | "or")) || strip)
     {
         return;
     }
