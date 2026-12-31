@@ -381,6 +381,20 @@ fn expression(
     state: &mut State,
     context: &CompletionContext<'_, '_>,
     owner: &str,
+    loop_control: Option<&mut LoopControl<'_>>,
+    memo: &mut LoopMemo,
+) -> Result<bool, String> {
+    expression_result(value, None, state, context, owner, loop_control, memo)
+}
+
+// Only result positions inherit the consuming parameter. Move each result
+// before joining the loans of mutually exclusive branches.
+fn expression_result(
+    value: &Expr,
+    consume: Option<&Typ>,
+    state: &mut State,
+    context: &CompletionContext<'_, '_>,
+    owner: &str,
     mut loop_control: Option<&mut LoopControl<'_>>,
     memo: &mut LoopMemo,
 ) -> Result<bool, String> {
@@ -431,8 +445,10 @@ fn expression(
                         ));
                     }
                 }
-                if !expression(
+                let parameter = signature.params.get(index).map(|(_, typ)| typ);
+                if !expression_result(
                     arg,
+                    parameter.filter(|typ| consumes_value(typ, context.facts)),
                     state,
                     context,
                     owner,
@@ -441,7 +457,7 @@ fn expression(
                 )? {
                     return Ok(false);
                 }
-                let Some((_, typ)) = signature.params.get(index) else {
+                let Some(typ) = parameter else {
                     continue;
                 };
                 if let Some(mutable) = array_borrow(typ)
@@ -466,11 +482,6 @@ fn expression(
                         }
                         borrowed.insert(place.to_owned());
                     }
-                }
-                // A by-value argument moves at its evaluation point. Later
-                // arguments in the same call see the updated binding state.
-                if consumes_value(typ, context.facts) {
-                    state.transfer(None, Some(typ), arg, false, context.facts);
                 }
             }
             // An implicit mutable receiver is activated after its arguments.
@@ -497,7 +508,15 @@ fn expression(
                 return Ok(false);
             }
             if let Some(value) = result
-                && !expression(value, &mut inner, context, owner, loop_control, memo)?
+                && !expression_result(
+                    value,
+                    consume,
+                    &mut inner,
+                    context,
+                    owner,
+                    loop_control,
+                    memo,
+                )?
             {
                 return Ok(false);
             }
@@ -523,8 +542,9 @@ fn expression(
             let right_live = truth != Some(true);
             let mut left = state.clone();
             let mut right = state.clone();
-            let left_normal = expression(
+            let left_normal = expression_result(
                 then_expr,
+                consume,
                 &mut left,
                 context,
                 owner,
@@ -535,8 +555,9 @@ fn expression(
                 },
                 memo,
             )?;
-            let right_normal = expression(
+            let right_normal = expression_result(
                 else_expr,
+                consume,
                 &mut right,
                 context,
                 owner,
@@ -616,8 +637,9 @@ fn expression(
                     state.flow.merge(&branch.flow, &state.types);
                 }
                 if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
-                    && expression(
+                    && expression_result(
                         &arm.value,
+                        consume,
                         &mut branch,
                         context,
                         owner,
@@ -672,7 +694,11 @@ fn expression(
             }
         }
     }
-    Ok(completion_expr(value, &state.types, context).has(Completion::NORMAL))
+    let normal = completion_expr(value, &state.types, context).has(Completion::NORMAL);
+    if normal && consume.is_some() {
+        state.transfer(None, consume, value, false, context.facts);
+    }
+    Ok(normal)
 }
 /// The state inside a match arm. A binding of the pattern is initialized by
 /// the match itself. Its type comes from the scrutinee when the engine knows
@@ -1514,6 +1540,24 @@ mod tests {
                 error.contains("moved or uninitialized `s`"),
                 "{argument}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn consuming_branches_move_only_the_unborrowed_string() {
+        for argument in [
+            "if flag { t } else { r = &t; s }",
+            "{ match flag { true => t, false => { r = &t; s } } }",
+        ] {
+            rust_contract(&format!(
+                "fn take(value: String) {{}}
+                 fn apply(flag: bool, s: String, t: String) -> i64 {{
+                     let mut r = &s;
+                     take({argument});
+                     r.len() as i64
+                 }}"
+            ))
+            .unwrap();
         }
     }
 
