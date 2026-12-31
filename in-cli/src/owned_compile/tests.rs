@@ -20700,10 +20700,14 @@ fn hosted_link_refuses_a_symbol_that_two_versions_of_one_package_define() {
     let error = package
         .link(&request, &lock, &folder.join("demo"), false, &report)
         .expect_err("a binding cannot choose between two versions of one package");
+    // The message carries the identifier of each package as Cargo writes it,
+    // which holds the folder and the version of a package of a path.
     assert!(
         error.contains("`shared` is defined by")
-            && error.contains("shared@0.1.0")
-            && error.contains("shared@0.2.0"),
+            && error.contains("/old#")
+            && error.contains("0.1.0")
+            && error.contains("/new#")
+            && error.contains("0.2.0"),
         "{error}"
     );
     fs::remove_dir_all(folder).unwrap();

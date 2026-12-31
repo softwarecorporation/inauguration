@@ -666,8 +666,9 @@ fn artifact_symbols(messages: &[u8], macho: bool) -> Vec<(String, BTreeSet<Strin
             }
         }
         if !symbols.is_empty() {
-            let name = id.rsplit('#').next().unwrap_or(id);
-            providers.push((name.to_owned(), symbols));
+            // The identifier of a package in Cargo names the package and its
+            // version as Cargo writes them, which differs between sources.
+            providers.push((id.to_owned(), symbols));
         }
     }
     providers
