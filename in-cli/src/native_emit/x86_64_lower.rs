@@ -6259,8 +6259,14 @@ fn lower_shared_slice(
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
     use x86_64 as x;
-    let view = scalar_expr_type(&args[0], ctx)
-        .and_then(|base| crate::core_ir::rust_arrays::slice_type(op, base))
+    let base = scalar_expr_type(&args[0], ctx).ok_or("x86_64-lower: unknown slice receiver")?;
+    // Copying one word per element is valid only for proven record pointers.
+    if op == crate::core_ir::rust_arrays::RECORD_ITER_SLICE
+        && record_array_fields(ctx.structs, &base)?.is_none()
+    {
+        return Err("x86_64-lower: shared range requires record slots".into());
+    }
+    let view = crate::core_ir::rust_arrays::slice_type(op, base)
         .ok_or("x86_64-lower: unsupported Rust slice receiver")?;
     if matches!(&view, Typ::Vector(item) if **item == Typ::String) {
         return Err("x86_64-lower: slice to_vec needs owned String copies".into());
