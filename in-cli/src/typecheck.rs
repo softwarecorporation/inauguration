@@ -2834,10 +2834,35 @@ impl TypeChecker {
                 };
             }
             let hex = name == crate::compiler::rust_front::FORMAT_HEX;
-            if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
+            if name == rust_references::PATH_VIEW {
+                if matches!(resolved_arguments.as_deref(), Some([Some(source)]) if *source == rust_references::shared_str())
+                {
+                    *expr = Expr::Unary {
+                        op: rust_references::PATH_VIEW.into(),
+                        expr: Box::new(args.remove(0)),
+                    };
+                } else {
+                    *name =
+                        ResolutionFailure::unsupported_symbol("Path::new requires a proven &str");
+                }
+            } else if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.
                 if !hex
+                    && let [Expr::Call { callee, args: operands }] = args.as_mut_slice()
+                    && matches!(callee.as_ref(), Expr::Ident(n) if core_ir::receiver_name(n) == Some("display"))
+                    && let [path] = operands.as_mut_slice()
+                    && let Some(receiver) = self.expr_type(path, facts, env)
+                    && let Typ::Named(owner) = &receiver
+                    && (owner == core_ir::source_types::PATH_BUF
+                        || rust_references::decode(owner).is_some_and(|r| {
+                            r.runtime == Typ::String && matches!(r.referent, Typ::Named(n) if core_ir::source_types::is_path(&n))
+                        }))
+                    && !competing_text_method(&receiver, "display")
+                {
+                    // Only this immediate Display adapter borrows the UTF-8 carrier.
+                    *expr = std::mem::replace(path, Expr::UnitLit);
+                } else if !hex
                     && matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
                 {
                     *expr = args.remove(0);
@@ -6571,6 +6596,12 @@ impl TypeChecker {
             }
             Expr::Unary { op, expr, .. } => match op.as_str() {
                 crate::core_ir::rust_references::STRING_SUCCESS => Some(Typ::String),
+                crate::core_ir::rust_references::PATH_VIEW => {
+                    crate::core_ir::rust_references::value_type(
+                        crate::core_ir::rust_references::SHARED_VALUE,
+                        Typ::Named(crate::core_ir::source_types::PATH.into()),
+                    )
+                }
                 // Preserve the complement diagnostic instead of mistaking
                 // an invalid operand for the source of a borrowed string.
                 "complement" => self

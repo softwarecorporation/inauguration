@@ -4582,6 +4582,31 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
 }
 
 #[test]
+fn rust_format_reads_only_standard_path_display_views() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main()->i64{let p=std::path::Path::new("a");if format!("{}",p.display())=="a" {42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"use std::path::Path as FilePath;
+               fn label(path:&FilePath)->String{format!("file:{}",path.display())}
+               fn main()->i64{if label(FilePath::new("λ//b"))=="file:λ//b" {42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{p}");42}"#,
+        ),
+        (
+            false,
+            r#"struct Path{n:usize} impl Path{fn display(&self)->&Self{self}}
+               fn main()->i64{let p=Path{n:1};let s=format!("{}",p.display());42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (
