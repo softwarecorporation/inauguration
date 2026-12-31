@@ -4891,6 +4891,15 @@ fn rust_format_survives_standard_thread_local_and_same_named_function() {
 }
 
 #[test]
+fn rust_format_refuses_unchecked_thread_local_initializer() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"thread_local! { static N: String = format!("{missing}"); }
+           fn main()->i64{let n=42usize;if format!("n={n}")=="n=42"{42}else{0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_format_path_requires_proven_borrowed_text() {
     check_rust_execution_cases(&[
         (
