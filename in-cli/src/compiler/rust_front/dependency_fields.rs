@@ -158,25 +158,35 @@ pub(crate) fn read(
         // The invocation's spelling selects candidates, never the field types.
         // Only the existing lexical expander's output supplies a declaration.
         let mut unresolved_macros = false;
+        let mut pending = Vec::new();
         for item in file.items {
             match &item {
                 Item::Struct(s) if s.ident == original => definitions.push(item),
-                Item::Macro(m) if m.mac.path.is_ident("macro_rules") => definitions.push(item),
-                Item::Macro(m)
-                    if syn::parse2::<syn::ItemStruct>(m.mac.tokens.clone())
-                        .is_ok_and(|s| s.ident == original) =>
-                {
-                    // A skipped child may have shadowed an inherited definition.
-                    if unresolved_macros && item_presence(&item) != Presence::Inactive {
-                        return None;
+                Item::Macro(m) if item_presence(&item) != Presence::Inactive => {
+                    // Earlier invocations can install a new definition of the
+                    // owner macro. Expand the prefix in lexical order.
+                    let candidate = !m.mac.path.is_ident("macro_rules")
+                        && syn::parse2::<syn::ItemStruct>(m.mac.tokens.clone())
+                            .is_ok_and(|s| s.ident == original);
+                    pending.push(item);
+                    if candidate {
+                        if unresolved_macros {
+                            return None;
+                        }
+                        definitions.append(&mut pending);
                     }
-                    definitions.push(item);
                 }
                 _ => unresolved_macros |= may_export_macros(&item),
             }
         }
         file.items = definitions;
         item_macros::expand(&mut file).ok()?;
+        if file.items.iter().any(|item| {
+            matches!(item, Item::Macro(m) if !m.mac.path.is_ident("macro_rules")
+                && item_presence(item) != Presence::Inactive)
+        }) {
+            return None;
+        }
         let mut candidates = file.items.iter().filter_map(|item| match item {
             Item::Struct(s) if s.ident == original && item_presence(item) != Presence::Inactive => {
                 Some(s)
@@ -320,7 +330,7 @@ fn shadowed_box_roots_do_not_supply_field_evidence() {
 }
 
 #[test]
-fn child_macro_use_can_shadow_an_inherited_owner_macro() {
+fn child_imports_and_invocations_can_shadow_an_inherited_owner_macro() {
     use std::fs;
     let dir = std::env::temp_dir().join(format!("in-field-macros-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -341,6 +351,14 @@ fn child_macro_use_can_shadow_an_inherited_owner_macro() {
     fs::write(&model, format!("{invocation} {child}")).unwrap();
     assert_eq!(lookup().unwrap()["node"], Typ::Named("dep::Leaf".into()));
     fs::write(&model, format!("{child} {invocation}")).unwrap();
+    assert!(lookup().is_none_or(|fields| !fields.contains_key("node")));
+    let install = "macro_rules! install { () => {
+        macro_rules! declare { (pub struct Owner { pub node: Leaf }) => {
+            pub struct Owner { node: Leaf }
+        } }
+    } }
+    install!();";
+    fs::write(&model, format!("{install} {invocation}")).unwrap();
     assert!(lookup().is_none_or(|fields| !fields.contains_key("node")));
     fs::remove_dir_all(dir).unwrap();
 }
