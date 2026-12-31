@@ -340,6 +340,104 @@ fn method_args<'a>(expr: &'a mut Expr, method: &str) -> Option<&'a mut [Expr]> {
         .then_some(args.as_mut_slice())
 }
 
+/// Supply the predicate's input before resolving calls in its body. Keep all
+/// three iterator calls intact: their execution still needs independent proof.
+pub(super) fn infer_filtered_borrow(
+    checker: &TypeChecker,
+    expr: &mut Expr,
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) -> Option<()> {
+    let [filter, Expr::Closure { params, .. }] = method_args(expr, "any")? else {
+        return None;
+    };
+    let [(_, input)] = params.as_mut_slice() else {
+        return None;
+    };
+    let [
+        iter,
+        Expr::Closure {
+            params, ret, body, ..
+        },
+    ] = method_args(filter, "filter_map")?
+    else {
+        return None;
+    };
+    let [(binding, annotation)] = params.as_slice() else {
+        return None;
+    };
+    let [Stmt::Return(Some(view))] = body.as_mut_slice() else {
+        return None;
+    };
+    let inferred = Typ::Generic("_".into());
+    if *input != inferred
+        || *ret != inferred
+        || *annotation != inferred
+        || !matches!(method_args(view, "as_ref")?, [Expr::Ident(id)] if id == binding)
+    {
+        return None;
+    }
+    let [Expr::Unary { op, expr: array }] = method_args(iter, "into_iter")? else {
+        return None;
+    };
+    let Expr::ArrayLit(items) = array.as_ref() else {
+        return None;
+    };
+    if items.is_empty() || crate::core_ir::rust_arrays::value_length(op) != Some(items.len()) {
+        return None;
+    }
+    let item_type =
+        rust_references::value_type(rust_references::SHARED_VALUE, rust_options::owned_string())?;
+    if !items.iter().all(|item| {
+        place(item).is_some() && checker.expr_type(item, facts, env).as_ref() == Some(&item_type)
+    }) || facts.functions.iter().any(|(target, (params, _))| {
+        target.ends_with("::as_ref")
+            && matches!(params.first(), Some((arg, typ)) if arg == "self"
+                && super::rust_trait_methods::receiver_rank(&item_type, typ).is_some())
+    }) {
+        return None;
+    }
+    *input = rust_references::value_type(rust_references::SHARED_VALUE, Typ::String)?;
+    Some(())
+}
+
+#[test]
+fn rust_filtered_option_borrows_prove_only_the_mapped_path_input() {
+    for (second, mapper, proven) in [
+        ("String", "item.as_ref()", true),
+        ("usize", "item.as_ref()", false),
+        ("String", "report.other.as_ref()", false),
+    ] {
+        let source = format!(
+            r#"use std::path::Path;
+            struct Report {{ a: Option<String>, b: Option<{second}>, other: Option<usize> }}
+            fn check(report: &Report) -> bool {{
+                [&report.a, &report.b].into_iter().filter_map(|item| {mapper})
+                    .any(|path| Path::new(path).is_dir())
+            }}"#
+        );
+        let mut module = crate::compiler::rust_front::parse_rust_source(&source).unwrap();
+        TypeChecker::new().resolve_rust_callables(
+            &mut module,
+            false,
+            crate::integer_semantics::IntegerSemantics::Word64,
+        );
+        let mut views = 0;
+        let mut checks = 0;
+        map_decl_exprs_mut(&mut module.decls, &mut |expr| match expr {
+            Expr::Unary { op, .. } if op == rust_references::PATH_VIEW => views += 1,
+            Expr::Ident(name) if receiver_name(name) == Some("is_dir") => checks += 1,
+            _ => {}
+        });
+        assert_eq!(
+            (views, checks),
+            (usize::from(proven), 1),
+            "{source}: {:?}",
+            module.decls
+        );
+    }
+}
+
 fn prepare_body(
     body: &mut [Stmt],
     params: &[(String, Typ)],
