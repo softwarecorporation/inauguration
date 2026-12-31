@@ -120,6 +120,27 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_kotlin_compound_width() {
+    for rhs in ["1L", "2147483648", "(1 + 2L)", "y"] {
+        let local = if rhs == "y" { "val y = 1L;" } else { "" };
+        let (ok, report) = polyglot_report(
+            "wide-operand.kt",
+            &format!("fun answer(): Int {{ var x: Int = 0; {local} x += {rhs}; return x }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{rhs}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin compound assignment"),
+            "{rhs}: {report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "intermediate.kt",
+        "fun answer(): Int { var x: Int = 1; val y: Int = 2147483647; x += (y + 1) / 2; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], -1073741823);
     for decl in ["var x: Int", "var x"] {
         let (ok, report) = polyglot_report(
             "wrap.kt",
