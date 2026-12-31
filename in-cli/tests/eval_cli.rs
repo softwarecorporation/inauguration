@@ -70,6 +70,33 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_val_reassignment() {
+    for body in [
+        "val y = 2; y = 0; return y",
+        "var x: Int = 8; val y: Int = 2; y = 0; x /= y; return x",
+        "var x: Int = 8; val y: Int = 2; if (x > 0) { y = 0 }; x /= y; return x",
+    ] {
+        let (ok, report) =
+            polyglot_report("reassigned.kt", &format!("fun answer(): Int {{ {body} }}"));
+        assert!(!ok && report["eval_result"].is_null(), "{body}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin val reassignment"),
+            "{report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "shadow.kt",
+        "fun answer(): Int { var x: Int = 8; val y: Int = 2; if (x > 0) { var y: Int = 1; y = 0 }; x /= y; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 4);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_compound_divisors() {
     for (update, expected) in [
         ("/= y", 4),
