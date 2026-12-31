@@ -4907,6 +4907,20 @@ fn rust_format_path_requires_proven_borrowed_text() {
         ),
         (
             false,
+            r#"use std::path::Path;
+               fn take(s:String){}
+               fn main()->i64{let s=String::from("a");let p=Path::new(&s);take(s);
+                   if format!("{}",p.display())=="a" {42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"use std::path::Path;
+               fn take(s:String){}
+               fn main()->i64{let s=String::from("b");let p=Path::new(s.as_str());take(s);
+                   if format!("{}",p.display())=="b" {42}else{0}}"#,
+        ),
+        (
+            false,
             r#"fn main()->i64{let s=String::from("x");let p=std::path::Path::new(s);42}"#,
         ),
         (
