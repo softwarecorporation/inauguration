@@ -108,21 +108,6 @@ pub(crate) struct Unbuilt {
     pub diagnostics: String,
 }
 
-/// How the generated library states one binding: the dependency that exports
-/// it, with the calling convention and the types of that export. The library
-/// refers to the export with this signature, so that Cargo refuses an export
-/// of another arity, type or calling convention. Each type here is one that
-/// the declaration of the binding accepts: `Int` passes its 64 bits to each
-/// of them and reads each of them as an `Int`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Stated<'a> {
-    pub dependency: usize,
-    pub abi: &'static str,
-    pub params: Vec<&'static str>,
-    pub ret: &'static str,
-    pub declaration: &'a ExternDeclaration,
-}
-
 impl From<String> for Unbuilt {
     fn from(message: String) -> Self {
         Self {
@@ -132,45 +117,66 @@ impl From<String> for Unbuilt {
     }
 }
 
-/// A type that holds the 64 bits of an `Int`.
-fn word(name: &str) -> Option<&'static str> {
-    match name {
-        "i64" => Some("i64"),
-        "u64" => Some("u64"),
-        "isize" => Some("isize"),
-        "usize" => Some("usize"),
-        _ => None,
+/// The largest number of parameters a statement names. A binding with more
+/// parameters is left to the linker, as before.
+const STATED_PARAMETERS: usize = 16;
+
+/// What the generated library needs to state a binding. An `Int` argument
+/// holds an address as well as a whole number, so an export may take a raw
+/// pointer for it. An export may return a 32-bit value, which the machine
+/// reports as a whole number without a sign.
+const STATEMENTS: &str = r#"trait InArgument {}
+impl InArgument for i64 {}
+impl InArgument for u64 {}
+impl InArgument for isize {}
+impl InArgument for usize {}
+impl<T> InArgument for *const T {}
+impl<T> InArgument for *mut T {}
+trait InResult {}
+impl InResult for i64 {}
+impl InResult for u64 {}
+impl InResult for isize {}
+impl InResult for usize {}
+impl InResult for u32 {}
+impl InResult for () {}
+macro_rules! in_stated {
+    ($name:ident, $abi:literal, [$($parameter:ident),*] $result:ident) => {
+        const fn $name<$($parameter,)* $result>(
+            _export: unsafe extern $abi fn($($parameter,)*) -> $result,
+        ) where $($parameter: InArgument,)* $result: InResult {}
+    };
+}
+"#;
+
+/// The declarations of `STATEMENTS` for each number of parameters and each
+/// spelling of the C calling convention: `in_c3` lets no panic cross and
+/// `in_u3` lets one cross.
+fn statements() -> String {
+    let mut text = STATEMENTS.to_owned();
+    for (spelling, abi) in [("c", "C"), ("u", "C-unwind")] {
+        for parameters in 0..=STATED_PARAMETERS {
+            let names = (0..parameters)
+                .map(|index| format!("P{index}"))
+                .collect::<Vec<_>>();
+            text.push_str(&format!(
+                "in_stated!(in_{spelling}{parameters}, \"{abi}\", [{}] R);\n",
+                names.join(", ")
+            ));
+        }
     }
+    text
 }
 
-/// A parameter as rustc names it. A parameter of `_` equals the one the
-/// statement declared, which is `i64`.
-fn parameter(name: &str) -> Option<&'static str> {
-    match name {
-        "_" => Some("i64"),
-        other => word(other),
-    }
-}
-
-/// The C calling convention, which Rust spells `C` or, when a panic may cross
-/// it, `C-unwind`.
-fn convention(name: &str) -> Option<&'static str> {
-    match name {
-        "C" => Some("C"),
-        "C-unwind" => Some("C-unwind"),
-        _ => None,
-    }
-}
-
-/// The signature rustc reports for a function it could not coerce, as
-/// `extern "C" fn(i64) -> i64 {name}`, with its name. A result of `_` repeats
-/// the expected one.
-fn reported(text: &str) -> Option<(&str, &str, &str, &str)> {
-    let rest = text.strip_prefix("extern \"")?;
-    let (abi, rest) = rest.split_once("\" fn(")?;
-    let (signature, name) = rest.rsplit_once(" {")?;
-    let (params, ret) = signature.rsplit_once(") -> ")?;
-    Some((abi, params, ret, name.strip_suffix('}')?))
+/// How the generated library states one binding: the dependency that exports
+/// it and the spelling of the C calling convention, which Rust writes `C` or,
+/// when a panic may cross it, `C-unwind`. The statement refers to the export
+/// with that convention and the declared number of arguments, and rustc
+/// refuses an export that takes or returns anything but what an `Int` holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stated<'a> {
+    pub dependency: usize,
+    pub abi: &'static str,
+    pub declaration: &'a ExternDeclaration,
 }
 
 /// Cargo's output without the escape sequences that color it. A diagnostic
@@ -198,6 +204,18 @@ fn plain(text: &str) -> String {
     plain
 }
 
+/// The signature rustc reports for a function it could not coerce, as
+/// `extern "C" fn(i64) -> i64 {name}`, with its name. A type of `_` repeats
+/// the expected one.
+fn reported(text: &str) -> Option<(&str, &str, &str, &str)> {
+    let rest = text.strip_prefix("unsafe ").unwrap_or(text);
+    let rest = rest.strip_prefix("extern \"")?;
+    let (abi, rest) = rest.split_once("\" fn(")?;
+    let (signature, name) = rest.rsplit_once(" {")?;
+    let (params, ret) = signature.rsplit_once(") -> ")?;
+    Some((abi, params, ret, name.strip_suffix('}')?))
+}
+
 /// Every export whose signature rustc named in a diagnostic.
 fn reported_all(diagnostics: &str) -> Vec<(&str, &str, &str, &str)> {
     const FOUND: &str = "found fn item `";
@@ -214,102 +232,80 @@ fn reported_all(diagnostics: &str) -> Vec<(&str, &str, &str, &str)> {
     found
 }
 
+/// Whether each type that rustc named for an export is one a declaration of
+/// `Int` arguments and an `Int` result accepts. The statement already matched
+/// the number of arguments, since rustc names the types of a coercion it
+/// refused for the calling convention.
+fn acceptable((_, params, ret, _): (&str, &str, &str, &str)) -> bool {
+    let whole = |typ: &str| {
+        matches!(typ, "_" | "i64" | "u64" | "isize" | "usize")
+            || typ.starts_with("*const ")
+            || typ.starts_with("*mut ")
+    };
+    (params.is_empty() || params.split(", ").all(whole))
+        && matches!(ret, "_" | "i64" | "u64" | "isize" | "usize" | "u32")
+}
+
 impl<'a> Stated<'a> {
-    /// The statement of a binding whose export has the types the program
-    /// declared.
+    /// The statement of a binding with the calling convention that lets no
+    /// panic cross it.
     fn assumed(dependency: usize, declaration: &'a ExternDeclaration) -> Self {
         Self {
             dependency,
             abi: "C",
-            params: vec!["i64"; declaration.params.len()],
-            ret: Self::returns(&declaration.ret, "i64"),
             declaration,
         }
     }
 
-    fn returns(declared: &Typ, integer: &'static str) -> &'static str {
-        if *declared == Typ::Void {
-            "()"
-        } else {
-            integer
-        }
+    /// Whether the library can state this binding.
+    fn states(declaration: &ExternDeclaration) -> bool {
+        declaration.params.len() <= STATED_PARAMETERS
     }
 
-    /// The statement a library already holds for this binding, when each of
-    /// its types is one the declaration accepts.
+    /// The statement a library already holds for this binding.
     fn remembered(
         line: &str,
         dependency: usize,
         declaration: &'a ExternDeclaration,
     ) -> Option<Self> {
-        let export = format!(" = dep{dependency}::{};", declaration.name);
-        let signature = line.trim_end().strip_suffix(&export)?;
-        let signature = signature.strip_prefix("const _: unsafe extern \"")?;
-        let (abi, rest) = signature.split_once("\" fn(")?;
-        let (params, ret) = rest.rsplit_once(") -> ")?;
-        let (abi, params, ret) = Self::parts(abi, params, ret)?;
-        Some(Self {
+        let export = format!("(dep{dependency}::{}); }};", declaration.name);
+        let call = line
+            .trim_end()
+            .strip_prefix("const _: () = { in_")?
+            .strip_suffix(&export)?;
+        let (spelling, parameters) = call.split_once(char::is_numeric)?;
+        let abi = match spelling {
+            "c" => "C",
+            "u" => "C-unwind",
+            _ => return None,
+        };
+        (parameters == declaration.params.len().to_string()).then_some(Self {
             dependency,
             abi,
-            params,
-            ret: Self::result(ret, &declaration.ret)?,
             declaration,
         })
     }
 
-    fn parts<'b>(
-        abi: &'b str,
-        params: &'b str,
-        ret: &'b str,
-    ) -> Option<(&'static str, Vec<&'static str>, &'b str)> {
-        let params = if params.is_empty() {
-            Vec::new()
-        } else {
-            params
-                .split(", ")
-                .map(parameter)
-                .collect::<Option<Vec<_>>>()?
+    /// The statement for this binding once rustc refused the previous one and
+    /// named the signature of the export, which the next statement uses when
+    /// it is one the declaration accepts. `None` when it is not.
+    fn learned(&self, found: (&str, &str, &str, &str)) -> Option<Self> {
+        let abi = match found.0 {
+            "C" => "C",
+            "C-unwind" => "C-unwind",
+            _ => return None,
         };
-        Some((convention(abi)?, params, ret))
-    }
-
-    /// Whether a result is one the declaration accepts. Rustc names `_` when
-    /// the result is the one the statement expected, which is the declared one.
-    fn result(ret: &str, declared: &Typ) -> Option<&'static str> {
-        match (ret, declared) {
-            ("_" | "()", Typ::Void) => Some("()"),
-            ("_", _) => Some("i64"),
-            (_, Typ::Void) => None,
-            _ => word(ret),
-        }
-    }
-
-    /// The statement for a binding once rustc named the signature of its
-    /// export. `None` when that signature does not match the declaration.
-    fn learned(
-        (abi, params, ret, _): (&str, &str, &str, &str),
-        dependency: usize,
-        declaration: &'a ExternDeclaration,
-    ) -> Option<Self> {
-        let (abi, learned, ret) = Self::parts(abi, params, ret)?;
-        if learned.len() != declaration.params.len() {
-            return None;
-        }
-        Some(Self {
-            dependency,
+        acceptable(found).then_some(Self {
             abi,
-            params: learned,
-            ret: Self::result(ret, &declaration.ret)?,
-            declaration,
+            ..self.clone()
         })
     }
 
     fn text(&self) -> String {
+        let spelling = if self.abi == "C" { "c" } else { "u" };
         format!(
-            "const _: unsafe extern \"{}\" fn({}) -> {} = dep{}::{};",
-            self.abi,
-            self.params.join(", "),
-            self.ret,
+            "const _: () = {{ in_{spelling}{}(dep{}::{}); }};",
+            self.declaration.params.len(),
             self.dependency,
             self.declaration.name
         )
@@ -593,10 +589,9 @@ impl RustPackage {
     }
 
     /// The source of that package's library. Each crate is named, so that Rust
-    /// keeps the code of each one in the static library.
-    ///
-    /// `stated` names each binding of the program with the dependency that
-    /// exports it and the signature of that export.
+    /// keeps the code of each one in the static library. `stated` names each
+    /// binding of the program with the dependency that exports it; the library
+    /// states each one as `Stated` describes.
     fn lib_source(&self, stated: &[Stated<'_>]) -> String {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
@@ -640,8 +635,11 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
                 .unwrap();
             }
         }
-        for statement in stated {
-            writeln!(lib, "{}", statement.text()).unwrap();
+        if !stated.is_empty() {
+            lib.push_str(&statements());
+            for statement in stated {
+                writeln!(lib, "{}", statement.text()).unwrap();
+            }
         }
         lib
     }
@@ -1010,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn the_library_states_each_binding_with_a_signature_its_declaration_accepts() {
+    fn the_library_states_each_binding_with_the_spelling_rustc_names() {
         let (_folder, found) = package(ADDER);
         let package = found.unwrap();
         let declaration = |name: &str, params: &[Typ], ret: Typ| ExternDeclaration {
@@ -1020,75 +1018,66 @@ mod tests {
         };
         let add = declaration("fixture_add", &[Typ::Int, Typ::Int], Typ::Int);
         let release = declaration("fixture_release", &[Typ::Int], Typ::Void);
-        let mut checksum = Stated::assumed(0, &add);
-        checksum.abi = "C-unwind";
-        checksum.params = vec!["u64", "u64"];
-        checksum.ret = "u64";
-        assert_eq!(
-            package.lib_source(&[checksum.clone(), Stated::assumed(0, &release)]),
-            "pub extern crate dep0;\nconst _: unsafe extern \"C-unwind\" fn(u64, u64) -> u64 = dep0::fixture_add;\nconst _: unsafe extern \"C\" fn(i64) -> () = dep0::fixture_release;\n"
-        );
+        let mut unwinding = Stated::assumed(0, &add);
+        unwinding.abi = "C-unwind";
+        let source = package.lib_source(&[unwinding.clone(), Stated::assumed(0, &release)]);
+        // Each spelling and each number of arguments has one statement.
+        for expected in [
+            "in_stated!(in_c0, \"C\", [] R);",
+            "in_stated!(in_u16, \"C-unwind\", [P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15] R);",
+            "impl<T> InArgument for *const T {}",
+            "const _: () = { in_u2(dep0::fixture_add); };",
+            "const _: () = { in_c1(dep0::fixture_release); };",
+        ] {
+            assert!(source.contains(expected), "{expected}");
+        }
+        assert!(!package.lib_source(&[]).contains("InArgument"));
         // A library remembers what it proved for a binding.
-        let statement =
-            "const _: unsafe extern \"C-unwind\" fn(u64, u64) -> u64 = dep0::fixture_add;";
-        assert_eq!(
-            Stated::remembered(statement, 0, &add),
-            Some(checksum.clone())
-        );
+        let line = "const _: () = { in_u2(dep0::fixture_add); };";
+        assert_eq!(Stated::remembered(line, 0, &add), Some(unwinding.clone()));
         for other in [
-            "const _: unsafe extern \"C\" fn(u32) -> u32 = dep0::fixture_add;",
-            "const _: unsafe extern \"Rust\" fn(u64) -> u64 = dep0::fixture_add;",
-            "const _: unsafe extern \"C\" fn(u64) -> () = dep0::fixture_add;",
-            "const _: unsafe extern \"C\" fn(u64) -> u64 = dep0::fixture_release;",
+            "const _: () = { in_u1(dep0::fixture_add); };",
+            "const _: () = { in_u2(dep0::fixture_release); };",
+            "const _: () = { in_x2(dep0::fixture_add); };",
         ] {
             assert_eq!(Stated::remembered(other, 0, &add), None, "{other}");
         }
-        // rustc names each signature it could not coerce.
+        // rustc names each signature it could not coerce, and the next
+        // statement takes the convention it names.
         let diagnostics = "found fn item `extern \"C-unwind\" fn(u64, u64) -> _ {fixture_add}`\n\
-                          found fn item `extern \"C\" fn(i64, i64) -> i64 {fixture_add}`\n\
-                          found fn item `extern \"C\" fn(u32) -> u32 {fixture_add}`\n";
+                          found fn item `unsafe extern \"C\" fn(*const Request, *mut Report) -> u32 {fixture_add}`\n\
+                          found fn item `extern \"C\" fn(u32) -> u32 {fixture_add}`\n\
+                          found fn item `extern \"Rust\" fn(i64) -> i64 {fixture_add}`\n\
+                          found fn item `extern \"C-unwind\" fn(f64) -> u32 {fixture_add}`\n";
         assert_eq!(
             reported_all(diagnostics),
             [
                 ("C-unwind", "u64, u64", "_", "fixture_add"),
-                ("C", "i64, i64", "i64", "fixture_add"),
+                ("C", "*const Request, *mut Report", "u32", "fixture_add"),
                 ("C", "u32", "u32", "fixture_add"),
+                ("Rust", "i64", "i64", "fixture_add"),
+                ("C-unwind", "f64", "u32", "fixture_add"),
             ]
         );
         let reported = reported_all(diagnostics);
-        // A result named `_` is the one the statement declared.
-        let mut unnamed = checksum.clone();
-        unnamed.ret = "i64";
         for (found, expected) in [
-            (&reported[0], Some(unnamed)),
+            (&reported[0], Some(unwinding.clone())),
             (&reported[1], Some(Stated::assumed(0, &add))),
-            // A narrower type does not hold the bits of an Int.
+            // A narrower argument, another convention and another type do not match.
             (&reported[2], None),
+            (&reported[3], None),
+            (&reported[4], None),
         ] {
-            assert_eq!(Stated::learned(*found, 0, &add), expected, "{found:?}");
+            assert_eq!(
+                Stated::assumed(0, &add).learned(*found),
+                expected,
+                "{found:?}"
+            );
         }
-        // A result that is not the declared one does not match either.
-        assert_eq!(Stated::learned(reported[2], 0, &release), None);
-        // rustc names a parameter that already matches `_`.
-        let combined = reported_all(
-            "found fn item `extern \"C-unwind\" fn(u64, u64, _) -> u64 {fixture_add}`",
-        );
-        let three = declaration("fixture_add", &[Typ::Int, Typ::Int, Typ::Int], Typ::Int);
-        let mut expected = Stated::assumed(0, &three);
-        expected.abi = "C-unwind";
-        expected.params = vec!["u64", "u64", "i64"];
-        expected.ret = "u64";
-        assert_eq!(Stated::learned(combined[0], 0, &three), Some(expected));
-        assert_eq!(Stated::learned(combined[0], 0, &add), None);
-        // Cargo colors a diagnostic when a terminal or a host asks for it.
-        let colored = " \x1b[2m--> \x1b[0m\x1b[32mlib.rs\x1b[0m\x1b[2m:\x1b[0m\x1b[32m6\x1b[0m\x1b[2m:\x1b[0m\x1b[32m45\x1b[0m\n\
-                     \x1b[1m\x1b[35m= note\x1b[0m\x1b[1m: expected fn pointer `unsafe extern \"C\" fn(i64) -> i64`\x1b[0m\n\
-                     \x1b[1m          found \x1b[0m\x1b[1mfn item\x1b[0m `extern \"C\" fn(i64, i64) -> i64 {fixture_add}`\n";
-        assert_eq!(plain(colored).lines().next(), Some(" --> lib.rs:6:45"));
-        assert_eq!(
-            reported_all(&plain(colored))[0],
-            ("C", "i64, i64", "i64", "fixture_add")
-        );
+        // A binding of more arguments than any statement names is not stated.
+        let wide = declaration("fixture_wide", &vec![Typ::Int; 17], Typ::Int);
+        assert!(!Stated::states(&wide));
+        assert!(Stated::states(&add));
     }
 
     #[test]
