@@ -1597,6 +1597,37 @@ fn rust_box_as_ref_borrows_only_known_records() {
 }
 
 #[test]
+fn rust_option_self_uses_the_inherent_impl_owner() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum Kind { U32, U64 }
+             impl Kind { fn from_type(ok: bool) -> Option<Self> {
+                 if ok { Some(Self::U32) } else { None }
+             } }
+             fn main() -> i64 {
+                 if Kind::from_type(true).is_some() && Kind::from_type(false).is_none() { 42 } else { 9 }
+             }",
+        ),
+        (
+            true,
+            "struct Row { n: i64 }
+             impl Row { fn relay(value: Option<Self>) -> Option<Self> { value } }
+             fn main() -> i64 {
+                 let Some(row) = Row::relay(Some(Row { n: 42 })) else { return 9; };
+                 row.n
+             }",
+        ),
+        (
+            false,
+            "struct Row { n: i64 } struct Other { n: i64 }
+             impl Row { fn make() -> Option<Self> { Some(Other { n: 42 }) } }
+             fn main() -> i64 { if Row::make().is_some() { 42 } else { 9 } }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_reborrows_keep_record_addresses_without_moving_the_record() {
     check_rust_execution_cases(&[
         (
