@@ -2691,8 +2691,13 @@ impl TypeChecker {
                 .symbol();
             }
         }
-        // Resolve while arguments still retain their source references, before place spills.
-        if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+        // `unwrap_or` consumes its permission during generic inference. Resolve
+        // a concrete strip receiver in that pass so it sees Option<&str>.
+        // Defer unknown patterns until after generic specialization.
+        if (matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+            || policy == ResolvePolicy::RustGenericArguments
+                && rust_options::strip_receiver(expr).is_some()
+                && matches!(resolved_arguments.as_deref(), Some([_, Some(pattern)]) if crate::core_ir::string_view(pattern)))
             && let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_mut()
         {
