@@ -375,6 +375,25 @@ fn rust_enum_copy_requires_a_valid_clone_signature() {
 }
 
 #[test]
+fn rust_enum_copy_requires_an_available_crate_under_no_std() {
+    for (prefix, root, accepted) in [
+        ("", "core", true),
+        ("extern crate std;", "std", true),
+        ("extern crate std as library;", "library", true),
+        ("extern crate std as library;", "std", false),
+        ("", "std", false),
+    ] {
+        let source = format!(
+            "#![no_std] {prefix} #[derive(Clone)] enum Flag {{ On }}
+             impl {root}::marker::Copy for Flag {{}}
+             impl Flag {{ fn take(self) -> i64 {{ 42 }} fn read(&self) -> i64 {{ self.take() }} }}
+             fn main() -> i64 {{ Flag::On.read() }}"
+        );
+        check_rust_execution_cases(&[(accepted, &source)]);
+    }
+}
+
+#[test]
 fn rust_borrowed_enum_calls_copy_only_proven_values_after_receiver_lookup() {
     check_rust_execution_cases(&[
         (
