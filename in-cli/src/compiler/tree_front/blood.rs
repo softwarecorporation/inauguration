@@ -34,6 +34,40 @@ fn scalar(src: &[u8], n: Node<'_>) -> Result<Typ, String> {
     }
 }
 
+// Fold only closed exits whose intermediates also fit the source width.
+fn exit_code(src: &[u8], n: Node<'_>, depth: usize) -> Result<u8, String> {
+    if depth > 64 {
+        return Err(error(n, "u8 exit expression too deep"));
+    }
+    match (n.kind(), children(n).as_slice()) {
+        ("primary", [inner]) if n.child_count() == 1 => exit_code(src, *inner, depth + 1),
+        ("tuple_expr", [inner]) if n.child_count() == 3 => exit_code(src, *inner, depth + 1),
+        ("number", []) => {
+            let text = node_txt(src, n);
+            text.strip_suffix("u8")
+                .unwrap_or(text)
+                .parse::<u8>()
+                .map_err(|_| error(n, "expected literal u8 exit code"))
+        }
+        ("binary_expr", [left, right]) => {
+            let a = exit_code(src, *left, depth + 1)?;
+            let b = exit_code(src, *right, depth + 1)?;
+            match n
+                .children(&mut n.walk())
+                .find(|c| !c.is_named())
+                .map(|c| c.kind())
+            {
+                Some("+") => a.checked_add(b),
+                Some("-") => a.checked_sub(b),
+                Some("*") => a.checked_mul(b),
+                _ => return Err(error(n, "unsupported u8 exit operator")),
+            }
+            .ok_or_else(|| error(n, "exit arithmetic outside u8 range"))
+        }
+        _ => Err(error(n, "expected constant u8 exit expression")),
+    }
+}
+
 struct Function<'a> {
     src: &'a [u8],
     functions: &'a HashMap<String, (Vec<Typ>, Typ)>,
@@ -173,15 +207,8 @@ impl Function<'_> {
                 } else {
                     n
                 };
-                // A literal exit code needs no narrowing or unsigned arithmetic in Core IR.
                 let result = if exit_byte {
-                    let text = node_txt(self.src, value);
-                    let code = text
-                        .strip_suffix("u8")
-                        .unwrap_or(text)
-                        .parse::<u8>()
-                        .map_err(|_| error(value, "expected literal u8 exit code"))?;
-                    Expr::IntLit(code.into())
+                    Expr::IntLit(exit_code(self.src, value, 0)?.into())
                 } else {
                     let (expr, ty) = self.expr(value)?;
                     if ty != *ret {
