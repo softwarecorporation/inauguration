@@ -4033,6 +4033,19 @@ fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
             "struct A{n:i64}async fn plan()->Result<A,i64>{Ok(A{n:42})}
             fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
         ),
+        // A record taken out of a field of a holder moves the holder.
+        (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h.a;h.a.n},Err(_)=>1}}",
+        ),
+        // A holder that contains a record moves with it.
+        (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h;h.a.n},Err(_)=>1}}",
         ),
         (
             false,

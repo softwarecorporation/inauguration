@@ -189,7 +189,7 @@ fn rename_externs(module: &mut UnifiedModule, names: &BTreeMap<String, String>) 
             *name = other.clone();
         }
     }
-    let mut rename = |expr: &mut Expr| {
+    let rename = |expr: &mut Expr| {
         if let Expr::Ident(name) = expr
             && let Some(other) = names.get(name.as_str())
         {
