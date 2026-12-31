@@ -4582,6 +4582,112 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
 }
 
 #[test]
+fn rust_format_probe_bool() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn render(b:bool)->String{format!("{b}")}
+           fn main()->i64{if render(true)=="true" && render(false)=="false" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_reference() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn render(n:&usize)->String{format!("{n}")}
+           fn main()->i64{if render(&42usize)=="42" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_hex_byte() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn render(b:&u8)->String{format!("{:02x}",b)}
+           fn main()->i64{if render(&10u8)=="0a" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_nested_text() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn render(name:&&str)->String{format!("{name}")}
+           fn main()->i64{if render(&"ok")=="ok" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_field() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Item{name:String}
+           fn render(item:&Item)->String{format!("{}",item.name)}
+           fn main()->i64{let i=Item{name:String::from("ok")};if render(&i)=="ok" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_call() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn name()->String{String::from("ok")}
+           fn main()->i64{if format!("{}",name())=="ok" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_length() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn render(s:&str)->String{format!("{}",s.len())}
+           fn main()->i64{if render("ok")=="2" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_error_closure() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn render(r:Result<usize,String>)->Result<usize,String>{r.map_err(|e|format!("err:{e}"))}
+           fn main()->i64{match render(Err(String::from("x"))){Err(s)=>if s=="err:x" {42}else{0},Ok(_)=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_loop_index() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main()->i64{let mut s=String::new();for i in 0usize..3usize{s.push_str(&format!("{i}"));}
+           if s=="012" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_path() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main()->i64{let p=std::path::Path::new("a");if format!("{}",p.display())=="a" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_debug_text() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main()->i64{let s="a\nb";if format!("{s:?}")=="\"a\\nb\"" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_probe_join() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main()->i64{let parts=vec!["a","b"];if format!("{}",parts.join(":"))=="a:b" {42}else{0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (
