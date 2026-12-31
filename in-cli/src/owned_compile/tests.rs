@@ -4092,12 +4092,12 @@ fn rust_format_captures_trimmed_suffix_views() {
         (
             true,
             r#"fn label(rest: &str) -> String {
-               let name = rest.trim_end_matches(';').trim();
+               let name = rest.trim().trim_end_matches(';').trim();
                format!("<{name}>")
            }
            fn main() -> i64 {
                let tail = "λβλλ".trim_end_matches('λ');
-               if label(" a;b ;;;") == "<a;b>" && label(";;") == "<>"
+               if label(" a;b ;;; ") == "<a;b>" && label(";;") == "<>"
                    && label("a") == "<a>" && tail == "λβ" {42} else {0}
            }"#,
         ),

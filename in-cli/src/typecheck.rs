@@ -2842,6 +2842,14 @@ impl TypeChecker {
                     {
                         *name = failure.symbol();
                     } else {
+                        // A chained receiver can spill both arguments. Preserve
+                        // the character's UTF-8 literal as &str in its temporary.
+                        if name.starts_with(core_ir::RUST_CHAR_PATTERN) {
+                            args[1] = Expr::Unary {
+                                op: rust_references::SHARED_VALUE.into(),
+                                expr: Box::new(std::mem::replace(&mut args[1], Expr::UnitLit)),
+                            };
+                        }
                         *name = crate::compiler::rust_front::integer_parse::TRIM_END_MATCHES.into();
                     }
                     return ResolvedValue {
