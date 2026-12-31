@@ -74,6 +74,15 @@ impl Carrier {
         } else if let Some(item) = rust_options::slice_view(typ) {
             Self::SharedSlice(item)
         } else if let Some(reference) = rust_references::decode(name)
+            && !reference.mutable
+            && let Typ::Array(element) = reference.referent
+            && let Some(item) = rust_references::value_type(rust_references::SHARED_VALUE, *element)
+            && rust_references::aggregate_referent(&item).is_some()
+        {
+            // Keep the element address through `?`. The typed slice lookup
+            // still requires its record schema and checks the destination.
+            Self::SharedSlice(item)
+        } else if let Some(reference) = rust_references::decode(name)
             && let Typ::Named(owner) = &reference.referent
             && let Some(payload) = rust_options::payload(owner)
         {
@@ -1146,7 +1155,12 @@ impl Lowering<'_> {
                     };
                     Carrier::Integer("#rust-integer-usize".into())
                 }
-                (Carrier::SharedSlice(item), "get" | "first") => Carrier::Owned(Some(item)),
+                (Carrier::SharedSlice(item), "get") if rest.len() == 1 => {
+                    Carrier::Owned(Some(item))
+                }
+                (Carrier::SharedSlice(item), "first") if rest.is_empty() => {
+                    Carrier::Owned(Some(item))
+                }
                 (Carrier::Text(_), "trim") => Carrier::Text(rust_references::shared_str()),
                 (Carrier::Text(_), "split_once" | "rsplit_once") => {
                     Carrier::Owned(Some(rust_options::split_pair()))
