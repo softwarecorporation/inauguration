@@ -12,15 +12,14 @@ mod source_signatures;
 mod trait_statics;
 #[cfg(test)]
 fn validate_declarations(file: &syn::File, catalog: Rc<Catalog>) -> Vec<ResolutionFailure> {
-    declarations::validate(file, catalog, &mut Default::default()).unwrap()
+    declarations::validate(file, catalog).unwrap()
 }
 
 pub(super) fn validate_source_declarations(
     file: &syn::File,
     catalog: Rc<Catalog>,
-    obligations: &mut derive_macros::CopyObligations,
 ) -> Result<Vec<ResolutionFailure>, String> {
-    declarations::validate(file, catalog, obligations)
+    declarations::validate(file, catalog)
 }
 
 struct SourceCfg {

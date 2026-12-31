@@ -267,7 +267,7 @@ struct Validator<'a> {
     blocks: &'a HashMap<usize, Rc<Scope>>,
     modules: &'a HashMap<usize, Vec<String>>,
     failures: Vec<Failure>,
-    obligations: &'a mut derive_macros::CopyObligations,
+    obligations: derive_macros::CopyObligations,
     impl_error: Option<String>,
 }
 impl Validator<'_> {
@@ -327,15 +327,6 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         frame.locals.push(scope.clone());
         self.scoped(frame, |visitor| {
             visitor.aliases(&scope);
-            for stmt in &block.stmts {
-                if let syn::Stmt::Item(syn::Item::Impl(item)) = stmt
-                    && visitor.impl_error.is_none()
-                {
-                    let _scope = visitor.frame.enter();
-                    visitor.impl_error =
-                        derive_macros::validate_copy_clone_impl(item, visitor.obligations).err();
-                }
-            }
             visit::visit_block(visitor, block);
         });
     }
@@ -360,7 +351,16 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         frame = frame.generics(&function.sig.generics);
         self.scoped(frame, |visitor| visit::visit_item_fn(visitor, function));
     }
-    generic_visitor!(visit_item_impl, syn::ItemImpl, generics);
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        self.scoped(self.frame.generics(&item.generics), |visitor| {
+            if visitor.impl_error.is_none() {
+                let _scope = visitor.frame.enter();
+                visitor.impl_error =
+                    derive_macros::validate_copy_clone_impl(item, &mut visitor.obligations).err();
+            }
+            visit::visit_item_impl(visitor, item);
+        });
+    }
     generic_visitor!(visit_item_trait, syn::ItemTrait, generics);
     generic_visitor!(visit_item_struct, syn::ItemStruct, generics);
     generic_visitor!(visit_item_enum, syn::ItemEnum, generics);
@@ -370,11 +370,7 @@ impl<'ast> Visit<'ast> for Validator<'_> {
     generic_visitor!(visit_trait_item_fn, syn::TraitItemFn, sig.generics);
 }
 
-pub(super) fn validate(
-    file: &syn::File,
-    catalog: Rc<Catalog>,
-    obligations: &mut derive_macros::CopyObligations,
-) -> Result<Vec<Failure>, String> {
+pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Result<Vec<Failure>, String> {
     if !active(&file.attrs) || !Frame::root(catalog.clone()).source_is_active() {
         return Ok(vec![]);
     }
@@ -393,13 +389,17 @@ pub(super) fn validate(
         blocks: &prepared.blocks,
         modules: &prepared.modules,
         failures: vec![],
-        obligations,
+        obligations: Default::default(),
         impl_error: None,
     };
     validator.aliases(&root);
     validator.visit_file(file);
     if let Some(error) = validator.impl_error {
         return Err(error);
+    }
+    if validator.frame.at_crate_root() {
+        let _scope = validator.frame.enter();
+        validator.obligations.check(file)?;
     }
     Ok(validator.failures)
 }
