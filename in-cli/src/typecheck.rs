@@ -4528,6 +4528,9 @@ impl TypeChecker {
     ) {
         #[cfg(test)]
         TYPED_BODY_VISITS.with(|visits| visits.set(visits.get() + 1));
+        if policy == ResolvePolicy::RustGenericArguments {
+            closure_inference::infer_borrowed_options(body, facts);
+        }
         if !policy.destinations()
             || matches!(return_type, Some(Typ::Named(name))
                 if matches!(rust_options::payload(name), Some(Typ::Vector(_))))
