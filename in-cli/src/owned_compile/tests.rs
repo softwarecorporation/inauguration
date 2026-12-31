@@ -4835,6 +4835,11 @@ fn rust_format_reads_proven_references_and_booleans() {
         ),
         (
             true,
+            r#"fn main()->i64{let mut n=0i64;let text=format!("{}",{n+=1;n==1});
+                   if text=="true" && n==1 {42}else{0}}"#,
+        ),
+        (
+            true,
             r#"fn render(n:&usize,b:&u8)->String{format!("{n}:{:02x}",b)}
                fn main()->i64{let n=42usize;let b=10u8;if render(&n,&b)=="42:0a" {42}else{0}}"#,
         ),
@@ -4842,6 +4847,11 @@ fn rust_format_reads_proven_references_and_booleans() {
             true,
             r#"fn render(name:&&str)->String{format!("{name}")}
                fn main()->i64{let s="ok";if render(&s)=="ok" {42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let s=String::from("λ/ok");let view=&&s;let text=format!("{view}");
+                   if text=="λ/ok" && s=="λ/ok" {42}else{0}}"#,
         ),
         (
             false,
@@ -4853,6 +4863,34 @@ fn rust_format_reads_proven_references_and_booleans() {
             r#"fn main()->i64{let b=true;let s=format!("{:x}",&b);42}"#,
         ),
     ]);
+}
+
+#[test]
+fn rust_format_rejects_nested_view_after_owner_move() {
+    if !crate::native_emit::lower::host_supports_native_subset() {
+        return;
+    }
+    let path = temp_path("nested-view.rs");
+    let out = temp_path("nested-view-native");
+    fs::write(
+        &path,
+        r#"fn take(s:String){}
+           fn main()->i64{let s=String::from("λ/ok");let view=&&s;take(s);
+               let text=format!("{view}");if text=="λ/ok" {42}else{0}}"#,
+    )
+    .unwrap();
+    // Never invoke the invalid program, even if the move check regresses.
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    ));
+    fs::remove_file(path).unwrap();
+    assert!(
+        !report.success && !report.execution_started && !out.exists(),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -4874,10 +4912,57 @@ fn rust_format_reads_only_standard_path_display_views() {
         ),
         (
             false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{}",p.display(1));42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{:x}",p.display());42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{:?}",p.display());42}"#,
+        ),
+        (
+            false,
             r#"struct Path{n:usize} impl Path{fn display(&self)->&Self{self}}
                fn main()->i64{let p=Path{n:1};let s=format!("{}",p.display());42}"#,
         ),
     ]);
+}
+
+#[test]
+fn rust_format_borrows_path_buffers_only_for_standard_display() {
+    // Use parameters so this checks display independently of PathBuf construction.
+    for (source, accepted) in [
+        (
+            r#"use std::path::PathBuf;
+            fn borrowed(p:&PathBuf)->String{format!("{}",p.display())}
+            fn owned(p:PathBuf)->bool{let text=format!("{}",p.display());text==borrowed(&p)}"#,
+            true,
+        ),
+        (
+            r#"use std::path::PathBuf;
+            trait Other{fn display(&self)->&Self;}
+            impl Other for PathBuf{fn display(&self)->&Self{self}}
+            fn owned(p:PathBuf)->String{format!("{}",p.display())}"#,
+            false,
+        ),
+    ] {
+        let parsed =
+            crate::compiler::rust_front::parse_rust_artifact_source(source, "paths").unwrap();
+        let module = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&module.decls);
+        if accepted {
+            assert!(proofs.is_empty(), "{proofs:?}");
+            let report = crate::core_ir_verifier::verify_for_entry(&module, "owned");
+            assert!(report.ok, "{report:?}");
+        } else {
+            assert!(proofs.contains_key("owned"), "{:?}", module.decls);
+        }
+    }
 }
 
 #[test]
@@ -4934,6 +5019,13 @@ fn rust_format_path_requires_proven_borrowed_text() {
 #[test]
 fn rust_format_preserves_borrowed_path_closure_results() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn label(path:&Path)->String{format!("{}",path.display())}
+               fn main()->i64{let fallback=|| Path::new(".");
+                   if label(fallback())=="." {42}else{0}}"#,
+        ),
         (
             true,
             r#"use std::path::Path;
