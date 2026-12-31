@@ -5951,21 +5951,13 @@ fn lower_expr_with_types_inner(
                 } else if let Some(value) = enums::path_value(&scoped_path, call_target) {
                     return value;
                 } else if call_target
-                    && scoped_path.get_ident().is_some()
-                    && !local_types.contains_key(&format!("{LENGTH_LOCAL}{path}"))
-                    && let Some(target) = type_aliases::sibling_function(&path)
+                    && scoped_path.leading_colon.is_none()
+                    && (scoped_path.segments.len() == 2
+                        || (scoped_path.get_ident().is_some()
+                            && !local_types.contains_key(&format!("{LENGTH_LOCAL}{path}"))))
+                    && let Some(target) = type_aliases::imported_call(&scoped_path)
                 {
                     target
-                } else if call_target
-                    && scoped_path.leading_colon.is_none()
-                    && scoped_path.segments.len() == 2
-                    && matches!(scoped_path.segments[0].arguments, syn::PathArguments::None)
-                    && let Some(module) =
-                        type_aliases::imported_module(&scoped_path.segments[0].ident)
-                {
-                    // Keep the crate anchor until all declarations are prefixed and
-                    // the normal function visibility check can validate the target.
-                    format!("crate::{module}::{}", scoped_path.segments[1].ident)
                 } else {
                     path
                 }
