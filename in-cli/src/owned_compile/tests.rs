@@ -20759,28 +20759,40 @@ fn hosted_link_refuses_a_declaration_that_mismatches_a_packed_wrapper() {
 /// True when rustc has the standard library of the freestanding target, so
 /// that a crate can be built for it on this machine. The directory that rustc
 /// names already ends in `lib`; it must hold the library of `core`.
+///
+/// The machine of a developer may lack the target, and a test that needs it
+/// then does nothing. A runner of continuous integration installs the target,
+/// and the test fails there when it is missing, so that the runner cannot
+/// pass a test that did not run.
 fn freestanding_target_is_installed() -> bool {
-    let Ok(output) = std::process::Command::new("rustc")
+    let output = std::process::Command::new("rustc")
         .args([
             "--target",
             "x86_64-unknown-none",
             "--print",
             "target-libdir",
         ])
-        .output()
-    else {
-        return false;
-    };
-    let Ok(dir) = String::from_utf8(output.stdout) else {
-        return false;
-    };
-    output.status.success()
-        && std::fs::read_dir(dir.trim_end()).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name.starts_with("libcore-") && name.ends_with(".rlib")
+        .output();
+    let installed = match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8(output.stdout).ok().is_some_and(|dir| {
+                std::fs::read_dir(dir.trim_end()).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        name.starts_with("libcore-") && name.ends_with(".rlib")
+                    })
+                })
             })
-        })
+        }
+        _ => false,
+    };
+    if !installed && std::env::var_os("CI").is_some() {
+        panic!(
+            "rustc has no standard library for x86_64-unknown-none; a runner of continuous \
+             integration installs it with `rustup target add x86_64-unknown-none`"
+        );
+    }
+    installed
 }
 
 #[test]
