@@ -4835,6 +4835,11 @@ fn rust_format_reads_proven_references_and_booleans() {
         ),
         (
             true,
+            r#"fn main()->i64{let mut n=0i64;let text=format!("{}",{n+=1;n==1});
+                   if text=="true" && n==1 {42}else{0}}"#,
+        ),
+        (
+            true,
             r#"fn render(n:&usize,b:&u8)->String{format!("{n}:{:02x}",b)}
                fn main()->i64{let n=42usize;let b=10u8;if render(&n,&b)=="42:0a" {42}else{0}}"#,
         ),
@@ -4842,6 +4847,11 @@ fn rust_format_reads_proven_references_and_booleans() {
             true,
             r#"fn render(name:&&str)->String{format!("{name}")}
                fn main()->i64{let s="ok";if render(&s)=="ok" {42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let s=String::from("λ/ok");let view=&&s;let text=format!("{view}");
+                   if text=="λ/ok" && s=="λ/ok" {42}else{0}}"#,
         ),
         (
             false,
@@ -4853,6 +4863,34 @@ fn rust_format_reads_proven_references_and_booleans() {
             r#"fn main()->i64{let b=true;let s=format!("{:x}",&b);42}"#,
         ),
     ]);
+}
+
+#[test]
+fn rust_format_rejects_nested_view_after_owner_move() {
+    if !crate::native_emit::lower::host_supports_native_subset() {
+        return;
+    }
+    let path = temp_path("nested-view.rs");
+    let out = temp_path("nested-view-native");
+    fs::write(
+        &path,
+        r#"fn take(s:String){}
+           fn main()->i64{let s=String::from("λ/ok");let view=&&s;take(s);
+               let text=format!("{view}");if text=="λ/ok" {42}else{0}}"#,
+    )
+    .unwrap();
+    // Never invoke the invalid program, even if the move check regresses.
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    ));
+    fs::remove_file(path).unwrap();
+    assert!(
+        !report.success && !report.execution_started && !out.exists(),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -4934,6 +4972,13 @@ fn rust_format_path_requires_proven_borrowed_text() {
 #[test]
 fn rust_format_preserves_borrowed_path_closure_results() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn label(path:&Path)->String{format!("{}",path.display())}
+               fn main()->i64{let fallback=|| Path::new(".");
+                   if label(fallback())=="." {42}else{0}}"#,
+        ),
         (
             true,
             r#"use std::path::Path;
