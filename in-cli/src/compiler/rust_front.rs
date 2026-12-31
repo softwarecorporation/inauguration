@@ -38,6 +38,7 @@ pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
 pub(crate) const FORMAT_HEX: &str = "#rust-format-lower-hex";
 pub(crate) const MATCH_TEXT: &str = "#rust-match-text";
+pub(crate) const COPIED_PREFIX: &str = "#rust-copied-prefix";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -2514,6 +2515,8 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             let _length_shadows = LengthShadowScope::new(&signature_locals);
             // Trait methods retain their receiver/trait namespace.
             let method_name = impl_method_symbol(i, &f.sig.ident);
+            let input_scope =
+                type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Inputs);
             // Prepend self param if present
             let params: Vec<(String, Typ)> = f
                 .sig
@@ -2552,10 +2555,14 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     }
                 })
                 .collect();
+            drop(input_scope);
             let ret = match &f.sig.output {
                 syn::ReturnType::Default => Typ::Void,
                 syn::ReturnType::Type(_, ty) => {
-                    let _inputs = type_aliases::return_inputs(&f.sig, &params);
+                    let _inputs = type_aliases::signature_scope(
+                        &f.sig,
+                        type_aliases::SignaturePart::Output(&params),
+                    );
                     map_type(ty)
                 }
             };
@@ -2882,6 +2889,7 @@ fn retain_generic_scope(decl: &mut Decl, parameters: Vec<String>) {
 
 fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
+    let _owner = implementation.and_then(type_aliases::inherent_scope);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
     let name = implementation.map_or_else(
         || f.sig.ident.to_string(),
@@ -2889,6 +2897,7 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
     );
     let mut local_types = signature_length_locals(&f.sig);
     let _length_shadows = LengthShadowScope::new(&local_types);
+    let input_scope = type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Inputs);
     let params: Vec<_> = f
         .sig
         .inputs
@@ -2905,8 +2914,10 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
         })
         .collect();
+    drop(input_scope);
     let (ret, signature) = {
-        let _inputs = type_aliases::return_inputs(&f.sig, &params);
+        let _inputs =
+            type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Output(&params));
         let ret = match &f.sig.output {
             syn::ReturnType::Default => Typ::Void,
             syn::ReturnType::Type(_, ty) => map_type(ty),
@@ -6011,6 +6022,11 @@ fn lower_call_expr(
             }
         }
         syn::Expr::MethodCall(m) => {
+            if m.method == "collect"
+                && let Some(prefix) = collections::copied_prefix(m, local_types)
+            {
+                return prefix;
+            }
             if let Some(value) = integer_try::consumer(m, local_types, fallible_result) {
                 return value;
             }
@@ -6401,6 +6417,16 @@ fn lower_expr_with_types_inner(
                     target
                 } else if let Some(value) = enums::path_value(&scoped_path, call_target) {
                     return value;
+                } else if call_target
+                    && scoped_path.leading_colon.is_none()
+                    && scoped_path.segments.len() == 2
+                    && matches!(scoped_path.segments[0].arguments, syn::PathArguments::None)
+                    && let Some(module) =
+                        type_aliases::imported_module(&scoped_path.segments[0].ident)
+                {
+                    // Keep the crate anchor until all declarations are prefixed and
+                    // the normal function visibility check can validate the target.
+                    format!("crate::{module}::{}", scoped_path.segments[1].ident)
                 } else {
                     path
                 }
