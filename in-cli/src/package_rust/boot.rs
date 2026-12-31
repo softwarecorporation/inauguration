@@ -175,13 +175,11 @@ impl RustPackage {
             if declared {
                 self.unchecked(name, &bridges, &providers, Some(&symbols))?;
             }
-            // A raw name that two members define and that no package of the
-            // build names matches no declaration that can be checked, and the
-            // linker would choose between the two.
-            let packaged = providers.iter().any(|(_, symbols)| symbols.contains(name));
-            if definitions.get(name).is_some_and(|count| *count > 1)
-                && !bridges.contains_key(name)
-                && !packaged
+            // A raw name that two members define matches no declaration that
+            // can be checked, and the linker would choose between the two.
+            // One of them may belong to no package of the build, so an owner
+            // that was found does not settle it.
+            if definitions.get(name).is_some_and(|count| *count > 1) && !bridges.contains_key(name)
             {
                 return Err(format!(
                     "Rust export `{name}` is defined {} times in the archive and no dependency states it at its root; a binding cannot choose between them",
