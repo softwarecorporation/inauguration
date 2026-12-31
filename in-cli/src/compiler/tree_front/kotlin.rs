@@ -109,3 +109,58 @@ fn kotlin_params<'a>(src: &[u8], fun: Node<'a>) -> Vec<(String, Typ)> {
 fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     ast_defined_body(src, body, KOTLIN_AST)
 }
+
+pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
+    let target = stmt.child_by_field_name("left")?;
+    if target.kind() != "identifier" {
+        return None;
+    }
+    // Resolve the nearest local before Core erases Kotlin's storage width.
+    let name = node_txt(src, target);
+    let mut node = stmt;
+    loop {
+        let block = node.parent()?;
+        if block.kind() != "block" {
+            return None;
+        }
+        while let Some(prev) = node.prev_named_sibling() {
+            node = prev;
+            if prev.kind() != "property_declaration" {
+                continue;
+            }
+            let var = first_named(prev, "variable_declaration")?;
+            if node_txt(src, first_named(var, "identifier")?) != name {
+                continue;
+            }
+            if prev.child(0)?.kind() != "var" {
+                return None;
+            }
+            match first_named(var, "user_type") {
+                Some(ty) if node_txt(src, ty) == "Int" => (),
+                None if var.named_child_count() == 1 => {
+                    node_txt(src, first_named(prev, "number_literal")?)
+                        .parse::<i32>()
+                        .ok()?;
+                }
+                _ => return None,
+            }
+            let value = crate::core_ir::Expr::Binary {
+                op: op.kind().strip_suffix('=')?.into(),
+                lhs: Box::new(crate::core_ir::Expr::Ident(name.into())),
+                rhs: Box::new(super::extract::ast_expr(
+                    src,
+                    stmt.child_by_field_name("right")?,
+                    KOTLIN_AST,
+                )?),
+            };
+            return Some(Stmt::Assign(
+                name.into(),
+                crate::core_ir::integer_cast_expr(value, "int-cast-i32")?,
+            ));
+        }
+        node = block.parent()?;
+        if !matches!(node.kind(), "if_expression" | "while_statement") {
+            return None;
+        }
+    }
+}
