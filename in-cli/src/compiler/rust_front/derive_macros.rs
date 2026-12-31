@@ -320,11 +320,194 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
             .any(|attr| attr.path().is_ident("cfg_attr") || attr.path().is_ident("no_core"))
 }
 
+// Use source identities here: aliases can name the owner, and different
+// nominal types can have the same runtime representation.
+fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
+    if matches!(actual, syn::Type::Path(p) if p.path.is_ident("Self")) {
+        return false;
+    }
+    match (
+        type_aliases::source_signature_type(owner),
+        type_aliases::source_signature_type(actual),
+    ) {
+        (Ok(expected), Ok(found)) => expected != found,
+        _ => {
+            matches!(actual, syn::Type::Tuple(t) if t.elems.is_empty())
+                || matches!(actual, syn::Type::Path(p) if p.path.get_ident().is_some_and(|id| {
+                    type_aliases::current().is_some_and(|frame| frame.unshadowed_root_name(&id.to_string()))
+                        && crate::core_ir::rust_integer_type_name(&id.to_string()).is_some()
+                }))
+        }
+    }
+}
+
+// Implementations may follow their use or live in a different module. Only
+// compare resolved owners, and only require completeness for a whole crate.
+#[derive(Default)]
+pub(super) struct CopyObligations {
+    copies: Vec<String>,
+    clones: HashSet<String>,
+}
+
+struct CopyDeclaration<'a> {
+    scope: type_aliases::Frame,
+    attrs: &'a [syn::Attribute],
+    fields: Vec<&'a syn::Field>,
+}
+
+// The resolved identity is relative to the crate root, even when the impl is
+// elsewhere. External module files have already been loaded into this tree.
+fn copy_declaration<'a>(file: &'a syn::File, owner: &str) -> Option<CopyDeclaration<'a>> {
+    use type_aliases::Presence;
+    let mut scope = type_aliases::current()?.root_frame();
+    let mut items = &file.items;
+    let (path, name) = owner.rsplit_once("::").unwrap_or(("", owner));
+    for part in path.split_terminator("::") {
+        items = items.iter().find_map(|item| match item {
+            syn::Item::Mod(m)
+                if m.ident == part && type_aliases::item_presence(item) == Presence::Active =>
+            {
+                Some(&m.content.as_ref()?.1)
+            }
+            _ => None,
+        })?;
+        scope = scope.module(part);
+    }
+    for item in items {
+        if type_aliases::item_presence(item) != Presence::Active {
+            continue;
+        }
+        let (attrs, fields): (_, Vec<_>) = match item {
+            syn::Item::Struct(s) if s.ident == name => (&s.attrs, s.fields.iter().collect()),
+            syn::Item::Union(u) if u.ident == name => (&u.attrs, u.fields.named.iter().collect()),
+            syn::Item::Enum(e) if e.ident == name => (
+                &e.attrs,
+                e.variants
+                    .iter()
+                    .filter(|v| type_aliases::attrs_presence(&v.attrs) == Presence::Active)
+                    .flat_map(|v| v.fields.iter())
+                    .collect(),
+            ),
+            _ => continue,
+        };
+        return Some(CopyDeclaration {
+            scope,
+            attrs,
+            fields,
+        });
+    }
+    None
+}
+
+fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
+    // Unknown conditions can defer a missing-impl diagnostic, never prove a use.
+    fn applies(meta: &syn::Meta, name: &str) -> bool {
+        let syn::Meta::List(list) = meta else {
+            return false;
+        };
+        if list.path.is_ident("cfg_attr") {
+            return type_aliases::meta_arguments(list).is_some_and(|args| {
+                args.split_first().is_some_and(|(condition, attrs)| {
+                    type_aliases::cfg_predicate(condition) != type_aliases::Presence::Inactive
+                        && attrs.iter().any(|attr| applies(attr, name))
+                })
+            });
+        }
+        list.path.is_ident("derive")
+            && list
+                .parse_args_with(DeriveList::parse_terminated)
+                .is_ok_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|path| path.segments.last().is_some_and(|s| s.ident == name))
+                })
+    }
+    attrs.iter().any(|attr| applies(&attr.meta, name))
+}
+
+impl CopyObligations {
+    pub(super) fn check(self, file: &syn::File) -> Result<(), String> {
+        use type_aliases::Presence;
+        // Visit a nominal field only once, including mutually recursive types.
+        let explicit: HashSet<_> = self.copies.iter().cloned().collect();
+        let mut pending = self.copies;
+        let mut seen = HashSet::new();
+        while let Some(owner) = pending.pop() {
+            if !seen.insert(owner.clone()) {
+                continue;
+            }
+            let Some(item) = copy_declaration(file, &owner) else {
+                continue;
+            };
+            let _scope = item.scope.enter();
+            if !explicit.contains(&owner) && !may_derive(item.attrs, "Copy") {
+                return Err(format!(
+                    "standard Copy requires Copy fields: `{owner}` is not Copy"
+                ));
+            }
+            if !self.clones.contains(&owner) && !may_derive(item.attrs, "Clone") {
+                return Err(format!("standard Copy requires Clone for `{owner}`"));
+            }
+            for field in item.fields {
+                if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
+                    continue;
+                }
+                if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
+                    || type_aliases::source_signature_type(&field.ty)
+                        .is_ok_and(|ty| non_copy_field(&ty, &mut pending))
+                {
+                    return Err(format!("standard Copy requires Copy fields in `{owner}`"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn non_copy_field(ty: &Typ, pending: &mut Vec<String>) -> bool {
+    let Typ::Named(name) = ty else { return false };
+    if let Some(owner) = crate::core_ir::source_types::nominal_identity(name) {
+        pending.push(owner.to_owned());
+        return false;
+    }
+    if matches!(
+        name.as_str(),
+        "#rust-source-signature:std:string:String" | crate::core_ir::source_types::PATH_BUF
+    ) {
+        return true;
+    }
+    let Some(fields) = crate::core_ir::tuples::fields(name) else {
+        return false;
+    };
+    let Some((_, Typ::Named(constructor))) = fields.first() else {
+        return false;
+    };
+    match constructor.as_str() {
+        "#rust-source-signature:std:vec:Vec"
+        | "#rust-source-signature:std:boxed:Box"
+        | "#rust-source-signature:ref-mut" => true,
+        kind if kind.starts_with("#rust-source-signature:array:")
+            || matches!(
+                kind,
+                "#rust-source-signature:std:option:Option"
+                    | "#rust-source-signature:std:result:Result"
+                    | "#rust-source-signature:tuple"
+            ) =>
+        {
+            fields[1..]
+                .iter()
+                .any(|(_, ty)| non_copy_field(ty, pending))
+        }
+        _ => false,
+    }
+}
+
 // Validate definite errors even when no caller ever requests a copy. Unknown
 // paths and unsupported signatures still cannot supply an ownership proof.
 pub(super) fn validate_copy_clone_impl(
     implementation: &syn::ItemImpl,
     file: &syn::File,
+    obligations: &mut CopyObligations,
 ) -> Result<(), String> {
     use type_aliases::Presence;
     let Some((None, path, _)) = &implementation.trait_ else {
@@ -339,22 +522,30 @@ pub(super) fn validate_copy_clone_impl(
         return Ok(());
     }
     for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
-        let prelude = path.is_ident(name) && frame.unshadowed_root_name(name);
+        let prelude = path.is_ident(name) && frame.unshadowed_prelude_name(name);
         if !prelude && !unary_methods::standard_trait(path, file, module, name) {
             continue;
         }
         if implementation.unsafety.is_some() {
             return Err(format!("unsafe impl of safe standard trait `{name}`"));
         }
+        let mut has_clone = false;
         for item in &implementation.items {
+            if matches!(item, syn::ImplItem::Macro(_) | syn::ImplItem::Verbatim(_)) {
+                // An unexpanded member can still supply the required method.
+                has_clone = true;
+            }
             let syn::ImplItem::Fn(f) = item else { continue };
-            if type_aliases::attrs_presence(&f.attrs) != Presence::Active {
+            let presence = type_aliases::attrs_presence(&f.attrs);
+            let is_clone = f.sig.ident.unraw() == "clone";
+            has_clone |= is_clone && presence != Presence::Inactive;
+            if presence != Presence::Active {
                 continue;
             }
             if name == "Copy" {
                 return Err("standard Copy has no methods".into());
             }
-            if f.sig.ident == "clone"
+            if is_clone
                 && f.sig.inputs.iter().all(|arg| match arg {
                     syn::FnArg::Receiver(r) => r.attrs.is_empty(),
                     syn::FnArg::Typed(t) => t.attrs.is_empty(),
@@ -368,18 +559,37 @@ pub(super) fn validate_copy_clone_impl(
                     || f.sig.generics.type_params().next().is_some()
                     || f.sig.generics.const_params().next().is_some()
                     || f.sig.inputs.len() != 1
-                    || f.sig.receiver().is_none_or(|r| {
-                        r.colon_token.is_none() && (r.reference.is_none() || r.mutability.is_some())
+                    || f.sig.receiver().is_none_or(|r| match r.ty.as_ref() {
+                        syn::Type::Reference(reference) => {
+                            reference.mutability.is_some()
+                                || reference
+                                    .lifetime
+                                    .as_ref()
+                                    .is_some_and(|lt| lt.ident == "static")
+                                || clone_type_mismatch(&implementation.self_ty, &reference.elem)
+                        }
+                        _ => true,
                     })
                     || matches!(f.sig.output, syn::ReturnType::Default)
                     || matches!(&f.sig.output, syn::ReturnType::Type(_, result)
-                    if matches!(result.as_ref(), syn::Type::Path(ty) if ty.path.get_ident().is_some_and(|id|
-                        frame.unshadowed_root_name(&id.to_string()) && crate::core_ir::rust_integer_type_name(&id.to_string()).is_some()))))
+                        if clone_type_mismatch(&implementation.self_ty, result)))
             {
                 return Err(
                     "invalid standard Clone signature: expected safe fn clone(&self) -> Self"
                         .into(),
                 );
+            }
+        }
+        if name == "Clone" && !has_clone {
+            return Err("standard Clone requires a clone method".into());
+        }
+        if let Ok(Typ::Named(ty)) = type_aliases::source_signature_type(&implementation.self_ty)
+            && let Some(owner) = crate::core_ir::source_types::nominal_identity(&ty)
+        {
+            if name == "Copy" {
+                obligations.copies.push(owner.to_owned());
+            } else {
+                obligations.clones.insert(owner.to_owned());
             }
         }
     }
@@ -457,7 +667,7 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
             continue;
         }
         for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
-            let prelude = path.is_ident(name) && frame.unshadowed_root_name(name);
+            let prelude = path.is_ident(name) && frame.unshadowed_prelude_name(name);
             if !prelude && !unary_methods::standard_trait(path, file, module, name) {
                 continue;
             }

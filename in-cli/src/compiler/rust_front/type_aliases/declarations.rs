@@ -1,4 +1,4 @@
-//! Validate parsed alias declarations independently of executable lowering.
+//! Validate parsed declarations independently of executable lowering.
 use super::*;
 use syn::visit::{self, Visit};
 
@@ -200,6 +200,9 @@ impl Prepared {
         block: bool,
     ) -> Rc<Scope> {
         let mut scope = Scope::items(items.clone(), (!block).then_some(self.module.as_slice()));
+        if !block && let Some(original) = self.catalog.modules.get(&self.module) {
+            scope.no_implicit_prelude = original.no_implicit_prelude;
+        }
         for item in items {
             let syn::Item::Mod(module) = item else {
                 continue;
@@ -264,6 +267,9 @@ struct Validator<'a> {
     blocks: &'a HashMap<usize, Rc<Scope>>,
     modules: &'a HashMap<usize, Vec<String>>,
     failures: Vec<Failure>,
+    obligations: &'a mut derive_macros::CopyObligations,
+    impl_error: Option<String>,
+    imports: syn::File,
 }
 impl Validator<'_> {
     fn aliases(&mut self, scope: &Scope) {
@@ -296,6 +302,15 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         let Some(path) = self.modules.get(&node(module)) else {
             return;
         };
+        let outer = std::mem::take(&mut self.imports.items);
+        if let Some((_, items)) = &module.content {
+            self.imports.items.extend(
+                items
+                    .iter()
+                    .filter(|item| matches!(item, syn::Item::Use(_) | syn::Item::ExternCrate(_)))
+                    .cloned(),
+            );
+        }
         let frame = Frame {
             catalog: self.frame.catalog.clone(),
             module: path.clone(),
@@ -313,6 +328,7 @@ impl<'ast> Visit<'ast> for Validator<'_> {
             }
             visit::visit_item_mod(visitor, module);
         });
+        self.imports.items = outer;
     }
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let Some(scope) = self.blocks.get(&node(block)).cloned() else {
@@ -322,7 +338,31 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         frame.locals.push(scope.clone());
         self.scoped(frame, |visitor| {
             visitor.aliases(&scope);
+            let outer = visitor.imports.items.len();
+            visitor
+                .imports
+                .items
+                .extend(block.stmts.iter().filter_map(|stmt| match stmt {
+                    syn::Stmt::Item(item @ (syn::Item::Use(_) | syn::Item::ExternCrate(_))) => {
+                        Some(item.clone())
+                    }
+                    _ => None,
+                }));
+            for stmt in &block.stmts {
+                if let syn::Stmt::Item(syn::Item::Impl(item)) = stmt
+                    && visitor.impl_error.is_none()
+                {
+                    let _scope = visitor.frame.enter();
+                    visitor.impl_error = derive_macros::validate_copy_clone_impl(
+                        item,
+                        &visitor.imports,
+                        visitor.obligations,
+                    )
+                    .err();
+                }
+            }
             visit::visit_block(visitor, block);
+            visitor.imports.items.truncate(outer);
         });
     }
     fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
@@ -356,9 +396,13 @@ impl<'ast> Visit<'ast> for Validator<'_> {
     generic_visitor!(visit_trait_item_fn, syn::TraitItemFn, sig.generics);
 }
 
-pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Vec<Failure> {
+pub(super) fn validate(
+    file: &syn::File,
+    catalog: Rc<Catalog>,
+    obligations: &mut derive_macros::CopyObligations,
+) -> Result<Vec<Failure>, String> {
     if !active(&file.attrs) || !Frame::root(catalog.clone()).source_is_active() {
-        return vec![];
+        return Ok(vec![]);
     }
     let mut prepared = Prepared {
         catalog: catalog.as_ref().clone(),
@@ -375,14 +419,30 @@ pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Vec<Failure> {
         blocks: &prepared.blocks,
         modules: &prepared.modules,
         failures: vec![],
+        obligations,
+        impl_error: None,
+        imports: syn::File {
+            shebang: None,
+            attrs: vec![],
+            items: file
+                .items
+                .iter()
+                .filter(|item| matches!(item, syn::Item::Use(_) | syn::Item::ExternCrate(_)))
+                .cloned()
+                .collect(),
+        },
     };
     validator.aliases(&root);
     validator.visit_file(file);
-    validator.failures
+    if let Some(error) = validator.impl_error {
+        return Err(error);
+    }
+    Ok(validator.failures)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::validate_declarations as validate;
     use super::*;
     fn failures(source: &str) -> Vec<Failure> {
         let file = syn::parse_file(source).unwrap();

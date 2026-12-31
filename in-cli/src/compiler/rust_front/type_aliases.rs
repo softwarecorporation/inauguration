@@ -11,11 +11,17 @@ mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
 mod trait_statics;
-pub(super) fn validate_declarations(
+#[cfg(test)]
+fn validate_declarations(file: &syn::File, catalog: Rc<Catalog>) -> Vec<ResolutionFailure> {
+    declarations::validate(file, catalog, &mut Default::default()).unwrap()
+}
+
+pub(super) fn validate_source_declarations(
     file: &syn::File,
     catalog: Rc<Catalog>,
-) -> Vec<ResolutionFailure> {
-    declarations::validate(file, catalog)
+    obligations: &mut derive_macros::CopyObligations,
+) -> Result<Vec<ResolutionFailure>, String> {
+    declarations::validate(file, catalog, obligations)
 }
 
 struct SourceCfg {
@@ -741,17 +747,20 @@ impl Frame {
     }
     /// A standalone module can't rule out macro bindings inherited from its parent.
     pub(super) fn unshadowed_root_name(&self, name: &str) -> bool {
+        self.module.is_empty() && self.unshadowed_prelude_name(name)
+    }
+    pub(super) fn unshadowed_prelude_name(&self, name: &str) -> bool {
         let Some(scope) = self.catalog.modules.get(&self.module) else {
             return false;
         };
-        let bound = |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
         self.catalog.owns_crate_root
-            && self.module.is_empty()
             && !scope.conditional
             && !scope.no_implicit_prelude
-            && !scope.glob
-            && !bound(name)
-            && !bound(&format!("r#{name}"))
+            && self.locals.iter().chain([scope]).all(|scope| {
+                let bound =
+                    |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
+                !scope.glob && !bound(name) && !bound(&format!("r#{name}"))
+            })
     }
     // A competing trait can use a different name. Do not guess which
     // associated functions a glob, unresolved import or macro introduces.
@@ -863,7 +872,7 @@ impl Frame {
             .first()
             .is_some_and(|name| Some(name) == self.catalog.library.as_ref())
     }
-    fn root_frame(&self) -> Self {
+    pub(super) fn root_frame(&self) -> Self {
         let root = Self::root(self.catalog.clone());
         if self.in_library() {
             root.module(&self.module[0])

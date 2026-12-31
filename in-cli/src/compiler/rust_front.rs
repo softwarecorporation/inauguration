@@ -145,10 +145,12 @@ fn lower_source_unit(
     } else {
         type_aliases::Catalog::module_source(&file)
     };
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let mut obligations = derive_macros::CopyObligations::default();
+    let failures =
+        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root)?;
+    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root, obligations)?;
     retain_alias_declaration_failures(&mut artifact, failures);
     integer_parse::retain_helpers(&mut artifact.semantic)?;
     collections::retain_helpers(&mut artifact.semantic);
@@ -254,11 +256,15 @@ fn lower_file_items_at(
     file: &syn::File,
     base_dir: &Path,
     owns_crate_root: bool,
+    mut obligations: derive_macros::CopyObligations,
 ) -> Result<CompileArtifact, String> {
     let LoweredRustArtifact {
         mut artifact,
         access,
-    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0)?;
+    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0, &mut obligations)?;
+    if owns_crate_root {
+        obligations.check(file)?;
+    }
     let module = &mut artifact.semantic;
     // A standard library function the engine owns is called through its
     // wrapper, never lowered from the library's source, when a call names it
@@ -1074,6 +1080,7 @@ fn lower_file_items_at_visited(
     base_dir: &Path,
     visited: &mut HashSet<PathBuf>,
     depth: u32,
+    obligations: &mut derive_macros::CopyObligations,
 ) -> Result<LoweredRustArtifact, String> {
     if depth > 8 {
         return Err("rust front: module nest limit".into());
@@ -1220,7 +1227,7 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Impl(i) => {
-                derive_macros::validate_copy_clone_impl(i, file)?;
+                derive_macros::validate_copy_clone_impl(i, file, obligations)?;
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
                     option_try::lower_method(file, i, &mut method);
@@ -1380,8 +1387,13 @@ fn lower_file_items_at_visited(
                         };
                         let _aliases = type_aliases::current()
                             .map(|frame| frame.module(&m.ident.to_string()).enter());
-                        let inner =
-                            lower_file_items_at_visited(&inner_file, base_dir, visited, depth + 1)?;
+                        let inner = lower_file_items_at_visited(
+                            &inner_file,
+                            base_dir,
+                            visited,
+                            depth + 1,
+                            obligations,
+                        )?;
                         access.merge_prefixed(&m.ident.to_string(), inner.access);
                         let inner = unary_methods::prefix(
                             inner.artifact,
@@ -1483,11 +1495,18 @@ fn load_external_module(
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
     let catalog = type_aliases::Catalog::module_source_with_presence(&file, presence);
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let mut obligations = derive_macros::CopyObligations::default();
+    let failures =
+        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact =
-        lower_file_items_at_visited(&file, path.parent().unwrap_or(base_dir), visited, depth)?;
+    let mut artifact = lower_file_items_at_visited(
+        &file,
+        path.parent().unwrap_or(base_dir),
+        visited,
+        depth,
+        &mut obligations,
+    )?;
     retain_alias_declaration_failures(&mut artifact.artifact, failures);
     let mut access = function_access::FunctionAccessFacts::default();
     access.merge_prefixed(name, artifact.access);
@@ -7691,6 +7710,8 @@ fn main() -> Result<i64, i64> {
 
     #[test]
     fn lowers_simple_format_macro() {
+        // The existing format contract binds explicit arguments in source order
+        // before reading captures. Check the entire block, not just its final call.
         let module = parse_rust_source(
             r#"fn main(prefix: &str) -> String { format!("{prefix}{}:{}", "a", "b") }"#,
         )

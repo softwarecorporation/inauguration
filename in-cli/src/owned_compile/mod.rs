@@ -281,7 +281,7 @@ fn compile(
                 return OwnedCompileReport {
                     reason_code: Some("frontend-read-failed".to_string()),
                     reason: Some(err.to_string()),
-                    error: Some(err.to_string()),
+                    error: Some(format!("{}: {err}", request.path.display())),
                     ..report
                 };
             }

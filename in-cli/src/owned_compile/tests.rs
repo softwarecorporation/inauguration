@@ -471,6 +471,47 @@ fn invalid_source_utf8_reports_the_byte_after_a_multibyte_prefix() {
     }
 }
 
+#[test]
+fn invalid_source_utf8_identifies_rust_file_and_import() {
+    let dir = temp_path("rust-utf8");
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("main.rs");
+    let child = dir.join("child.rs");
+    fs::write(&root, "mod child; fn main(){child::run();}").unwrap();
+    fs::write(&child, b"// \xce\xbb\xff").unwrap();
+    for (path, context) in [(&child, "read"), (&root, "read Rust module")] {
+        let error = crate::compiler::rust_front::parse_rust_file(path).unwrap_err();
+        assert_eq!(
+            error,
+            format!("{context} {}: byte 5: invalid UTF-8", child.display())
+        );
+    }
+    fs::write(&child, "// λ界\npub fn run(){}").unwrap();
+    for path in [&child, &root] {
+        crate::compiler::rust_front::parse_rust_file(path).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_source_utf8_identifies_in_import() {
+    let dir = temp_path("in-utf8");
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("main.in");
+    let child = dir.join("child.in");
+    fs::write(
+        &root,
+        "import \"child.in\";\nfn main() -> Int { return answer(); }",
+    )
+    .unwrap();
+    fs::write(&child, b"// \xce\xbb\xff").unwrap();
+    let error = crate::in_lang_parse::parse_in_file(&root).unwrap_err();
+    assert_eq!(error, format!("{}: byte 5: invalid UTF-8", child.display()));
+    fs::write(&child, "// λ界\nfn answer() -> Int { return 42; }").unwrap();
+    crate::in_lang_parse::parse_in_file(&root).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
     let path = temp_path("refusal.rs");
     fs::write(&path, source).unwrap();
@@ -510,6 +551,261 @@ fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
 }
 
 #[test]
+fn rust_clone_declaration_valid_receivers_and_results() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum E{A} impl Clone for E{fn clone(self: &Self)->E{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} type Alias=E; impl Clone for E{fn clone(&self)->Alias{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} impl Clone for E{fn clone<'a>(&'a self)->Self{E::A}} fn main()->i64{42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_clone_declaration_bool_result() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(&self)->bool{true}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_unit_result() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(&self)->(){}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_typed_mutable_receiver() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(self: &mut Self)->Self{E::A}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_missing_member() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{} fn main(){}",
+        "standard Clone requires a clone method",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_unsafe_copy() {
+    check_rust_refusal(
+        "mod child { #[derive(Clone)] enum E{A} unsafe impl Copy for E{} } fn main(){}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_invalid_clone() {
+    check_rust_refusal(
+        "mod child { enum E{A} impl Clone for E{unsafe fn clone(&self)->Self{E::A}} } fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_imports_and_shadowing() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "mod child { trait Clone {} enum E{A} impl Clone for E{} } fn main()->i64{42}",
+        ),
+        (
+            true,
+            "mod child { trait Copy {} enum E{A} impl Copy for E{} } fn main()->i64{42}",
+        ),
+        (
+            true,
+            "mod child { #[derive(Clone)] enum E{A} impl Copy for E{} } fn main()->i64{42}",
+        ),
+    ]);
+    // Control: explicit trait aliases were already resolved before plain prelude names.
+    check_rust_refusal(
+        "mod child { use core::marker::Copy as Duplicate; #[derive(Clone)] enum E{A} unsafe impl Duplicate for E{} } fn main(){}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_block_clone() {
+    crate::compiler::rust_front::parse_rust_source(
+        "enum E { A } impl Copy for E {} fn main() { impl Clone for E { fn clone(&self) -> Self { E::A } } }",
+    ).unwrap();
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} fn main(){trait Clone{} impl Clone for E{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_block_invalid_member() {
+    check_rust_execution_cases(&[(
+        true,
+        "enum E{A} fn main()->i64{#[cfg(any())] impl Clone for E{} 42}",
+    )]);
+    check_rust_refusal(
+        "enum E{A} fn main(){impl Clone for E{fn clone(&self)->bool{false}}}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_struct_clone() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] struct S; impl Copy for S{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "struct S; impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_union_clone() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] union U{n:i64} impl Copy for U{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "union U{n:i64} impl Copy for U{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_struct_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] struct S(i64); impl Copy for S{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] struct S(String); impl Copy for S{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_array_element() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] enum E{A([i64;1])} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum E{A([String;1])} impl Copy for E{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_named_field() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone,Copy)] enum Inner{A} #[derive(Clone)] enum E{A(Inner)} impl Copy for E{} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "#[derive(Clone)] enum Inner{A} #[derive(Clone)] enum E{A(Inner)} impl Copy for E{} impl Copy for Inner{} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum Inner{A} #[derive(Clone)] enum E{A(Inner)} impl Copy for E{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_disabled_derive() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[cfg_attr(all(),derive(Clone))] enum E{A} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[cfg_attr(any(),derive(Clone))] enum E{A} impl Copy for E{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_unrelated_attribute() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[cfg_attr(all(),allow(dead_code),derive(Clone))] enum E{A} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[cfg_attr(all(),allow(dead_code))] enum E{A} impl Copy for E{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_declaration_missing_clone() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum E{A} impl Copy for E{} impl Clone for E{fn clone(&self)->Self{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} impl Copy for E{} mod child{impl Clone for super::E{fn clone(&self)->Self{super::E::A}}} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} mod child{#[derive(Clone)] enum E{A}} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_declaration_non_copy_field() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] enum E{A(i64)} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum E{A(String)} impl Copy for E{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
 fn rust_invalid_standard_impls_fail_without_a_copy_use() {
     check_rust_execution_cases(&[(
         true,
@@ -525,6 +821,37 @@ fn rust_invalid_standard_impls_fail_without_a_copy_use() {
         "invalid standard Clone signature",
         true,
     );
+}
+
+#[test]
+fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        static mut TRACE: i64 = 0;
+        fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
+        fn main() -> i64 {
+            Pair { second: record(4), first: record(2) };
+            unsafe { TRACE }
+        }
+    "#,
+    )]);
+}
+
+#[test]
+fn rust_discarded_initializer_keeps_named_aggregate_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        fn main() -> i64 {
+            let kept = Pair { second: 2, first: 4 };
+            Pair { first: 7, second: 9 };
+            kept.first * 10 + kept.second
+        }
+    "#,
+    )]);
 }
 
 #[test]
