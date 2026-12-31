@@ -2200,6 +2200,14 @@ fn rust_aggregate_vector_refuses_invalid_writes() {
     check_rust_execution_cases(&[
         (
             false,
+            "fn work(v:Vec<i64>)->i64 {v=vec![42];v[0]} fn main()->i64 {work(vec![1])}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn work(v:Vec<Row>)->i64 {v[0]=Row{x:42};v[0].x} fn main()->i64 {work(vec![Row{x:1}])}",
+        ),
+        (
+            false,
             "struct Row{x:i64} fn main()->i64 {let v=vec![Row{x:9}];v[0].x=42;v[0].x}",
         ),
         (

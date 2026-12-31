@@ -367,7 +367,7 @@ fn pure_field_base(expr: &syn::Expr) -> bool {
 
 fn store_local(name: String, value: Expr, types: &mut HashMap<String, String>) -> Stmt {
     if let Some(mode) = types.get_mut(&format!("{LENGTH_LOCAL}{name}")) {
-        if mode.is_empty() {
+        if mode.is_empty() || mode == SCALAR_VECTOR_PARAM {
             return Stmt::Expr(Expr::Ident(
                 crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
                     "cannot assign to immutable binding `{name}`"
