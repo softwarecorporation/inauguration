@@ -1655,6 +1655,9 @@ impl TypeChecker {
         } = scope;
         let mut value_type = None;
         let expected = context.expected();
+        if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. }) {
+            let _ = rust_option_views::infer_filtered_borrow(self, expr, facts, env);
+        }
         if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
             && let Some(text) = crate::compiler::rust_front::integer_parse::first_line_source(expr)
             && self.expr_type(text, facts, env)
