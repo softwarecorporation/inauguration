@@ -1444,6 +1444,13 @@ pub(super) fn ast_stmt(
             parent = node.parent();
         }
     }
+    #[cfg(feature = "parse-extended")]
+    if matches!(stmt.kind(), "class_declaration" | "function_declaration")
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        // Kotlin hoists these declarations. Their names are not expressions.
+        return None;
+    }
     if kind_in(stmt, shape.return_kinds) {
         return ast_return_expr(src, stmt, shape).map(Stmt::Return);
     }
@@ -1897,6 +1904,16 @@ fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
         .unwrap_or(decl);
     let name_node = var
         .child_by_field_name("name")
+        .or_else(|| {
+            // Kotlin nests the binding in variable_declaration; a direct
+            // identifier in `val c = b` is the initializer, not the name.
+            if var.kind() == "property_declaration"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*var.language())
+            {
+                return first_named(first_named(var, "variable_declaration")?, "identifier");
+            }
+            None
+        })
         .or_else(|| first_named(var, "identifier"))
         .or_else(|| named_descendant(var, "identifier"))?;
     let value = var
@@ -3434,16 +3451,24 @@ mod tests {
             let module = dispatch(id, Path::new("empty"), source).expect("definition");
             assert_eq!(main_body(&module), &[Stmt::Return(None)], "{id:?}");
         }
-        for (id, source) in [
-            (ParserId::Dart, "external int main();"),
-            (
-                ParserId::Kotlin,
-                "abstract class Main { abstract fun main(): Int }",
-            ),
-        ] {
-            let module = dispatch(id, Path::new("external"), source).expect("declaration");
-            assert!(main_body(&module).is_empty(), "{id:?}");
-        }
+        let module = dispatch(
+            ParserId::Dart,
+            Path::new("external"),
+            "external int main();",
+        )
+        .expect("declaration");
+        assert!(main_body(&module).is_empty(), "Dart");
+        let module = dispatch(
+            ParserId::Kotlin,
+            Path::new("external"),
+            "abstract class Main { abstract fun main(): Int }",
+        )
+        .expect("declaration");
+        assert!(
+            matches!(module.decls.as_slice(), [Decl::Class { name, methods, .. }]
+            if name == "Main" && matches!(methods.as_slice(), [Decl::Function {name, body, ..}]
+                if name.ends_with("_main") && body.is_empty()))
+        );
         for (id, source) in [
             (ParserId::Kotlin, "fun main() = 42"),
             (ParserId::Scala, "def main(): Int = 42"),
