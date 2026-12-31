@@ -659,8 +659,9 @@ impl Catalog {
             if let syn::Item::ExternCrate(ext) = item
                 && item_presence(item) == Presence::Active
             {
+                use syn::ext::IdentExt;
                 let alias = ext.rename.as_ref().map_or(&ext.ident, |(_, name)| name);
-                extern_prelude.insert(alias.to_string(), ext.ident.to_string());
+                extern_prelude.insert(alias.unraw().to_string(), ext.ident.unraw().to_string());
             }
         }
         Rc::new(Self {
@@ -816,10 +817,7 @@ impl Frame {
                     return Some(first == name);
                 }
             }
-            return match self
-                .extern_prelude(first)
-                .or_else(|| self.extern_prelude(&raw))
-            {
+            return match self.extern_prelude(first) {
                 Some("std" | "core") => standard,
                 _ => None,
             };
@@ -828,7 +826,10 @@ impl Frame {
     }
 
     pub(super) fn extern_prelude(&self, name: &str) -> Option<&str> {
-        self.catalog.extern_prelude.get(name).map(String::as_str)
+        self.catalog
+            .extern_prelude
+            .get(name.strip_prefix("r#").unwrap_or(name))
+            .map(String::as_str)
     }
 
     pub(super) fn at_crate_root(&self) -> bool {

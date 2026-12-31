@@ -921,17 +921,46 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
         }
         match item {
             syn::Item::ExternCrate(value) => {
+                use syn::ext::IdentExt;
                 let alias = value
                     .rename
                     .as_ref()
                     .map(|(_, name)| name)
                     .unwrap_or(&value.ident);
                 check_name(alias)?;
-                // shortcut: external aliases need crate identity resolution before primitive folding.
+                let alias = alias.unraw();
+                // A self alias has a known identity. Keep the folding guard if
+                // the source actually refers to its primitive namespace.
                 if (alias == "std" || alias == "core")
                     && value.ident != "std"
                     && value.ident != "core"
                 {
+                    if value.ident == "self" {
+                        use syn::visit::Visit;
+                        struct PrimitiveUse<'a>(&'a syn::Ident, bool);
+                        impl<'ast> Visit<'ast> for PrimitiveUse<'_> {
+                            fn visit_path(&mut self, path: &'ast syn::Path) {
+                                let mut segments = path.segments.iter();
+                                self.1 |=
+                                    segments.next().is_some_and(|s| s.ident.unraw() == *self.0)
+                                        && segments
+                                            .next()
+                                            .is_some_and(|s| s.ident.unraw() == "primitive");
+                                syn::visit::visit_path(self, path);
+                            }
+                            fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
+                                self.1 |= path.ident.unraw() == "primitive";
+                                syn::visit::visit_use_path(self, path);
+                            }
+                        }
+                        let mut usage = PrimitiveUse(&alias, false);
+                        for item in items {
+                            usage.visit_item(item);
+                        }
+                        if !usage.1 {
+                            continue;
+                        }
+                    }
                     return Err(format!(
                         "rust front: external primitive root `{alias}` requires crate identity resolution"
                     ));
@@ -9528,6 +9557,8 @@ mod primitive_constant_tests {
         for source in [
             "extern crate alloc as std;fn main()->u8{::std::primitive::u8::MAX}",
             "extern crate alloc as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as r#core;fn main()->u8{::core::primitive::u8::MAX}",
         ] {
             assert!(
                 parse_rust_source(source)
