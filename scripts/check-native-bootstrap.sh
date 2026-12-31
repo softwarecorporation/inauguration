@@ -363,8 +363,12 @@ reject() {
     exit 1
   fi
 }
-reject $'fn main() -> Int { print("\xff"); return 0; }' 'invalid UTF-8'
-reject $'fn main() -> Int { return 0; } // \x80' 'invalid UTF-8'
+reject $'fn main() -> Int { print("\xff"); return 0; }' 'native.in: byte 26: invalid UTF-8'
+reject $'fn main() -> Int { return 0; } // \x80' 'native.in: byte 34: invalid UTF-8'
+status=0
+printf 'fn main() -> Int { return 0; } // \xe2\x82' | env -i PATH=/no-toolchain "$work/3/compiler" >"$work/bad.s" 2>"$work/error" || status=$?
+[[ $status -eq 2 && ! -s $work/bad.s ]]
+printf 'native.in: byte 34: invalid UTF-8\n' | cmp - "$work/error"
 reject 'fn f() -> Int { return 42; }' 'missing main'
 reject 'module only; fn f(x: Bool) -> Int { return 42; }' 'module has no word exports'
 reject 'module only; fn f() -> String { return "x"; }' 'module has no word exports'

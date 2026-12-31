@@ -275,7 +275,7 @@ fn compile(
         };
         source.clone()
     } else {
-        match fs::read_to_string(&request.path) {
+        match crate::compiler::read_source_text(&request.path) {
             Ok(content) => content,
             Err(err) => {
                 return OwnedCompileReport {

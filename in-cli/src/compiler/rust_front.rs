@@ -77,7 +77,7 @@ pub(crate) fn parse_rust_module_artifact(path: &Path) -> Result<CompileArtifact,
 }
 
 fn read_rust_file(path: &Path) -> Result<syn::File, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let src = super::read_source_text(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     syn::parse_file(&src).map_err(|e| format!("rust parse failed in {}: {e}", path.display()))
 }
 
@@ -209,7 +209,7 @@ fn load_source_modules(
         if !active.insert(canonical.clone()) {
             return Err(format!("cyclic Rust source module: {}", path.display()));
         }
-        let source = std::fs::read_to_string(&path)
+        let source = super::read_source_text(&path)
             .map_err(|error| format!("read Rust module {}: {error}", path.display()))?;
         let mut file = syn::parse_file(&source)
             .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
@@ -1220,6 +1220,7 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Impl(i) => {
+                derive_macros::validate_copy_clone_impl(i, file)?;
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
                     option_try::lower_method(file, i, &mut method);
@@ -1477,7 +1478,7 @@ fn load_external_module(
     if !visited.insert(canonical) {
         return Ok(None);
     }
-    let source = std::fs::read_to_string(&path)
+    let source = super::read_source_text(&path)
         .map_err(|error| format!("read Rust module {}: {error}", path.display()))?;
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
@@ -2515,7 +2516,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             // Trait methods retain their receiver/trait namespace.
             let method_name = impl_method_symbol(i, &f.sig.ident);
             // Prepend self param if present
-            let params: Vec<(String, Typ)> = f
+            let mut params: Vec<(String, Typ)> = f
                 .sig
                 .inputs
                 .iter()
@@ -2564,13 +2565,39 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
             }
-            let mut body = if let Some(failure) = ref_parameter_failure(&f.sig) {
-                vec![failure]
-            } else {
-                let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
-                mark_option_reborrow(&f.sig, &params, &ret, &mut body);
-                body
-            };
+            // A ref pattern borrows the incoming slot, not the caller's place.
+            let mut body = Vec::new();
+            for ((name, _), arg) in params.iter_mut().zip(&f.sig.inputs) {
+                if let syn::FnArg::Typed(arg) = arg
+                    && let syn::Pat::Ident(binding) = arg.pat.as_ref()
+                    && binding.by_ref.is_some()
+                {
+                    let incoming = format!("#ref-param-{name}");
+                    let local = std::mem::replace(name, incoming.clone());
+                    let op = if binding.mutability.is_some() {
+                        crate::core_ir::rust_references::MUTABLE_VALUE
+                    } else {
+                        crate::core_ir::rust_references::SHARED_VALUE
+                    };
+                    body.push(Stmt::Let(
+                        local,
+                        None,
+                        Expr::Unary {
+                            op: op.into(),
+                            expr: Box::new(Expr::Call {
+                                callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
+                                args: vec![Expr::Ident(incoming)],
+                            }),
+                        },
+                    ));
+                }
+            }
+            body.extend(lower_block_with_types(
+                &f.block,
+                &mut local_types,
+                Some(&ret),
+            ));
+            mark_option_reborrow(&f.sig, &params, &ret, &mut body);
             if i.trait_.is_none()
                 && i.generics.params.is_empty()
                 && i.generics.where_clause.is_none()
@@ -7655,13 +7682,53 @@ fn main() -> Result<i64, i64> {
 
     #[test]
     fn lowers_simple_format_macro() {
-        let module = parse_rust_source("fn main() -> String { format!(\"{}:{}\", \"a\", \"b\") }")
-            .expect("parse format macro");
+        let module = parse_rust_source(
+            r#"fn main(prefix: &str) -> String { format!("{prefix}{}:{}", "a", "b") }"#,
+        )
+        .expect("parse format macro");
         let Decl::Function { body, .. } = &module.decls[0] else {
             panic!("main must be a function");
         };
-        assert!(
-            matches!(body.last(), Some(Stmt::Return(Some(Expr::Call { callee, .. }))) if matches!(callee.as_ref(), Expr::Ident(name) if name == "str-concat"))
+        let call = |name: &str, args| Expr::Call {
+            callee: Box::new(Expr::Ident(name.into())),
+            args,
+        };
+        let bind = |name: &str, text: &str| {
+            Stmt::Let(
+                name.into(),
+                None,
+                call(FORMAT_VALUE, vec![Expr::StringLit(text.into())]),
+            )
+        };
+        let concat = |a, b| call("str-concat", vec![a, b]);
+        let prefix = call(FORMAT_VALUE, vec![Expr::Ident("prefix".into())]);
+        let start = concat(Expr::StringLit(String::new()), prefix);
+        let first = concat(start, Expr::Ident("#format-arg-0".into()));
+        let separator = concat(first, Expr::StringLit(":".into()));
+        let result = concat(separator, Expr::Ident("#format-arg-1".into()));
+        assert_eq!(
+            body.last(),
+            Some(&Stmt::Return(Some(Expr::Block {
+                body: vec![bind("#format-arg-0", "a"), bind("#format-arg-1", "b")],
+                result: Some(Box::new(result)),
+            })))
+        );
+
+        // An unsupported width must not be discarded to produce plain text.
+        let module = parse_rust_source(
+            r#"fn main(prefix: &str) -> String { format!("{prefix}{:4}:{}", "a", "b") }"#,
+        )
+        .expect("parse format macro with a width");
+        let Decl::Function { body, .. } = &module.decls[0] else {
+            panic!("main must be a function");
+        };
+        assert_eq!(
+            body.last(),
+            Some(&Stmt::Return(Some(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust format! requires a literal template with plain captures or {} arguments",
+                ),
+            ))))
         );
     }
 
