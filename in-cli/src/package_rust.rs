@@ -1758,7 +1758,14 @@ mod tests {
 
     /// Reads an archive from bytes through the reader, as a file does.
     fn read_archive(bytes: &[u8], macho: bool) -> Option<BTreeSet<String>> {
-        let path = std::env::temp_dir().join("in-archive-index-read");
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Tests run at the same time, so each reads a file of its own.
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "in-archive-index-read-{}-{}",
+            std::process::id(),
+            READS.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::write(&path, bytes).unwrap();
         let names = fs::File::open(&path)
             .ok()
