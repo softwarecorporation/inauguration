@@ -4900,6 +4900,44 @@ fn rust_format_displays_buffers_from_borrowed_text() {
 }
 
 #[test]
+fn rust_format_path_buffer_moves_but_display_only_borrows() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    for (valid, binding, action) in [
+        (false, "let p", "let moved = p;"),
+        (false, "let p: PathBuf", "let moved = p;"),
+        (true, "let p", r#"let first = format!("{}", p.display());"#),
+        (true, "let owned", "let p = &owned; let copy = p;"),
+    ] {
+        let source = format!(
+            r#"use std::path::PathBuf;
+               fn main()->i64 {{
+                   {binding} = PathBuf::from("dir");
+                   {action}
+                   if format!("{{}}", p.display()) == "dir" {{ 42 }} else {{ 0 }}
+               }}"#
+        );
+        let path = temp_path("path-buffer-move.rs");
+        let out = temp_path("path-buffer-native");
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert_eq!(report.success, valid, "{source}: {report:?}");
+        assert!(!report.execution_started);
+        assert_eq!(out.exists(), valid);
+        if valid {
+            fs::remove_file(out).unwrap();
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn rust_first_propagates_borrowed_record_fields() {
     check_rust_execution_cases(&[(
         true,

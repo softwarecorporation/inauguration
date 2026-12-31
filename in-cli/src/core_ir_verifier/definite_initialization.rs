@@ -1164,6 +1164,9 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     let Typ::Named(name) = typ else {
         return matches!(typ, Typ::Vector(_) | Typ::String);
     };
+    if name == crate::core_ir::source_types::PATH_BUF {
+        return true;
+    }
     if let Some(payload) = rust_options::payload(name) {
         return !copy_payload(&payload, facts);
     }
