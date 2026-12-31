@@ -59,7 +59,15 @@ pub(super) fn field_literal(raw: &str, written: Option<&str>) -> Result<(Typ, i6
     Ok((ty, value))
 }
 
+pub(super) struct Prefix {
+    pub at: usize,
+    pub declaration: usize,
+    pub implicit_receiver: bool,
+}
+
 struct Signature {
+    scoped: Option<usize>,
+    method: bool,
     params: Vec<Option<Integer>>,
     result: Option<Integer>,
 }
@@ -72,13 +80,22 @@ struct Binding<'s> {
 
 #[derive(Default)]
 struct Symbols<'s> {
-    classes: HashMap<&'s str, usize>,
+    classes: HashMap<(usize, &'s str), usize>,
     fields: HashMap<(usize, &'s str), Integer>,
     functions: HashMap<(usize, &'s str), Signature>,
 }
 
+impl Symbols<'_> {
+    fn class(&self, src: &[u8], name: Node<'_>) -> Option<usize> {
+        let id = node_txt(src, name);
+        std::iter::successors(name.parent(), |n| n.parent())
+            .find_map(|scope| self.classes.get(&(scope.id(), id)).copied())
+    }
+}
+
 struct Scope<'s, 'f> {
     src: &'s [u8],
+    prefixes: &'f mut Vec<Prefix>,
     symbols: &'f Symbols<'s>,
     owner: Option<usize>,
     bindings: Vec<Binding<'s>>,
@@ -89,8 +106,10 @@ fn annotation(src: &[u8], node: Node<'_>) -> Option<Integer> {
     Integer::named(node_txt(src, first_named(node, "user_type")?))
 }
 
-pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
+pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<Prefix>, String> {
+    let mut prefixes = Vec::new();
     let mut symbols = Symbols::default();
+    let mut local_classes = HashMap::new();
     let mut nodes = Vec::new();
     collect_kinds(root, &["class_declaration"], &mut nodes);
     for class in nodes.drain(..) {
@@ -100,7 +119,22 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
         ) else {
             continue;
         };
-        symbols.classes.insert(node_txt(src, name), body.id());
+        let parent = class.parent().ok_or("missing Kotlin class scope")?;
+        if parent.kind() == "block" {
+            local_classes.insert(body.id(), name.start_byte());
+            prefixes.push(Prefix {
+                at: name.start_byte(),
+                declaration: name.start_byte(),
+                implicit_receiver: false,
+            });
+        }
+        if symbols
+            .classes
+            .insert((parent.id(), node_txt(src, name)), body.id())
+            .is_some()
+        {
+            return Err(format!("duplicate Kotlin class: {}", node_txt(src, name)));
+        }
         let mut cursor = body.walk();
         for prop in body
             .named_children(&mut cursor)
@@ -117,6 +151,25 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
                     .map(|n| Integer::literal(node_txt(src, n), false, None))
             }) {
                 symbols.fields.insert((body.id(), node_txt(src, id)), ty);
+            }
+        }
+    }
+    if !local_classes.is_empty() {
+        collect_kinds(root, &["user_type", "call_expression"], &mut nodes);
+        for node in nodes.drain(..) {
+            let name = if node.kind() == "call_expression" {
+                node.named_child(0).ok_or("missing Kotlin callee")?
+            } else {
+                node
+            };
+            if let Some(class) = symbols.class(src, name)
+                && let Some(&declaration) = local_classes.get(&class)
+            {
+                prefixes.push(Prefix {
+                    at: name.start_byte(),
+                    declaration,
+                    implicit_receiver: false,
+                });
             }
         }
     }
@@ -138,19 +191,39 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
                         name: node_txt(src, id),
                         integer: annotation(src, param),
                         class: first_named(param, "user_type")
-                            .and_then(|ty| symbols.classes.get(node_txt(src, ty)).copied()),
+                            .and_then(|ty| symbols.class(src, ty)),
                     });
                 }
             }
         }
         let result = annotation(src, fun);
-        symbols.functions.insert(
-            (parent.id(), node_txt(src, name)),
-            Signature {
-                params: bindings.iter().map(|b| b.integer).collect(),
-                result,
-            },
-        );
+        let method = parent.kind() == "class_body";
+        let scoped = (method || parent.kind() == "block").then_some(name.start_byte());
+        if let Some(declaration) = scoped {
+            prefixes.push(Prefix {
+                at: declaration,
+                declaration,
+                implicit_receiver: false,
+            });
+        }
+        if symbols
+            .functions
+            .insert(
+                (parent.id(), node_txt(src, name)),
+                Signature {
+                    scoped,
+                    method,
+                    params: bindings.iter().map(|b| b.integer).collect(),
+                    result,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "ambiguous Kotlin function: {}",
+                node_txt(src, name)
+            ));
+        }
         if let Some(body) = first_named(fun, "function_body") {
             let owner = std::iter::successors(Some(parent), |n| n.parent())
                 .find(|n| n.kind() == "class_body")
@@ -161,6 +234,7 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
     for (body, bindings, result, owner) in bodies {
         let mut scope = Scope {
             src,
+            prefixes: &mut prefixes,
             symbols: &symbols,
             owner,
             bindings,
@@ -168,7 +242,7 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
         };
         scope.visit(body, result)?;
     }
-    Ok(())
+    Ok(prefixes)
 }
 
 impl Scope<'_, '_> {
@@ -179,11 +253,7 @@ impl Scope<'_, '_> {
             return self.owner;
         }
         if node.kind() == "call_expression" {
-            return self
-                .symbols
-                .classes
-                .get(node_txt(self.src, node.named_child(0)?))
-                .copied();
+            return self.symbols.class(self.src, node.named_child(0)?);
         }
         self.bindings.iter().rev().find(|b| b.name == name)?.class
     }
@@ -197,7 +267,7 @@ impl Scope<'_, '_> {
         let text = |n| node_txt(src, n);
         let mut cursor = node.walk();
         let actual = match node.kind() {
-            "function_declaration" => None,
+            "function_declaration" | "class_declaration" => None,
             "property_declaration" => {
                 if let Some(var) = first_named(node, "variable_declaration")
                     && let Some(id) = first_named(var, "identifier")
@@ -206,7 +276,7 @@ impl Scope<'_, '_> {
                     let written = annotation(src, var);
                     let inferred = self.visit(init, written)?;
                     let class = first_named(var, "user_type")
-                        .and_then(|ty| self.symbols.classes.get(text(ty)).copied())
+                        .and_then(|ty| self.symbols.class(src, ty))
                         .or_else(|| self.receiver(init));
                     self.bindings.push(Binding {
                         name: text(id),
@@ -284,6 +354,21 @@ impl Scope<'_, '_> {
                     std::iter::successors(node.parent(), |n| n.parent())
                         .find_map(|scope| functions.get(&(scope.id(), text(callee))))
                 };
+                if let Some(f) = function
+                    && let Some(declaration) = f.scoped
+                {
+                    let qualified = callee.kind() == "navigation_expression";
+                    let name = if qualified {
+                        last_named(callee).ok_or("missing Kotlin method")?
+                    } else {
+                        callee
+                    };
+                    self.prefixes.push(Prefix {
+                        at: name.start_byte(),
+                        declaration,
+                        implicit_receiver: f.method && !qualified,
+                    });
+                }
                 if let Some(args) = first_named(node, "value_arguments") {
                     for (i, arg) in args
                         .named_children(&mut cursor)
@@ -340,7 +425,7 @@ mod tests {
             .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(source, None).unwrap();
-        super::check(source.as_bytes(), tree.root_node())
+        super::check(source.as_bytes(), tree.root_node()).map(|_| ())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::extract::{
-    AstShape, ast_defined_body, extract_fn_nodes, first_named, named_descendant, node_txt,
+    AstShape, ast_defined_body, collect_kinds, first_named, named_descendant, node_txt,
     normalize_entry,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
@@ -39,23 +39,112 @@ const KOTLIN_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    if !root.has_error() {
+        return scoped_declarations(src, root);
+    }
+    // kotlin-ng may stop at the first compact class. Each pass must expose
+    // a real closing token, never a missing token or text inside a comment.
+    let mut fixed = separate_members(src, root)?;
+    loop {
+        let tree = parse_kotlin(&fixed)?;
+        if !tree.root_node().has_error() {
+            return scoped_declarations(&fixed, tree.root_node());
+        }
+        fixed = separate_members(&fixed, tree.root_node())?;
+    }
+}
+
+fn separate_members(src: &[u8], root: Node<'_>) -> Result<Vec<u8>, String> {
+    let mut fixed = Vec::new();
+    let mut start = 0;
+    for (at, &byte) in src.iter().enumerate() {
+        if byte == b'}'
+            && at > 0
+            && src[at - 1] != b'\n'
+            && let Some(token) = root.descendant_for_byte_range(at, at + 1)
+            && token.kind() == "}"
+            && !token.is_missing()
+            && let Some(parent) = token.parent()
+            && (parent.kind() == "class_body"
+                || (parent.is_error()
+                    && parent
+                        .children(&mut parent.walk())
+                        .any(|n| n.kind() == "class")))
+        {
+            fixed.extend_from_slice(&src[start..at]);
+            fixed.push(b'\n');
+            start = at;
+        }
+    }
+    if start == 0 {
+        return Err("invalid Kotlin syntax".into());
+    }
+    fixed.extend_from_slice(&src[start..]);
+    Ok(fixed)
+}
+
+fn scoped_declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    // Only scoped names need rewriting. Use the checker's exact token offsets,
+    // never textual substitution in comments, literals or unrelated scopes.
+    let mut prefixes = types::check(src, root)?;
+    if prefixes.is_empty() {
+        return declarations(src, root);
+    }
+    prefixes.sort_unstable_by_key(|p| p.at);
+    let mut prefix = "__kt_".to_owned();
+    while src.windows(prefix.len()).any(|s| s == prefix.as_bytes()) {
+        prefix.push('_');
+    }
+    let mut renamed = Vec::with_capacity(src.len());
+    let mut start = 0;
+    for types::Prefix {
+        at,
+        declaration,
+        implicit_receiver,
+    } in prefixes
+    {
+        renamed.extend_from_slice(&src[start..at]);
+        if implicit_receiver {
+            renamed.extend_from_slice(b"this.");
+        }
+        renamed.extend_from_slice(format!("{prefix}{declaration}_").as_bytes());
+        start = at;
+    }
+    renamed.extend_from_slice(&src[start..]);
+    let tree = parse_kotlin(&renamed)?;
+    if tree.root_node().has_error() {
+        return Err("invalid scoped Kotlin syntax".into());
+    }
+    declarations(&renamed, tree.root_node())
+}
+
+fn parse_kotlin(src: &[u8]) -> Result<tree_sitter::Tree, String> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
+        .map_err(|e| e.to_string())?;
+    parser
+        .parse(src, None)
+        .ok_or_else(|| "cannot parse Kotlin declarations".into())
+}
+
+fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
-    let mut method_names = HashSet::new();
     let mut constructors = HashMap::new();
-    let mut cursor = root.walk();
-    for node in root.named_children(&mut cursor) {
-        let Some(class_body) = first_named(node, "class_body").filter(|body| {
-            node.kind() == "class_declaration"
-                && first_named(*body, "property_declaration").is_some()
-        }) else {
-            // Fieldless declarations, including abstract signatures, keep
-            // their existing free-function representation.
-            decls.extend(extract_fn_nodes(
-                src,
-                node,
-                &["function_declaration"],
-                kotlin_function,
-            )?);
+    let mut nodes = Vec::new();
+    collect_kinds(
+        root,
+        &["class_declaration", "function_declaration"],
+        &mut nodes,
+    );
+    for node in nodes {
+        if node.kind() == "function_declaration" {
+            if node.parent().is_none_or(|p| p.kind() != "class_body") {
+                decls.extend(kotlin_function(src, node));
+            }
+            continue;
+        }
+        let Some(class_body) = first_named(node, "class_body") else {
             continue;
         };
         let name = node_txt(
@@ -108,11 +197,8 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                 }
                 "function_declaration" => {
                     let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
-                    if let Decl::Function { name, .. } = &method
-                        && !method_names.insert(name.clone())
-                    {
-                        return Err(format!("ambiguous Kotlin method: {name}"));
-                    }
+                    // The checker rejected duplicates within this class and
+                    // qualified both calls and methods before Core flattens them.
                     methods.push(method);
                 }
                 _ => return Err(format!("unsupported Kotlin member of {name}")),
@@ -141,25 +227,26 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         });
         constructors.insert(name, (!is_abstract).then_some(initializers));
     }
-    types::check(src, root)?;
-    for decl in &mut decls {
-        if let Decl::Function { body, .. } = decl {
-            for stmt in body {
-                if let Stmt::Let(_, _, value) = stmt
-                    && let Expr::Call { callee, args } = value
-                    && let Expr::Ident(name) = callee.as_ref()
-                    && let Some(fields) = constructors.get(name.as_str())
-                    && args.is_empty()
-                {
-                    let Some(fields) = fields else {
-                        return Err(format!("cannot construct abstract Kotlin class: {name}"));
-                    };
-                    *value = Expr::StructInit {
-                        name: name.clone(),
-                        fields: fields.clone(),
-                    };
-                }
+    if !constructors.is_empty() {
+        let mut error = None;
+        crate::core_opt::map_decl_exprs_mut(&mut decls, &mut |expr| {
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(name) = callee.as_ref()
+                && let Some(fields) = constructors.get(name.as_str())
+                && args.is_empty()
+            {
+                let Some(fields) = fields else {
+                    error = Some(format!("cannot construct abstract Kotlin class: {name}"));
+                    return;
+                };
+                *expr = Expr::StructInit {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                };
             }
+        });
+        if let Some(error) = error {
+            return Err(error);
         }
     }
     Ok(decls)
