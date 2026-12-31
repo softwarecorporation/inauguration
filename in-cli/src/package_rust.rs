@@ -143,6 +143,15 @@ fn word(name: &str) -> Option<&'static str> {
     }
 }
 
+/// A parameter as rustc names it. A parameter of `_` equals the one the
+/// statement declared, which is `i64`.
+fn parameter(name: &str) -> Option<&'static str> {
+    match name {
+        "_" => Some("i64"),
+        other => word(other),
+    }
+}
+
 /// The C calling convention, which Rust spells `C` or, when a panic may cross
 /// it, `C-unwind`.
 fn convention(name: &str) -> Option<&'static str> {
@@ -256,7 +265,10 @@ impl<'a> Stated<'a> {
         let params = if params.is_empty() {
             Vec::new()
         } else {
-            params.split(", ").map(word).collect::<Option<Vec<_>>>()?
+            params
+                .split(", ")
+                .map(parameter)
+                .collect::<Option<Vec<_>>>()?
         };
         Some((convention(abi)?, params, ret))
     }
@@ -1057,6 +1069,17 @@ mod tests {
         }
         // A result that is not the declared one does not match either.
         assert_eq!(Stated::learned(reported[2], 0, &release), None);
+        // rustc names a parameter that already matches `_`.
+        let combined = reported_all(
+            "found fn item `extern \"C-unwind\" fn(u64, u64, _) -> u64 {fixture_add}`",
+        );
+        let three = declaration("fixture_add", &[Typ::Int, Typ::Int, Typ::Int], Typ::Int);
+        let mut expected = Stated::assumed(0, &three);
+        expected.abi = "C-unwind";
+        expected.params = vec!["u64", "u64", "i64"];
+        expected.ret = "u64";
+        assert_eq!(Stated::learned(combined[0], 0, &three), Some(expected));
+        assert_eq!(Stated::learned(combined[0], 0, &add), None);
         // Cargo colors a diagnostic when a terminal or a host asks for it.
         let colored = " \x1b[2m--> \x1b[0m\x1b[32mlib.rs\x1b[0m\x1b[2m:\x1b[0m\x1b[32m6\x1b[0m\x1b[2m:\x1b[0m\x1b[32m45\x1b[0m\n\
                      \x1b[1m\x1b[35m= note\x1b[0m\x1b[1m: expected fn pointer `unsafe extern \"C\" fn(i64) -> i64`\x1b[0m\n\
