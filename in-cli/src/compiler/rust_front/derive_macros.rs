@@ -331,72 +331,90 @@ fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
         type_aliases::source_signature_type(actual),
     ) {
         (Ok(expected), Ok(found)) => expected != found,
-        _ => {
-            matches!(actual, syn::Type::Tuple(t) if t.elems.is_empty())
-                || matches!(actual, syn::Type::Path(p) if p.path.get_ident().is_some_and(|id| {
-                    type_aliases::current().is_some_and(|frame| frame.unshadowed_root_name(&id.to_string()))
-                        && crate::core_ir::rust_integer_type_name(&id.to_string()).is_some()
-                }))
-        }
+        _ => false,
     }
 }
 
 // Implementations may follow their use or live in a different module. Only
 // compare resolved owners, and only require completeness for a whole crate.
 #[derive(Default)]
-pub(super) struct CopyObligations {
-    copies: Vec<String>,
-    clones: HashSet<String>,
+pub(super) struct CopyObligations<'a> {
+    declarations: HashMap<String, CopyDeclaration<'a>>,
+    copies: Vec<CopyOwner>,
+    clones: HashSet<CopyOwner>,
+    possible_impls: Vec<(CopyOwner, &'static str)>,
+    unresolved_owners: HashSet<&'static str>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CopyOwner {
+    identity: String,
+    arguments: Vec<Typ>,
+}
+
+impl CopyOwner {
+    fn may_cover(&self, target: &Self) -> bool {
+        fn matches_type(pattern: &Typ, actual: &Typ, bindings: &mut HashMap<String, Typ>) -> bool {
+            if let Typ::Generic(name) = pattern {
+                return bindings
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.clone())
+                    == actual;
+            }
+            if pattern == actual {
+                return true;
+            }
+            let (Typ::Named(p), Typ::Named(a)) = (pattern, actual) else {
+                return false;
+            };
+            if p == "#rust-source-signature:ref" && a == "#rust-source-signature:ref-static" {
+                return true;
+            }
+            let (Some(p), Some(a)) = (
+                crate::core_ir::tuples::fields(p),
+                crate::core_ir::tuples::fields(a),
+            ) else {
+                return false;
+            };
+            p.len() == a.len()
+                && p.iter()
+                    .zip(&a)
+                    .all(|((_, p), (_, a))| matches_type(p, a, bindings))
+        }
+        let mut bindings = HashMap::new();
+        self.identity == target.identity
+            && self.arguments.len() == target.arguments.len()
+            && self
+                .arguments
+                .iter()
+                .zip(&target.arguments)
+                .all(|(p, a)| matches_type(p, a, &mut bindings))
+    }
+
+    fn from_signature(name: &str) -> Option<Self> {
+        use crate::core_ir::source_types::nominal_identity;
+        if let Some(identity) = nominal_identity(name) {
+            return Some(Self {
+                identity: identity.to_owned(),
+                arguments: vec![],
+            });
+        }
+        let mut fields = crate::core_ir::tuples::fields(name)?.into_iter();
+        let (_, Typ::Named(constructor)) = fields.next()? else {
+            return None;
+        };
+        Some(Self {
+            identity: nominal_identity(&constructor)?.to_owned(),
+            arguments: fields.map(|(_, ty)| ty).collect(),
+        })
+    }
 }
 
 struct CopyDeclaration<'a> {
     scope: type_aliases::Frame,
+    generics: &'a syn::Generics,
     attrs: &'a [syn::Attribute],
     fields: Vec<&'a syn::Field>,
-}
-
-// The resolved identity is relative to the crate root, even when the impl is
-// elsewhere. External module files have already been loaded into this tree.
-fn copy_declaration<'a>(file: &'a syn::File, owner: &str) -> Option<CopyDeclaration<'a>> {
-    use type_aliases::Presence;
-    let mut scope = type_aliases::current()?.root_frame();
-    let mut items = &file.items;
-    let (path, name) = owner.rsplit_once("::").unwrap_or(("", owner));
-    for part in path.split_terminator("::") {
-        items = items.iter().find_map(|item| match item {
-            syn::Item::Mod(m)
-                if m.ident == part && type_aliases::item_presence(item) == Presence::Active =>
-            {
-                Some(&m.content.as_ref()?.1)
-            }
-            _ => None,
-        })?;
-        scope = scope.module(part);
-    }
-    for item in items {
-        if type_aliases::item_presence(item) != Presence::Active {
-            continue;
-        }
-        let (attrs, fields): (_, Vec<_>) = match item {
-            syn::Item::Struct(s) if s.ident == name => (&s.attrs, s.fields.iter().collect()),
-            syn::Item::Union(u) if u.ident == name => (&u.attrs, u.fields.named.iter().collect()),
-            syn::Item::Enum(e) if e.ident == name => (
-                &e.attrs,
-                e.variants
-                    .iter()
-                    .filter(|v| type_aliases::attrs_presence(&v.attrs) == Presence::Active)
-                    .flat_map(|v| v.fields.iter())
-                    .collect(),
-            ),
-            _ => continue,
-        };
-        return Some(CopyDeclaration {
-            scope,
-            attrs,
-            fields,
-        });
-    }
-    None
 }
 
 fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
@@ -425,49 +443,137 @@ fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs.iter().any(|attr| applies(&attr.meta, name))
 }
 
-impl CopyObligations {
-    pub(super) fn check(self, file: &syn::File) -> Result<(), String> {
-        use type_aliases::Presence;
-        // Visit a nominal field only once, including mutually recursive types.
-        let explicit: HashSet<_> = self.copies.iter().cloned().collect();
-        let mut pending = self.copies;
-        let mut seen = HashSet::new();
-        while let Some(owner) = pending.pop() {
-            if !seen.insert(owner.clone()) {
+impl<'a> CopyObligations<'a> {
+    pub(super) fn conditional_impl(&mut self, item: &syn::ItemImpl) {
+        let Some((None, path, _)) = &item.trait_ else {
+            return;
+        };
+        let Some(frame) = type_aliases::current() else {
+            return;
+        };
+        for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
+            if frame.standard_trait(path, module, name) == Some(false) {
                 continue;
             }
-            let Some(item) = copy_declaration(file, &owner) else {
+            match type_aliases::copy_pattern(&item.self_ty) {
+                Ok(Typ::Named(ty)) => self.possible_owner(&ty, name),
+                Err(_) => {
+                    self.unresolved_owners.insert(name);
+                }
+                _ => (),
+            }
+        }
+    }
+
+    fn possible_owner(&mut self, ty: &str, name: &'static str) {
+        if let Some(owner) = CopyOwner::from_signature(ty) {
+            self.possible_impls.push((owner, name));
+        }
+    }
+
+    pub(super) fn declare(
+        &mut self,
+        scope: &type_aliases::Frame,
+        name: &syn::Ident,
+        generics: &'a syn::Generics,
+        attrs: &'a [syn::Attribute],
+        fields: impl Iterator<Item = &'a syn::Field>,
+    ) {
+        if let Some(path) = scope.declaration_path(&name.to_string()) {
+            self.declarations.insert(
+                path.join("::"),
+                CopyDeclaration {
+                    scope: scope.clone(),
+                    generics,
+                    attrs,
+                    fields: fields.collect(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn check(self) -> Result<(), String> {
+        use type_aliases::Presence;
+        // Visit a nominal field only once, including mutually recursive types.
+        let mut pending: Vec<_> = self
+            .copies
+            .iter()
+            .cloned()
+            .map(|ty| (ty, Vec::new()))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some((ty, mut ancestors)) = pending.pop() {
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            let owner = &ty.identity;
+            let Some(item) = self.declarations.get(owner) else {
                 continue;
             };
-            let _scope = item.scope.enter();
-            if !explicit.contains(&owner) && !may_derive(item.attrs, "Copy") {
+            // A possible glob candidate, unknown cfg or unresolved name defers
+            // this report. Unrepresentable owner arguments defer it for the
+            // whole trait: we cannot rule out an alias of this owner.
+            let uncertain = |name: &str| {
+                self.unresolved_owners.contains(name)
+                    || self
+                        .possible_impls
+                        .iter()
+                        .any(|(pattern, kind)| *kind == name && pattern.may_cover(&ty))
+            };
+            if !self.copies.iter().any(|p| p.may_cover(&ty))
+                && !uncertain("Copy")
+                && !may_derive(item.attrs, "Copy")
+            {
                 return Err(format!(
                     "standard Copy requires Copy fields: `{owner}` is not Copy"
                 ));
             }
-            if !self.clones.contains(&owner) && !may_derive(item.attrs, "Clone") {
+            if !self.clones.iter().any(|p| p.may_cover(&ty))
+                && !uncertain("Clone")
+                && !may_derive(item.attrs, "Clone")
+            {
                 return Err(format!("standard Copy requires Clone for `{owner}`"));
             }
-            for field in item.fields {
+            // A recursive declaration can grow its arguments on every substitution.
+            // Nested finite uses such as Wrapper<Wrapper<i64>> shrink instead.
+            let size: usize = ty
+                .arguments
+                .iter()
+                .map(|t| match t {
+                    Typ::Named(n) => n.len(),
+                    _ => 1,
+                })
+                .sum();
+            if ancestors.iter().any(|(id, n)| id == owner && *n <= size) {
+                continue;
+            }
+            ancestors.push((owner.clone(), size));
+            let _scope = item
+                .scope
+                .with_type_arguments(item.generics, &ty.arguments)
+                .enter();
+            let mut children = Vec::new();
+            for field in &item.fields {
                 if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
                     continue;
                 }
                 if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
-                    || type_aliases::source_signature_type(&field.ty)
-                        .is_ok_and(|ty| non_copy_field(&ty, &mut pending))
+                    || type_aliases::copy_pattern(&field.ty)
+                        .is_ok_and(|ty| non_copy_field(&ty, &mut children))
                 {
                     return Err(format!("standard Copy requires Copy fields in `{owner}`"));
                 }
             }
+            pending.extend(children.into_iter().map(|child| (child, ancestors.clone())));
         }
         Ok(())
     }
 }
 
-fn non_copy_field(ty: &Typ, pending: &mut Vec<String>) -> bool {
+fn non_copy_field(ty: &Typ, pending: &mut Vec<CopyOwner>) -> bool {
     let Typ::Named(name) = ty else { return false };
-    if let Some(owner) = crate::core_ir::source_types::nominal_identity(name) {
-        pending.push(owner.to_owned());
+    if let Some(owner) = CopyOwner::from_signature(name) {
+        pending.push(owner);
         return false;
     }
     if matches!(
@@ -506,8 +612,7 @@ fn non_copy_field(ty: &Typ, pending: &mut Vec<String>) -> bool {
 // paths and unsupported signatures still cannot supply an ownership proof.
 pub(super) fn validate_copy_clone_impl(
     implementation: &syn::ItemImpl,
-    file: &syn::File,
-    obligations: &mut CopyObligations,
+    obligations: &mut CopyObligations<'_>,
 ) -> Result<(), String> {
     use type_aliases::Presence;
     let Some((None, path, _)) = &implementation.trait_ else {
@@ -522,8 +627,18 @@ pub(super) fn validate_copy_clone_impl(
         return Ok(());
     }
     for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
-        let prelude = path.is_ident(name) && frame.unshadowed_prelude_name(name);
-        if !prelude && !unary_methods::standard_trait(path, file, module, name) {
+        let standard = frame.standard_trait(path, module, name);
+        if standard == Some(false) {
+            continue;
+        }
+        let Ok(signature) = type_aliases::copy_pattern(&implementation.self_ty) else {
+            obligations.unresolved_owners.insert(name);
+            continue;
+        };
+        if standard.is_none() {
+            if let Typ::Named(ty) = signature {
+                obligations.possible_owner(&ty, name);
+            }
             continue;
         }
         if implementation.unsafety.is_some() {
@@ -583,13 +698,17 @@ pub(super) fn validate_copy_clone_impl(
         if name == "Clone" && !has_clone {
             return Err("standard Clone requires a clone method".into());
         }
-        if let Ok(Typ::Named(ty)) = type_aliases::source_signature_type(&implementation.self_ty)
-            && let Some(owner) = crate::core_ir::source_types::nominal_identity(&ty)
+        if let Typ::Named(ty) = signature
+            && let Some(owner) = CopyOwner::from_signature(&ty)
         {
-            if name == "Copy" {
-                obligations.copies.push(owner.to_owned());
+            if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
+            {
+                // Bounds on generic impls can defer a diagnostic, never prove a copy.
+                obligations.possible_impls.push((owner, name));
+            } else if name == "Copy" {
+                obligations.copies.push(owner);
             } else {
-                obligations.clones.insert(owner.to_owned());
+                obligations.clones.insert(owner);
             }
         }
     }
