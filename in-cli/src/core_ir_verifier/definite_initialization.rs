@@ -853,10 +853,6 @@ fn pattern_loans(
             return Ok(Vec::new());
         };
         let root_type = state.types.get(root);
-        // Borrowing through a reference names no owner in this function.
-        if reference_view(root_type) {
-            return Ok(Vec::new());
-        }
         let (owned, other) = match (root_type, field, matches!(place, Expr::Index { .. })) {
             // An element borrows the whole container.
             (Some(container), _, true) => {
@@ -902,6 +898,9 @@ fn pattern_loans(
             ));
         }
     }
+    // A reference created in this function lends the loans of its owner,
+    // including an owner reached through a field. Only a reference with no
+    // local owner, such as a parameter, lends nothing.
     let Some((root, _)) = borrowed_place(scrutinee) else {
         return Ok(Vec::new());
     };

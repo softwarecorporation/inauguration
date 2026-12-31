@@ -368,6 +368,17 @@ fn a_stored_match_result_keeps_its_borrow() {
 }
 
 #[test]
+fn a_text_binding_through_a_local_reference_keeps_its_owner_borrowed() {
+    check_rust_refusals(&[
+        r#"fn main() -> i64 { let s = String::from("ab"); let r = &s; match r.as_str() { "" => 0, t => { let moved = s; t.len() as i64 + 40 } } }"#,
+    ]);
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main() -> i64 { let s = String::from("ab"); let r = &s; match r.as_str() { "" => 0, t => { let n = t.len() as i64; let moved = s; n + 40 } } }"#,
+    )]);
+}
+
+#[test]
 fn an_earlier_guard_cannot_replace_the_matched_text() {
     check_rust_refusals(&[
         r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,
