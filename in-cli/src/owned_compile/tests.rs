@@ -5416,6 +5416,32 @@ fn rust_option_try_as_ref_on_a_shared_option() {
 }
 
 #[test]
+fn rust_option_try_checks_each_shared_slice_option() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn read(xs:&[Option<i64>])->Option<i64>{
+                   let first=xs.first()?.as_ref()?;
+                   let mut sum=*first;
+                   for x in xs { let n=x.as_ref()?; sum+=*n; }
+                   Some(sum)
+               }
+               fn score(xs:&[Option<i64>])->i64{match read(xs){Some(n)=>n,None=>5}}
+               fn main()->i64{
+                   let missing:Option<i64>=None;
+                   score(&[Some(8i64),Some(11i64)])+score(&[])
+                     +score(&[missing])+score(&[Some(3i64),missing])
+               }"#,
+        ),
+        (
+            false,
+            r#"fn read(xs:&[Option<i64>])->Option<i64>{for x in xs {let n=x?;return Some(n)} None}
+               fn main()->i64{match read(&[Some(42i64)]){Some(n)=>n,None=>0}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_try_borrows_slice_records_only_in_bounds() {
     check_rust_execution_cases(&[
         (
