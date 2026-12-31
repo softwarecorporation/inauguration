@@ -2798,11 +2798,20 @@ fn mark_option_reborrow(
     let Expr::Ident(name) = callee.as_mut() else {
         return;
     };
-    if crate::core_ir::receiver_name(name) != Some("unwrap_or")
-        || *ret != crate::core_ir::rust_references::shared_str()
-        || !matches!(args.first(), Some(Expr::Call { callee, .. })
-            if matches!(callee.as_ref(), Expr::Ident(name)
-                if matches!(crate::core_ir::receiver_name(name), Some("as_deref" | "or"))))
+    let receiver = match (crate::core_ir::receiver_name(name), args.as_slice()) {
+        (Some("unwrap_or"), [receiver, _]) => receiver,
+        (Some("trim"), [inner]) => {
+            let Some([receiver, _]) = option_try::method_args(inner, "unwrap_or") else {
+                return;
+            };
+            receiver
+        }
+        _ => return,
+    };
+    if *ret != crate::core_ir::rust_references::shared_str()
+        || (crate::core_ir::rust_options::strip_receiver(receiver).is_none()
+            && option_try::method_args(receiver, "as_deref").is_none()
+            && option_try::method_args(receiver, "or").is_none())
     {
         return;
     }

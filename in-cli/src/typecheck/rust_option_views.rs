@@ -117,6 +117,10 @@ fn permit(
             return;
         };
         match (receiver_name(name), args.as_mut_slice()) {
+            (Some("trim"), [receiver]) => {
+                pending.push(receiver);
+                continue;
+            }
             (Some("as_deref"), [receiver]) => {
                 if !source(receiver, sources).is_some_and(tied)
                     || input.is_some() && matches!(receiver, Expr::Call { .. })
@@ -129,6 +133,17 @@ fn permit(
                 pending.push(fallback);
             }
             (Some("unwrap_or"), [receiver, fallback]) => {
+                if let Some(text) = rust_options::strip_receiver(receiver) {
+                    // The pattern is not part of the result. Both possible text
+                    // values must live through the consumer or come from its inputs.
+                    let live =
+                        |value: &Expr| string_literal(value) || place(value).is_some_and(tied);
+                    if !live(text) || !live(fallback) {
+                        return;
+                    }
+                    methods.push(name);
+                    continue;
+                }
                 // A named fallback borrows its owner even when Some wins.
                 if !matches!(fallback, Expr::Ident(name) if tied(name))
                     && !string_literal(fallback)
@@ -348,7 +363,7 @@ fn prepare_body(
         map_stmt_exprs_mut(stmt, &mut |expr| {
             if let Expr::Call { callee, .. } = expr
                 && let Expr::Ident(name) = callee.as_ref()
-                && (receiver_name(name) == Some("as_deref")
+                && (matches!(receiver_name(name), Some("as_deref" | "unwrap_or"))
                     || name.ends_with(rust_options::REBORROW)
                     || unmatched.contains_key(spelling(name)))
             {
@@ -430,6 +445,12 @@ fn prepare_body(
                             reads.get_mut(root).expect("postorder argument").1 += 1;
                         }
                     }
+                } else if receiver_name(name) == Some("unwrap_or")
+                    && let Some(Expr::Ident(root)) =
+                        args.first().and_then(rust_options::strip_receiver)
+                    && env.get(root) == Some(&Typ::String)
+                {
+                    reads.get_mut(root).expect("postorder strip receiver").1 += 1;
                 } else if let Some(method) = receiver_name(name)
                     && matches!(method, "as_deref" | "is_none" | "is_some")
                     && let [receiver] = args.as_slice()
@@ -449,7 +470,10 @@ fn prepare_body(
         });
     }
     let can_borrow = |name: &str| {
-        let copy = env.get(name).is_some_and(rust_options::is_string_view);
+        let copy = env.get(name).is_some_and(|typ| {
+            rust_options::is_string_view(typ)
+                || crate::core_ir::string_view(typ) && rust_references::shared_view(typ)
+        });
         !assigned.contains(name)
             && reads
                 .get(name)
@@ -520,9 +544,13 @@ fn prepare_body(
             }
         }
     }
-    for stmt in body {
+    let mut consumed = HashMap::<String, usize>::new();
+    for stmt in body.iter_mut() {
         map_stmt_exprs_mut(stmt, &mut |expr| {
             consumers(expr, facts, &env, |arg| {
+                if let Expr::Ident(id) = arg {
+                    *consumed.entry(id.clone()).or_default() += 1;
+                }
                 if let Expr::Call { callee, args } = arg
                     && let Expr::Ident(name) = callee.as_ref()
                     && unmatched.contains_key(spelling(name))
@@ -544,6 +572,22 @@ fn prepare_body(
                 }
             });
         });
+    }
+    // A stored view is safe only if every read consumes it without escape.
+    for stmt in body {
+        if let Stmt::Let(id, None, value) = stmt
+            && !assigned.contains(id)
+            && let Some(count) = consumed.get(id)
+            && reads[id].0 == *count
+            && let Expr::Call { callee, args } = value
+            && matches!(callee.as_ref(), Expr::Ident(name) if receiver_name(name) == Some("unwrap_or"))
+            && args
+                .first()
+                .and_then(rust_options::strip_receiver)
+                .is_some()
+        {
+            permit(value, None, &stable, sources);
+        }
     }
     Some(stable)
 }
