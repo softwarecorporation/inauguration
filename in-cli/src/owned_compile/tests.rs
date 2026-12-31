@@ -2249,6 +2249,18 @@ fn rust_aggregate_vector_refuses_invalid_writes() {
     check_rust_execution_cases(&[
         (
             false,
+            "fn main()->i64 {let mut v:Vec<(u8,u64,bool)>=Vec::new();v.push((3,42));v[0].1 as i64}",
+        ),
+        (
+            false,
+            "fn main()->i64 {let mut v:Vec<(u8,u64,bool)>=Vec::new();v.push((3u16,42,true));v[0].1 as i64}",
+        ),
+        (
+            false,
+            "fn main()->i64 {let mut v:Vec<(u8,u64,bool)>=Vec::new();v.push((256,42,true));v[0].1 as i64}",
+        ),
+        (
+            false,
             "fn work(v:Vec<i64>)->i64 {v=vec![42];v[0]} fn main()->i64 {work(vec![1])}",
         ),
         (
