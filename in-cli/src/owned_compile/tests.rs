@@ -352,6 +352,29 @@ fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
 }
 
 #[test]
+fn rust_enum_copy_refuses_unsafe_impl() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"#[derive(Clone)] enum Flag { On }
+           unsafe impl core::marker::Copy for Flag {}
+           impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
+           fn main() -> i64 { Flag::On.read() }"#,
+    )]);
+}
+
+#[test]
+fn rust_enum_copy_requires_a_valid_clone_signature() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"enum Flag { On }
+           impl Clone for Flag { unsafe fn clone(&self) -> Self { Flag::On } }
+           impl core::marker::Copy for Flag {}
+           impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
+           fn main() -> i64 { Flag::On.read() }"#,
+    )]);
+}
+
+#[test]
 fn rust_borrowed_enum_calls_copy_only_proven_values_after_receiver_lookup() {
     check_rust_execution_cases(&[
         (

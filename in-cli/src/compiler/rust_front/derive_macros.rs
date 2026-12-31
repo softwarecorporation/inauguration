@@ -393,6 +393,8 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                 continue;
             }
             if presence != Presence::Active
+                || implementation.unsafety.is_some()
+                || implementation.defaultness.is_some()
                 || !implementation.generics.params.is_empty()
                 || implementation.generics.where_clause.is_some()
                 || !proofs.insert(name.into())
@@ -409,8 +411,19 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                 };
                 let receiver = f.sig.receiver()?;
                 if f.sig.ident != "clone"
+                    || !matches!(f.vis, syn::Visibility::Inherited)
+                    || f.defaultness.is_some()
+                    || f.sig.constness.is_some()
+                    || f.sig.asyncness.is_some()
+                    || f.sig.unsafety.is_some()
+                    || f.sig.abi.is_some()
+                    || f.sig.variadic.is_some()
+                    || !f.sig.generics.params.is_empty()
+                    || f.sig.generics.where_clause.is_some()
                     || f.sig.inputs.len() != 1
-                    || receiver.reference.is_none()
+                    || !matches!(receiver.reference, Some((_, None)))
+                    || receiver.colon_token.is_some()
+                    || type_aliases::attrs_presence(&receiver.attrs) != Presence::Active
                     || receiver.mutability.is_some()
                     || !matches!(result.as_ref(), syn::Type::Path(ty) if ty.qself.is_none() && (ty.path.is_ident(owner) || ty.path.is_ident("Self")))
                     || type_aliases::attrs_presence(&f.attrs) != Presence::Active
