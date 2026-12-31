@@ -5093,6 +5093,53 @@ fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
 }
 
 #[test]
+fn rust_strip_unwrap_or_preserves_borrowed_text() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn header(line: &str) -> &str { line.strip_suffix(':').unwrap_or(line).trim() }
+               fn main() -> i64 {
+                   if header(" λ:") == "λ" && header(" plain ") == "plain"
+                       && header(":") == "" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn label(n: &String) -> String { n.strip_prefix("tag:").unwrap_or(n).to_string() }
+               fn main() -> i64 {
+                   let s = "tag:x".to_string();
+                   let t = "other".to_string();
+                   if label(&s) == "x" && label(&t) == "other" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn name(s: String) -> String {
+                   let value = s.strip_prefix("::").unwrap_or(&s);
+                   value.to_string()
+               }
+               fn main() -> i64 {
+                   if name("::x".to_string()) == "x" && name("y".to_string()) == "y" {42} else {0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn bad(s: &str) -> String { s.strip_prefix("x").unwrap_or(s) }
+               fn main() -> i64 { bad("x").len() as i64 }"#,
+        ),
+        (
+            false,
+            r#"fn bad(s: &str) -> &'static str { s.strip_prefix("x").unwrap_or("y") }
+               fn main() -> i64 { bad("x").len() as i64 }"#,
+        ),
+        (
+            false,
+            r#"fn main() -> i64 { "x".strip_prefix("x").unwrap_or("y".to_string()).len() as i64 }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
         (
