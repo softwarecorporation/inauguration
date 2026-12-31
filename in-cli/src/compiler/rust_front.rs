@@ -2772,7 +2772,7 @@ fn source_signature(body: &[Stmt]) -> Option<crate::core_ir::rust_callables::Sig
     crate::core_ir::rust_callables::decode_declaration(op)
 }
 
-fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
+pub(crate) fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     let Typ::Named(name) = source else {
         return None;
     };
@@ -2783,7 +2783,7 @@ fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
 }
 
-fn source_owned_string(source: &Typ) -> bool {
+pub(crate) fn source_owned_string(source: &Typ) -> bool {
     matches!(source, Typ::Named(name) if name == SOURCE_STRING)
 }
 

@@ -3755,6 +3755,39 @@ fn rust_checked_i64_binary_methods_guard_bounds_and_divisors() {
 }
 
 #[test]
+fn rust_option_str_borrows_a_string_bound_by_an_enum_pattern() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Compile { out: String }, Skip }
+               fn read(s: Option<&str>) -> i64 {
+                   let Some(text) = s else { return 3; };
+                   36 + text.len() as i64
+               }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd {
+                       Command::Compile { out } => read(Some(out.as_str())) + out.len() as i64,
+                       Command::Skip => 0,
+                   }
+               }
+               fn main() -> i64 { execute(Command::Compile { out: "πx".to_string() }) }"#,
+        ),
+        (
+            false,
+            "fn read(s:Option<String>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&'static str>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>,t:String)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()),s)} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     check_rust_execution_cases(&[
         (
