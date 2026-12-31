@@ -2564,8 +2564,13 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
             }
-            let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
-            mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+            let mut body = if let Some(failure) = ref_parameter_failure(&f.sig) {
+                vec![failure]
+            } else {
+                let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
+                mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+                body
+            };
             if i.trait_.is_none()
                 && i.generics.params.is_empty()
                 && i.generics.where_clause.is_none()
@@ -2880,6 +2885,23 @@ fn retain_generic_scope(decl: &mut Decl, parameters: Vec<String>) {
     }
 }
 
+fn ref_parameter_failure(sig: &syn::Signature) -> Option<Stmt> {
+    sig.inputs
+        .iter()
+        .any(|arg| {
+            matches!(arg, syn::FnArg::Typed(pat)
+            if matches!(pat.pat.as_ref(), syn::Pat::Ident(id) if id.by_ref.is_some()))
+        })
+        .then(|| {
+            Stmt::Expr(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "a ref parameter pattern borrows the incoming value".into(),
+                )
+                .symbol(),
+            ))
+        })
+}
+
 fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
@@ -2940,19 +2962,8 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
             )),
         );
     }
-    if f.sig.inputs.iter().any(|arg| {
-        matches!(arg, syn::FnArg::Typed(pat)
-        if matches!(pat.pat.as_ref(), syn::Pat::Ident(id) if id.by_ref.is_some()))
-    }) {
-        body.insert(
-            0,
-            Stmt::Expr(Expr::Ident(
-                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "a ref parameter pattern borrows the incoming value".into(),
-                )
-                .symbol(),
-            )),
-        );
+    if let Some(failure) = ref_parameter_failure(&f.sig) {
+        body.insert(0, failure);
     }
     mark_option_reborrow(&f.sig, &params, &ret, &mut body);
     match signature {
@@ -5776,6 +5787,7 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
     let mut rest = template.as_str();
     let mut text = String::new();
     let mut parts = Vec::new();
+    let mut body = Vec::new();
     while let Some(at) = rest.find(['{', '}']) {
         text.push_str(&rest[..at]);
         rest = &rest[at..];
@@ -5802,7 +5814,12 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if matches!(arg, syn::Expr::Assign(_)) {
                 return None;
             }
-            lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace)
+            // Explicit arguments run once in source order, before any implicit
+            // capture, even when the capture appears first in the template.
+            let name = format!("#format-arg-{}", body.len());
+            let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
+            body.push(Stmt::Let(name.clone(), None, arg));
+            Expr::Ident(name)
         } else {
             // Do not turn a format specifier, malformed brace, or expression
             // into literal output. A capture names one lexical binding.
@@ -5835,9 +5852,17 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
     if parts.is_empty() || !text.is_empty() {
         parts.push(Expr::StringLit(text));
     }
-    parts.into_iter().reduce(|lhs, rhs| Expr::Call {
+    let result = parts.into_iter().reduce(|lhs, rhs| Expr::Call {
         callee: Box::new(Expr::Ident("str-concat".into())),
         args: vec![lhs, rhs],
+    })?;
+    Some(if body.is_empty() {
+        result
+    } else {
+        Expr::Block {
+            body,
+            result: Some(Box::new(result)),
+        }
     })
 }
 
