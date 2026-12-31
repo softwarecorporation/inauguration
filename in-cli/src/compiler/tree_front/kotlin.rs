@@ -144,7 +144,7 @@ fn writes_local(
     let dead = if reachable_only
         && node.kind() == "if_expression"
         && let Some(cond) = node.child_by_field_name("condition")
-        && node_txt(src, cond) == "false"
+        && node_txt(src, ungroup(cond)) == "false"
     {
         cond.next_named_sibling().filter(|n| !n.is_extra())
     } else {
@@ -153,6 +153,16 @@ fn writes_local(
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .any(|child| Some(child) != dead && writes_local(src, child, reachable_only, matches))
+}
+
+fn ungroup(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
 }
 
 fn int_literal(raw: &str, negative: bool) -> Option<i32> {

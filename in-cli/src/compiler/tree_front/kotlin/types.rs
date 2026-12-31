@@ -1,7 +1,7 @@
 //! Kotlin integer identity is lost once Core normalizes the native carrier.
 //! Check the source bindings and call signatures before that conversion.
 use super::super::extract::{collect_kinds, first_named, last_named, node_txt};
-use super::int_literal;
+use super::{int_literal, ungroup};
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -44,10 +44,24 @@ struct Signature {
     result: Option<Integer>,
 }
 
+struct Binding<'s> {
+    name: &'s str,
+    integer: Option<Integer>,
+    class: Option<usize>,
+}
+
+#[derive(Default)]
+struct Symbols<'s> {
+    classes: HashMap<&'s str, usize>,
+    fields: HashMap<(usize, &'s str), Integer>,
+    functions: HashMap<(usize, &'s str), Signature>,
+}
+
 struct Scope<'s, 'f> {
     src: &'s [u8],
-    functions: &'f HashMap<&'s str, Signature>,
-    bindings: Vec<(&'s str, Option<Integer>)>,
+    symbols: &'f Symbols<'s>,
+    owner: Option<usize>,
+    bindings: Vec<Binding<'s>>,
     result: Option<Integer>,
 }
 
@@ -56,12 +70,40 @@ fn annotation(src: &[u8], node: Node<'_>) -> Option<Integer> {
 }
 
 pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
-    let mut functions = HashMap::new();
+    let mut symbols = Symbols::default();
     let mut nodes = Vec::new();
+    collect_kinds(root, &["class_declaration"], &mut nodes);
+    for class in nodes.drain(..) {
+        let (Some(name), Some(body)) = (
+            class.child_by_field_name("name"),
+            first_named(class, "class_body"),
+        ) else {
+            continue;
+        };
+        symbols.classes.insert(node_txt(src, name), body.id());
+        let mut cursor = body.walk();
+        for prop in body
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "property_declaration")
+        {
+            let Some(var) = first_named(prop, "variable_declaration") else {
+                continue;
+            };
+            let Some(id) = first_named(var, "identifier") else {
+                continue;
+            };
+            if let Some(ty) = annotation(src, var).or_else(|| {
+                first_named(prop, "number_literal")
+                    .map(|n| Integer::literal(node_txt(src, n), false, None))
+            }) {
+                symbols.fields.insert((body.id(), node_txt(src, id)), ty);
+            }
+        }
+    }
     collect_kinds(root, &["function_declaration"], &mut nodes);
     let mut bodies = Vec::new();
     for fun in nodes {
-        let Some(name) = fun.child_by_field_name("name") else {
+        let (Some(name), Some(parent)) = (fun.child_by_field_name("name"), fun.parent()) else {
             continue;
         };
         let mut bindings = Vec::new();
@@ -72,26 +114,35 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
                 .filter(|n| n.kind() == "parameter")
             {
                 if let Some(id) = first_named(param, "identifier") {
-                    bindings.push((node_txt(src, id), annotation(src, param)));
+                    bindings.push(Binding {
+                        name: node_txt(src, id),
+                        integer: annotation(src, param),
+                        class: first_named(param, "user_type")
+                            .and_then(|ty| symbols.classes.get(node_txt(src, ty)).copied()),
+                    });
                 }
             }
         }
         let result = annotation(src, fun);
-        functions.insert(
-            node_txt(src, name),
+        symbols.functions.insert(
+            (parent.id(), node_txt(src, name)),
             Signature {
-                params: bindings.iter().map(|(_, ty)| *ty).collect(),
+                params: bindings.iter().map(|b| b.integer).collect(),
                 result,
             },
         );
         if let Some(body) = first_named(fun, "function_body") {
-            bodies.push((body, bindings, result));
+            let owner = std::iter::successors(Some(parent), |n| n.parent())
+                .find(|n| n.kind() == "class_body")
+                .map(|n| n.id());
+            bodies.push((body, bindings, result, owner));
         }
     }
-    for (body, bindings, result) in bodies {
+    for (body, bindings, result, owner) in bodies {
         let mut scope = Scope {
             src,
-            functions: &functions,
+            symbols: &symbols,
+            owner,
             bindings,
             result,
         };
@@ -101,6 +152,22 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
 }
 
 impl Scope<'_, '_> {
+    fn receiver(&self, node: Node<'_>) -> Option<usize> {
+        let node = ungroup(node);
+        let name = node_txt(self.src, node);
+        if name == "this" {
+            return self.owner;
+        }
+        if node.kind() == "call_expression" {
+            return self
+                .symbols
+                .classes
+                .get(node_txt(self.src, node.named_child(0)?))
+                .copied();
+        }
+        self.bindings.iter().rev().find(|b| b.name == name)?.class
+    }
+
     fn visit(
         &mut self,
         node: Node<'_>,
@@ -118,16 +185,33 @@ impl Scope<'_, '_> {
                 {
                     let written = annotation(src, var);
                     let inferred = self.visit(init, written)?;
-                    self.bindings.push((text(id), written.or(inferred)));
+                    let class = first_named(var, "user_type")
+                        .and_then(|ty| self.symbols.classes.get(text(ty)).copied())
+                        .or_else(|| self.receiver(init));
+                    self.bindings.push(Binding {
+                        name: text(id),
+                        integer: written.or(inferred),
+                        class,
+                    });
                 }
                 None
             }
-            "identifier" => self
-                .bindings
-                .iter()
-                .rev()
-                .find(|(name, _)| *name == text(node))
-                .and_then(|(_, ty)| *ty),
+            "identifier" => {
+                let id = text(node);
+                match self.bindings.iter().rev().find(|b| b.name == id) {
+                    Some(b) => b.integer,
+                    None => self
+                        .owner
+                        .and_then(|owner| self.symbols.fields.get(&(owner, id)).copied()),
+                }
+            }
+            "navigation_expression" => {
+                let (Some(base), Some(id)) = (node.named_child(0), last_named(node)) else {
+                    return Ok(None);
+                };
+                self.receiver(base)
+                    .and_then(|owner| self.symbols.fields.get(&(owner, text(id))).copied())
+            }
             "number_literal" => Some(Integer::literal(text(node), false, expected)),
             "unary_expression" => {
                 let Some(arg) = node.child_by_field_name("argument") else {
@@ -170,7 +254,16 @@ impl Scope<'_, '_> {
                 let Some(callee) = node.named_child(0) else {
                     return Ok(None);
                 };
-                let function = self.functions.get(text(callee));
+                let functions = &self.symbols.functions;
+                let function = if callee.kind() == "navigation_expression" {
+                    callee
+                        .named_child(0)
+                        .and_then(|base| self.receiver(base))
+                        .and_then(|owner| functions.get(&(owner, text(last_named(callee)?))))
+                } else {
+                    std::iter::successors(node.parent(), |n| n.parent())
+                        .find_map(|scope| functions.get(&(scope.id(), text(callee))))
+                };
                 if let Some(args) = first_named(node, "value_arguments") {
                     for (i, arg) in args
                         .named_children(&mut cursor)
@@ -216,5 +309,63 @@ impl Scope<'_, '_> {
             ));
         }
         Ok(actual)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn check(source: &str) -> Result<(), String> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        super::check(source.as_bytes(), tree.root_node())
+    }
+
+    #[test]
+    fn calls_use_their_lexical_scope_or_receiver() {
+        let top = "fun pick(n: Int): Int { return n }";
+        let class = "class Box { var value = 2; fun pick(n: Long): Long { return n } }";
+        for other in [
+            class,
+            "fun other(): Long { fun pick(n: Long): Long { return n }; return pick(2L) }",
+        ] {
+            check(&format!(
+                "{top}\n{other}\nfun answer(): Int {{ val n = 42; return pick(n) }}"
+            ))
+            .unwrap();
+        }
+        let source = format!(
+            "{top}\n{class}\nfun answer(): Long {{ val b = Box(); val n = 42; return b.pick(n) }}"
+        );
+        assert_eq!(
+            check(&source).unwrap_err(),
+            "Kotlin type mismatch: expected Long, got Int"
+        );
+    }
+
+    #[test]
+    fn field_width_follows_parameters_and_aliases() {
+        for ty in ["Byte", "Short"] {
+            for ret in [ty, "Int"] {
+                for body in [
+                    format!(
+                        "fun read(b: Box): {ret} {{ return b.value }}\nfun answer(): {ret} {{ val b = Box(); return read(b) }}"
+                    ),
+                    format!("fun answer(): {ret} {{ val b = Box(); val c = b; return c.value }}"),
+                ] {
+                    let source = format!("class Box {{ var value: {ty} = 2 }}\n{body}");
+                    if ret == ty {
+                        check(&source).unwrap();
+                    } else {
+                        assert_eq!(
+                            check(&source).unwrap_err(),
+                            format!("Kotlin type mismatch: expected Int, got {ty}")
+                        );
+                    }
+                }
+            }
+        }
     }
 }
