@@ -44,6 +44,16 @@ pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Resu
     let Some(reachable) = entry_reachable(module, entry) else {
         return check_execution_contracts(module);
     };
+    {
+        let mut names: Vec<&str> = reachable.iter().map(String::as_str).collect();
+        names.sort();
+        eprintln!("TRACE reachable {} declarations", names.len());
+        for name in names { eprintln!("TRACE R {name}"); }
+        let mut declared: Vec<&str> = module.decls.iter().filter_map(|d| match d { crate::core_ir::Decl::Function { name, .. } => Some(name.as_str()), _ => None }).collect();
+        declared.sort();
+        eprintln!("TRACE declared {} functions", declared.len());
+        for name in declared { eprintln!("TRACE D {name}"); }
+    }
     let live = |name: &str| reachable.contains(name);
     let mut direct = BTreeMap::new();
     let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes_with_sources(
