@@ -634,6 +634,7 @@ fn expression(
             // The matched text stays borrowed through every guard and arm.
             hold_scrutinee(scrutinee, state, context.facts);
             let mut normal = Vec::new();
+            let mut results = Vec::new();
             for arm in arms {
                 if scrutinee_replaced(scrutinee, state) {
                     return Err(format!(
@@ -668,8 +669,28 @@ fn expression(
                         memo,
                     )?
                 {
+                    // An arm whose result is its own binding hands that
+                    // binding's borrow to the match result. The binding stays
+                    // in scope until the result has been stored.
+                    let mut result = &arm.value;
+                    while let Expr::Block {
+                        result: Some(inner),
+                        ..
+                    } = result
+                    {
+                        result = inner.as_ref();
+                    }
+                    if let Expr::Ident(binding) = result
+                        && binding.as_str() == arm.pattern
+                        && let Some(typ) = branch.types.get(binding)
+                    {
+                        results.push((binding.clone(), typ.clone()));
+                    }
                     normal.push(branch);
                 }
+            }
+            for (binding, typ) in results {
+                state.types.insert(binding, typ);
             }
             let (_, pending) = completion_match_with_fallthrough(
                 scrutinee,
