@@ -4112,7 +4112,7 @@ fn rust_format_captures_sibling_function_results() {
         ),
         (
             true,
-            r#"mod util { pub fn value() -> i64 { 1 } }
+            r#"mod util { pub fn value(s: &str) -> &str { s.trim() } }
                mod consumer {
                    use super::util::*;
                    pub fn run(value: fn() -> i64) -> i64 { value() }
@@ -4122,9 +4122,9 @@ fn rust_format_captures_sibling_function_results() {
         ),
         (
             false,
-            r#"mod util { fn hidden() -> i64 { 42 } }
-               mod consumer { use super::util::*; pub fn run() -> i64 { hidden() } }
-               fn main() -> i64 { consumer::run() }"#,
+            r#"mod util { fn hidden(s: &str) -> &str { s } }
+               mod consumer { use super::util::*; pub fn run(s: &str) -> &str { hidden(s) } }
+               fn main() -> i64 { if consumer::run("x") == "x" { 42 } else { 0 } }"#,
         ),
     ]);
 }

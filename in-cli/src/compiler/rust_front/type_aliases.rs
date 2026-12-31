@@ -260,7 +260,7 @@ enum Binding {
     External,
     Nominal(syn::Generics),
     Generic,
-    Function,
+    BorrowedTextFunction,
     Value,
     Constant(Rc<(syn::Type, syn::Expr)>),
     Conditional,
@@ -430,7 +430,23 @@ impl Scope {
                     item.ident.to_string(),
                     Binding::Nominal(item.generics.clone()),
                 )),
-                syn::Item::Fn(item) => Some((item.sig.ident.to_string(), Binding::Function)),
+                syn::Item::Fn(item) => {
+                    // Limit early sibling resolution to direct text views. A fallible
+                    // result needs propagation before it can type a downstream call.
+                    let binding = if item.sig.asyncness.is_none()
+                        && let syn::ReturnType::Type(_, output) = &item.sig.output
+                        && let syn::Type::Reference(view) = output.as_ref()
+                        && view.mutability.is_none()
+                        && let syn::Type::Path(path) = view.elem.as_ref()
+                        && path.qself.is_none()
+                        && path.path.is_ident("str")
+                    {
+                        Binding::BorrowedTextFunction
+                    } else {
+                        Binding::Value
+                    };
+                    Some((item.sig.ident.to_string(), binding))
+                }
                 syn::Item::Const(item) => Some((
                     item.ident.to_string(),
                     Binding::Constant(Rc::new(((*item.ty).clone(), (*item.expr).clone()))),
@@ -509,7 +525,7 @@ impl Scope {
                 };
                 let value_only = matches!(
                     &binding,
-                    Binding::Function | Binding::Value | Binding::Constant(..)
+                    Binding::BorrowedTextFunction | Binding::Value | Binding::Constant(..)
                 );
                 let binding = if presence == Presence::Conditional {
                     if value_only {
@@ -1846,7 +1862,7 @@ fn resolve_parts(
             &binding,
             Binding::Alias(..)
                 | Binding::Nominal(..)
-                | Binding::Function
+                | Binding::BorrowedTextFunction
                 | Binding::Value
                 | Binding::Constant(..)
         ) || (parts.len() == 1
@@ -1865,7 +1881,7 @@ fn resolve_parts(
                 "source type binding depends on unresolved cfg predicates",
             )),
             Binding::UnknownImport => Err(unsupported("import namespace is not proven by source")),
-            Binding::Function | Binding::Value => Ok(Resolved::Value),
+            Binding::BorrowedTextFunction | Binding::Value => Ok(Resolved::Value),
             Binding::Constant(syntax) if parts.len() == 1 && !generic => {
                 Ok(Resolved::Constant(SourceConstant {
                     syntax,
@@ -2631,7 +2647,7 @@ pub(super) fn sibling_function(name: &str) -> Option<String> {
         return None;
     };
     if source.conditional
-        || !matches!(binding.as_ref(), Binding::Function)
+        || !matches!(binding.as_ref(), Binding::BorrowedTextFunction)
         || !visibility_extent(visibility, module)
             .ok()?
             .permits(&frame.module)
