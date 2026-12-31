@@ -5480,26 +5480,55 @@ fn check_shared_option_slice(source: &str) {
         !crate::core_ir::type_proofs::present(&module.decls),
         "{module:?}"
     );
-    if !super::jit::host_supports_jit() {
-        return;
-    }
     let path = temp_path("shared-option.rs");
     fs::write(&path, source).unwrap();
-    let report = compile_owned(&default_request(
-        path.clone(),
-        CompileTarget::Jit,
-        Some("main"),
-        None,
-    ));
-    fs::remove_file(path).unwrap();
-    if report.success {
-        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
-    } else {
-        assert!(cfg!(target_arch = "x86_64") && !report.execution_started
-            && report.reason.as_deref().is_some_and(|reason| reason.contains(
-                "IN3001: `read` was not compiled to native code (x86_64-lower: struct value needs a known scalar-field layout)"
-            )), "{source}: {report:?}");
+    let layout = "x86_64-lower: struct value needs a known scalar-field layout";
+    for (target, available) in [
+        (CompileTarget::Jit, super::jit::host_supports_jit()),
+        (
+            CompileTarget::Native,
+            crate::native_emit::lower::host_supports_native_subset(),
+        ),
+    ] {
+        if !available {
+            continue;
+        }
+        let out = temp_path("shared-option-native");
+        let report = compile_owned(&default_request(
+            path.clone(),
+            target,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        if !report.success {
+            let expected = if target == CompileTarget::Jit {
+                format!("IN3001: `read` was not compiled to native code ({layout})")
+            } else {
+                layout.to_string()
+            };
+            assert!(
+                cfg!(target_arch = "x86_64")
+                    && !report.execution_started
+                    && !out.exists()
+                    && report
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains(&expected)),
+                "{source}: {report:?}"
+            );
+        } else if target == CompileTarget::Jit {
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+        } else {
+            assert!(report.degradations.is_empty(), "{report:?}");
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(42),
+                "{source}"
+            );
+            fs::remove_file(out).unwrap();
+        }
     }
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -5579,8 +5608,25 @@ fn rust_option_try_clones_only_proven_shared_payloads() {
             }
         }
     );
+    let check_string = |source| {
+        // String pointers aren't exposed by the Rust subset. Require the owned
+        // substring allocation, since reading the field directly has the same length.
+        use crate::core_ir::{Expr, rust_arrays::SLICE_FROM};
+        let mut module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        let mut allocates = false;
+        crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+            if let Expr::Call { callee, args } = expr
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == SLICE_FROM)
+                && matches!(args.as_slice(), [Expr::Field { name, .. }, Expr::IntLit(0)] if name == "value")
+            {
+                allocates = true;
+            }
+        });
+        assert!(allocates, "{module:?}");
+        run(source);
+    };
     shared_option_probe!(
-        run,
+        check_string,
         fn read(input: &Option<String>) -> Option<i64> {
             let text = input.clone()?;
             Some(text.len() as i64 + 39)
@@ -5627,6 +5673,27 @@ fn rust_option_try_clones_only_proven_shared_payloads() {
             read(&original).unwrap_or(1)
         }
     );
+}
+
+#[test]
+fn rust_option_try_refuses_competing_clone_methods() {
+    let read = "fn read(input: &Option<i64>) -> Option<i64> { let n = input.clone()?; Some(n) }
+                fn main() -> i64 { let input = Some(42i64); read(&input).unwrap_or(1) }";
+    check_rust_execution_cases(&[(true, read)]);
+    for provider in [
+        "trait Other { fn clone(&self) -> i64; } impl Other for Option<i64> { fn clone(&self) -> i64 { 7 } }",
+        "trait Other { fn clone(&self) -> i64 { 7 } } impl Other for Option<i64> {}",
+        "trait Other { fn clone(&self) -> i64; } impl<T> Other for Option<T> { fn clone(&self) -> i64 { 7 } }",
+    ] {
+        let source = format!("{provider}\n{read}");
+        let module = crate::compiler::rust_front::parse_rust_source(&source).unwrap();
+        assert!(
+            format!("{module:?}")
+                .contains("Option ? requires an owned Option operand and Option return"),
+            "{source}"
+        );
+        check_rust_execution_cases(&[(false, &source)]);
+    }
 }
 
 #[test]
