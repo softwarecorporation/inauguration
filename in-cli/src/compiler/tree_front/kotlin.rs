@@ -136,20 +136,7 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
             }
             continue;
         }
-        let Some(class_body) = first_named(node, "class_body").filter(|body| {
-            first_named(*body, "property_declaration").is_some()
-                || body
-                    .named_children(&mut body.walk())
-                    .any(|m| first_named(m, "function_body").is_some())
-        }) else {
-            // Bodyless abstract signatures retain their external representation.
-            if let Some(body) = first_named(node, "class_body") {
-                decls.extend(
-                    body.named_children(&mut body.walk())
-                        .filter(|m| m.kind() == "function_declaration")
-                        .filter_map(|m| kotlin_function(src, m)),
-                );
-            }
+        let Some(class_body) = first_named(node, "class_body") else {
             continue;
         };
         let name = node_txt(

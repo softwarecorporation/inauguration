@@ -197,7 +197,7 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<Prefix>, String> {
             }
         }
         let result = annotation(src, fun);
-        let method = parent.kind() == "class_body" && first_named(fun, "function_body").is_some();
+        let method = parent.kind() == "class_body";
         let scoped = (method || parent.kind() == "block").then_some(name.start_byte());
         if let Some(declaration) = scoped {
             prefixes.push(Prefix {

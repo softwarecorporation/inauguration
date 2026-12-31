@@ -2439,16 +2439,24 @@ mod tests {
             let module = dispatch(id, Path::new("empty"), source).expect("definition");
             assert_eq!(main_body(&module), &[Stmt::Return(None)], "{id:?}");
         }
-        for (id, source) in [
-            (ParserId::Dart, "external int main();"),
-            (
-                ParserId::Kotlin,
-                "abstract class Main { abstract fun main(): Int }",
-            ),
-        ] {
-            let module = dispatch(id, Path::new("external"), source).expect("declaration");
-            assert!(main_body(&module).is_empty(), "{id:?}");
-        }
+        let module = dispatch(
+            ParserId::Dart,
+            Path::new("external"),
+            "external int main();",
+        )
+        .expect("declaration");
+        assert!(main_body(&module).is_empty(), "Dart");
+        let module = dispatch(
+            ParserId::Kotlin,
+            Path::new("external"),
+            "abstract class Main { abstract fun main(): Int }",
+        )
+        .expect("declaration");
+        assert!(
+            matches!(module.decls.as_slice(), [Decl::Class { name, methods, .. }]
+            if name == "Main" && matches!(methods.as_slice(), [Decl::Function {name, body, ..}]
+                if name.ends_with("_main") && body.is_empty()))
+        );
         for (id, source) in [
             (ParserId::Kotlin, "fun main() = 42"),
             (ParserId::Scala, "def main(): Int = 42"),

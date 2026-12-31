@@ -75,7 +75,9 @@ fn polyglot_kotlin_call_identity() {
     let top = "fun pick(n: Int): Int { return n }";
     let member = "class Box { fun pick(n: Int): Int { return n + 1 } }";
     let local = "fun other(): Int { fun pick(n: Int): Int { return n + 2 }; return pick(41) }";
-    for nested in [member, local] {
+    // The same Kotlin result holds even when the member has no body.
+    let abstract_member = "abstract class Box {\n    abstract fun pick(n: Int): Int\n}";
+    for nested in [member, local, abstract_member] {
         for (a, b) in [(nested, top), (top, nested)] {
             let source = format!("{a}\n{b}\nfun answer(): Int {{ return pick(41) }}");
             let (ok, report) = polyglot_report("pick.kt", &source);
