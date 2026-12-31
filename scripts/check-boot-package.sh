@@ -149,6 +149,11 @@ cat >> "$tmp/inauguration.package" <<'EOF'
     source: path:./second
 EOF
 check_sci_binding sci_module_symbol_twice shared 'a binding cannot choose between them' || failed=1
+# The message names both packages, as Cargo identifies them.
+if ! grep -q '/adder#' "$tmp/sci_module_symbol_twice.log" || ! grep -q '/second#' "$tmp/sci_module_symbol_twice.log"; then
+  echo "sci_module_symbol_twice: the message names not both packages" >&2
+  failed=1
+fi
 mv "$tmp/one-provider" "$tmp/inauguration.package"
 test "$failed" = 0
 
