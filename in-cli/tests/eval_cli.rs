@@ -43,6 +43,49 @@ fn c_family_ascii_character_literals_preserve_values() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "parse-extended")]
+fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    (
+        output.status.success(),
+        serde_json::from_slice(&output.stdout).unwrap(),
+    )
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_compound_width() {
+    for decl in ["var x: Int", "var x"] {
+        let (ok, report) = polyglot_report(
+            "wrap.kt",
+            &format!("fun answer(): Int {{ {decl} = 2147483647; x += 1; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], -2147483648_i64);
+    }
+    let (ok, report) = polyglot_report(
+        "long.kt",
+        "fun answer(): Long { var x: Long = 2147483647; x += 1; return x }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+}
+
 #[test]
 fn human_and_canonical_sources_share_imports_types_and_results() {
     use std::fs;
