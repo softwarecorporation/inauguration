@@ -161,18 +161,27 @@ impl RustPackage {
         // A call to an export of the archive needs a declaration that states
         // its signature. Refuse before the calls of the program are relocated.
         for name in &requested {
-            if symbols.contains(name)
-                && !declarations
-                    .iter()
-                    .any(|declaration| declaration.name == *name)
-            {
+            let declared = declarations
+                .iter()
+                .any(|declaration| declaration.name == *name);
+            if symbols.contains(name) && !declared {
                 return Err(format!(
                     "Rust export `{name}` is called without a declaration that states its parameters and return"
                 ));
             }
-            // A raw name that two members define matches no declaration that
-            // can be checked, and the linker would choose between the two.
-            if definitions.get(name).is_some_and(|count| *count > 1) && !bridges.contains_key(name)
+            // A call to a symbol that no bridge serves goes to its raw name.
+            // Two packages that define it are refused and both are named, and
+            // one is reported.
+            if declared {
+                self.unchecked(name, &bridges, &providers, Some(&symbols))?;
+            }
+            // A raw name that two members define and that no package of the
+            // build names matches no declaration that can be checked, and the
+            // linker would choose between the two.
+            let packaged = providers.iter().any(|(_, symbols)| symbols.contains(name));
+            if definitions.get(name).is_some_and(|count| *count > 1)
+                && !bridges.contains_key(name)
+                && !packaged
             {
                 return Err(format!(
                     "Rust export `{name}` is defined {} times in the archive and no dependency states it at its root; a binding cannot choose between them",
@@ -180,16 +189,7 @@ impl RustPackage {
                 ));
             }
         }
-        // A call to a symbol that no bridge serves goes to its raw name. Two
-        // packages that define it are refused, and one is reported.
-        for name in &requested {
-            if declarations
-                .iter()
-                .any(|declaration| declaration.name == *name)
-            {
-                self.unchecked(name, &bridges, &providers, Some(&symbols))?;
-            }
-        }
+
         let object = if sci_base.is_some() {
             // The loader supplies the calls that the archive does not. They
             // stay E8 placeholders in the text and are no references of the
