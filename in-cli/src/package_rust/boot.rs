@@ -396,18 +396,20 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
         stub.extend_from_slice(&[0xE8, 0, 0, 0, 0, 0x5D, 0xC3]);
         return (stub, 4);
     }
-    // The area holds the stack arguments at the places the provider reads
-    // them, below the return address of the call and the saved register. Its
-    // size keeps the stack aligned to sixteen bytes before the call.
-    let frame = 16 + 8 * stack + if stack.is_multiple_of(2) { 0 } else { 8 };
+    // A provider reads its stack arguments from the stack pointer that the
+    // call leaves, eight bytes above the return address of its own. The stub
+    // puts them there. The size of the area keeps that pointer aligned to
+    // sixteen bytes, as a call requires, and leaves a slot above the
+    // arguments for a register the stub saves.
+    let frame = 8 * stack + 8 + if stack.is_multiple_of(2) { 8 } else { 0 };
     // sub rsp, frame; mov r11, the count of the stack arguments
     stub.extend_from_slice(&[0x48, 0x81, 0xEC]);
     stub.extend_from_slice(&frame.to_le_bytes());
     stub.extend_from_slice(&[0x49, 0xC7, 0xC3]);
     stub.extend_from_slice(&stack.to_le_bytes());
     // lea rax, [rbp + 16]: the first stack argument of the caller.
-    // lea r10, [rsp + 16]: the first one for the provider.
-    stub.extend_from_slice(&[0x48, 0x8D, 0x45, 0x10, 0x4C, 0x8D, 0x54, 0x24, 0x10]);
+    // lea r10, [rsp]: the first one for the provider.
+    stub.extend_from_slice(&[0x48, 0x8D, 0x45, 0x10, 0x4C, 0x8D, 0x14, 0x24]);
     // mov rax, [rax]; mov [r10], rax; add rax, 8; add r10, 8; dec r11
     stub.extend_from_slice(&[
         0x48, 0x8B, 0x00, 0x49, 0x89, 0x02, 0x48, 0x83, 0xC0, 0x08, 0x49, 0x83, 0xC2, 0x08, 0x49,

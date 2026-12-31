@@ -21635,6 +21635,15 @@ fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
     // The stub restores its frame before it returns, instead of only
     // popping the register of the frame.
     assert_eq!(&image[69 + site..74 + site], [0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+    // It copies the stack arguments to the stack pointer that the call
+    // leaves, where the provider reads them: `lea r10, [rsp]`.
+    let before = &image[64 + site - 64..64 + site];
+    assert!(
+        before
+            .windows(4)
+            .any(|bytes| bytes == [0x4C, 0x8D, 0x14, 0x24]),
+        "{before:02x?}"
+    );
 }
 
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
