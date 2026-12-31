@@ -382,7 +382,29 @@ fn store_local(name: String, value: Expr, types: &mut HashMap<String, String>) -
     Stmt::Assign(name, value)
 }
 
+fn immutable_vector_store(target: &syn::Expr, types: &HashMap<String, String>) -> Option<Stmt> {
+    let mut place = ungroup(target);
+    while let syn::Expr::Field(field) = place {
+        place = ungroup(&field.base);
+    }
+    let (name, _) = indexed_local(place)?;
+    if types.get(&name.to_string())?.as_str() != "Vec"
+        || !types.get(&format!("{LENGTH_LOCAL}{name}"))?.is_empty()
+    {
+        return None;
+    }
+    Some(Stmt::Expr(Expr::Ident(
+        crate::core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+            "cannot mutate immutable vector `{name}`"
+        ))
+        .symbol(),
+    )))
+}
+
 fn store(target: &syn::Expr, value: Expr, types: &mut HashMap<String, String>) -> Option<Stmt> {
+    if let Some(failure) = immutable_vector_store(target, types) {
+        return Some(failure);
+    }
     match ungroup(target) {
         syn::Expr::Path(path) => assign_lhs_name(&syn::Expr::Path(path.clone()))
             .map(|name| store_local(name, value, types)),
@@ -517,6 +539,10 @@ pub(super) fn lower_statement(
     } else if let syn::Expr::Field(field) = ungroup(&assign.left)
         && !pure_field_base(&field.base)
     {
+        if let Some(failure) = immutable_vector_store(&assign.left, types) {
+            out.push(failure);
+            return;
+        }
         // Ordinary Rust assignment evaluates RHS before a computed assignee.
         // Keep simple local/global field chains on their existing fast path.
         let value_name = "#tuple-let-assignment-value";
@@ -551,6 +577,10 @@ pub(super) fn lower_compound(
         return;
     };
     let target = ungroup(&assign.left);
+    if let Some(failure) = immutable_vector_store(target, types) {
+        out.push(failure);
+        return;
+    }
     let stmt = match target {
         syn::Expr::Index(index) => Stmt::Expr(Expr::Call {
             callee: Box::new(Expr::Ident(crate::core_ir::INDEX_MODIFY_VALUE_FIRST.into())),

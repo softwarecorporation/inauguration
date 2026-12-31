@@ -2,7 +2,7 @@
 #[path = "core_bindings/namespace.rs"]
 mod namespace;
 pub(crate) use namespace::{
-    qualify_module_artifact, rewrite_named_types, rewrite_nominal_names,
+    mark_record_vectors, qualify_module_artifact, rewrite_named_types, rewrite_nominal_names,
     rewrite_nominal_names_with_candidates, rewrite_type_annotations, substitute_type_parameters,
 };
 

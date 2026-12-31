@@ -82,6 +82,7 @@ pub(crate) fn qualify_module_decls(decls: &mut Vec<Decl>, module: &str) {
             let type_name = |name: &str| resolve(name, &scope, root, &types).map(Typ::Named);
             let value_name = |name: &str| resolve(name, &scope, root, &values);
             let names = NominalNames {
+                record_slots: false,
                 generic_type: None,
                 type_name: &type_name,
                 value_name: &value_name,
@@ -195,6 +196,7 @@ fn references(
         .collect()
 }
 struct NominalNames<'a> {
+    record_slots: bool,
     generic_type: Option<&'a dyn Fn(&str) -> Option<Typ>>,
     type_name: &'a dyn Fn(&str) -> Option<Typ>,
     value_name: &'a dyn Fn(&str) -> Option<String>,
@@ -221,6 +223,7 @@ pub(crate) fn rewrite_nominal_names_with_candidates(
     resolve_candidate: &impl Fn(&str) -> Option<String>,
 ) {
     let names = NominalNames {
+        record_slots: false,
         generic_type: None,
         type_name: &|name| resolve_type(name).map(Typ::Named),
         value_name: resolve_value,
@@ -236,6 +239,7 @@ pub(crate) fn rewrite_nominal_names_with_candidates(
 /// Declaration, member and value names are preserved.
 pub(crate) fn rewrite_named_types(decls: &mut [Decl], resolve_type: &impl Fn(&str) -> Option<Typ>) {
     let names = NominalNames {
+        record_slots: false,
         generic_type: None,
         type_name: resolve_type,
         value_name: &|_| None,
@@ -253,6 +257,7 @@ pub(crate) fn rewrite_type_annotations(
     resolve_type: &impl Fn(&str) -> Option<Typ>,
 ) {
     let names = NominalNames {
+        record_slots: false,
         generic_type: None,
         type_name: resolve_type,
         value_name: &|_| None,
@@ -269,6 +274,7 @@ pub(crate) fn rewrite_type_annotations(
 pub(crate) fn substitute_type_parameters(decl: &mut Decl, bindings: &HashMap<String, Typ>) {
     let generic_type = |name: &str| bindings.get(name).cloned();
     let names = NominalNames {
+        record_slots: false,
         generic_type: Some(&generic_type),
         type_name: &|_| None,
         value_name: &|_| None,
@@ -276,6 +282,22 @@ pub(crate) fn substitute_type_parameters(decl: &mut Decl, bindings: &HashMap<Str
         constructors: true,
     };
     declaration(decl, &names, &HashSet::new());
+}
+
+/// Only after Rust ownership and element inference have finished can a vector
+/// request independent record payloads instead of the legacy word-slot ABI.
+pub(crate) fn mark_record_vectors(decls: &mut [Decl]) {
+    let names = NominalNames {
+        record_slots: true,
+        generic_type: None,
+        type_name: &|_| None,
+        value_name: &|_| None,
+        candidate_name: &|_| None,
+        constructors: true,
+    };
+    for decl in decls {
+        declaration(decl, &names, &HashSet::new());
+    }
 }
 
 fn typ(value: &mut Typ, names: &NominalNames<'_>, generics: &HashSet<String>) {
@@ -360,6 +382,20 @@ fn typ(value: &mut Typ, names: &NominalNames<'_>, generics: &HashSet<String>) {
             }
             if let Some(target) = (names.type_name)(name) {
                 *value = target;
+            }
+        }
+        Typ::Vector(item) if names.record_slots => {
+            if let Typ::Named(name) = item.as_ref()
+                && !generics.contains(name)
+                && item.canonical() == **item
+                && !item.is_any()
+                && !name.starts_with('#')
+                && crate::core_ir::type_proofs::failure_in_type(item).is_none()
+            {
+                **item = Typ::Named(format!(
+                    "{}{name}",
+                    crate::core_ir::rust_arrays::RECORD_SLOT
+                ));
             }
         }
         Typ::Array(item) | Typ::Vector(item) => typ(item, names, generics),
@@ -1201,6 +1237,7 @@ mod tests {
         pattern(
             &mut source,
             &NominalNames {
+                record_slots: false,
                 generic_type: None,
                 type_name: &|name| (name == "Pair").then(|| Typ::Named("dep::Pair".into())),
                 value_name: &|_| None,
