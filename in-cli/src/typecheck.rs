@@ -2828,6 +2828,19 @@ impl TypeChecker {
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
                 && core_ir::string_view(receiver)
             {
+                // Both strip and split stage their input. Borrow the owner so
+                // a later argument such as `unwrap_or(&s)` can still read it.
+                if receiver == &Typ::String
+                    && matches!(
+                        method,
+                        "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once"
+                    )
+                {
+                    args[0] = Expr::Unary {
+                        op: rust_references::SHARED_VALUE.into(),
+                        expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
+                    };
+                }
                 if args.len() != 2
                     || !(name.starts_with(core_ir::RUST_CHAR_PATTERN) || borrowed_string(patterns))
                 {
@@ -2843,12 +2856,6 @@ impl TypeChecker {
                     {
                         *name = failure.symbol();
                     } else {
-                        if receiver == &Typ::String {
-                            args[0] = Expr::Unary {
-                                op: rust_references::SHARED_VALUE.into(),
-                                expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
-                            };
-                        }
                         args.push(Expr::BoolLit(method == "rsplit_once"));
                         *name = crate::compiler::rust_front::integer_parse::SPLIT_ONCE.into();
                     }
