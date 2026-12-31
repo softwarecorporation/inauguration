@@ -1354,6 +1354,7 @@ fn validate_template(
                         || (obligation.signature.result != Typ::Void
                             && !owned(&obligation.signature.result))
                     {
+                        eprintln!("AUDIT non-owned {name}: {:?}", obligation.signature);
                         return Some(storage());
                     }
                     if let Some(previous) =
@@ -1452,6 +1453,7 @@ fn validate_template(
         // The audit reached a shape it does not model, such as a Box
         // argument Rust deref-coerces. Keep the refusal this body had
         // before its visitor bound was admitted to the audit.
+        eprintln!("AUDIT visitor {name}: {errors:?}");
         return Some(storage());
     }
 
