@@ -582,6 +582,24 @@ fn rust_copy_lexical_nested_invalid_member() {
 }
 
 #[test]
+fn rust_copy_lexical_local_owner() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main()->i64{#[derive(Clone)] struct S; impl Copy for S{} 42}",
+    )]);
+    check_rust_refusal(
+        "fn main(){struct S; impl Copy for S{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone)] struct S; fn main(){struct S; impl Copy for S{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_scope_block_clone() {
     crate::compiler::rust_front::parse_rust_source(
         "enum E { A } impl Copy for E {} fn main() { impl Clone for E { fn clone(&self) -> Self { E::A } } }",

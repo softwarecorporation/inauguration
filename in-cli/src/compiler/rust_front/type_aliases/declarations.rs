@@ -200,6 +200,9 @@ impl Prepared {
         block: bool,
     ) -> Rc<Scope> {
         let mut scope = Scope::items(items.clone(), (!block).then_some(self.module.as_slice()));
+        if block {
+            scope.declaration_block = Some(self.blocks.len());
+        }
         if !block && let Some(original) = self.catalog.modules.get(&self.module) {
             scope.no_implicit_prelude = original.no_implicit_prelude;
         }
@@ -262,15 +265,15 @@ impl<'ast> Visit<'ast> for Prepared {
     }
 }
 
-struct Validator<'a> {
+struct Validator<'a, 'ast> {
     frame: Frame,
     blocks: &'a HashMap<usize, Rc<Scope>>,
     modules: &'a HashMap<usize, Vec<String>>,
     failures: Vec<Failure>,
-    obligations: derive_macros::CopyObligations,
+    obligations: derive_macros::CopyObligations<'ast>,
     impl_error: Option<String>,
 }
-impl Validator<'_> {
+impl Validator<'_, '_> {
     fn aliases(&mut self, scope: &Scope) {
         let _scope = self.frame.enter();
         for alias in &scope.aliases {
@@ -295,7 +298,7 @@ macro_rules! generic_visitor {
         }
     };
 }
-impl<'ast> Visit<'ast> for Validator<'_> {
+impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
     presence_visitors!();
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some(path) = self.modules.get(&node(module)) else {
@@ -362,9 +365,36 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         });
     }
     generic_visitor!(visit_item_trait, syn::ItemTrait, generics);
-    generic_visitor!(visit_item_struct, syn::ItemStruct, generics);
-    generic_visitor!(visit_item_enum, syn::ItemEnum, generics);
-    generic_visitor!(visit_item_union, syn::ItemUnion, generics);
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        self.obligations
+            .declare(&self.frame, &item.ident, &item.attrs, item.fields.iter());
+        self.scoped(self.frame.generics(&item.generics), |v| {
+            visit::visit_item_struct(v, item)
+        });
+    }
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        let fields = item
+            .variants
+            .iter()
+            .filter(|v| active(&v.attrs))
+            .flat_map(|v| v.fields.iter());
+        self.obligations
+            .declare(&self.frame, &item.ident, &item.attrs, fields);
+        self.scoped(self.frame.generics(&item.generics), |v| {
+            visit::visit_item_enum(v, item)
+        });
+    }
+    fn visit_item_union(&mut self, item: &'ast syn::ItemUnion) {
+        self.obligations.declare(
+            &self.frame,
+            &item.ident,
+            &item.attrs,
+            item.fields.named.iter(),
+        );
+        self.scoped(self.frame.generics(&item.generics), |v| {
+            visit::visit_item_union(v, item)
+        });
+    }
     generic_visitor!(visit_item_type, syn::ItemType, generics);
     generic_visitor!(visit_impl_item_fn, syn::ImplItemFn, sig.generics);
     generic_visitor!(visit_trait_item_fn, syn::TraitItemFn, sig.generics);
@@ -398,8 +428,7 @@ pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Result<Vec<Fai
         return Err(error);
     }
     if validator.frame.at_crate_root() {
-        let _scope = validator.frame.enter();
-        validator.obligations.check(file)?;
+        validator.obligations.check()?;
     }
     Ok(validator.failures)
 }

@@ -344,7 +344,8 @@ fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
 // Implementations may follow their use or live in a different module. Only
 // compare resolved owners, and only require completeness for a whole crate.
 #[derive(Default)]
-pub(super) struct CopyObligations {
+pub(super) struct CopyObligations<'a> {
+    declarations: HashMap<String, CopyDeclaration<'a>>,
     copies: Vec<String>,
     clones: HashSet<String>,
 }
@@ -353,50 +354,6 @@ struct CopyDeclaration<'a> {
     scope: type_aliases::Frame,
     attrs: &'a [syn::Attribute],
     fields: Vec<&'a syn::Field>,
-}
-
-// The resolved identity is relative to the crate root, even when the impl is
-// elsewhere. External module files have already been loaded into this tree.
-fn copy_declaration<'a>(file: &'a syn::File, owner: &str) -> Option<CopyDeclaration<'a>> {
-    use type_aliases::Presence;
-    let mut scope = type_aliases::current()?.root_frame();
-    let mut items = &file.items;
-    let (path, name) = owner.rsplit_once("::").unwrap_or(("", owner));
-    for part in path.split_terminator("::") {
-        items = items.iter().find_map(|item| match item {
-            syn::Item::Mod(m)
-                if m.ident == part && type_aliases::item_presence(item) == Presence::Active =>
-            {
-                Some(&m.content.as_ref()?.1)
-            }
-            _ => None,
-        })?;
-        scope = scope.module(part);
-    }
-    for item in items {
-        if type_aliases::item_presence(item) != Presence::Active {
-            continue;
-        }
-        let (attrs, fields): (_, Vec<_>) = match item {
-            syn::Item::Struct(s) if s.ident == name => (&s.attrs, s.fields.iter().collect()),
-            syn::Item::Union(u) if u.ident == name => (&u.attrs, u.fields.named.iter().collect()),
-            syn::Item::Enum(e) if e.ident == name => (
-                &e.attrs,
-                e.variants
-                    .iter()
-                    .filter(|v| type_aliases::attrs_presence(&v.attrs) == Presence::Active)
-                    .flat_map(|v| v.fields.iter())
-                    .collect(),
-            ),
-            _ => continue,
-        };
-        return Some(CopyDeclaration {
-            scope,
-            attrs,
-            fields,
-        });
-    }
-    None
 }
 
 fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
@@ -425,8 +382,27 @@ fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs.iter().any(|attr| applies(&attr.meta, name))
 }
 
-impl CopyObligations {
-    pub(super) fn check(self, file: &syn::File) -> Result<(), String> {
+impl<'a> CopyObligations<'a> {
+    pub(super) fn declare(
+        &mut self,
+        scope: &type_aliases::Frame,
+        name: &syn::Ident,
+        attrs: &'a [syn::Attribute],
+        fields: impl Iterator<Item = &'a syn::Field>,
+    ) {
+        if let Some(path) = scope.declaration_path(&name.to_string()) {
+            self.declarations.insert(
+                path.join("::"),
+                CopyDeclaration {
+                    scope: scope.clone(),
+                    attrs,
+                    fields: fields.collect(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn check(self) -> Result<(), String> {
         use type_aliases::Presence;
         // Visit a nominal field only once, including mutually recursive types.
         let explicit: HashSet<_> = self.copies.iter().cloned().collect();
@@ -436,7 +412,7 @@ impl CopyObligations {
             if !seen.insert(owner.clone()) {
                 continue;
             }
-            let Some(item) = copy_declaration(file, &owner) else {
+            let Some(item) = self.declarations.get(&owner) else {
                 continue;
             };
             let _scope = item.scope.enter();
@@ -448,7 +424,7 @@ impl CopyObligations {
             if !self.clones.contains(&owner) && !may_derive(item.attrs, "Clone") {
                 return Err(format!("standard Copy requires Clone for `{owner}`"));
             }
-            for field in item.fields {
+            for field in &item.fields {
                 if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
                     continue;
                 }
@@ -506,7 +482,7 @@ fn non_copy_field(ty: &Typ, pending: &mut Vec<String>) -> bool {
 // paths and unsupported signatures still cannot supply an ownership proof.
 pub(super) fn validate_copy_clone_impl(
     implementation: &syn::ItemImpl,
-    obligations: &mut CopyObligations,
+    obligations: &mut CopyObligations<'_>,
 ) -> Result<(), String> {
     use type_aliases::Presence;
     let Some((None, path, _)) = &implementation.trait_ else {

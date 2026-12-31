@@ -273,6 +273,7 @@ enum Binding {
 }
 #[derive(Clone, Default)]
 struct Scope {
+    declaration_block: Option<usize>,
     aliases: Vec<syn::Ident>,
     input_owners: Vec<Typ>,
     elided_output: bool,
@@ -677,6 +678,14 @@ pub(super) struct Frame {
     locals: Vec<Rc<Scope>>,
 }
 impl Frame {
+    pub(super) fn declaration_path(&self, name: &str) -> Option<Vec<String>> {
+        let mut path = self.module.clone();
+        if let Some(local) = self.locals.last() {
+            path.push(format!("#block-{}", local.declaration_block?));
+        }
+        path.push(name.to_owned());
+        Some(path)
+    }
     pub(super) fn standard_trait(&self, path: &syn::Path, module: &str, name: &str) -> bool {
         if path.segments.iter().any(|s| !s.arguments.is_empty()) {
             return false;
@@ -1933,11 +1942,7 @@ fn resolve_parts(
             }
             Binding::Nominal(generics) if parts.len() == 1 && source_signatures::active() => {
                 source_signatures::nominal(
-                    (depth == 0).then(|| {
-                        let mut identity = frame.module.clone();
-                        identity.push(first.clone());
-                        identity
-                    }),
+                    declared.declaration_path(first),
                     &generics,
                     context,
                     active,
