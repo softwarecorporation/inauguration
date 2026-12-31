@@ -168,12 +168,37 @@ impl State<'_> {
                 self.access(source, None, true);
                 self.flow.unreadable.insert(source.clone());
             }
+            // A success record read out of a field or an element of a binding
+            // moves that binding. The proof follows bindings, not their
+            // fields, so the rest of the holder is refused with it.
+            _ if self.moves_holder(value, facts) => {}
             _ => {
                 if let Some(typ) = typ {
                     self.bind_view(dest, typ, value, inferred);
                 }
             }
         }
+    }
+
+    // Whether `value` is a success record taken out of a binding through a
+    // field, an element or a dereference. Such a value moves its holder.
+    fn moves_holder(&mut self, value: &Expr, facts: &ModuleFacts<'_>) -> bool {
+        if facts.result_records.is_empty() || matches!(value, Expr::Ident(_)) {
+            return false;
+        }
+        let record = matches!(
+            expr_type(value, facts, &self.types),
+            Some(Typ::Named(owner)) if facts.result_records.contains(owner.as_str())
+        );
+        let Some((root, _)) = borrowed_place(value) else {
+            return false;
+        };
+        if !record || !self.types.contains_key(root) {
+            return false;
+        }
+        self.access(root, None, true);
+        self.flow.unreadable.insert(root.clone());
+        true
     }
 
     fn transfer_record(&mut self, dest: &str, value: &Expr, facts: &ModuleFacts<'_>) {
@@ -1191,6 +1216,18 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     }
     // Scalar fields establish a return layout, not Copy for their owner.
     if facts.result_records.contains(name.as_str()) {
+        return true;
+    }
+    // An aggregate that holds a success record moves with it.
+    let holds_record =
+        |fields: &[(String, Typ)]| fields.iter().any(|(_, field)| consumes_value(field, facts));
+    if facts
+        .structs
+        .get(name.as_str())
+        .copied()
+        .is_some_and(holds_record)
+        || crate::core_ir::tuples::fields(name).is_some_and(|fields| holds_record(&fields))
+    {
         return true;
     }
     matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
