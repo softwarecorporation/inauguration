@@ -5443,6 +5443,15 @@ fn rust_option_try_as_ref_on_a_shared_option() {
 }
 
 #[test]
+fn rust_option_try_rejects_bare_shared_slice_options() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"fn read(xs:&[Option<i64>])->Option<i64>{for x in xs {let n=x?;return Some(n)} None}
+           fn main()->i64{match read(&[Some(42i64)]){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_option_try_borrows_slice_records_only_in_bounds() {
     check_rust_execution_cases(&[
         (
