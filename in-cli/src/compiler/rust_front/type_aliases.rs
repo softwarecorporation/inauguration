@@ -309,9 +309,14 @@ impl Scope {
                 self.0 = false;
             }
             fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-                self.0 &= attr.path().is_ident("doc")
+                let literal_doc = attr.path().is_ident("doc")
                     && matches!(&attr.meta, syn::Meta::NameValue(doc)
                         if matches!(&doc.value, syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_))));
+                let allow_dead_code = matches!(&attr.meta, syn::Meta::List(list)
+                    if list.path.is_ident("allow")
+                        && matches!(list.delimiter, syn::MacroDelimiter::Paren(_))
+                        && list.parse_args::<syn::Ident>().is_ok_and(|lint| lint == "dead_code"));
+                self.0 &= literal_doc || allow_dead_code;
             }
             // Verbatim syntax can hide invocations from the AST visitor.
             fn visit_token_stream(&mut self, _: &'ast proc_macro2::TokenStream) {
@@ -3156,7 +3161,13 @@ mod tests {
     #[test]
     fn rust_format_thread_local_requires_standard_macro_scope() {
         let tls = "thread_local! { static N: u32 = 0; }";
+        let unchecked = "thread_local! { static M: u32 = unchecked!(); }";
         for source in [
+            format!("{tls} {unchecked}"),
+            format!("{unchecked} {tls}"),
+            "thread_local! { static N: u32 = outer!(inner!()); }".into(),
+            "thread_local! { #[unknown] static N: u32 = 0; }".into(),
+            "thread_local! { #[allow(dead_code, nested!())] static N: u32 = 0; }".into(),
             "thread_local! { static N: u32 = 0; static M: u32 = wrap(nested!()); }".into(),
             "thread_local! { static N: u32 = const { unchecked!(); 0 }; }".into(),
             "thread_local! { static N: u32 = ; }".into(),

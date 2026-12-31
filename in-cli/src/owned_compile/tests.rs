@@ -4896,6 +4896,7 @@ fn rust_format_survives_macro_free_thread_local_constructors() {
         true,
         r#"use std::cell::RefCell;
            thread_local! {
+               #[allow(dead_code)] static N: u32 = 0;
                /// Pending names.
                pub(crate) static NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
                static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
