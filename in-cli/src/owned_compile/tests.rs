@@ -574,7 +574,8 @@ fn rust_copy_last_inactive() {
 fn rust_copy_last_raw_trait() {
     crate::compiler::rust_front::parse_rust_source(
         "struct S; impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
-    ).unwrap();
+    )
+    .unwrap();
     check_rust_refusal(
         "use core::clone::r#Clone as r#Dup; struct S; impl Dup for S{fn clone(&self)->bool{false}} fn main(){}",
         "invalid standard Clone signature",
@@ -597,6 +598,18 @@ fn rust_copy_last_raw_shadow() {
     check_rust_refusal(
         "struct S; impl Copy for S{} mod local{pub trait r#Clone{fn clone(&self)->Self;}} fn main(){use crate::local::*; impl Clone for S{fn clone(&self)->Self{S}}}",
         "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_repeated_parameter() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,i64)>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
         true,
     );
 }

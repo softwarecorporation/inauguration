@@ -354,8 +354,14 @@ struct CopyOwner {
 
 impl CopyOwner {
     fn may_cover(&self, target: &Self) -> bool {
-        fn matches_type(pattern: &Typ, actual: &Typ) -> bool {
-            if pattern == actual || matches!(pattern, Typ::Generic(_)) {
+        fn matches_type(pattern: &Typ, actual: &Typ, bindings: &mut HashMap<String, Typ>) -> bool {
+            if let Typ::Generic(name) = pattern {
+                return bindings
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.clone())
+                    == actual;
+            }
+            if pattern == actual {
                 return true;
             }
             let (Typ::Named(p), Typ::Named(a)) = (pattern, actual) else {
@@ -370,15 +376,19 @@ impl CopyOwner {
             ) else {
                 return false;
             };
-            p.len() == a.len() && p.iter().zip(&a).all(|((_, p), (_, a))| matches_type(p, a))
+            p.len() == a.len()
+                && p.iter()
+                    .zip(&a)
+                    .all(|((_, p), (_, a))| matches_type(p, a, bindings))
         }
+        let mut bindings = HashMap::new();
         self.identity == target.identity
             && self.arguments.len() == target.arguments.len()
             && self
                 .arguments
                 .iter()
                 .zip(&target.arguments)
-                .all(|(p, a)| matches_type(p, a))
+                .all(|(p, a)| matches_type(p, a, &mut bindings))
     }
 
     fn from_signature(name: &str) -> Option<Self> {
