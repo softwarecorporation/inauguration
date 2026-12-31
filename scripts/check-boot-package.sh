@@ -318,3 +318,67 @@ sed -i 's/adjust.a/adjust.cpp/' "$tmp/inauguration.package"
 echo 'extern "C" long adjust(long x) { return reinterpret_cast<long>(new long(x)); }' > "$tmp/adjust.cpp"
 if build > "$tmp/error" 2>&1; then exit 1; fi
 grep 'operator new' "$tmp/error"
+
+# The Rust code of a crate calls a function that no library of the build
+# defines. A shared library image imports it through a stub that calls the
+# provider: the Rust code reaches the stub, and a loader binds its call.
+cat > "$tmp/inauguration.package" <<'EOF'
+name: kernel
+version: 0.1.0
+dependencies:
+  adder:
+    kind: rust
+    version: 0.1.0
+    source: path:./adder
+EOF
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+extern "C" {
+    fn host_hook(x: i64) -> i64;
+}
+#[no_mangle]
+pub extern "C" fn report(x: i64) -> i64 {
+    unsafe { host_hook(x) }
+}
+EOF
+cat > "$tmp/guest.in" <<'EOF'
+extern c fn host_hook(x: Int) -> Int;
+extern c fn report(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return report(x); }
+EOF
+rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+"$IN" compile --path "$tmp/guest.in" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/guest.sci"
+python3 - "$tmp/guest.sci" "$tmp/trampoline" <<'PY'
+import struct, subprocess, sys
+image = bytearray(open(sys.argv[1], 'rb').read())
+magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+def records(offset, count):
+    for i in range(count):
+        name, site = struct.unpack_from('<QQ', image, offset + 16*i)
+        yield image[name:image.index(b'\0', name)], site
+assert sorted(records(exports, ne)) == [(b'kernel-entry', 0)], ne
+(name, site), = records(imports, ni)
+assert name == b'host_hook', (name, ni)
+# The stub pushes a register, calls the provider and returns. The loader writes the displacement of the call.
+assert image[63+site:71+site] == b'\x55\xe8\0\0\0\0\x5d\xc3', site
+# Play the loader: a provider that answers its argument and 23 follows the text.
+provider = 0x100000 + len(image)
+image += b'\x48\x89\xf8\x48\x83\xc0\x17\xc3'
+struct.pack_into('<i', image, 65+site, provider - (0x101000 + site) - 5)
+open(sys.argv[1] + '.elf', 'wb').write(open(sys.argv[2], 'rb').read() + image[64:])
+guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1] + '.elf', '-m', '32M',
+    '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
+    '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
+assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
+print('QEMU: the Rust code of a crate reaches an import through its stub')
+PY
+
+# The same call in a boot image, which has no loader, is still refused.
+cat > "$tmp/kernel.in" <<'EOF'
+extern c fn report(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return report(x); }
+EOF
+if build > "$tmp/error" 2>&1; then echo "boot_guest_import: unexpectedly linked" >&2; exit 1; fi
+grep -F 'host_hook' "$tmp/error"
