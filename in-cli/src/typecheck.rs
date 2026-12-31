@@ -1114,7 +1114,12 @@ impl TypeChecker {
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
         )?;
-        if inferred_snapshot {
+        if inferred_snapshot
+            || returns.iter().any(|typ| {
+                crate::core_ir::rust_references::has_reference_proof(typ)
+                    && typ.canonical() == Typ::String
+            })
+        {
             // Canonical carriers erase both borrowed results and integer widths.
             let typ = returns.first()?;
             return returns
@@ -2792,6 +2797,63 @@ impl TypeChecker {
                 values: None,
             };
         }
+        // A trait method on String can win before dereferencing to str.
+        let competing_text_method = |receiver: &Typ, method: &str| {
+            facts.functions.iter().any(|(target, (params, _))| {
+                target
+                    .rsplit_once("::")
+                    .is_some_and(|(_, name)| name == method)
+                    && matches!(params.first(), Some((arg, typ))
+                    if arg == "self" && (typ.canonical() == Typ::String
+                        || rust_trait_methods::receiver_rank(receiver, typ).is_some()))
+            })
+        };
+        // A local closure call gets its result type only after lifting. Keep
+        // the immediate display adapter until then, before place spills.
+        if matches!(
+            policy,
+            ResolvePolicy::RustCallables { lower: false, .. } | ResolvePolicy::ClosureValidate
+        ) && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && name == crate::compiler::rust_front::FORMAT_VALUE
+            && let [
+                Expr::Call {
+                    callee,
+                    args: operands,
+                },
+            ] = args.as_mut_slice()
+            && matches!(callee.as_ref(), Expr::Ident(n) if crate::core_ir::receiver_name(n) == Some("display"))
+            && let [path] = operands.as_mut_slice()
+        {
+            use crate::core_ir::{rust_references, source_types};
+            let receiver = self.expr_type(path, facts, env);
+            if let Some(typ @ Typ::Named(owner)) = &receiver
+                && (owner == source_types::PATH_BUF
+                    || rust_references::decode(owner).is_some_and(|r| {
+                        r.runtime == Typ::String
+                            && matches!(r.referent, Typ::Named(n) if source_types::is_path(&n))
+                    }))
+                && !competing_text_method(typ, "display")
+            {
+                *expr = std::mem::replace(path, Expr::UnitLit);
+                return ResolvedValue {
+                    typ: receiver,
+                    c_kind,
+                    values: None,
+                };
+            }
+            if policy == ResolvePolicy::ClosureValidate {
+                *name = crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust format! requires a proven text or supported integer operand",
+                );
+            } else if receiver.is_none() {
+                return ResolvedValue {
+                    typ: None,
+                    c_kind,
+                    values: None,
+                };
+            }
+        }
         // Resolve while arguments still retain their source references, before place spills.
         if let ResolvePolicy::RustCallables {
             lower: false,
@@ -2806,17 +2868,6 @@ impl TypeChecker {
             let shared_text =
                 |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
-            // A trait method on String can win before dereferencing to str.
-            let competing_text_method = |receiver: &Typ, method: &str| {
-                facts.functions.iter().any(|(target, (params, _))| {
-                    target
-                        .rsplit_once("::")
-                        .is_some_and(|(_, name)| name == method)
-                        && matches!(params.first(), Some((arg, typ))
-                        if arg == "self" && (typ.canonical() == Typ::String
-                            || rust_trait_methods::receiver_rank(receiver, typ).is_some()))
-                })
-            };
             if name == crate::compiler::rust_front::MATCH_TEXT {
                 // String and &str have the same storage, but a literal pattern
                 // accepts only the latter. Check before erasing references.
@@ -2875,20 +2926,6 @@ impl TypeChecker {
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.
                 if !hex
-                    && let [Expr::Call { callee, args: operands }] = args.as_mut_slice()
-                    && matches!(callee.as_ref(), Expr::Ident(n) if core_ir::receiver_name(n) == Some("display"))
-                    && let [path] = operands.as_mut_slice()
-                    && let Some(receiver) = self.expr_type(path, facts, env)
-                    && let Typ::Named(owner) = &receiver
-                    && (owner == core_ir::source_types::PATH_BUF
-                        || rust_references::decode(owner).is_some_and(|r| {
-                            r.runtime == Typ::String && matches!(r.referent, Typ::Named(n) if core_ir::source_types::is_path(&n))
-                        }))
-                    && !competing_text_method(&receiver, "display")
-                {
-                    // Only this immediate Display adapter borrows the UTF-8 carrier.
-                    *expr = std::mem::replace(path, Expr::UnitLit);
-                } else if !hex
                     && matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
                 {
                     *expr = args.remove(0);
@@ -6582,10 +6619,7 @@ impl TypeChecker {
                 Some(crate::core_ir::rust_arrays::typ(element, length))
             }
             Expr::Unary { op, expr }
-                if op == crate::core_ir::rust_references::SHARED_VALUE
-                    && (matches!(expr.as_ref(), Expr::StringLit(_))
-                        || matches!(expr.as_ref(), Expr::Call { callee, .. }
-                            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))) =>
+                if crate::core_ir::rust_references::shared_str_operand(op, expr) =>
             {
                 Some(crate::core_ir::rust_references::shared_str())
             }
@@ -6653,10 +6687,7 @@ impl TypeChecker {
             Expr::Unary { op, expr, .. } => match op.as_str() {
                 crate::core_ir::rust_references::STRING_SUCCESS => Some(Typ::String),
                 crate::core_ir::rust_references::PATH_VIEW => {
-                    crate::core_ir::rust_references::value_type(
-                        crate::core_ir::rust_references::SHARED_VALUE,
-                        Typ::Named(crate::core_ir::source_types::PATH.into()),
-                    )
+                    Some(crate::core_ir::rust_references::shared_path())
                 }
                 // Preserve the complement diagnostic instead of mistaking
                 // an invalid operand for the source of a borrowed string.
