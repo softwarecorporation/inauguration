@@ -28,7 +28,21 @@ impl<'ast> Visit<'ast> for NestedImpl {
     fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {
         self.0 = true;
     }
+    fn visit_item_trait(&mut self, _: &'ast syn::ItemTrait) {
+        self.0 = true;
+    }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        // The front end lowers literal vec! elements directly. Do not treat
+        // arbitrary token trees (including blocks with local impls) as literals.
+        if mac.path.is_ident("vec")
+            && syn::parse::Parser::parse2(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                mac.tokens.clone(),
+            )
+            .is_ok_and(|items| items.iter().all(|item| matches!(item, syn::Expr::Lit(_))))
+        {
+            return;
+        }
         if !mac.path.is_ident("macro_rules") {
             self.0 = true;
         }
@@ -224,6 +238,9 @@ impl Index {
     }
 
     pub(super) fn uncontested_iterator(&self, frame: &Frame, methods: &[&str]) -> bool {
+        if self.incomplete {
+            return false;
+        }
         // An anonymous trait import has no path for visible_traits to query.
         if frame
             .locals

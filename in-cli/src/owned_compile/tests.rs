@@ -1668,6 +1668,24 @@ fn rust_collect_copied_prefix_infers_vector_items_and_clamps_take() {
         ),
         (
             false,
+            "fn main() -> i64 {
+                trait Local { fn iter(&self) -> i64; }
+                impl Local for Vec<i64> { fn iter(&self) -> i64 { 7 } }
+                let items = vec![19i64, 42i64];
+                let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
+            "fn main() -> i64 {
+                trait Local { fn iter(&self) -> std::slice::Iter<'_, i64>; }
+                impl Local for Vec<i64> {
+                    fn iter(&self) -> std::slice::Iter<'_, i64> { self[1..].iter() }
+                }
+                let items = vec![19i64, 42i64];
+                let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
             "struct Vec<T> { value: T }
             fn main() -> i64 { let items = [42i64];
                 let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0] }",
