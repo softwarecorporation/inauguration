@@ -2639,6 +2639,61 @@ range_probe!(
     }
 );
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+range_probe!(
+    rust_aggregate_vector_shared_record_ranges,
+    struct Row {
+        value: i64,
+    },
+    fn prefix(rows: &[Row]) -> i64 {
+        let mut total = 0i64;
+        for row in &rows[..rows.len() - 1] {
+            total += row.value;
+        }
+        total
+    },
+    fn middle(rows: Vec<Row>) -> i64 {
+        let mut total = 0i64;
+        for row in rows[1..3].iter() {
+            total += row.value;
+        }
+        for row in &rows[3..3] {
+            total += row.value;
+        }
+        total + rows[0].value
+    },
+    fn main() -> i64 {
+        prefix(&[Row { value: 7 }, Row { value: 99 }])
+            + middle(vec![Row { value: 3 }, Row { value: 13 }, Row { value: 19 }])
+    }
+);
+
+#[test]
+fn rust_aggregate_vector_refuses_record_range_mutation_and_escape() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64{let mut v=vec![Row{x:1}];for r in &v[..1]{r.x=42;}v[0].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64{let mut v=vec![Row{x:1}];for r in &v[..1]{v.push(Row{x:r.x});}42}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64{let mut v=vec![Row{x:1}];for r in &v[..{v.push(Row{x:2});1}]{return r.x;}42}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64{let mut v=vec![Row{x:1}];for r in &mut v[..1]{r.x=42;}v[0].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64{let v=vec![Row{x:42}];let part=&v[..1];part[0].x}",
+        ),
+    ]);
+}
+
 range_probe!(
     rangeindex_slice_parameter,
     fn take(bytes: &[u8], i: usize) -> i64 {
@@ -6242,7 +6297,7 @@ fn check_borrowed_slices(sources: &[&str]) {
 #[test]
 fn rust_slice_bounds_trap_before_access() {
     use std::os::unix::process::ExitStatusExt;
-    for expression in [
+    let cases = [
         "assert!(a[0]==2);42",
         "a[2..1].len() as i64",
         "a[..=2].len() as i64",
@@ -6253,10 +6308,16 @@ fn rust_slice_bounds_trap_before_access() {
         "\"π\"[..1].trim().len() as i64",
         "let mut n=0;for x in a[3..].iter(){n+=*x;}n",
         "a[3..].to_vec().len() as i64",
-    ] {
+    ]
+    .map(|expression| format!("fn main()->i64{{let a=[1,2];{expression}}}"));
+    let records = [
+        #[cfg(target_arch = "x86_64")]
+        "struct Row{x:i64} fn main()->i64{let rows:Vec<Row>=vec![Row{x:42}];for r in &rows[..2]{return r.x;}7}".to_string(),
+    ];
+    for expression in cases.into_iter().chain(records) {
         let path = temp_path("slice-bound.rs");
         let out = temp_path("slice-bound-native");
-        fs::write(&path, format!("fn main()->i64{{let a=[1,2];{expression}}}")).unwrap();
+        fs::write(&path, &expression).unwrap();
         let report = compile_owned(&default_request(
             path.clone(),
             CompileTarget::Native,
