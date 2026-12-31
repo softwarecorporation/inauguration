@@ -110,6 +110,19 @@ fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     ast_defined_body(src, body, KOTLIN_AST)
 }
 
+fn int_literal(raw: &str, negative: bool) -> Option<i32> {
+    // The grammar checks separators. Keep suffixes so Long and UInt fail parsing.
+    let digits = raw.replace('_', "");
+    let (digits, radix) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
+        [b'0', b'b' | b'B', ..] => (&digits[2..], 2),
+        [b'0', _, ..] => return None,
+        _ => (digits.as_str(), 10),
+    };
+    let value = i64::from_str_radix(digits, radix).ok()?;
+    i32::try_from(if negative { -value } else { value }).ok()
+}
+
 pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
     use crate::core_ir::Expr;
 
@@ -132,10 +145,20 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
 
     fn operand(src: &[u8], stmt: Node<'_>, node: Node<'_>) -> Option<Expr> {
         match node.kind() {
-            // Read the original token: generic lowering strips Long suffixes.
             "number_literal" => Some(Expr::IntLit(
-                node_txt(src, node).parse::<i32>().ok()?.into(),
+                int_literal(node_txt(src, node), false)?.into(),
             )),
+            "unary_expression" => {
+                let arg = node.child_by_field_name("argument")?;
+                match node.child_by_field_name("operator")?.kind() {
+                    "+" => operand(src, stmt, arg),
+                    "-" if arg.kind() == "number_literal" => {
+                        Some(Expr::IntLit(int_literal(node_txt(src, arg), true)?.into()))
+                    }
+                    "-" => operation(Expr::IntLit(0), "-", operand(src, stmt, arg)?),
+                    _ => None,
+                }
+            }
             "identifier" => {
                 let name = node_txt(src, node);
                 int_local(src, stmt, name)?;
@@ -189,9 +212,7 @@ fn int_local<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
             match first_named(var, "user_type") {
                 Some(ty) if node_txt(src, ty) == "Int" => (),
                 None if var.named_child_count() == 1 => {
-                    node_txt(src, first_named(prev, "number_literal")?)
-                        .parse::<i32>()
-                        .ok()?;
+                    int_literal(node_txt(src, first_named(prev, "number_literal")?), false)?;
                 }
                 _ => return None,
             }

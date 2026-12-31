@@ -71,6 +71,21 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_kotlin_compound_width() {
+    for (rhs, expected) in [
+        ("-1", 1),
+        ("0x1", 3),
+        ("0b1", 3),
+        ("1_0", 12),
+        ("-(x + 1)", -1),
+        ("-2147483648", -2147483646),
+    ] {
+        let (ok, report) = polyglot_report(
+            "int-operand.kt",
+            &format!("fun answer(): Int {{ var x: Int = 2; x += {rhs}; return x }}"),
+        );
+        assert!(ok, "{rhs}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{rhs}");
+    }
     for rhs in ["1L", "2147483648", "(1 + 2L)", "y"] {
         let local = if rhs == "y" { "val y = 1L;" } else { "" };
         let (ok, report) = polyglot_report(
