@@ -2056,7 +2056,35 @@ pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr)
         };
         if matches!(&base, Expr::Ident(id) if id == name) {
             length = match value.kind() {
-                "composite_literal" => value.child_by_field_name("body"),
+                "composite_literal" => {
+                    // A direct return needs no arithmetic. A local, argument or
+                    // larger expression would lose the element width in Core.
+                    if let Some(element) = value
+                        .child_by_field_name("type")
+                        .and_then(|ty| ty.child_by_field_name("element"))
+                        && matches!(
+                            node_txt(src, element),
+                            "int8"
+                                | "int16"
+                                | "int32"
+                                | "rune"
+                                | "uint8"
+                                | "byte"
+                                | "uint16"
+                                | "uint32"
+                        )
+                        && !read.parent().is_some_and(|list| {
+                            list.kind() == "expression_list"
+                                && list.named_child_count() == 1
+                                && list
+                                    .parent()
+                                    .is_some_and(|s| s.kind() == "return_statement")
+                        })
+                    {
+                        return refused_expr("narrow Go collection element arithmetic");
+                    }
+                    value.child_by_field_name("body")
+                }
                 "method_invocation"
                     if value
                         .child_by_field_name("object")

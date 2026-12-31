@@ -83,6 +83,22 @@ fn polyglot_go_refused_composite_argument() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_go_composite_element_types() {
+    // Go gives 0, not 256. Until the read carries uint8 through arithmetic,
+    // refuse instead of performing the addition at machine width.
+    check_diagnostic(
+        "wrap-element.go",
+        "package main\nfunc answer() uint8 { a := []uint8{255}; return a[0] + 1 }\n",
+        "narrow Go collection element arithmetic",
+    );
+    check_refused(
+        "element-local.go",
+        "package main\nfunc answer() int8 { a := [1]int8{127}; n := a[0]; return n + 1 }\n",
+    );
+    check_integer_answers(&[(
+        "direct-element.go",
+        "package main\nfunc answer() uint8 { a := []uint8{255}; return a[0] }\n",
+        255,
+    )]);
     check_refused(
         "type.go",
         "package main\nfunc answer() int { a := []string{7}; return len(a) }\n",
