@@ -1680,13 +1680,15 @@ mod tests {
         // version under `name@@version`. The linker binds the name without
         // the version to it, and the alias is no second definition.
         let counts = super::boot::symbols_of("hook@@V1 T 0 5\n");
-        assert_eq!(counts.keys().collect::<Vec<_>>(), ["hook".to_owned()]);
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook".to_owned()]);
         assert_eq!(counts["hook"], 1);
         let counts = super::boot::symbols_of("hook@@V1 T 0 5\nhook T 0 10\nshared W 0 5\n");
         assert_eq!(counts["hook"], 1);
         // A version that is not the default defines no name without it.
         let counts = super::boot::symbols_of("hook@V1 T 0 5\n");
-        assert_eq!(counts.keys().collect::<Vec<_>>(), ["hook@V1".to_owned()]);
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook@V1".to_owned()]);
     }
 
     /// An archive with one member, as `ar` writes it: a header of 60 bytes
