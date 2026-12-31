@@ -84,6 +84,21 @@ pub(crate) fn shared_str() -> Typ {
     })
 }
 
+pub(crate) fn shared_str_operand(op: &str, expr: &Expr) -> bool {
+    op == SHARED_VALUE
+        && (matches!(expr, Expr::StringLit(_))
+            || matches!(expr, Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Ident(name) if name == super::rust_arrays::TRIM)))
+}
+
+pub(crate) fn shared_path() -> Typ {
+    typ(ReferenceType {
+        mutable: false,
+        referent: Typ::Named(super::source_types::PATH.into()),
+        runtime: Typ::String,
+    })
+}
+
 pub(crate) fn shared_view(value: &Typ) -> bool {
     matches!(value, Typ::Named(name) if decode(name).is_some_and(|view| !view.mutable))
 }

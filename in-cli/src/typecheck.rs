@@ -1114,7 +1114,12 @@ impl TypeChecker {
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
         )?;
-        if inferred_snapshot {
+        if inferred_snapshot
+            || returns.iter().any(|typ| {
+                crate::core_ir::rust_references::has_reference_proof(typ)
+                    && typ.canonical() == Typ::String
+            })
+        {
             // Canonical carriers erase both borrowed results and integer widths.
             let typ = returns.first()?;
             return returns
@@ -6582,10 +6587,7 @@ impl TypeChecker {
                 Some(crate::core_ir::rust_arrays::typ(element, length))
             }
             Expr::Unary { op, expr }
-                if op == crate::core_ir::rust_references::SHARED_VALUE
-                    && (matches!(expr.as_ref(), Expr::StringLit(_))
-                        || matches!(expr.as_ref(), Expr::Call { callee, .. }
-                            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))) =>
+                if crate::core_ir::rust_references::shared_str_operand(op, expr) =>
             {
                 Some(crate::core_ir::rust_references::shared_str())
             }
@@ -6653,10 +6655,7 @@ impl TypeChecker {
             Expr::Unary { op, expr, .. } => match op.as_str() {
                 crate::core_ir::rust_references::STRING_SUCCESS => Some(Typ::String),
                 crate::core_ir::rust_references::PATH_VIEW => {
-                    crate::core_ir::rust_references::value_type(
-                        crate::core_ir::rust_references::SHARED_VALUE,
-                        Typ::Named(crate::core_ir::source_types::PATH.into()),
-                    )
+                    Some(crate::core_ir::rust_references::shared_path())
                 }
                 // Preserve the complement diagnostic instead of mistaking
                 // an invalid operand for the source of a borrowed string.
