@@ -83,6 +83,21 @@ fn polyglot_go_refused_composite_argument() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_go_composite_element_types() {
+    // Unsigned underflow followed by division gives i64::MAX on 64-bit Go.
+    for ty in ["uint64", "uint"] {
+        check_diagnostic(
+            "unsigned-element.go",
+            &format!(
+                "package main\nfunc answer() {ty} {{ a := []{ty}{{0}}; return (a[0] - 1) / 2 }}\n"
+            ),
+            "unsigned Go collection element arithmetic",
+        );
+    }
+    check_integer_answers(&[(
+        "direct-uint64.go",
+        "package main\nfunc answer() uint64 { a := []uint64{42}; return a[0] }\n",
+        42,
+    )]);
     // Go gives 0, not 256. Until the read carries uint8 through arithmetic,
     // refuse instead of performing the addition at machine width.
     check_diagnostic(
