@@ -176,6 +176,22 @@ impl State<'_> {
         }
     }
 
+    fn inherit_loans(&mut self, holder: &str, alias: &str, field: Option<&str>) {
+        // Store original places at every hop, including all alternatives at a join.
+        let copies: Vec<_> = self
+            .flow
+            .loans
+            .iter()
+            .filter(|loan| loan.holder == alias)
+            .map(|loan| Loan {
+                holder: holder.into(),
+                field: loan.field.clone().or_else(|| field.map(str::to_owned)),
+                ..loan.clone()
+            })
+            .collect();
+        self.flow.loans.extend(copies);
+    }
+
     fn bind_view(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
         let Typ::Named(name) = typ else { return };
         let array = array_borrow(typ);
@@ -193,17 +209,7 @@ impl State<'_> {
         };
         let source = match value {
             Expr::Ident(alias) => {
-                let copies: Vec<_> = self
-                    .flow
-                    .loans
-                    .iter()
-                    .filter(|loan| loan.holder == *alias)
-                    .map(|loan| Loan {
-                        holder: holder.into(),
-                        ..loan.clone()
-                    })
-                    .collect();
-                self.flow.loans.extend(copies);
+                self.inherit_loans(holder, alias, None);
                 if array == Some(true) && inferred {
                     self.flow.unreadable.insert(alias.clone());
                 }
@@ -239,6 +245,13 @@ impl State<'_> {
         let Some((root, field)) = borrowed_place(source) else {
             return;
         };
+        if self
+            .types
+            .get(root)
+            .is_some_and(rust_references::shared_view)
+        {
+            self.inherit_loans(holder, root, field);
+        }
         if array.is_none()
             && field.is_none()
             && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
@@ -1459,7 +1472,9 @@ mod tests {
     use super::*;
 
     fn rust_contract(source: &str) -> Result<(), String> {
-        let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        let module = crate::compiler::rust_front::parse_rust_artifact_source(source, "moves")
+            .unwrap()
+            .semantic;
         let module =
             crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &module);
         crate::core_ir_verifier::check_execution_contracts(&module)
@@ -1509,6 +1524,58 @@ mod tests {
         check("destination").unwrap();
         let error = check("p").unwrap_err();
         assert!(error.contains("moved or uninitialized `p`"), "{error}");
+    }
+
+    #[test]
+    fn shared_reborrow_keeps_the_vector_owner() {
+        let check = |tail: &str| {
+            rust_contract(&format!(
+                "fn main()->i64 {{ let mut v=vec![42u8]; let first=&v[0]; let second=&*first; {tail} }}"
+            ))
+        };
+        check("let n=*second; v.push(7); n as i64").unwrap();
+        let error = check("v.push(7); *second as i64").unwrap_err();
+        assert!(error.contains("moved or uninitialized `second`"), "{error}");
+    }
+
+    #[test]
+    fn shared_reborrow_cannot_return_local_string_storage() {
+        let error = rust_contract(
+            r#"fn escape() -> &'static String {
+                let s = String::from("local");
+                let view = &s;
+                let outer = &view;
+                *outer
+            }"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("reference to local storage"), "{error}");
+    }
+
+    #[test]
+    fn chained_shared_reborrows_preserve_each_possible_owner_and_field() {
+        let check = |target: &str| {
+            rust_contract(&format!(
+                "struct Buffer {{ bytes: Vec<u8>, extra: Vec<u8> }}
+                 fn apply(flag: bool, mut a: Buffer, mut b: Buffer) -> i64 {{
+                     let first = if flag {{ &a.bytes[0] }} else {{ &b.extra[0] }};
+                     let second = &*first;
+                     let third = &*second;
+                     {target}.push(7);
+                     *third as i64
+                 }}"
+            ))
+        };
+        for target in ["a.extra", "b.bytes"] {
+            check(target).unwrap();
+        }
+        for target in ["a.bytes", "b.extra"] {
+            let error = check(target).unwrap_err();
+            assert!(
+                error.contains("moved or uninitialized `third`"),
+                "{target}: {error}"
+            );
+        }
     }
 
     fn function(name: &str, body: Vec<Stmt>) -> Decl {
