@@ -1319,6 +1319,17 @@ pub(super) fn ast_stmt(
         );
     }
     if kind_in(stmt, shape.assignment_kinds) {
+        #[cfg(feature = "parse-extended")]
+        if stmt.kind() == "assignment"
+            && let Some(op) = stmt.child_by_field_name("operator")
+            && op.kind() != "="
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+        {
+            return Some(
+                super::kotlin::compound_assignment(src, stmt, op)
+                    .unwrap_or_else(|| refused_stmt("Kotlin compound assignment")),
+            );
+        }
         return ast_assignment(src, stmt, shape, locals);
     }
     if kind_in(stmt, shape.if_kinds) {
@@ -1914,7 +1925,6 @@ fn ast_assignment(
         && let Some(parser) = [
             ParserId::Go,
             ParserId::V,
-            ParserId::Kotlin,
             ParserId::Dart,
             ParserId::Java,
             ParserId::Groovy,
@@ -2370,7 +2380,35 @@ pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr)
         };
         if matches!(&base, Expr::Ident(id) if id == name) {
             length = match value.kind() {
-                "composite_literal" => value.child_by_field_name("body"),
+                "composite_literal" => {
+                    // A direct return needs no arithmetic. A local, argument or
+                    // larger expression would lose the element width in Core.
+                    if let Some(element) = value
+                        .child_by_field_name("type")
+                        .and_then(|ty| ty.child_by_field_name("element"))
+                        && matches!(
+                            node_txt(src, element),
+                            "int8"
+                                | "int16"
+                                | "int32"
+                                | "rune"
+                                | "uint8"
+                                | "byte"
+                                | "uint16"
+                                | "uint32"
+                        )
+                        && !read.parent().is_some_and(|list| {
+                            list.kind() == "expression_list"
+                                && list.named_child_count() == 1
+                                && list
+                                    .parent()
+                                    .is_some_and(|s| s.kind() == "return_statement")
+                        })
+                    {
+                        return refused_expr("narrow Go collection element arithmetic");
+                    }
+                    value.child_by_field_name("body")
+                }
                 "method_invocation"
                     if value
                         .child_by_field_name("object")
