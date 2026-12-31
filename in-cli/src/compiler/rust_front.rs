@@ -5815,6 +5815,10 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
     let mut text = String::new();
     let mut parts = Vec::new();
     let mut body = Vec::new();
+    let format_value = |value| Expr::Call {
+        callee: Box::new(Expr::Ident(FORMAT_VALUE.into())),
+        args: vec![value],
+    };
     while let Some(at) = rest.find(['{', '}']) {
         text.push_str(&rest[..at]);
         rest = &rest[at..];
@@ -5836,17 +5840,24 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
                 (field, Some(digits.parse::<u16>().ok()?))
             }
         };
-        let value = if field.is_empty() {
+        // An explicit argument runs once in source order, before any implicit
+        // capture, even when the capture appears first in the template. It is
+        // bound through the formatter, unless the template gives it a width:
+        // the width is applied where the template stands, so that argument is
+        // bound as it is lowered.
+        let (value, formatted) = if field.is_empty() {
             let arg = args.next()?;
             if matches!(arg, syn::Expr::Assign(_)) {
                 return None;
             }
-            // Explicit arguments run once in source order, before any implicit
-            // capture, even when the capture appears first in the template.
             let name = format!("#format-arg-{}", body.len());
             let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
-            body.push(Stmt::Let(name.clone(), None, arg));
-            Expr::Ident(name)
+            let bound = match width {
+                Some(_) => arg,
+                None => format_value(arg),
+            };
+            body.push(Stmt::Let(name.clone(), None, bound));
+            (Expr::Ident(name), width.is_none())
         } else {
             // Do not turn a format specifier, malformed brace, or expression
             // into literal output. A capture names one lexical binding.
@@ -5854,23 +5865,21 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if ident != field || field.starts_with("r#") {
                 return None;
             }
-            Expr::Ident(field.into())
+            (Expr::Ident(field.into()), false)
         };
         // Even a single capture must produce fresh owned text.
         if parts.is_empty() || !text.is_empty() {
             parts.push(Expr::StringLit(std::mem::take(&mut text)));
         }
-        let (marker, operands) = match width {
-            None => (FORMAT_VALUE, vec![value]),
-            Some(width) => (
-                FORMAT_HEX,
-                vec![value, rust_integer_literal(width.into(), "usize")],
-            ),
+        let part = match width {
+            Some(width) => Expr::Call {
+                callee: Box::new(Expr::Ident(FORMAT_HEX.into())),
+                args: vec![value, rust_integer_literal(width.into(), "usize")],
+            },
+            None if formatted => value,
+            None => format_value(value),
         };
-        parts.push(Expr::Call {
-            callee: Box::new(Expr::Ident(marker.into())),
-            args: operands,
-        });
+        parts.push(part);
     }
     if args.next().is_some() {
         return None;
