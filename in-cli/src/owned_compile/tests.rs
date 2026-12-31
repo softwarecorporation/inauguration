@@ -3571,6 +3571,46 @@ fn rust_option_str_borrows_a_string_bound_by_an_enum_pattern() {
 }
 
 #[test]
+fn rust_as_deref_borrows_match_fields_for_owned_result_calls() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Build { out: Option<String>, extra: Option<String> } }
+               struct Plan { score: i64 }
+               fn plan(out: Option<&str>, extra: Option<&str>) -> Result<Plan, String> {
+                   let Some(text) = out else { return Err("missing".to_string()); };
+                   if extra.is_some() { return Err("extra".to_string()); }
+                   Ok(Plan { score: 39 + text.len() as i64 })
+               }
+               fn execute(cmd: Command) -> Result<i64, String> {
+                   match cmd {
+                       Command::Build { out, extra } => {
+                           let p = plan(out.as_deref(), extra.as_deref())?;
+                           Ok(p.score)
+                       }
+                   }
+               }
+               fn main() -> i64 {
+                   let cmd = Command::Build { out: Some("πx".to_string()), extra: None };
+                   match execute(cmd) { Ok(n) => n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Plan { score: i64 }
+               fn plan(s: Option<&str>, owner: Option<String>) -> Result<Plan, String> {
+                   Ok(Plan { score: 42 })
+               }
+               fn run_plan(s: Option<String>) -> Result<i64, String> {
+                   let p = plan(s.as_deref(), s)?;
+                   Ok(p.score)
+               }
+               fn main() -> i64 { match run_plan(None) { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     check_rust_execution_cases(&[
         (

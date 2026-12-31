@@ -81,13 +81,24 @@ fn preserves_return(body: &[Stmt], input: Option<&str>) -> bool {
 }
 
 pub(super) fn consuming_result(typ: &Typ) -> bool {
+    use crate::compiler::rust_front::source_owned_string;
+    use crate::core_ir::source_types::nominal_identity;
     match typ {
         Typ::Void | Typ::Bool => true,
         Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() => true,
         Typ::Named(name) => tuples::fields(name).is_some_and(|fields| {
-            matches!(&fields[..], [(_, Typ::Named(kind)), (_, Typ::Void), (_, Typ::Named(error))]
-                if kind == "#rust-source-signature:std:result:Result"
-                && crate::core_ir::source_types::nominal_identity(error).is_some())
+            let [(_, Typ::Named(kind)), (_, ok), (_, error)] = fields.as_slice() else {
+                return false;
+            };
+            // Neither a non-generic nominal value nor an owned String can carry the view.
+            kind == "#rust-source-signature:std:result:Result"
+                && match (ok, error) {
+                    (Typ::Void, Typ::Named(name)) => nominal_identity(name).is_some(),
+                    (Typ::Named(name), _) => {
+                        nominal_identity(name).is_some() && source_owned_string(error)
+                    }
+                    _ => false,
+                }
         }),
         _ => false,
     }
@@ -101,7 +112,6 @@ pub(super) fn borrow_string_arguments(
     facts: &Facts,
     env: &HashMap<String, Typ>,
 ) {
-    use crate::compiler::rust_front::{source_owned_string, source_result};
     let arity = args.len();
     for index in 0..arity {
         let (prior, rest) = args.split_at_mut(index);
@@ -152,12 +162,7 @@ pub(super) fn borrow_string_arguments(
         {
             continue;
         }
-        // A non-generic record and an owned String error cannot carry the view.
-        if !consuming_result(&signature.result)
-            && !matches!(source_result(&signature.result), Some((Typ::Named(ok), error))
-                if crate::core_ir::source_types::nominal_identity(&ok).is_some()
-                    && source_owned_string(&error))
-        {
+        if !consuming_result(&signature.result) {
             continue;
         }
         let mut other_uses = HashSet::new();
