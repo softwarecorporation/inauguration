@@ -366,8 +366,9 @@ assert sorted(records(exports, ne)) == [(b'kernel-entry', 0)], ne
 assert name == b'host_hook', (name, ni)
 # The stub pushes a register, calls the provider and returns. The loader writes the displacement of the call.
 assert image[63+site:71+site] == b'\x55\xe8\0\0\0\0\x5d\xc3', site
-# Play the loader: a provider that answers its argument and 23 follows the text.
-provider = 0x100000 + len(image)
+# Play the loader: a provider that answers its argument and 23 follows the
+# image, which starts at the base of the library.
+provider = entry - 64 + len(image)
 image += b'\x48\x89\xf8\x48\x83\xc0\x17\xc3'
 struct.pack_into('<i', image, 65+site, provider - (0x101000 + site) - 5)
 open(sys.argv[1] + '.elf', 'wb').write(open(sys.argv[2], 'rb').read() + image[64:])
