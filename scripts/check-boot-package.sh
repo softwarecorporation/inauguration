@@ -125,6 +125,33 @@ check_sci_binding sci_ambiguous_provider shared 'defines `shared` twice' || fail
 mv "$tmp/one-provider" "$tmp/inauguration.package"
 test "$failed" = 0
 
+# A raw name that two crates define, and that no dependency states at its
+# root, is refused: the linker would choose between the two.
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn shared(x: i64) -> i64 { x + 11 }
+}
+EOF
+cat > "$tmp/second/src/lib.rs" <<'EOF'
+#![no_std]
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn shared(x: i64) -> i64 { x + 42 }
+}
+EOF
+cp "$tmp/inauguration.package" "$tmp/one-provider"
+cat >> "$tmp/inauguration.package" <<'EOF'
+  second:
+    kind: rust
+    version: 0.1.0
+    source: path:./second
+EOF
+check_sci_binding sci_module_symbol_twice shared 'a binding cannot choose between them' || failed=1
+mv "$tmp/one-provider" "$tmp/inauguration.package"
+test "$failed" = 0
+
 # A call reaches the export that rustc checked. A module of the crate owns
 # the raw symbol `shared`; the root of the crate re-exports another function
 # of that name, and the program must reach that one.
