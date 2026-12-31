@@ -718,7 +718,6 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         target: &str,
         release: bool,
         stated: Option<&[Stated<'_>]>,
-        appended: &str,
     ) -> Result<(PathBuf, Vec<u8>), Unbuilt> {
         let io = |err: std::io::Error| {
             format!(
@@ -732,7 +731,6 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         let keep_library = stated.is_none();
         let stated = stated.unwrap_or(&[]);
         let mut lib = self.lib_source(stated);
-        lib.push_str(appended);
         if target == BOOT_TARGET {
             manifest.push_str("\n[profile.release]\npanic = \"abort\"\n");
             lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
