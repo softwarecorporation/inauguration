@@ -48,7 +48,27 @@ fn polyglot_php_and_elixir_integer_range() {
         "defmodule S do; def answer() do; x = 2000000000; y = x * x; y * 3; end; end",
         "signed 64-bit integer range",
     );
+    check_diagnostic(
+        "call-promotion.php",
+        "<?php function largest(): int { return 9223372036854775807; } function answer(): int { return largest() + 1 - largest(); }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "call-bignum.ex",
+        "defmodule S do; def product() do; 2000000000 * 2000000000; end; def answer() do; product() * 3; end; end",
+        "signed 64-bit integer range",
+    );
     check_integer_answers(&[
+        (
+            "call-exact.php",
+            "<?php function large(): int { return 9223372036854775806; } function answer(): int { return large() + 1; }",
+            i64::MAX,
+        ),
+        (
+            "call-exact.ex",
+            "defmodule S do; def product() do; 2000000000 * 2000000000; end; def answer() do; product() * 2; end; end",
+            8_000_000_000_000_000_000,
+        ),
         (
             "exact.php",
             "<?php function answer(): int { $x = 9223372036854775806; $y = $x + 1; return $y - $x; }",

@@ -255,8 +255,12 @@ fn php_params<'a>(src: &[u8], plist: Node<'a>) -> Vec<(String, Typ)> {
     let mut w = plist.walk();
     for ch in plist.named_children(&mut w) {
         if ch.kind().contains("parameter") && ch.kind() != "variadic_parameter" {
-            let ty = named_descendant(ch, "type")
-                .map(|t| Typ::Named(node_txt(src, t).trim().to_string()))
+            let ty = ch
+                .child_by_field_name("type")
+                .map(|t| match node_txt(src, t).trim() {
+                    name if name.eq_ignore_ascii_case("int") => Typ::Int,
+                    name => Typ::Named(name.to_string()),
+                })
                 .unwrap_or(Typ::Named("Any".into()));
             let pname = named_descendant(ch, "variable_name")
                 .or_else(|| named_descendant(ch, "name"))
