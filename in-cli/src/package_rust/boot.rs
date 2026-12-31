@@ -422,7 +422,7 @@ impl RustPackage {
             let name = &declaration.name;
             let dependency = &self.crates[statement.dependency].name;
             let found = reported.iter().find(|(.., export)| *export == name);
-            match found.and_then(|found| Stated::learned(*found, statement.dependency, declaration)) {
+            match found.and_then(|found| statement.learned(*found)) {
                 Some(learned) => *statement = learned,
                 None => complaints.push(match found {
                     Some((abi, params, ret, _)) => format!(
@@ -550,8 +550,9 @@ impl RustPackage {
         }
     }
 
-    /// Each declaration that names an export of a dependency, with that
-    /// dependency. The runtime and the generated crate have no item to check.
+    /// Each declaration that the library can state, with the dependency
+    /// whose export it names. The runtime and the generated crate have no item
+    /// to check.
     fn required<'a>(
         &self,
         definitions: &Definitions,
@@ -559,6 +560,7 @@ impl RustPackage {
     ) -> Vec<(usize, &'a ExternDeclaration)> {
         declarations
             .iter()
+            .filter(|declaration| Stated::states(declaration))
             .filter_map(|declaration| {
                 definitions
                     .get(&declaration.name)?
