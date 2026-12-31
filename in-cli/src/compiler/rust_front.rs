@@ -5952,7 +5952,8 @@ fn lower_call_expr(
                 });
                 if let Ok(Typ::Named(name)) = type_aliases::source_signature_type(&source)
                     && name == source_types::PATH_BUF
-                    && type_aliases::current().is_some_and(|frame| frame.standard_conversion("from"))
+                    && type_aliases::current()
+                        .is_some_and(|frame| frame.standard_conversion("from"))
                 {
                     return Expr::Call {
                         callee: Box::new(Expr::Ident(rust_references::PATH_BUFFER.into())),
