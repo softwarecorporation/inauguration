@@ -2840,10 +2840,13 @@ impl TypeChecker {
                     };
                     let owner = owner_of(&referent);
                     facts.functions.iter().any(|(target, (params, _))| {
+                        let Some((arg, typ)) = params.first() else {
+                            return false;
+                        };
                         target
                             .rsplit_once("::")
                             .is_some_and(|(_, name)| name == "as_str")
-                            && matches!(params.first(), Some((arg, typ)) if arg == "self")
+                            && arg == "self"
                             && (is_string(&referent) && is_string(typ)
                                 || typ.canonical() == referent.canonical()
                                 || owner
