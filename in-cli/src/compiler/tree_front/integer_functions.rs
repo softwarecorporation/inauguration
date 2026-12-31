@@ -264,7 +264,15 @@ pub(super) fn check_wide_bindings(id: ParserId, decls: &[Decl]) -> Result<(), St
         match decl {
             Decl::Class { methods, .. } => check_wide_bindings(id, methods)?,
             Decl::Function { body, .. } => {
-                needs_check |= body.iter().any(|s| matches!(s, Stmt::Let(..)));
+                needs_check |= body.iter().any(|s| {
+                    matches!(
+                        s,
+                        Stmt::Let(..)
+                            | Stmt::Return(Some(
+                                Expr::Binary { .. } | Expr::Unary { .. } | Expr::Call { .. }
+                            ))
+                    )
+                });
             }
             _ => (),
         }
