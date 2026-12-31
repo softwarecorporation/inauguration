@@ -408,13 +408,12 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
     // lea rax, [rbp + 16]: the first stack argument of the caller.
     // lea r10, [rsp + 16]: the first one for the provider.
     stub.extend_from_slice(&[0x48, 0x8D, 0x45, 0x10, 0x4C, 0x8D, 0x54, 0x24, 0x10]);
-    let copying = stub.len();
     // mov rax, [rax]; mov [r10], rax; add rax, 8; add r10, 8; dec r11
     stub.extend_from_slice(&[
         0x48, 0x8B, 0x00, 0x49, 0x89, 0x02, 0x48, 0x83, 0xC0, 0x08, 0x49, 0x83, 0xC2, 0x08, 0x49,
         0xFF, 0xCB,
     ]);
-    // jnz to the start of the copying: the seventeen bytes of the loop and the two of the jump.
+    // jnz back to the start of the copying: seventeen bytes of loop and two of jump.
     stub.extend_from_slice(&[0x75, 0xED]);
     stub.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
     // mov rsp, rbp; pop rbp; ret
@@ -476,8 +475,8 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
 /// `name@@version`, defines the name without the version, and is no second
 /// definition of it: the linker binds a reference to that name.
 pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
-    let mut defined = HashMap::new();
-    let mut versioned = BTreeSet::new();
+    let mut defined: HashMap<String, usize> = HashMap::new();
+    let mut versioned: BTreeSet<String> = BTreeSet::new();
     for line in listed.lines() {
         let mut fields = line.split_whitespace();
         let Some(name) = fields.next() else {
@@ -494,7 +493,7 @@ pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
         }
     }
     for name in versioned {
-        let count = defined.entry(name).or_default();
+        let count: &mut usize = defined.entry(name).or_default();
         *count = (*count).max(1);
     }
     defined
