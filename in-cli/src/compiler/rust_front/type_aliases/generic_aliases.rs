@@ -620,9 +620,9 @@ pub(super) fn rhs_type(
                         let typ = Typ::Named(application.identity.as_ref()?.join("::"));
                         (single_unbounded_lifetime(&application.generics) && typ.canonical() == typ).then_some(typ)
                     }
-                    // Passing a record slice borrows the caller's storage. It
-                    // does not prove a returned array literal lives long enough.
-                    Resolved::Nominal(obligations) if slice.is_none() || parameter => nominal_runtime_type(&obligations),
+                    // A caller's storage only proves an elided input borrow,
+                    // not a return lifetime or an explicit bound like 'static.
+                    Resolved::Nominal(obligations) if slice.is_none() || (parameter && reference.lifetime.is_none()) => nominal_runtime_type(&obligations),
                     _ => None,
                 });
             if let Some(typ) = referent {
