@@ -4904,19 +4904,60 @@ fn rust_format_path_buffer_moves_but_display_only_borrows() {
     if !native_backend::native_subset_host_available() {
         return;
     }
-    for (valid, binding, action) in [
-        (false, "let p", "let moved = p;"),
-        (false, "let p: PathBuf", "let moved = p;"),
-        (true, "let p", r#"let first = format!("{}", p.display());"#),
-        (true, "let owned", "let p = &owned; let copy = p;"),
+    for (binding, body, invalidated) in [
+        (
+            "let p",
+            r#"let r = &p; let moved = p; format!("{}", r.display())"#,
+            Some("r"),
+        ),
+        (
+            "let p",
+            r#"let moved = p; format!("{}", p.display())"#,
+            Some("p"),
+        ),
+        (
+            "let p: PathBuf",
+            r#"let moved = p; format!("{}", p.display())"#,
+            Some("p"),
+        ),
+        (
+            "let p",
+            r#"let r = &p; let copy = r; let moved = p; format!("{}", copy.display())"#,
+            Some("copy"),
+        ),
+        (
+            "let mut p",
+            r#"let r = &p; let copy = r; p = PathBuf::from("new"); format!("{}", copy.display())"#,
+            Some("copy"),
+        ),
+        (
+            "let p",
+            r#"let first = format!("{}", p.display()); format!("{}", p.display())"#,
+            None,
+        ),
+        (
+            "let owned",
+            r#"let p = &owned; let copy = p; format!("{}", p.display())"#,
+            None,
+        ),
+        (
+            "let p",
+            r#"let moved = p; format!("{}", moved.display())"#,
+            None,
+        ),
+        (
+            "let p",
+            r#"let r = &p; let first = format!("{}", r.display()); let moved = p; first"#,
+            None,
+        ),
     ] {
         let source = format!(
             r#"use std::path::PathBuf;
-               fn main()->i64 {{
+               fn render()->String {{
                    {binding} = PathBuf::from("dir");
-                   {action}
-                   if format!("{{}}", p.display()) == "dir" {{ 42 }} else {{ 0 }}
-               }}"#
+                   {body}
+               }}
+               fn main()->i64 {{ if render() == "dir" {{ 42 }} else {{ 0 }} }}"#
         );
         let path = temp_path("path-buffer-move.rs");
         let out = temp_path("path-buffer-native");
@@ -4927,10 +4968,28 @@ fn rust_format_path_buffer_moves_but_display_only_borrows() {
             Some("main"),
             Some(out.clone()),
         ));
-        assert_eq!(report.success, valid, "{source}: {report:?}");
+        assert_eq!(
+            report.success,
+            invalidated.is_none(),
+            "{source}: {report:?}"
+        );
         assert!(!report.execution_started);
-        assert_eq!(out.exists(), valid);
-        if valid {
+        if let Some(name) = invalidated {
+            assert!(!out.exists());
+            let diagnostic = format!("use of moved or uninitialized `{name}`");
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(&diagnostic)),
+                "{source}: {report:?}"
+            );
+        } else {
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(42),
+                "{source}"
+            );
             fs::remove_file(out).unwrap();
         }
         fs::remove_file(path).unwrap();
