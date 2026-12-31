@@ -329,10 +329,12 @@ fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
     ]);
 }
 
-/// Programs that rustc rejects must be refused at compile time and never run.
-fn check_rust_refusals(sources: &[&str]) {
+/// Programs that rustc rejects must be refused at compile time, never run,
+/// and say which owner or binding was violated.
+fn check_rust_refusals(sources: &[&str], diagnostics: &[&str]) {
+    assert_eq!(sources.len(), diagnostics.len());
     let path = temp_path("refused.rs");
-    for source in sources {
+    for (source, diagnostic) in sources.iter().zip(diagnostics) {
         fs::write(&path, source).unwrap();
         let report = compile_owned(&default_request(
             path.clone(),
@@ -344,34 +346,55 @@ fn check_rust_refusals(sources: &[&str]) {
             !report.success && !report.execution_started,
             "{source}: {report:?}"
         );
+        let reason = report.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains(diagnostic),
+            "{source}: expected {diagnostic:?} in {reason:?}"
+        );
     }
     fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn a_text_binding_keeps_its_borrowed_field_or_element_in_place() {
-    check_rust_refusals(&[
-        r#"struct Row{name:String}
+    check_rust_refusals(
+        &[
+            r#"struct Row{name:String}
            fn main()->i64{let mut row=Row{name:String::from("ab")};match row.name.as_str(){""=>0,t=>{row.name=String::from("x");t.len() as i64+40}}}"#,
-        r#"fn main()->i64{let mut items=[String::from("ab")];match items[0].as_str(){""=>0,t=>{items[0]=String::from("x");t.len() as i64+40}}}"#,
-        r#"fn main()->i64{let mut items=vec![String::from("ab")];match items[0].as_str(){""=>0,t=>{items[0]=String::from("x");t.len() as i64+40}}}"#,
-    ]);
+            r#"fn main()->i64{let mut items=[String::from("ab")];match items[0].as_str(){""=>0,t=>{items[0]=String::from("x");t.len() as i64+40}}}"#,
+            r#"fn main()->i64{let mut items=vec![String::from("ab")];match items[0].as_str(){""=>0,t=>{items[0]=String::from("x");t.len() as i64+40}}}"#,
+        ],
+        &[
+            "use of moved or uninitialized `t` in `main`",
+            "use of moved or uninitialized `t` in `main`",
+            "use of moved or uninitialized `t` in `main`",
+        ],
+    );
 }
 
 #[test]
 fn a_stored_match_result_keeps_its_borrow() {
-    check_rust_refusals(&[
-        r#"fn main()->i64{let mut s=String::from("ab");let v=match s.as_str(){""=>return 0,t=>t};s=String::from("x");v.len() as i64+40}"#,
-        r#"fn make()->String{String::from("ab")}
+    check_rust_refusals(
+        &[
+            r#"fn main()->i64{let mut s=String::from("ab");let v=match s.as_str(){""=>return 0,t=>t};s=String::from("x");v.len() as i64+40}"#,
+            r#"fn make()->String{String::from("ab")}
            fn main()->i64{let v=match make().as_str(){""=>return 0,t=>t};v.len() as i64+40}"#,
-    ]);
+        ],
+        &[
+            "use of moved or uninitialized `v` in `main`",
+            "text borrowed from a temporary is still in use",
+        ],
+    );
 }
 
 #[test]
 fn a_text_binding_through_a_local_reference_keeps_its_owner_borrowed() {
-    check_rust_refusals(&[
-        r#"fn main() -> i64 { let s = String::from("ab"); let r = &s; match r.as_str() { "" => 0, t => { let moved = s; t.len() as i64 + 40 } } }"#,
-    ]);
+    check_rust_refusals(
+        &[
+            r#"fn main() -> i64 { let s = String::from("ab"); let r = &s; match r.as_str() { "" => 0, t => { let moved = s; t.len() as i64 + 40 } } }"#,
+        ],
+        &["use of moved or uninitialized `t` in `main`"],
+    );
     check_rust_execution_cases(&[(
         true,
         r#"fn main() -> i64 { let s = String::from("ab"); let r = &s; match r.as_str() { "" => 0, t => { let n = t.len() as i64; let moved = s; n + 40 } } }"#,
@@ -380,9 +403,12 @@ fn a_text_binding_through_a_local_reference_keeps_its_owner_borrowed() {
 
 #[test]
 fn a_nested_match_does_not_release_the_enclosing_match() {
-    check_rust_refusals(&[
-        r#"fn main() -> i64 { let mut s = String::from("ab"); match s.as_str() { "x" if { match s.as_str() { _ => () }; s = String::from("q"); false } => 0, t => t.len() as i64 + 40 } }"#,
-    ]);
+    check_rust_refusals(
+        &[
+            r#"fn main() -> i64 { let mut s = String::from("ab"); match s.as_str() { "x" if { match s.as_str() { _ => () }; s = String::from("q"); false } => 0, t => t.len() as i64 + 40 } }"#,
+        ],
+        &["a match arm replaced the text that a later arm still reads in `main`"],
+    );
     check_rust_execution_cases(&[(
         true,
         r#"fn main() -> i64 { let s = String::from("ab"); match s.as_str() { "x" if { match s.as_str() { "x" => true, _ => false } } => 0, t => t.len() as i64 + 40 } }"#,
@@ -391,9 +417,12 @@ fn a_nested_match_does_not_release_the_enclosing_match() {
 
 #[test]
 fn a_binding_returned_through_a_nested_match_keeps_its_borrow() {
-    check_rust_refusals(&[
-        r#"fn main() -> i64 { let s = String::from("ab"); let v = match s.as_str() { "" => "", t => match t { "ab" => t, _ => "x" } }; let moved = s; v.len() as i64 + 40 }"#,
-    ]);
+    check_rust_refusals(
+        &[
+            r#"fn main() -> i64 { let s = String::from("ab"); let v = match s.as_str() { "" => "", t => match t { "ab" => t, _ => "x" } }; let moved = s; v.len() as i64 + 40 }"#,
+        ],
+        &["use of moved or uninitialized `v` in `main`"],
+    );
     check_rust_execution_cases(&[(
         true,
         r#"fn main() -> i64 { let s = String::from("ab"); let v = match s.as_str() { "" => "", t => match t { "ab" => t, _ => "x" } }; let n = v.len() as i64; let moved = s; n + 40 }"#,
@@ -402,9 +431,12 @@ fn a_binding_returned_through_a_nested_match_keeps_its_borrow() {
 
 #[test]
 fn an_unrelated_as_str_method_does_not_disable_the_text_check() {
-    check_rust_refusals(&[r#"struct Row{name:String}
+    check_rust_refusals(
+        &[r#"struct Row{name:String}
            impl Row{fn as_str(&self)->&str{&self.name}}
-           fn main()->i64{let s=String::from("ab");match s{"ab"=>42,_=>0}}"#]);
+           fn main()->i64{let s=String::from("ab");match s{"ab"=>42,_=>0}}"#],
+        &["Rust text patterns require a proven &str scrutinee"],
+    );
     check_rust_execution_cases(&[(
         true,
         r#"struct Row{name:String}
@@ -420,15 +452,21 @@ fn a_local_with_a_double_underscore_name_is_not_a_temporary() {
         r#"fn main() -> i64 { let __s = String::from("ab"); let v = match __s.as_str() { "" => return 0, t => t }; v.len() as i64 + 40 }"#,
     )]);
     // Differs only in that the owner is a value no name can keep alive.
-    check_rust_refusals(&[r#"fn make() -> String { String::from("ab") }
-        fn main() -> i64 { let v = match make().as_str() { "" => return 0, t => t }; v.len() as i64 + 40 }"#]);
+    check_rust_refusals(
+        &[r#"fn make() -> String { String::from("ab") }
+        fn main() -> i64 { let v = match make().as_str() { "" => return 0, t => t }; v.len() as i64 + 40 }"#],
+        &["text borrowed from a temporary is still in use"],
+    );
 }
 
 #[test]
 fn an_earlier_guard_cannot_replace_the_matched_text() {
-    check_rust_refusals(&[
-        r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,
-    ]);
+    check_rust_refusals(
+        &[
+            r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,
+        ],
+        &["a match arm replaced the text that a later arm still reads in `main`"],
+    );
 }
 
 #[test]
