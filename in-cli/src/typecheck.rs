@@ -4960,10 +4960,18 @@ impl TypeChecker {
                     self.resolve_typed_body(body, facts, &mut inner, return_type, policy);
                 }
                 Stmt::Match { scrutinee, arms } => {
+                    // A text match reads borrowed text, whatever the storage
+                    // it borrows. Its bindings have that type, so one of them
+                    // can be the scrutinee of a nested text match.
+                    let text = matches!(&**scrutinee, Expr::Call { callee, .. } if matches!(callee.as_ref(),
+                        Expr::Ident(name) if name == crate::compiler::rust_front::MATCH_TEXT));
                     self.resolve_typed_expr(scrutinee, facts, env, policy, return_type);
-                    let typ = self
-                        .expr_type(scrutinee, facts, env)
-                        .unwrap_or(Typ::Generic("_".into()));
+                    let typ = if text {
+                        Some(crate::core_ir::rust_references::shared_str())
+                    } else {
+                        self.expr_type(scrutinee, facts, env)
+                    }
+                    .unwrap_or(Typ::Generic("_".into()));
                     for arm in arms {
                         crate::core_ir::rust_options::pattern(&mut arm.pattern, &typ, &|name| {
                             facts.structs.get(name).cloned()
