@@ -320,6 +320,72 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
             .any(|attr| attr.path().is_ident("cfg_attr") || attr.path().is_ident("no_core"))
 }
 
+// Validate definite errors even when no caller ever requests a copy. Unknown
+// paths and unsupported signatures still cannot supply an ownership proof.
+pub(super) fn validate_copy_clone_impl(
+    implementation: &syn::ItemImpl,
+    file: &syn::File,
+) -> Result<(), String> {
+    use type_aliases::Presence;
+    let Some((None, path, _)) = &implementation.trait_ else {
+        return Ok(());
+    };
+    let Some(frame) = type_aliases::current() else {
+        return Ok(());
+    };
+    if !frame.source_is_active()
+        || type_aliases::attrs_presence(&implementation.attrs) != Presence::Active
+    {
+        return Ok(());
+    }
+    for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
+        let prelude = path.is_ident(name) && frame.unshadowed_root_name(name);
+        if !prelude && !unary_methods::standard_trait(path, file, module, name) {
+            continue;
+        }
+        if implementation.unsafety.is_some() {
+            return Err(format!("unsafe impl of safe standard trait `{name}`"));
+        }
+        for item in &implementation.items {
+            let syn::ImplItem::Fn(f) = item else { continue };
+            if type_aliases::attrs_presence(&f.attrs) != Presence::Active {
+                continue;
+            }
+            if name == "Copy" {
+                return Err("standard Copy has no methods".into());
+            }
+            if f.sig.ident == "clone"
+                && f.sig.inputs.iter().all(|arg| match arg {
+                    syn::FnArg::Receiver(r) => r.attrs.is_empty(),
+                    syn::FnArg::Typed(t) => t.attrs.is_empty(),
+                })
+                && (f.sig.unsafety.is_some()
+                    || f.sig.asyncness.is_some()
+                    || f.sig.constness.is_some()
+                    || f.sig.abi.is_some()
+                    || f.sig.variadic.is_some()
+                    || !matches!(f.vis, syn::Visibility::Inherited)
+                    || f.sig.generics.type_params().next().is_some()
+                    || f.sig.generics.const_params().next().is_some()
+                    || f.sig.inputs.len() != 1
+                    || f.sig.receiver().is_none_or(|r| {
+                        r.colon_token.is_none() && (r.reference.is_none() || r.mutability.is_some())
+                    })
+                    || matches!(f.sig.output, syn::ReturnType::Default)
+                    || matches!(&f.sig.output, syn::ReturnType::Type(_, result)
+                    if matches!(result.as_ref(), syn::Type::Path(ty) if ty.path.get_ident().is_some_and(|id|
+                        frame.unshadowed_root_name(&id.to_string()) && crate::core_ir::rust_integer_type_name(&id.to_string()).is_some()))))
+            {
+                return Err(
+                    "invalid standard Clone signature: expected safe fn clone(&self) -> Self"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Copying a fieldless enum reads its discriminant, never its `clone` method.
 /// Carry the proof as a private operation on this exact nominal owner so it
 /// follows module qualification and cannot leak to a namesake in another file.
@@ -413,6 +479,16 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                     return None;
                 };
                 let receiver = f.sig.receiver()?;
+                let (_, lifetime) = receiver.reference.as_ref()?;
+                let mut params = f.sig.generics.params.iter();
+                let late_bound = match (lifetime, params.next()) {
+                    (None, None) => true,
+                    (Some(lt), None) => lt.ident == "_",
+                    (Some(lt), Some(syn::GenericParam::Lifetime(param))) => {
+                        param.lifetime == *lt && param.bounds.is_empty() && params.next().is_none()
+                    }
+                    _ => false,
+                };
                 if f.sig.ident != "clone"
                     || !matches!(f.vis, syn::Visibility::Inherited)
                     || f.defaultness.is_some()
@@ -421,10 +497,9 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                     || f.sig.unsafety.is_some()
                     || f.sig.abi.is_some()
                     || f.sig.variadic.is_some()
-                    || !f.sig.generics.params.is_empty()
+                    || !late_bound
                     || f.sig.generics.where_clause.is_some()
                     || f.sig.inputs.len() != 1
-                    || !matches!(receiver.reference, Some((_, None)))
                     || receiver.colon_token.is_some()
                     || type_aliases::attrs_presence(&receiver.attrs) != Presence::Active
                     || receiver.mutability.is_some()

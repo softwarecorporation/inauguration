@@ -1989,6 +1989,11 @@ fn lower_stmt(
             emitter.emit_insns(&x86_64::str64(RAX, field_offset as u16));
             Ok(())
         }
+        // A discarded initializer has no destination local. Materialize it in
+        // temporary storage as for a by-value argument, including field effects.
+        Stmt::Expr(expr @ Expr::StructInit { .. }) => {
+            lower_call_argument(emitter, ctx, expr, RAX, pending_calls)
+        }
         Stmt::Expr(expr) => {
             lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
             Ok(())
@@ -8618,6 +8623,18 @@ mod profile_smoke_tests {
             "default must not use classic mov rbp, rsp"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn lowers_discarded_enum_initializer() {
+    let parsed = crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] enum Flag { On } impl Copy for Flag {} fn main() -> i64 { let _ = Flag::On; 42 }",
+    )
+    .unwrap();
+    let module =
+        crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+    lower_module(&module, "main").expect("discarded enum initializer needs temporary storage");
 }
 
 #[cfg(test)]

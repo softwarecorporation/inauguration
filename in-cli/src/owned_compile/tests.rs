@@ -627,26 +627,144 @@ fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
 }
 
 #[test]
-fn rust_enum_copy_refuses_unsafe_impl() {
+fn invalid_source_utf8_reports_the_byte_after_a_multibyte_prefix() {
+    for name in ["bad.in", "bad.rs"] {
+        let path = temp_path(name);
+        fs::write(&path, b"// \xce\xbb\xe2\x82").unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(!report.success && !report.execution_started);
+        assert_eq!(report.reason_code.as_deref(), Some("frontend-read-failed"));
+        assert_eq!(report.reason.as_deref(), Some("byte 5: invalid UTF-8"));
+    }
+}
+
+fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
+    let path = temp_path("refusal.rs");
+    fs::write(&path, source).unwrap();
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        let out = temp_path("refusal-native");
+        let report = compile_owned(&default_request(
+            path.clone(),
+            target,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        let code = if declaration {
+            "frontend-parse-failed"
+        } else if target == CompileTarget::Jit {
+            "jit-failed"
+        } else {
+            "native-lowering-failed"
+        };
+        assert!(
+            !report.success && !report.execution_started && !out.exists(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some(code),
+            "{source}: {report:?}"
+        );
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .is_some_and(|s| s.contains(diagnostic)),
+            "{source}: {report:?}"
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_invalid_standard_impls_fail_without_a_copy_use() {
     check_rust_execution_cases(&[(
-        false,
+        true,
+        "#[derive(Clone)] enum Flag{On} impl Copy for Flag{} fn main()->i64{let _=Flag::On;42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum Flag{On} unsafe impl Copy for Flag{} fn main(){let _=Flag::On;}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+    check_rust_refusal(
+        "enum Flag{On} impl Clone for Flag{unsafe fn clone(&self)->Self{Flag::On}} fn main(){let _=Flag::On;}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_enum_copy_refuses_unsafe_impl() {
+    check_rust_refusal(
         r#"#[derive(Clone)] enum Flag { On }
            unsafe impl core::marker::Copy for Flag {}
            impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
            fn main() -> i64 { Flag::On.read() }"#,
-    )]);
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
 }
 
 #[test]
 fn rust_enum_copy_requires_a_valid_clone_signature() {
-    check_rust_execution_cases(&[(
-        false,
+    for signature in ["fn clone(&'_ self)", "fn clone<'a>(&'a self)"] {
+        let source = format!(
+            "enum Flag {{ On }} impl Clone for Flag {{ {signature} -> Self {{ Flag::On }} }}
+             impl Copy for Flag {{}}
+             impl Flag {{ fn take(self) -> i64 {{ 42 }} fn read(&self) -> i64 {{ self.take() }} }}
+             fn main() -> i64 {{ Flag::On.read() }}"
+        );
+        check_rust_execution_cases(&[(true, &source)]);
+    }
+    check_rust_refusal(
         r#"enum Flag { On }
            impl Clone for Flag { unsafe fn clone(&self) -> Self { Flag::On } }
            impl core::marker::Copy for Flag {}
            impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
            fn main() -> i64 { Flag::On.read() }"#,
-    )]);
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_copy_uses_crate_and_module_extern_bindings() {
+    for (prefix, local, root, valid) in [
+        ("", "", "std", true),
+        ("#![no_std]", "", "std", false),
+        ("#![no_std] extern crate std;", "", "std", true),
+        (
+            "#![no_std] extern crate std as library;",
+            "",
+            "library",
+            true,
+        ),
+        ("#![no_std]", "extern crate std;", "std", true),
+        ("#![no_std]", "extern crate std;", "::std", false),
+    ] {
+        let source = format!(
+            "{prefix} mod child {{ {local} #[derive(Clone)] enum Flag {{ On }}
+            impl {root}::marker::Copy for Flag {{}}
+            impl Flag {{ fn take(self)->i64{{42}} fn read(&self)->i64{{self.take()}} }}
+            pub fn run()->i64{{Flag::On.read()}} }} fn main()->i64{{child::run()}}"
+        );
+        if valid {
+            check_rust_execution_cases(&[(true, &source)]);
+        } else {
+            check_rust_refusal(
+                &source,
+                "through a reference without a proven Copy implementation",
+                false,
+            );
+        }
+    }
 }
 
 #[test]
@@ -664,7 +782,15 @@ fn rust_enum_copy_requires_an_available_crate_under_no_std() {
              impl Flag {{ fn take(self) -> i64 {{ 42 }} fn read(&self) -> i64 {{ self.take() }} }}
              fn main() -> i64 {{ Flag::On.read() }}"
         );
-        check_rust_execution_cases(&[(accepted, &source)]);
+        if accepted {
+            check_rust_execution_cases(&[(true, &source)]);
+        } else {
+            check_rust_refusal(
+                &source,
+                "through a reference without a proven Copy implementation",
+                false,
+            );
+        }
     }
 }
 
@@ -6315,6 +6441,11 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
     if !super::jit::host_supports_jit() {
         return;
     }
+    check_rust_refusal(
+        "struct S{n:i64}impl S{fn read(&self,ref x:Option<i64>)->Option<i64>{let v=x?;Some(v)}}fn main(){let s=S{n:0};let v=s.read(Some(42i64));}",
+        "Option ? requires an owned Option operand and Option return",
+        false,
+    );
     for (source, expected) in [
         (
             r#"
@@ -6397,8 +6528,12 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
             None,
         ),
         (
-            "struct S{n:i64}impl S{fn read(&self,ref x:Option<i64>)->Option<i64>{let v=x?;Some(v)}}fn main(){let s=S{n:0};let v=s.read(Some(42i64));}",
-            None,
+            "struct S{n:i64}impl S{fn read(&self,ref x:i64)->i64{42}}fn main()->i64{S{n:0}.read(1)}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "struct S{n:i64}impl S{fn read(&self,ref x:i64)->i64{*x+1}}fn main()->i64{S{n:0}.read(41)}",
+            Some(EvalValue::Int(42)),
         ),
         (
             "fn read(x:Option<usize>)->Option<usize>{let ref y=x;let v=y?;Some(v)}fn main(){let v=read(Some(42usize));}",

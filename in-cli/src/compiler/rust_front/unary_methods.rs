@@ -90,19 +90,23 @@ pub(super) fn standard_trait(
         let Some(first) = parts.first() else {
             return false;
         };
-        let mut explicit = false;
-        if absolute {
-            if let Some(root) = external_aliases.get(first) {
-                if imports.get(first).is_some_and(Option::is_none) {
-                    return false;
-                }
-                let Some(root) = root else {
-                    return false;
-                };
-                parts[0] = root.clone();
-                explicit = true;
+        let frame = type_aliases::current();
+        let local_extern = !absolute || frame.as_ref().is_none_or(|f| f.at_crate_root());
+        if local_extern && external_aliases.contains_key(first) {
+            if !absolute && shadowed.contains(first) {
+                return false;
             }
-        } else {
+            if imports.get(first).is_some_and(Option::is_none) {
+                return false;
+            }
+            let Some(root) = &external_aliases[first] else {
+                return false;
+            };
+            return parts.len() == 3
+                && matches!(root.as_str(), "core" | "std")
+                && parts[1] == module
+                && parts[2] == trait_name;
+        } else if !absolute {
             if shadowed.contains(first) {
                 return false;
             }
@@ -125,18 +129,20 @@ pub(super) fn standard_trait(
         if !absolute && glob_import {
             return false;
         }
-        let available = match parts[0].as_str() {
-            "core" => !file
-                .attrs
-                .iter()
-                .any(|attr| attr.path().is_ident("no_core")),
-            "std" => {
-                explicit
-                    || !file.attrs.iter().any(|attr| {
-                        attr.path().is_ident("no_std") || attr.path().is_ident("no_core")
-                    })
+        let available = if let Some(frame) = frame {
+            matches!(frame.extern_prelude(first), Some("core" | "std"))
+        } else {
+            match parts[0].as_str() {
+                "core" => !file
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("no_core")),
+                "std" => !file
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("no_std") || attr.path().is_ident("no_core")),
+                _ => false,
             }
-            _ => false,
         };
         return available && parts.len() == 3 && parts[1] == module && parts[2] == trait_name;
     }
