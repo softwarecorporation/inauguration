@@ -89,6 +89,23 @@ func answer() -> Int {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_abstract_receiver() {
+    let (ok, report) = polyglot_report(
+        "abstract.kt",
+        "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("abstract Kotlin class: Counter"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn scalar_compound_assignments_keep_the_previous_value() {
     let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();

@@ -61,6 +61,12 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
             node.child_by_field_name("name")
                 .ok_or("missing class name")?,
         );
+        if first_named(node, "modifiers")
+            .and_then(|mods| first_named(mods, "inheritance_modifier"))
+            .is_some_and(|modifier| node_txt(src, modifier) == "abstract")
+        {
+            return Err(format!("unsupported abstract Kotlin class: {name}"));
+        }
         if first_named(node, "primary_constructor").is_some()
             || first_named(node, "delegation_specifiers").is_some()
         {
