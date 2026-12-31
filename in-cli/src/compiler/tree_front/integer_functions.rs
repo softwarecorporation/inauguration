@@ -256,32 +256,57 @@ pub(super) fn check_bindings(id: ParserId, decls: Vec<Decl>) -> Result<Vec<Decl>
     })
 }
 
-// Untyped parameters need proof before specializing to integer operations.
-// Check every operation at its actual arguments, keeping the calls and lets in IR.
+// PHP promotes overflowing integers to floats and Elixir grows them to bignums.
+// Check module methods in their own scope, before any entry-point aliases.
+pub(super) fn check_wide_bindings(id: ParserId, decls: &[Decl]) -> Result<(), String> {
+    let mut needs_check = false;
+    for decl in decls {
+        match decl {
+            Decl::Class { methods, .. } => check_wide_bindings(id, methods)?,
+            Decl::Function { body, .. } => {
+                needs_check |= body.iter().any(|s| matches!(s, Stmt::Let(..)));
+            }
+            _ => (),
+        }
+    }
+    if needs_check && prove_integer_functions(decls, true).is_none() {
+        return Err(format!(
+            "{}: cannot prove bindings and arithmetic stay in signed 64-bit integer range",
+            id.as_str()
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn checked_integer_functions(decls: Vec<Decl>) -> Option<Vec<Decl>> {
+    prove_integer_functions(&decls, false)?;
+    Some(decls)
+}
+
+// Check every operation at its actual arguments, keeping the calls and lets in IR.
+fn prove_integer_functions(decls: &[Decl], wide: bool) -> Option<()> {
     fn value(
         expr: &Expr,
         locals: &HashMap<&str, i64>,
         functions: &mut HashMap<&str, &Decl>,
         depth: usize,
+        wide: bool,
     ) -> Option<i64> {
         if depth > 64 {
             return None;
         }
-        match expr {
-            Expr::IntLit(n) => Some(i32::try_from(*n).ok()?.into()),
+        let n = match expr {
+            Expr::IntLit(n) => Some(*n),
             Expr::Ident(name) => locals.get(name.as_str()).copied(),
             Expr::Binary { op, lhs, rhs } => {
-                let a = value(lhs, locals, functions, depth + 1)?;
-                let b = value(rhs, locals, functions, depth + 1)?;
-                let n = match op.as_str() {
+                let a = value(lhs, locals, functions, depth + 1, wide)?;
+                let b = value(rhs, locals, functions, depth + 1, wide)?;
+                match op.as_str() {
                     "+" => a.checked_add(b),
                     "-" => a.checked_sub(b),
                     "*" => a.checked_mul(b),
                     _ => None,
-                }?;
-                // Keep every intermediate representable even on 32-bit fronts.
-                Some(i32::try_from(n).ok()?.into())
+                }
             }
             Expr::Call { callee, args } => {
                 let Expr::Ident(name) = callee.as_ref() else {
@@ -292,21 +317,23 @@ pub(super) fn checked_integer_functions(decls: Vec<Decl>) -> Option<Vec<Decl>> {
                 }
                 let argument = match args.as_slice() {
                     [] => None,
-                    [arg] => Some(value(arg, locals, functions, depth + 1)?),
+                    [arg] => Some(value(arg, locals, functions, depth + 1, wide)?),
                     _ => return None,
                 };
                 // A single use per helper bounds the proof and excludes recursion.
                 let function = functions.remove(name.as_str())?;
-                run(function, argument, functions, depth + 1)
+                run(function, argument, functions, depth + 1, wide)
             }
             _ => None,
-        }
+        }?;
+        (wide || i32::try_from(n).is_ok()).then_some(n)
     }
     fn run(
         function: &Decl,
         argument: Option<i64>,
         functions: &mut HashMap<&str, &Decl>,
         depth: usize,
+        wide: bool,
     ) -> Option<i64> {
         let Decl::Function { params, body, .. } = function else {
             return None;
@@ -326,15 +353,18 @@ pub(super) fn checked_integer_functions(decls: Vec<Decl>) -> Option<Vec<Decl>> {
             let Stmt::Let(name, _, expr) = binding else {
                 return None;
             };
-            let n = value(expr, &locals, functions, depth)?;
+            let n = value(expr, &locals, functions, depth, wide)?;
             if locals.insert(name, n).is_some() {
                 return None;
             }
         }
-        value(result, &locals, functions, depth)
+        value(result, &locals, functions, depth, wide)
     }
     let mut functions = HashMap::new();
-    for decl in &decls {
+    for decl in decls {
+        if wide && matches!(decl, Decl::Class { .. }) {
+            continue;
+        }
         let Decl::Function { name, .. } = decl else {
             return None;
         };
@@ -348,8 +378,8 @@ pub(super) fn checked_integer_functions(decls: Vec<Decl>) -> Option<Vec<Decl>> {
             && params.is_empty()
             && functions.remove(name.as_str()).is_some()
         {
-            run(decl, None, &mut functions, 0)?;
+            run(decl, None, &mut functions, 0, wide)?;
         }
     }
-    functions.is_empty().then_some(decls)
+    functions.is_empty().then_some(())
 }

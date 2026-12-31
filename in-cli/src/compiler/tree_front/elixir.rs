@@ -107,6 +107,10 @@ pub(super) fn extract_elixir(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         }
     }
 
+    super::integer_functions::check_wide_bindings(
+        crate::parser_registry::ParserId::Elixir,
+        &decls,
+    )?;
     for method in module_methods {
         if let Decl::Function { name, .. } = &method
             && !decls.iter().any(

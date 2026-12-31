@@ -2,7 +2,7 @@ use super::extract::{
     AstShape, ast_body, ast_expr, ast_stmt, collect_kinds, first_named, named_descendant, node_txt,
     normalize_entry, refused_stmt, simple_bounded_expr,
 };
-use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
+use crate::core_ir::{Decl, Expr, MethodSig, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
 const PHPAST: AstShape = AstShape {
@@ -32,8 +32,24 @@ const PHPAST: AstShape = AstShape {
     strict_args: false,
     binary_precedence: None,
     string_decoder: None,
-    number_decoder: None,
+    number_decoder: Some(php_integer),
 };
+
+fn php_integer(raw: &str) -> Option<Expr> {
+    let literal = raw.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = if let Some(s) = literal.strip_prefix("0x") {
+        (s, 16)
+    } else if let Some(s) = literal.strip_prefix("0b") {
+        (s, 2)
+    } else if let Some(s) = literal.strip_prefix("0o") {
+        (s, 8)
+    } else if literal.starts_with('0') {
+        (literal.as_str(), 8)
+    } else {
+        (literal.as_str(), 10)
+    };
+    i64::from_str_radix(digits, radix).ok().map(Expr::IntLit)
+}
 
 pub(super) fn extract_php(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
@@ -66,6 +82,7 @@ pub(super) fn extract_php(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, Strin
         }
     }
 
+    super::integer_functions::check_wide_bindings(crate::parser_registry::ParserId::Php, &decls)?;
     Ok(decls)
 }
 
