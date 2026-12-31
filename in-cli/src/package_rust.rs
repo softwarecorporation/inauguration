@@ -1664,6 +1664,16 @@ mod tests {
         assert!(super::boot::symbols_of("").is_empty());
     }
 
+    #[test]
+    fn the_names_of_the_undefined_references_of_a_failed_link_are_read() {
+        let report = "/opt/homebrew/bin/x86_64-linux-gnu-ld: libguest.rlib(guest.o): in function `report':\n/var/folders/guest/src/lib.rs:3:(.text+0x5): undefined reference to `tagged-report'\nlibguest.rlib(guest.o): in function `again':\n/var/folders/guest/src/lib.rs:9:(.text+0xd): undefined reference to `tagged-report'\nx86_64-linux-gnu-ld: final link failed: 1 additional update relocation\n";
+        assert_eq!(
+            super::boot::undefined_references(report),
+            BTreeSet::from(["tagged-report".to_owned()])
+        );
+        assert!(super::boot::undefined_references("ld: cannot find kernel.o").is_empty());
+    }
+
     /// An archive with one member, as `ar` writes it: a header of 60 bytes
     /// with a name, a modification time, an owner, a group, a mode, a size and
     /// an ending, then the bytes of the member, padded to an even place.

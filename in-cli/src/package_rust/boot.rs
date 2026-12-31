@@ -57,6 +57,9 @@ impl RustPackage {
     /// `sci_base`. Its calls that the archive does not satisfy are no
     /// references of its object, so that the linker leaves them as
     /// placeholders for its loader, and the image keeps them as its calls.
+    /// A function that the Rust code of a crate calls and that no library
+    /// of the build defines is imported through a stub of the program that
+    /// calls it, when the program declares it.
     fn link_freestanding(
         &self,
         image: &mut X86_64CompileResult,
@@ -96,25 +99,32 @@ impl RustPackage {
                 Command::new(tool)
             }
         };
-        let mut ld = binutils("ld");
         let text = sci_base.unwrap_or(0x101100);
         let data_floor = if sci_base.is_some() { 0 } else { 0x200000 };
-        ld.arg(format!("--defsym=__in_text_base={text}"))
-            .arg(format!("--defsym=__in_data_floor={data_floor}"));
         fs::write(dir.join("boot.ld"), include_str!("boot.ld")).map_err(io)?;
-        ld.args([
-            "-m",
-            "elf_x86_64",
-            "-static",
-            "--gc-sections",
-            "--orphan-handling=error",
-            "-T",
-            "boot.ld",
-            "-o",
-            "kernel.elf",
-        ])
-        .arg(format!("--defsym=table_size={table_size}"))
-        .args(["kernel.o", "--start-group"]);
+        // Links `kernel.o` with `inputs`, which follow it in one group.
+        let linker = |inputs: &[std::ffi::OsString]| {
+            let mut ld = binutils("ld");
+            ld.arg(format!("--defsym=__in_text_base={text}"))
+                .arg(format!("--defsym=__in_data_floor={data_floor}"))
+                .args([
+                    "-m",
+                    "elf_x86_64",
+                    "-static",
+                    "--gc-sections",
+                    "--orphan-handling=error",
+                    "-T",
+                    "boot.ld",
+                    "-o",
+                    "kernel.elf",
+                ])
+                .arg(format!("--defsym=table_size={table_size}"))
+                .args(["kernel.o", "--start-group"])
+                .args(inputs)
+                .arg("--end-group");
+            ld
+        };
+        let mut inputs: Vec<std::ffi::OsString> = Vec::new();
         let mut symbols = std::collections::HashSet::new();
         let mut definitions: HashMap<String, usize> = HashMap::new();
         let mut bridges: BTreeMap<String, String> = BTreeMap::new();
@@ -136,7 +146,7 @@ impl RustPackage {
                 .arg(&archive))?;
             definitions = symbols_of(&String::from_utf8_lossy(&listed));
             symbols = definitions.keys().cloned().collect();
-            ld.arg(archive);
+            inputs.push(archive.into_os_string());
             bridges = named;
             providers = named_providers;
             for name in image
@@ -188,26 +198,28 @@ impl RustPackage {
             }
         }
 
-        let object = if sci_base.is_some() {
-            // The loader supplies the calls that the archive does not. They
-            // stay E8 placeholders in the text and are no references of the
-            // object, so that the linker does not look for them.
-            let loader = image
+        // The loader supplies the calls that the archive does not. They stay
+        // E8 placeholders in the text and are no references of the object, so
+        // that the linker does not look for them. A boot image has no loader
+        // and keeps every call in its object.
+        let mut loader: Vec<(String, u32)> = Vec::new();
+        let mut imports: Vec<String> = Vec::new();
+        if sci_base.is_some() {
+            loader = image
                 .extern_calls
                 .extract_if(.., |(name, _)| !symbols.contains(name))
-                .collect::<Vec<_>>();
-            let imports = image
+                .collect();
+            imports = image
                 .externs
                 .extract_if(.., |name| !symbols.contains(name))
-                .collect::<Vec<_>>();
-            let object = x86_object_bytes(image, &image.exports, true)?;
-            image.extern_calls = loader;
-            image.externs = imports;
-            object
-        } else {
-            x86_object_bytes(image, &image.exports, true)?
-        };
-        fs::write(dir.join("kernel.o"), object).map_err(io)?;
+                .collect();
+        }
+        let mut object_symbols = image.exports.clone();
+        fs::write(
+            dir.join("kernel.o"),
+            x86_object_bytes(image, &object_symbols, true)?,
+        )
+        .map_err(io)?;
         for (index, (name, dep)) in self.manifest.dependencies.iter().enumerate() {
             if sci_base.is_some() || dep.kind.as_deref() != Some("cpp") {
                 continue;
@@ -230,7 +242,7 @@ impl RustPackage {
                 .map_err(|err| format!("C++ dependency `{name}` at {source}: {err}"))?;
             match path.extension().and_then(|s| s.to_str()) {
                 Some("a") => {
-                    ld.arg(path);
+                    inputs.push(path.into_os_string());
                 }
                 Some("cc" | "cpp" | "cxx") => {
                     let object = format!("cpp-{index}.o");
@@ -253,7 +265,7 @@ impl RustPackage {
                             &object,
                         ])
                         .arg(path))?;
-                    ld.arg(object);
+                    inputs.push(object.into());
                 }
                 _ => {
                     return Err(format!(
@@ -262,7 +274,69 @@ impl RustPackage {
                 }
             }
         }
-        run(ld.arg("--end-group"))?;
+        // A boot image has no loader. Its link fails on a reference that
+        // nothing defines.
+        if sci_base.is_some() && !self.crates.is_empty() {
+            // The Rust code of a crate may call a function that no library of
+            // the build defines. A link names each reference that nothing
+            // defines once every reachable member is linked. Each name gets
+            // a stub at the end of the text of the program that calls its
+            // provider. The Rust code then reaches the stub, and the loader
+            // binds its call as it binds a call that the program makes.
+            if let Err(report) = run(&mut linker(&inputs)) {
+                let undefined = undefined_references(&report);
+                if undefined.is_empty() {
+                    return Err(report);
+                }
+                let mut stubs = Vec::new();
+                for name in undefined {
+                    // The program must declare the function, and that
+                    // declaration states its parameters and result.
+                    let Some(declaration) = declarations
+                        .iter()
+                        .find(|declaration| declaration.name == name)
+                    else {
+                        return Err(format!(
+                            "Rust code of `{}` calls `{name}`, which no library of the build defines; declare it in the program to import it\n{report}",
+                            self.manifest.name
+                        ));
+                    };
+                    if !declaration.supported {
+                        return Err(format!(
+                            "binding `{name}` is called from Rust code and must take Int parameters and return Int or Void to be imported"
+                        ));
+                    }
+                    // The stub keeps the register of the frame and the
+                    // alignment of the stack: it pushes that register, calls
+                    // its provider, pops the register and returns. The call
+                    // is a placeholder for the loader, as a call that the
+                    // program makes is, and the import record names its
+                    // opcode.
+                    let start = image.code.len();
+                    let (start, site) = (u32::try_from(start), u32::try_from(start + 1));
+                    let (Ok(start), Ok(site)) = (start, site) else {
+                        return Err(
+                            "the text of an SCI image is too large for a stub of an import"
+                                .to_owned(),
+                        );
+                    };
+                    image
+                        .code
+                        .extend_from_slice(&[0x55, 0xE8, 0, 0, 0, 0, 0x5D, 0xC3]);
+                    stubs.push((name.clone(), site));
+                    object_symbols.push((name, start));
+                }
+                fs::write(
+                    dir.join("kernel.o"),
+                    x86_object_bytes(image, &object_symbols, true)?,
+                )
+                .map_err(io)?;
+                image.extern_calls.extend(stubs);
+            }
+        }
+        image.extern_calls.extend(loader);
+        image.externs.extend(imports);
+        run(&mut linker(&inputs))?;
         let section = |name: &str| {
             let file = format!("{name}.bin");
             run(binutils("objcopy").args(["-O", "binary", "-j", name, "kernel.elf", &file]))?;
@@ -273,6 +347,20 @@ impl RustPackage {
         self.check_manifest()?;
         Ok((code, data))
     }
+}
+
+/// The names in the report of a link that failed on references that nothing
+/// defines, as GNU `ld` writes each: `undefined reference to \`name'`.
+pub(super) fn undefined_references(report: &str) -> BTreeSet<String> {
+    const MARK: &str = "undefined reference to `";
+    report
+        .match_indices(MARK)
+        .filter_map(|(at, _)| {
+            report[at + MARK.len()..]
+                .split_once('\'')
+                .map(|(name, _)| name.to_owned())
+        })
+        .collect()
 }
 
 /// A dependency that exports a declared name, with the spelling of the C
