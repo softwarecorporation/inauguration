@@ -185,6 +185,85 @@ macro_rules! presence_visitors {
     };
 }
 
+pub(in crate::compiler::rust_front) fn uses_primitive_namespace(
+    items: &[syn::Item],
+    alias: &syn::Ident,
+) -> bool {
+    use syn::ext::IdentExt;
+    fn starts_with(tree: &syn::UseTree, prefix: &[&str]) -> bool {
+        let Some((first, rest)) = prefix.split_first() else {
+            return true;
+        };
+        match tree {
+            syn::UseTree::Group(group) => group.items.iter().any(|t| starts_with(t, prefix)),
+            syn::UseTree::Path(path) => {
+                path.ident.unraw() == *first && starts_with(&path.tree, rest)
+            }
+            syn::UseTree::Name(name) => rest.is_empty() && name.ident.unraw() == *first,
+            syn::UseTree::Rename(name) => rest.is_empty() && name.ident.unraw() == *first,
+            syn::UseTree::Glob(_) => false,
+        }
+    }
+    struct PrimitiveUse {
+        root: String,
+        shadowed: bool,
+        found: bool,
+    }
+    impl PrimitiveUse {
+        fn shadows(&self, scope: Scope) -> bool {
+            [&self.root, &format!("r#{}", self.root)]
+                .into_iter()
+                .any(|name| scope.bindings.contains_key(name) || scope.imports.contains_key(name))
+        }
+    }
+    impl<'ast> Visit<'ast> for PrimitiveUse {
+        cfg_visitors!(prepare);
+        presence_visitors!();
+        fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+            let outer = self.shadowed;
+            if let Some((_, items)) = &module.content {
+                self.shadowed = self.shadows(Scope::items(items.iter(), None));
+                visit::visit_item_mod(self, module);
+            }
+            self.shadowed = outer;
+        }
+        fn visit_block(&mut self, block: &'ast syn::Block) {
+            let outer = self.shadowed;
+            let items = block.stmts.iter().filter_map(|stmt| match stmt {
+                syn::Stmt::Item(item) => Some(item),
+                _ => None,
+            });
+            self.shadowed |= self.shadows(Scope::items(items, None));
+            visit::visit_block(self, block);
+            self.shadowed = outer;
+        }
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let mut segments = path.segments.iter();
+            self.found |= (!self.shadowed || path.leading_colon.is_some())
+                && segments
+                    .next()
+                    .is_some_and(|s| s.ident.unraw() == self.root)
+                && segments
+                    .next()
+                    .is_some_and(|s| s.ident.unraw() == "primitive");
+            visit::visit_path(self, path);
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            self.found |= (!self.shadowed || item.leading_colon.is_some())
+                && starts_with(&item.tree, &[&self.root, "primitive"]);
+        }
+    }
+    let mut usage = PrimitiveUse {
+        root: alias.to_string(),
+        shadowed: false,
+        found: false,
+    };
+    items.iter().any(|item| {
+        usage.visit_item(item);
+        usage.found
+    })
+}
+
 struct Prepared {
     catalog: Catalog,
     module: Vec<String>,

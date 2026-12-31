@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod declarations;
+pub(super) use declarations::uses_primitive_namespace;
 mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
