@@ -2343,6 +2343,12 @@ impl TypeChecker {
                                 .and_then(rust_callables::signature)
                         })
                         .map(|signature| {
+                            // A visitor borrows one record. Record the reference
+                            // the call passes, so a borrowed Box coerces here as
+                            // it does at an ordinary call.
+                            if let Some(parameter) = rust_callables::mutable_visitor(&signature) {
+                                return vec![("arg0".into(), parameter)];
+                            }
                             signature
                                 .parameters
                                 .into_iter()
