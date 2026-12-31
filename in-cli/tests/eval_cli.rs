@@ -37,6 +37,32 @@ fn check_refused(file: &str, source: &str) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_php_binding_radix() {
+    check_integer_answers(&[
+        (
+            "octal.php",
+            "<?php function answer(): int { $x = 012; $y = $x + 1; return $y; }",
+            11,
+        ),
+        (
+            "decimal.php",
+            "<?php function answer(): int { $x = 12; $y = $x + 1; return $y; }",
+            13,
+        ),
+        (
+            "radix.php",
+            "<?php function answer(): int { $x = 0x10; $y = $x + 0b10; return $y + 0o10; }",
+            26,
+        ),
+    ]);
+    check_refused(
+        "invalid-octal.php",
+        "<?php function answer(): int { $x = 018; return $x; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_integer_bindings_on_every_front() {
     use inauguration::{
         language_support::LANGUAGE_SUPPORT, parser_registry::parser_id_from_extension,
