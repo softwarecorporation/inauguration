@@ -360,7 +360,7 @@ pub(super) fn validate_copy_clone_impl(
         return Ok(());
     }
     for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
-        let prelude = path.is_ident(name) && frame.unshadowed_root_name(name);
+        let prelude = path.is_ident(name) && frame.unshadowed_prelude_name(name);
         if !prelude && !unary_methods::standard_trait(path, file, module, name) {
             continue;
         }
@@ -496,7 +496,7 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
             continue;
         }
         for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
-            let prelude = path.is_ident(name) && frame.unshadowed_root_name(name);
+            let prelude = path.is_ident(name) && frame.unshadowed_prelude_name(name);
             if !prelude && !unary_methods::standard_trait(path, file, module, name) {
                 continue;
             }

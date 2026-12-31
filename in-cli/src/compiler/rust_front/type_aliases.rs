@@ -716,12 +716,14 @@ impl Frame {
     }
     /// A standalone module can't rule out macro bindings inherited from its parent.
     pub(super) fn unshadowed_root_name(&self, name: &str) -> bool {
+        self.module.is_empty() && self.unshadowed_prelude_name(name)
+    }
+    pub(super) fn unshadowed_prelude_name(&self, name: &str) -> bool {
         let Some(scope) = self.catalog.modules.get(&self.module) else {
             return false;
         };
         let bound = |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
         self.catalog.owns_crate_root
-            && self.module.is_empty()
             && !scope.conditional
             && !scope.no_implicit_prelude
             && !scope.glob
