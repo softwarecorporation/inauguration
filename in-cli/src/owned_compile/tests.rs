@@ -2522,7 +2522,7 @@ fn rust_option_and_then_checked_neg_requires_the_exact_signed_item() {
 }
 
 macro_rules! range_probe {
-    ($name:ident, $($program:item)*) => {
+    ($name:ident, $($program:item),+) => {
         #[test]
         fn $name() {
             $($program)*
@@ -2537,7 +2537,7 @@ range_probe!(
     fn take(bytes: &[u8], i: usize) -> i64 {
         let part = &bytes[i..i + 2];
         part[1] as i64
-    }
+    },
     fn main() -> i64 {
         take(&[3u8, 7, 42, 9], 1)
     }
@@ -2552,11 +2552,11 @@ range_probe!(
 );
 range_probe!(
     rangeindex_borrowed_writer,
-    const MAGIC: u32 = 0x012a;
+    const MAGIC: u32 = 0x012a;,
     fn emit(out: &mut Vec<u8>, word: u32) {
         out.extend_from_slice(&MAGIC.to_le_bytes());
         out.extend_from_slice(&word.to_le_bytes());
-    }
+    },
     fn main() -> i64 {
         let mut out = Vec::new();
         emit(&mut out, 41);
@@ -2567,12 +2567,12 @@ range_probe!(
     rangeindex_owned_writer,
     fn word() -> u32 {
         0x2a01
-    }
+    },
     fn bytes() -> Vec<u8> {
         let mut code = Vec::with_capacity(4);
         code.extend_from_slice(&word().to_le_bytes());
         code
-    }
+    },
     fn main() -> i64 {
         let code = bytes();
         code[1] as i64
@@ -2582,11 +2582,11 @@ range_probe!(
     rangeindex_forwarded_writer,
     fn emit(out: &mut Vec<u8>, word: u32) {
         out.extend_from_slice(&word.to_le_bytes());
-    }
+    },
     fn write(out: &mut Vec<u8>) {
         emit(out, 0x2a01);
         out.extend_from_slice(&1u32.to_le_bytes());
-    }
+    },
     fn main() -> i64 {
         let mut out = Vec::new();
         write(&mut out);
