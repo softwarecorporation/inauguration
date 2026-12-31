@@ -20757,7 +20757,8 @@ fn hosted_link_refuses_a_declaration_that_mismatches_a_packed_wrapper() {
 }
 
 /// True when rustc has the standard library of the freestanding target, so
-/// that a crate can be built for it on this machine.
+/// that a crate can be built for it on this machine. The directory that rustc
+/// names already ends in `lib`; it must hold the library of `core`.
 fn freestanding_target_is_installed() -> bool {
     let Ok(output) = std::process::Command::new("rustc")
         .args([
@@ -20773,7 +20774,13 @@ fn freestanding_target_is_installed() -> bool {
     let Ok(dir) = String::from_utf8(output.stdout) else {
         return false;
     };
-    output.status.success() && Path::new(dir.trim_end()).join("lib").is_dir()
+    output.status.success()
+        && std::fs::read_dir(dir.trim_end()).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with("libcore-") && name.ends_with(".rlib")
+            })
+        })
 }
 
 #[test]
