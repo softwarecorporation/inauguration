@@ -1012,13 +1012,6 @@ pub(super) fn ast_stmt(
         return ast_expr_statement(src, stmt, shape, locals);
     }
     if kind_in(stmt, shape.local_decl_kinds) {
-        #[cfg(feature = "parse-extended")]
-        if stmt.kind() == "property_declaration"
-            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
-            && let Some(local) = super::kotlin::narrow_local(src, stmt)
-        {
-            return Some(local);
-        }
         return Some(
             ast_local_decl(src, stmt, shape)
                 .or_else(|| ast_assignment(src, stmt, shape, locals))
@@ -1364,6 +1357,13 @@ fn ast_decl_type(
         let mut hits = Vec::new();
         collect_kinds(decl, &[*kind], &mut hits);
         if let Some(t) = hits.into_iter().find(|t| *t != name_node && *t != value) {
+            #[cfg(feature = "parse-extended")]
+            if matches!(node_txt(src, t), "Byte" | "Short" | "Long")
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*decl.language())
+            {
+                // Kotlin has already checked the source type at every use.
+                return Some(Typ::Int);
+            }
             return Some(Typ::Named(node_txt(src, t).trim().to_string()));
         }
     }
@@ -1753,6 +1753,12 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
         return ast_new_expr(src, expr, shape);
     }
     if matches!(expr.kind(), "identifier" | "simple_identifier") {
+        #[cfg(feature = "parse-extended")]
+        if matches!(node_txt(src, expr), "true" | "false")
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())
+        {
+            return Some(Expr::BoolLit(node_txt(src, expr) == "true"));
+        }
         return Some(Expr::Ident(node_txt(src, expr).trim().to_string()));
     }
     // ponytail: Zig expression wrapper - unwrap to first child
