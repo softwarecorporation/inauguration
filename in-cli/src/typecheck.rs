@@ -2821,7 +2821,7 @@ impl TypeChecker {
                 // stands as the scrutinee and resolves as that method.
                 let own_as_str = |receiver: &Expr| {
                     let Some(actual) = self.expr_type(receiver, facts, env) else {
-                        return false;
+                        return None;
                     };
                     let referent = match &actual {
                         Typ::Named(name) if let Some(view) = rust_references::decode(name) => {
@@ -2838,25 +2838,44 @@ impl TypeChecker {
                         rust_references::receiver_nominal_identity(&key).map(str::to_owned)
                     };
                     let owner = owner_of(&referent);
-                    facts.functions.iter().any(|(target, (params, _))| {
-                        let Some((arg, typ)) = params.first() else {
-                            return false;
-                        };
-                        target
-                            .rsplit_once("::")
-                            .is_some_and(|(_, name)| name == "as_str")
-                            && arg == "self"
-                            && (is_string(&referent) && is_string(typ)
-                                || typ.canonical() == referent.canonical()
-                                || owner
-                                    .as_deref()
-                                    .is_some_and(|owner| owner_of(typ).as_deref() == Some(owner))
-                                || rust_trait_methods::receiver_rank(&actual, typ).is_some())
-                    })
+                    facts
+                        .functions
+                        .iter()
+                        .any(|(target, (params, _))| {
+                            let Some((arg, typ)) = params.first() else {
+                                return false;
+                            };
+                            target
+                                .rsplit_once("::")
+                                .is_some_and(|(_, name)| name == "as_str")
+                                && arg == "self"
+                                && (is_string(&referent) && is_string(typ)
+                                    || typ.canonical() == referent.canonical()
+                                    || owner.as_deref().is_some_and(|owner| {
+                                        owner_of(typ).as_deref() == Some(owner)
+                                    })
+                                    || rust_trait_methods::receiver_rank(&actual, typ).is_some())
+                        })
+                        .then_some(referent)
                 };
-                let own_as_str = matches!(args.as_slice(), [receiver] if own_as_str(receiver));
-                if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
-                    || own_as_str
+                let own_as_str = match args.as_slice() {
+                    [receiver] => own_as_str(receiver),
+                    _ => None,
+                };
+                if let Some(referent) = &own_as_str
+                    && (referent.canonical() == Typ::String
+                        || matches!(referent, Typ::Named(name) if crate::core_ir::source_types::uses_string_storage(name)))
+                {
+                    // The compiler cannot yet bind a method on the built-in
+                    // String type. Refuse rather than use the built-in borrow
+                    // in place of the program's own method.
+                    *name = ResolutionFailure::Unsupported(
+                        "a defined as_str method on a String cannot yet be called for a text match"
+                            .into(),
+                    )
+                    .symbol();
+                } else if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
+                    || own_as_str.is_some()
                 {
                     *expr = args.remove(0);
                 } else if let [call @ Expr::Call { .. }] = args.as_slice()
@@ -6386,6 +6405,13 @@ impl TypeChecker {
                 rust_callables::join(&live)
                     .or_else(|| rust_arrays::join_types(&live))
                     .or_else(|| rust_floats::join_types(&live))
+                    .or_else(|| {
+                        // A string literal and borrowed text share storage. When
+                        // any arm yields borrowed text, the result is that.
+                        live.iter()
+                            .all(|typ| *typ == Typ::String || crate::core_ir::string_view(typ))
+                            .then(crate::core_ir::rust_references::shared_str)
+                    })
                     .or_else(|| crate::core_ir::match_value_type(arms, types))
             }
             Expr::Conditional {
