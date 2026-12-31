@@ -673,17 +673,13 @@ fn compile(
         }
     }
 
+    let effective_entry = request.entry.clone().or(pkg_entry);
     if crate::dep_resolver::requires_source_resolution(&module) {
-        let dependency_entry = request
-            .entry
-            .as_deref()
-            .or(pkg_entry.as_deref())
-            .or_else(|| {
-                ((request.target == CompileTarget::Jit
-                    || request.linkage == NativeLinkage::Executable)
-                    && module_has_function(&module, "main"))
-                .then_some("main")
-            });
+        let dependency_entry = effective_entry.as_deref().or_else(|| {
+            ((request.target == CompileTarget::Jit || request.linkage == NativeLinkage::Executable)
+                && module_has_function(&module, "main"))
+            .then_some("main")
+        });
         match jit::resolve_module_dependencies_with_bindings(
             &module,
             &unary_methods,
@@ -764,10 +760,8 @@ fn compile(
         return finish(report, &frontend_hash);
     }
 
-    let proof_entry = request
-        .entry
+    let proof_entry = effective_entry
         .as_deref()
-        .or(pkg_entry.as_deref())
         .or_else(|| module_has_function(&module, "main").then_some("main"));
     let proof_entry = proof_entry.map(|entry| jit::resolve_jit_entry(&module, entry));
     let proof_roots = if request.linkage == crate::native_emit::NativeLinkage::StaticLib {
@@ -789,7 +783,7 @@ fn compile(
     }
     if request.target != CompileTarget::Jit {
         let context = format!(
-            "{frontend_hash}:{:?}:{:?}:{:?}",
+            "{frontend_hash}:{:?}:{:?}:{:?}:{effective_entry:?}",
             request.profile, request.emit, request.base
         );
         frontend_hash = compile_cache::resolved_artifact_hash(&context, &module, &unary_methods);
@@ -803,7 +797,6 @@ fn compile(
     // Validate invocable Rust entries before optimizations can erase invalid conditions.
     // Complex Rust programs keep their compile-only path; unrelated unsupported functions
     // do not prevent verification of a supported entry's reachable functions.
-    let effective_entry = request.entry.clone().or(pkg_entry);
     let requested_entry = effective_entry.as_deref().unwrap_or("main");
     let rust_entry = if verify_byte_stores {
         proof_roots
@@ -1035,6 +1028,10 @@ fn compile(
         return finish(report, &frontend_hash);
     }
 
+    let request = &OwnedCompileRequest {
+        entry: effective_entry,
+        ..request.clone()
+    };
     // Native code passes a float as the convention of C says, which needs the
     // width that a signature no longer carries.
     let _float_signatures = crate::core_ir::float32::SignatureGuard::lend(float_signatures);
