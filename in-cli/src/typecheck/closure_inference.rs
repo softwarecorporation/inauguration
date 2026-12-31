@@ -2,6 +2,86 @@ use super::{ClosureCalls, Facts, TypeChecker, resolved_closure_type};
 use crate::core_ir::{Decl, Expr, Stmt, Typ, UnifiedModule};
 use std::collections::{HashMap, HashSet};
 
+// A callback passed as a value has no local invocation to constrain it. Use
+// its direct forwarding call while the captured None still names a local.
+pub(super) fn infer_borrowed_options(body: &mut [Stmt], facts: &Facts) {
+    use crate::core_ir::{rust_options, rust_references};
+    let mut locals = HashMap::new();
+    for (index, stmt) in body.iter_mut().enumerate() {
+        if let Stmt::Let(name, None, Expr::Call { callee, args }) = stmt
+            && args.is_empty()
+            && matches!(callee.as_ref(), Expr::Ident(id) if id == rust_options::NONE)
+        {
+            locals.insert(name.clone(), (index, None));
+            continue;
+        }
+        if locals.is_empty() {
+            continue;
+        }
+        crate::core_opt::map_stmt_exprs_mut(stmt, &mut |expr| {
+            let Expr::Closure { params, body, .. } = expr else {
+                return;
+            };
+            let [Stmt::Return(Some(Expr::Call { callee, args }))] = body.as_slice() else {
+                return;
+            };
+            let Expr::Ident(target) = callee.as_ref() else {
+                return;
+            };
+            let Some((inputs, _)) = facts.functions.get(target) else {
+                return;
+            };
+            if inputs.len() != args.len()
+                || !facts
+                    .generic_parameters
+                    .get(target)
+                    .is_some_and(Vec::is_empty)
+            {
+                return;
+            }
+            let mut borrowed = false;
+            for (arg, (_, expected)) in args.iter().zip(inputs) {
+                if let Expr::Unary { op, expr } = arg
+                    && rust_references::value_kind(op) == Some(true)
+                    // An untyped `None` still needs its borrow place marker.
+                    && let Expr::Ident(local) = (match expr.as_ref() {
+                        Expr::Call { callee, args }
+                            if matches!(callee.as_ref(), Expr::Ident(id) if id == crate::core_ir::BORROW)
+                                && args.len() == 1 => &args[0],
+                        place => place,
+                    })
+                    && let Some((_, hint)) = locals.get_mut(local)
+                    && let Typ::Named(name) = expected
+                    && let Some(reference) = rust_references::decode(name)
+                    && reference.mutable
+                    && let Typ::Named(option) = &reference.referent
+                    && rust_options::payload(option).is_some()
+                    && crate::core_ir::type_proofs::failure_in_type(&reference.referent).is_none()
+                {
+                    hint.get_or_insert(reference.referent);
+                    borrowed = true;
+                }
+            }
+            if borrowed {
+                for (arg, (_, expected)) in args.iter().zip(inputs) {
+                    if let Expr::Ident(id) = arg
+                        && let Some((_, typ)) = params.iter_mut().find(|(name, _)| name == id)
+                        && matches!(typ, Typ::Generic(name) if name == "_")
+                        && resolved_closure_type(expected)
+                    {
+                        *typ = expected.clone();
+                    }
+                }
+            }
+        });
+    }
+    for (index, hint) in locals.into_values() {
+        if let Stmt::Let(_, typ, _) = &mut body[index] {
+            *typ = hint;
+        }
+    }
+}
+
 pub(super) fn infer(
     checker: &TypeChecker,
     module: &mut UnifiedModule,
@@ -538,6 +618,46 @@ fn body_constraints(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_aggregate_vector_callback_infers_forwarded_arguments_and_option_capture() {
+        let source = r#"
+            struct Row { value: i64 }
+            fn extract(bytes: &[u8], root: bool, namespace: &mut Option<String>) -> Result<Vec<Row>, String> {
+                Ok(vec![Row { value: 42 }])
+            }
+            fn main() -> i64 {
+                let mut namespace = None;
+                let callback = |bytes, root| extract(bytes, root, &mut namespace);
+                42
+            }
+        "#;
+        let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        let module =
+            crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+        let facts = TypeChecker::new().collect_facts(&module);
+        let (params, _) = facts
+            .functions
+            .iter()
+            .find(|(name, _)| name.starts_with("__closure_"))
+            .unwrap()
+            .1;
+        let (inputs, _) = &facts.functions["extract"];
+        assert_eq!(params.len(), 3);
+        assert_eq!(params[1].1, inputs[0].1);
+        assert_eq!(params[2].1, Typ::Bool);
+        let Typ::Named(captures) = &params[0].1 else {
+            panic!("missing callback environment")
+        };
+        assert_eq!(
+            facts.structs[captures],
+            [(
+                "namespace".to_string(),
+                crate::core_ir::rust_options::owned_string()
+            )]
+        );
+        assert!(!module.decls.iter().any(|decl| matches!(decl, Decl::Global { name, .. } if name == "#rust-source-float-validation")));
+    }
 
     #[test]
     fn block_argument_type_uses_its_local_scope() {
