@@ -68,6 +68,10 @@ program() {
   done
 }
 
+program utf8 42 'λ€😀' <<'IN'
+fn main() -> Int { print("λ€😀"); return 42; }
+IN
+
 program recursion 43 $'ok!\n' <<'IN'
 fn main() -> Int {
   let n = 0;
@@ -359,6 +363,8 @@ reject() {
     exit 1
   fi
 }
+reject $'fn main() -> Int { print("\xff"); return 0; }' 'invalid UTF-8'
+reject $'fn main() -> Int { return 0; } // \x80' 'invalid UTF-8'
 reject 'fn f() -> Int { return 42; }' 'missing main'
 reject 'module only; fn f(x: Bool) -> Int { return 42; }' 'module has no word exports'
 reject 'module only; fn f() -> String { return "x"; }' 'module has no word exports'
