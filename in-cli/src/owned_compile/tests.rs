@@ -3069,6 +3069,102 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     ]);
 }
 
+#[test]
+fn rust_optiontry_probe_local() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn pick(x:Option<i64>)->Option<i64>{Some(x?+2)} fn main()->i64{pick(Some(40)).unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_borrow() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn pick(x:&Option<i64>)->Option<i64>{Some((*x)?+2)} fn main()->i64{let x=Some(40);pick(&x).unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_as_ref() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn pick(x:&Option<i64>)->Option<i64>{Some(*x.as_ref()?+2)} fn main()->i64{let x=Some(40);pick(&x).unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_field() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row{x:Option<i64>} fn pick(row:Row)->Option<i64>{Some(row.x?+2)} fn main()->i64{pick(Row{x:Some(40)}).unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_method() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row{x:i64} impl Row{fn value(self)->Option<i64>{Some(self.x)}} fn pick(row:Row)->Option<i64>{Some(row.value()?+2)} fn main()->i64{pick(Row{x:40}).unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_qualified() {
+    check_rust_execution_cases(&[(
+        true,
+        "mod data{pub fn value()->Option<i64>{Some(40)}} fn pick()->Option<i64>{Some(data::value()?+2)} fn main()->i64{pick().unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_closure() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main()->i64{let pick=|x:Option<i64>|Some(x?+2);pick(Some(40)).unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_ok() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn value()->Result<i64,i64>{Ok(40)} fn pick()->Option<i64>{Some(value().ok()?+2)} fn main()->i64{pick().unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_ok_or_else() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn pick(x:Option<i64>)->Result<i64,i64>{Ok(x.ok_or_else(||7)?+2)} fn main()->Result<i64,i64>{pick(Some(40))}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_strip() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn pick(s:&str)->Option<usize>{let v=s.strip_prefix("a")?;Some(v.len()+40)} fn main()->i64{pick("abc").unwrap_or(0) as i64}"#,
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_slice() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn pick(s:&[i64])->Option<i64>{Some(*s.first()?+2)} fn main()->i64{let a=[40i64];pick(&a).unwrap_or(0)}",
+    )]);
+}
+
+#[test]
+fn rust_optiontry_probe_clone() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn pick(x:&Option<i64>)->Option<i64>{Some(x.clone()?+2)} fn main()->i64{let x=Some(40);pick(&x).unwrap_or(0)}",
+    )]);
+}
+
 fn check_rust_execution_cases(cases: &[(bool, &str)]) {
     let targets = [
         (CompileTarget::Jit, super::jit::host_supports_jit()),
