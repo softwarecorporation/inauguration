@@ -2143,6 +2143,114 @@ fn rust_option_text_only_requires_borrows_on_live_payloads() {
 }
 
 #[test]
+fn rust_aggregate_vector_tuple_growth() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main()->i64 { let mut v:Vec<(i64,i64)>=Vec::with_capacity(1);
+         v.push((19i64,7i64)); v.push((11i64,23i64));
+         if v.len()==2 {v[0].0+v[1].1} else {0} }",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_record_argument() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row { tag:i64, value:i64 }
+         fn read(v:Vec<Row>)->i64 {v[0].tag+v[1].value}
+         fn main()->i64 {let mut v=vec![Row{tag:17,value:3}];
+         v.push(Row{tag:9,value:25});read(v)}",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_record_iteration() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row { tag:i64, value:i64 }
+         fn main()->i64 {let v=vec![Row{tag:1,value:13},Row{tag:2,value:29}];
+         let mut total=0i64; for row in v {total+=row.value;} total}",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_option_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Kind { code:i64 }
+           fn fields()->Option<Vec<(String,Kind)>> {
+               Some(vec![(String::from("tag"),Kind{code:41})])
+           }
+           fn read()->Option<i64> {let v=fields()?;Some(v[0].1.code+v.len() as i64)}
+           fn main()->i64 {match read(){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_replaces_one_record() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row{x:i64,y:i64} fn main()->i64 {let mut v=vec![Row{x:2,y:7},Row{x:9,y:1}];
+         v[0]=Row{x:19,y:4};v[1].y=23;v[0].x+v[1].y}",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_refuses_invalid_writes() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            "fn work(v:Vec<i64>)->i64 {v=vec![42];v[0]} fn main()->i64 {work(vec![1])}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn work(v:Vec<Row>)->i64 {v[0]=Row{x:42};v[0].x} fn main()->i64 {work(vec![Row{x:1}])}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64 {let v=vec![Row{x:9}];v[0].x=42;v[0].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64 {let v=vec![Row{x:9}];v.push(Row{x:42});v[1].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64,y:i64} fn main()->i64 {let mut v:Vec<Row>=Vec::new();v.push(Row{x:42});v[0].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} struct Other{x:i64} fn main()->i64 {let mut v:Vec<Row>=Vec::new();v.push(Other{x:42});v[0].x}",
+        ),
+    ]);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn rust_aggregate_vector_checks_length_before_field_access() {
+    for init in ["vec![]", "vec![Row{x:17}]", "Vec::with_capacity(3)"] {
+        let path = temp_path("record-bound.rs");
+        let out = temp_path("record-bound-native");
+        let source =
+            format!("struct Row{{x:i64}} fn main()->i64 {{let v:Vec<Row>={init};v[v.len()].x+42}}");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert!(report.success, "{report:?}");
+        assert_eq!(
+            std::process::Command::new(&out).status().unwrap().code(),
+            Some(1)
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_file(out).unwrap();
+    }
+}
+
+#[test]
 fn rust_option_vector_propagation_preserves_the_element_type() {
     check_rust_execution_cases(&[
         (

@@ -216,6 +216,9 @@ pub(crate) fn numeric_negation_domain(
 impl Typ {
     /// Normalize language-specific named types to canonical Core IR primitives.
     pub fn canonical(&self) -> Typ {
+        if let Some(record) = rust_arrays::record_slot(self) {
+            return Typ::Named(record.into());
+        }
         if matches!(self, Typ::Named(name) if rust_boxes::address_payload(name).is_some()) {
             return Typ::Int;
         }
@@ -248,6 +251,7 @@ impl Typ {
                 _ => self.clone(),
             },
             Typ::Array(item) => Typ::Array(Box::new(item.canonical())),
+            Typ::Vector(item) if rust_arrays::record_slot(item).is_some() => self.clone(),
             Typ::Vector(item) => Typ::Vector(Box::new(item.canonical())),
             _ => self.clone(),
         }
@@ -267,6 +271,7 @@ impl Typ {
                 self.clone()
             }
             Typ::Array(item) => Typ::Array(Box::new(item.inference_type())),
+            Typ::Vector(item) if rust_arrays::record_slot(item).is_some() => self.clone(),
             Typ::Vector(item) => Typ::Vector(Box::new(item.inference_type())),
             _ => self.canonical(),
         }

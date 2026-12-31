@@ -645,7 +645,10 @@ pub(super) fn rust_entry_can_execute_for_target(
                 || matches!(item.canonical(), Typ::Named(name)
                     if crate::native_emit::struct_layout::flat_record_fields(&return_structs, &name).is_ok()))
             || matches!(typ.canonical(), Typ::Vector(item)
-            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String))
+            if matches!(item.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String)
+                || (target == ExecutionAbiTarget::X86_64
+                    && crate::core_ir::rust_arrays::record_slot(&item).is_some_and(|name|
+                        crate::native_emit::struct_layout::vector_record_fields(&return_structs, name).is_ok())))
     };
     // Callers own a string or local tagged-record slice's storage for the duration
     // of the call. This doesn't establish that the backing storage survives a return.
@@ -706,8 +709,7 @@ pub(super) fn rust_entry_can_execute_for_target(
             if !supported_return(ret) {
                 return false;
             }
-            // Aggregate fields may carry a known vector header. Standalone
-            // vectors of records still require their own element-transfer ABI.
+            // A legacy vector header alone does not prove a record payload layout.
             if params.iter().any(|(_, typ)| {
                 !internal_parameter(typ)
                     && (!matches!(typ.canonical(), Typ::Named(_))

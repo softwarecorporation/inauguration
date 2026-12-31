@@ -18,6 +18,15 @@ pub(crate) const EXTEND_SLICE: &str = "#rust-extend-slice";
 pub(crate) const EXTEND_UTF8: &str = "#rust-extend-utf8";
 pub(crate) const PATCH_BYTES: &str = "#rust-patch-bytes";
 
+pub(crate) const RECORD_SLOT: &str = "#rust-record-slot:";
+pub(crate) const RECORD_CAPACITY: &str = "#rust-record-capacity:";
+
+pub(crate) fn record_slot(item: &Typ) -> Option<&str> {
+    let Typ::Named(name) = item else { return None };
+    name.strip_prefix(RECORD_SLOT)
+        .filter(|name| !name.is_empty())
+}
+
 pub(crate) fn is_byte_copy(name: &str) -> bool {
     matches!(
         name,
@@ -72,6 +81,7 @@ pub(crate) fn indexed_element(mut base: Typ) -> Option<Typ> {
         base = reference.referent;
     }
     match base {
+        Typ::Vector(item) if record_slot(&item).is_some() => Some(item.canonical()),
         Typ::Array(item) | Typ::Vector(item) => Some(*item),
         _ => None,
     }

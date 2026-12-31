@@ -2936,7 +2936,7 @@ fn scalar_expr_type_with_bindings(
             .or_else(|| ctx.functions.contains_key(name).then_some(Typ::Int)),
         Expr::Index { base, .. } => {
             match scalar_expr_type_with_bindings(base, ctx, bindings)?.canonical() {
-                Typ::Array(item) | Typ::Vector(item) => Some(*item),
+                Typ::Array(item) | Typ::Vector(item) => Some(item.canonical()),
                 Typ::Int => Some(Typ::Int),
                 _ => None,
             }
@@ -3009,6 +3009,10 @@ fn scalar_expr_type_with_bindings(
             } else {
                 typ
             }
+        }
+        Expr::Unary { op, .. } if op.starts_with(crate::core_ir::rust_arrays::RECORD_CAPACITY) => {
+            let name = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY)?;
+            Some(Typ::Vector(Box::new(Typ::Named(name.into()))))
         }
         Expr::Unary { op, .. } if op == "!" => Some(Typ::Bool),
         Expr::Unary { op, .. }
@@ -4820,7 +4824,9 @@ fn lower_call_expr(
         let Some(Typ::Vector(item)) = scalar_expr_type(vector, ctx) else {
             return Err("x86_64-lower: vector mutation requires vector storage".into());
         };
-        if !matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool)
+        let record = crate::core_ir::rust_arrays::record_slot(&item);
+        if !(matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool)
+            || (target_name == "vector-push" && record.is_some()))
             || (target_name != "vector-clear"
                 && !scalar_expr_type(&args[1], ctx).is_some_and(|actual| {
                     if target_name == "vector-extend" {
@@ -4870,7 +4876,14 @@ fn lower_call_expr(
         }
         let saved = ctx.alloc_slot();
         emitter.emit_insns(&x86_64::str64(RAX, saved as u16));
-        lower_expr_into(emitter, ctx, &args[1], RDX, pending_calls)?;
+        if let Some(name) = record {
+            let fields =
+                crate::native_emit::struct_layout::vector_record_fields(ctx.structs, name)?;
+            lower_record_array_item(emitter, ctx, &args[1], name, &fields, pending_calls)?;
+            emitter.emit_insns(&x86_64::mov_rr(RDX, RAX));
+        } else {
+            lower_expr_into(emitter, ctx, &args[1], RDX, pending_calls)?;
+        }
         emitter.emit_insns(&x86_64::ldr64(RSI, saved as u16));
         emitter.emit_insns(&x86_64::mov_r_m(RSI, RSI, 0));
         let (jit, linux) = if target_name == "vector-extend" {
@@ -5780,6 +5793,24 @@ fn lower_unary_expr(
     expr: &Expr,
     pending_calls: &mut Vec<PendingCall>,
 ) -> Result<(), String> {
+    if let Some(slot) = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY) {
+        let name = slot
+            .strip_prefix(crate::core_ir::rust_arrays::RECORD_SLOT)
+            .ok_or("x86_64-lower: unproven record slot")?;
+        crate::native_emit::struct_layout::vector_record_fields(ctx.structs, name)?;
+        // The reserve runtime allocates empty word slots, never record bytes.
+        if !lower_builtin_call(
+            emitter,
+            ctx,
+            "vector-with-capacity-int",
+            target_reg,
+            std::slice::from_ref(expr),
+            pending_calls,
+        )? {
+            return Err("x86_64-lower: unavailable record vector allocator".into());
+        }
+        return Ok(());
+    }
     if matches!(
         op,
         crate::core_ir::rust_boxes::DEREF
@@ -5981,6 +6012,17 @@ fn record_array_fields_with(
     typ: &Typ,
     layout: fn(&HashMap<String, Vec<(String, Typ)>>, &str) -> Result<Vec<(String, Typ)>, String>,
 ) -> Result<Option<FlatRecordArray>, String> {
+    if let Typ::Vector(item) = typ
+        && let Some(name) = crate::core_ir::rust_arrays::record_slot(item)
+    {
+        if x86_64::is_32bit() {
+            return Err("x86_64-lower: record vectors require 64-bit mode".into());
+        }
+        return Ok(Some(FlatRecordArray {
+            name: name.into(),
+            fields: crate::native_emit::struct_layout::vector_record_fields(structs, name)?,
+        }));
+    }
     let Typ::Array(item) = typ.canonical() else {
         return Ok(None);
     };
@@ -6616,18 +6658,11 @@ fn lower_typed_sequence_value(
             },
         );
     }
-    if matches!(typ.canonical(), Typ::Vector(_))
+    if (record.is_some() || matches!(typ.canonical(), Typ::Vector(_)))
         && let Expr::ArrayLit(items) = expr
     {
-        let offsets = materialize_array_literal(emitter, ctx, items, pending_calls, None)?;
-        lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
-        if target != RAX {
-            emitter.emit_insns(&x86_64::mov_rr(target, RAX));
-        }
-        return Ok(());
-    }
-    if let (Some(record), Expr::ArrayLit(items)) = (&record, expr) {
-        let offsets = materialize_array_literal(emitter, ctx, items, pending_calls, Some(record))?;
+        let offsets =
+            materialize_array_literal(emitter, ctx, items, pending_calls, record.as_ref())?;
         lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
         if target != RAX {
             emitter.emit_insns(&x86_64::mov_rr(target, RAX));

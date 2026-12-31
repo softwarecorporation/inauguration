@@ -1820,7 +1820,7 @@ fn check_stmt(
             match expr_type(base, facts, env).map(|typ| typ.canonical()) {
                 Some(Typ::Array(item) | Typ::Vector(item)) => {
                     if let Some(value_typ) = expr_type(value, facts, env)
-                        && *item != value_typ
+                        && item.canonical() != value_typ
                     {
                         return Err((
                             "type-mismatch".to_string(),
@@ -2199,6 +2199,17 @@ fn check_expr_with_array_borrow(
                     format!(
                         "array copy in `{fn_name}` requires a scalar array and canonical count"
                     ),
+                ));
+            }
+            if let Some(slot) = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY)
+                && (!slot
+                    .strip_prefix(crate::core_ir::rust_arrays::RECORD_SLOT)
+                    .is_some_and(|name| facts.structs.contains_key(name))
+                    || expr_type(expr, facts, env) != Some(Typ::Int))
+            {
+                return Err((
+                    "type-mismatch".into(),
+                    "record capacity requires a known element and integer count".into(),
                 ));
             }
             if op == "vector-clone"
@@ -2655,7 +2666,11 @@ fn check_expr_with_array_borrow(
                                 "vector push requires vector storage".into(),
                             ));
                         };
-                        if !matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool)
+                        let record_push = name == "vector-push"
+                            && crate::core_ir::rust_arrays::record_slot(&item)
+                                .is_some_and(|record| facts.structs.contains_key(record));
+                        if !(record_push
+                            || matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
                             || !expr_type(&args[1], facts, env).is_some_and(|actual| {
                                 if name == "vector-extend" {
                                     Typ::Vector(item.clone())
@@ -2932,6 +2947,10 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             ) =>
         {
             crate::core_ir::rust_boxes::value_type(op, &expr_type(expr, facts, env)?)
+        }
+        Expr::Unary { op, .. } if op.starts_with(crate::core_ir::rust_arrays::RECORD_CAPACITY) => {
+            let name = op.strip_prefix(crate::core_ir::rust_arrays::RECORD_CAPACITY)?;
+            Some(Typ::Vector(Box::new(Typ::Named(name.into()))))
         }
         Expr::Unary { op, expr, .. } => match op.as_str() {
             "!" => Some(Typ::Bool),
