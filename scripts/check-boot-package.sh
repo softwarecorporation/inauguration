@@ -127,7 +127,9 @@ test "$failed" = 0
 
 # A warm SCI build reads the archive after its last Cargo run. A manifest
 # that gains a packed wrapper links that wrapper instead of leaving it to
-# the loader as an import.
+# the loader as an import. The wrapper option must be gone again before a
+# later step replaces the crate with one that has no such function.
+cp "$tmp/inauguration.package" "$tmp/one-provider"
 cat > "$tmp/adder/src/lib.rs" <<'EOF'
 #![no_std]
 #[no_mangle]
@@ -158,6 +160,7 @@ guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1] + '.elf', '
 assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
 print('QEMU: a packed wrapper added to a warm build is linked')
 PY
+mv "$tmp/one-provider" "$tmp/inauguration.package"
 cat >> "$tmp/inauguration.package" <<'EOF'
   adjust:
     kind: cpp
