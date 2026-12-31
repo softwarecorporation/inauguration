@@ -10,11 +10,17 @@ mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
 mod trait_statics;
-pub(super) fn validate_declarations(
+#[cfg(test)]
+fn validate_declarations(file: &syn::File, catalog: Rc<Catalog>) -> Vec<ResolutionFailure> {
+    declarations::validate(file, catalog, &mut Default::default()).unwrap()
+}
+
+pub(super) fn validate_source_declarations(
     file: &syn::File,
     catalog: Rc<Catalog>,
-) -> Vec<ResolutionFailure> {
-    declarations::validate(file, catalog)
+    obligations: &mut derive_macros::CopyObligations,
+) -> Result<Vec<ResolutionFailure>, String> {
+    declarations::validate(file, catalog, obligations)
 }
 
 struct SourceCfg {
@@ -722,13 +728,14 @@ impl Frame {
         let Some(scope) = self.catalog.modules.get(&self.module) else {
             return false;
         };
-        let bound = |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
         self.catalog.owns_crate_root
             && !scope.conditional
             && !scope.no_implicit_prelude
-            && !scope.glob
-            && !bound(name)
-            && !bound(&format!("r#{name}"))
+            && self.locals.iter().chain([scope]).all(|scope| {
+                let bound =
+                    |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
+                !scope.glob && !bound(name) && !bound(&format!("r#{name}"))
+            })
     }
     // A competing trait can use a different name. Do not guess which
     // associated functions a glob, unresolved import or macro introduces.

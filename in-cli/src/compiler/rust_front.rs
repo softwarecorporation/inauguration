@@ -142,10 +142,12 @@ fn lower_source_unit(
     } else {
         type_aliases::Catalog::module_source(&file)
     };
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let mut obligations = derive_macros::CopyObligations::default();
+    let failures =
+        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root)?;
+    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root, obligations)?;
     retain_alias_declaration_failures(&mut artifact, failures);
     integer_parse::retain_helpers(&mut artifact.semantic)?;
     collections::retain_helpers(&mut artifact.semantic);
@@ -251,8 +253,8 @@ fn lower_file_items_at(
     file: &syn::File,
     base_dir: &Path,
     owns_crate_root: bool,
+    mut obligations: derive_macros::CopyObligations,
 ) -> Result<CompileArtifact, String> {
-    let mut obligations = derive_macros::CopyObligations::default();
     let LoweredRustArtifact {
         mut artifact,
         access,
@@ -1475,7 +1477,9 @@ fn load_external_module(
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
     let catalog = type_aliases::Catalog::module_source_with_presence(&file, presence);
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let mut obligations = derive_macros::CopyObligations::default();
+    let failures =
+        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
     let mut artifact = lower_file_items_at_visited(
@@ -1483,7 +1487,7 @@ fn load_external_module(
         path.parent().unwrap_or(base_dir),
         visited,
         depth,
-        &mut Default::default(),
+        &mut obligations,
     )?;
     retain_alias_declaration_failures(&mut artifact.artifact, failures);
     let mut access = function_access::FunctionAccessFacts::default();
