@@ -330,130 +330,6 @@ fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
 }
 
 #[test]
-fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
-    check_rust_execution_cases(&[
-        (
-            true,
-            r#"mod keys { pub const SECOND:&str="π"; }
-               use keys::SECOND as RIGHT;
-               const FIRST:&str="a";
-               fn member(s:&str)->bool{matches!(s, | FIRST | RIGHT | "a\0b",)}
-               fn main()->i64 {
-                   let mut calls=0;
-                   let yes=matches!({calls+=1;"π"}, "other" | keys::SECOND);
-                   if yes && calls==1 && member("a") && member("π") && member("a\0b")
-                       && !member("a\0c") && !member("") {42}else{1}
-               }"#,
-        ),
-        (
-            true,
-            r#"fn punctuation(s:&str)->bool{matches!(s,"|"|"=="|"||"|"<=")}
-               fn main()->i64{if punctuation("||") && !punctuation("=") && matches!("x","x"){42}else{0}}"#,
-        ),
-        (
-            true,
-            r#"fn main()->i64{
-                   let n=42usize;
-                   assert!(matches!("ok", "ok" | "yes"));
-                   if format!("{n:02x}")=="2a" {42}else{1}
-               }"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{
-                   use core::stringify as assert;
-                   assert!(false);
-                   if matches!("ok","ok"){42}else{1}
-               }"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{if matches!(String::from("x"),"x"){42}else{0}}"#,
-        ),
-        (false, r#"fn main()->i64{if matches!(42,"42"){42}else{0}}"#),
-        (
-            false,
-            r#"fn main()->i64{if matches!("x","x" if false){42}else{0}}"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{if matches!("x","x" | missing){42}else{0}}"#,
-        ),
-        (
-            false,
-            r#"macro_rules! matches { ($($t:tt)*) => {false} }
-               fn main()->i64{if matches!("x","x"){42}else{9}}"#,
-        ),
-    ]);
-}
-
-#[test]
-fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
-    check_rust_execution_cases(&[
-        (
-            true,
-            r#"mod keys { pub const RIGHT: &str = "π"; }
-               use keys::RIGHT as SECOND;
-               const FIRST: &str = "a";
-               fn score(s: &str) -> i64 {
-                   match s { FIRST | SECOND => 20, "ab" => 2, _ => 0 }
-               }
-               fn main() -> i64 { score("a") + score("π") + score("ab") + score("other") }"#,
-        ),
-        (
-            false,
-            r#"mod keys { const HIDDEN: &str = "no"; }
-               use keys::HIDDEN as KEY;
-               fn main() -> i64 { match "other" { KEY => 42, _ => 0 } }"#,
-        ),
-        (
-            true,
-            r#"mod keys { pub const K: &str = "a\x7cb"; }
-               mod alias { pub use crate::keys::K as LABEL; }
-               use alias::LABEL as KEY;
-               fn score(s:&str)->i64 { let n:i64; match s { KEY => n=40, "a" => n=2, _ => n=0 } n }
-               fn main()->i64 { score("a|b") + score("a") + score("a|c") }"#,
-        ),
-        (
-            false,
-            r#"mod keys { pub const K: &str = "x"; }
-               mod alias { use crate::keys::K; }
-               use alias::K;
-               fn main()->i64 { match "other" { K => 42, _ => 7 } }"#,
-        ),
-        (
-            false,
-            r#"const K:&str="x"tag; fn main()->i64 { match "x" { K => 42, _ => 7 } }"#,
-        ),
-        (
-            false,
-            r#"const K:&str="x"; fn main()->i64 { match String::from("x") { K => 42, _ => 7 } }"#,
-        ),
-        (
-            false,
-            r#"const K:&str="x"; fn main()->i64 { let s=String::from("x");
-               let n:i64; match s { K => n=42, _ => n=7 } n }"#,
-        ),
-        (
-            true,
-            "fn main()->i64{let mut calls=0;let n=11i64;(match n{11|11 if {calls+=1;calls==2}=>40,_=>5})+calls}",
-        ),
-        (
-            true,
-            "enum E{L(i64,i64),R(i64,i64),End}fn read(e:E)->i64{match e{E::End=>5,E::L(x,_)|E::R(_,x)=>x}}fn main()->i64{read(E::L(13,7))+read(E::R(8,29))}",
-        ),
-        (
-            false,
-            "enum E{L(i64),R(u8)}fn main()->i64{match E::L(13){E::L(x)|E::R(x)=>42,_=>9}}",
-        ),
-        (
-            false,
-            "enum E{L(i64),R(i64),End}fn main()->i64{match E::R(42){E::L(x)|E::R(x) if x>7=>x,E::End=>9}}",
-        ),
-    ]);
-}
-
-#[test]
 fn invalid_source_utf8_reports_the_byte_after_a_multibyte_prefix() {
     for name in ["bad.in", "bad.rs"] {
         let path = temp_path(name);
@@ -642,6 +518,355 @@ fn rust_nested_declaration_imports_and_shadowing() {
     check_rust_refusal(
         "mod child { use core::marker::Copy as Duplicate; #[derive(Clone)] enum E{A} unsafe impl Duplicate for E{} } fn main(){}",
         "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_unrelated_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; mod unrelated { pub mod primitive { pub struct T; } } use unrelated::primitive::T; pub fn f() { let _ = T; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_inactive_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate self as core; #[cfg(any())] use core::primitive::u8; pub fn probe() {}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_shadowed_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as core; mod m { mod core { pub mod primitive { pub struct T; } } use core::primitive::T; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_standard_crate() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate r#core; #[derive(Clone)] struct S; impl core::marker::Copy for S {}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_standard_clone_alias() {
+    check_rust_refusal(
+        "extern crate r#core as c; struct S; impl c::clone::Clone for S { fn clone(&self) -> bool { false } }",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_raw_extern() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; pub mod clone { pub trait Clone { fn clone(&self)->bool; } } struct S; impl ::r#core::clone::Clone for S { fn clone(&self)->bool { false } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_plain_extern() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as core; pub mod clone { pub trait Clone { fn clone(&self)->bool; } } struct S; impl ::core::clone::Clone for S { fn clone(&self)->bool { false } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_extern_copy() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; pub mod marker { pub trait Copy {} } struct S; impl ::core::marker::Copy for S {}").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_block() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_local() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] let _ = { impl Clone for S { fn clone(&self)->Self { S } } }; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} impl S { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_default_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} trait A { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_arm() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f(){match true { #[cfg(not(flag))] true=>{impl Clone for S{fn clone(&self)->Self{S}}} _=>{} }}").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_inactive_block() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f() { #[cfg(any())] { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_method() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] impl S { #[cfg(any())] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_local() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f() { #[cfg(any())] let _ = { impl Clone for S { fn clone(&self)->Self { S } } }; }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_default_method() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] trait A { #[cfg(any())] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_arm() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f(){match true { #[cfg(any())] true=>{impl Clone for S{fn clone(&self)->Self{S}}} _=>{} }}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_unrelated_owner() {
+    check_rust_refusal(
+        "struct S; struct Other; impl Copy for S {} #[cfg(not(flag))] impl Clone for Other { fn clone(&self)->Self { Other } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_nested_parameters() {
+    crate::compiler::rust_front::parse_rust_source("#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<((T,T),T)>{} #[derive(Clone)] struct Outer(Inner<((i64,i64),i64)>); impl Copy for Outer{} fn main(){}").unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<((T,T),T)>{} #[derive(Clone)] struct Outer(Inner<((i64,i64),u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_conditional() {
+    for source in [
+        "struct S; #[cfg(flag)] impl Clone for S{fn clone(&self)->Self{S}} #[cfg(not(flag))] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(flag)] mod a{impl Clone for crate::S{fn clone(&self)->Self{crate::S}}} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] mod a{impl Clone for super::S{fn clone(&self)->Self{super::S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+    ] {
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    }
+}
+
+#[test]
+fn rust_copy_last_inactive() {
+    check_rust_refusal(
+        "struct S; #[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl Copy for S{} #[cfg(flag)] fn f(){#[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_raw_trait() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct S; impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+    )
+    .unwrap();
+    check_rust_refusal(
+        "use core::clone::r#Clone as r#Dup; struct S; impl Dup for S{fn clone(&self)->bool{false}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl core::marker::r#Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_raw_shadow() {
+    check_rust_refusal(
+        "struct S; trait r#Clone{fn clone(&self)->Self;} impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl Copy for S{} mod local{pub trait r#Clone{fn clone(&self)->Self;}} fn main(){use crate::local::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_repeated_parameter() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,i64)>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_lifetime() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_uncertain_fixed_lifetime() {
+    check_rust_refusal(
+        "struct Inner<T>(T); impl Clone for Inner<&'static i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_empty_glob() {
+    crate::compiler::rust_front::parse_rust_source(
+        "use ::std::clone::Clone; mod empty{} struct S; impl Copy for S{} fn main(){use crate::empty::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+    ).unwrap();
+    for source in [
+        "struct S; impl Copy for S{} fn main(){use core::clone::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "mod names{pub use core::clone::Clone as Dup;} struct S; impl Copy for S{} impl names::Dup for S{fn clone(&self)->Self{S}} fn main(){}",
+        "struct S; impl Copy for S{} impl std::prelude::v1::Clone for S{fn clone(&self)->Self{S}} fn main(){}",
+    ] {
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    }
+    check_rust_refusal(
+        "use ::std::clone::Clone; mod empty{} struct S; fn main(){use crate::empty::*; impl Clone for S{fn clone(&self)->bool{true}}}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_shadow_glob() {
+    check_rust_refusal(
+        "use ::std::clone::Clone; mod local{pub trait Clone{fn clone(&self)->Self;}} struct S; impl Copy for S{} fn main(){use crate::local::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_generic_pattern() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T> Copy for Inner<&T>{} #[derive(Clone)] struct Outer(Inner<&'static i64>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T> Copy for Inner<&T>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_nearest_trait() {
+    crate::compiler::rust_front::parse_rust_source(
+        "use std::clone::Clone; enum E { A } fn main() { trait Clone {} impl Clone for E {} }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_lexical_shadow_is_not_evidence() {
+    check_rust_execution_cases(&[(
+        true,
+        "enum E{A} impl Copy for E{} fn main()->i64{use core::clone::Clone as Dup; impl Dup for E{fn clone(&self)->Self{E::A}} 42}",
+    )]);
+    check_rust_refusal(
+        "use std::clone::Clone; enum E{A} impl Copy for E{} fn main(){trait Clone{fn clone(&self)->Self;} impl Clone for E{fn clone(&self)->Self{E::A}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_nested_module() {
+    crate::compiler::rust_front::parse_rust_source(
+        "enum E { A } impl Copy for E {} fn main() { mod nested { impl Clone for crate::E { fn clone(&self) -> Self { Self::A } } } }",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_lexical_nested_invalid_member() {
+    check_rust_refusal(
+        "enum E{A} fn main(){mod nested{impl Clone for crate::E{fn clone(&self)->bool{true}}}}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_local_owner() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main()->i64{#[derive(Clone)] struct S; impl Copy for S{} 42}",
+    )]);
+    check_rust_refusal(
+        "fn main(){struct S; impl Copy for S{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone)] struct S; fn main(){struct S; impl Copy for S{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_applied_field() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone,Copy)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "#[derive(Clone)] struct Inner<T>(T); impl Copy for Inner<i64>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl Copy for Inner<u8>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone,Copy)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<String>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
         true,
     );
 }
@@ -4690,31 +4915,6 @@ fn rust_checked_string_errors_keep_the_conversion_and_propagation_boundaries() {
 }
 
 #[test]
-fn rust_conversions_distinguish_owned_nontrait_imports_from_competing_traits() {
-    check_rust_execution_cases(&[
-        (
-            true,
-            r#"mod types{pub enum Mode{A}} use crate::types::Mode;
-               fn byte(n:u64)->Result<u64,String>{
-                   if n>42{return Err("too large".into());}Ok(n)
-               }
-               fn main()->i64{
-                   let a=match byte(40){Ok(n)=>n as i64,Err(_)=>1};
-                   match byte(43){Err(msg)=>if msg=="too large"{a+2}else{0},Ok(_)=>3}
-               }"#,
-        ),
-        (
-            false,
-            r#"mod types{pub trait Mode{fn into(self)->String;}
-                   impl Mode for &str{fn into(self)->String{String::new()}}}
-               use crate::types::Mode as Unrelated;
-               fn byte()->Result<u64,String>{Err("ambiguous".into())}
-               fn main()->i64{match byte(){Ok(_)=>1,Err(_)=>42}}"#,
-        ),
-    ]);
-}
-
-#[test]
 fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_path() {
     check_rust_execution_cases(&[
         (
@@ -4981,109 +5181,6 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
             r#"fn plan(h: Option<&str>) -> Result<i64, String> { Ok(42) }
                fn pass(h: Option<String>) -> Result<i64, String> { plan(h.as_deref()) }
                fn main() -> i64 { let r = pass(None); 42 }"#,
-        ),
-    ]);
-}
-
-#[test]
-fn rust_format_captures_read_text_and_unsigned_indices() {
-    check_rust_execution_cases(&[
-        (
-            true,
-            r#"fn main()->i64{
-                   let mut text="old";
-                   let out=format!("{text}{}", { text="new"; "!" });
-                   if out=="new!" {42}else{0}
-               }"#,
-        ),
-        (
-            true,
-            r#"const PREFIX:&str="array-copy:";
-               fn operation(count:usize)->String{format!("{PREFIX}{count}")}
-               fn main()->i64{
-                   if operation(42)=="array-copy:42" && operation(usize::MAX)=="array-copy:18446744073709551615" {42}else{0}
-               }"#,
-        ),
-        (
-            true,
-            r#"fn describe(s:String,n:usize)->i64{
-                   let text=format!("λ{{{s}}}:{}:{s}",n);
-                   if text=="λ{ok}:7:ok" && s=="ok" {42}else{0}
-               }
-               fn main()->i64{describe(String::from("ok"),7)}"#,
-        ),
-        (
-            true,
-            r#"fn decimal(n:i64,id:u32,big:u64)->String{format!("INT64_C({n}):{id}:{big}")}
-               fn main()->i64{
-                   if decimal(i64::MIN,u32::MAX,u64::MAX)=="INT64_C(-9223372036854775808):4294967295:18446744073709551615"
-                       && decimal(0,0,0)=="INT64_C(0):0:0"{42}else{0}
-               }"#,
-        ),
-        (
-            true,
-            r#"fn main()->i64{
-                   let mut n=1i64;
-                   let text=format!("{}:{}",{n+=1;n},{n*=10;n});
-                   if text=="2:20" && n==20 {42}else{0}
-               }"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{
-                   macro_rules! format { ($s:expr) => { String::from("macro") }; }
-                   let s="ordinary"; if format!("{s}")=="macro" {42}else{0}
-               }"#,
-        ),
-        (
-            false,
-            r#"use core::stringify as format;
-               fn main()->i64{let x=42usize;let _=format!("{x}");42}"#,
-        ),
-        (false, r#"fn main()->i64{let text=format!("{missing}");42}"#),
-        (false, r#"fn main()->i64{let text=format!("broken {");42}"#),
-        (
-            false,
-            r#"fn main()->i64{let n=42usize;let text=format!("{n}"tag);if text=="42"{42}else{0}}"#,
-        ),
-        (
-            true,
-            r#"fn describe(hash:u64,n:usize)->String{format!("{hash:016x}:{n:04x}:{:x}",u64::MAX)}
-               fn main()->i64{
-                   if describe(42,2)=="000000000000002a:0002:ffffffffffffffff"{42}else{0}
-               }"#,
-        ),
-        (
-            true,
-            r#"fn main()->i64{
-                   let mut n=0x122u32;
-                   let text=format!("{:02x}:{:x}:{}",{n+=1;n},0u8,7usize);
-                   if text=="123:0:7" && n==0x123 {42}else{0}
-               }"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{let n="hi";let text=format!("{n:x}");42}"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{let n=-1i64;let text=format!("{n:x}");42}"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{let n=1u32;let text=format!("{n:#x}");42}"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{let n=1usize;let text=format!("{n:0n$x}");42}"#,
-        ),
-        (
-            false,
-            r#"fn main()->i64{let n=1u32;let text=format!("{n:065536x}");42}"#,
-        ),
-        (
-            false,
-            r#"struct String{n:usize}fn main()->i64{let x=String{n:1};let s=format!("{x}");42}"#,
         ),
     ]);
 }

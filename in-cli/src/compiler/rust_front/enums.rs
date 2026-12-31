@@ -1,6 +1,6 @@
 //! Source-owned enum constructors and match patterns.
 use super::*;
-use type_aliases::{PatternValue, VariantUse};
+use type_aliases::VariantUse;
 
 pub(super) fn zero(typ: &Typ) -> Option<Expr> {
     if let Typ::Named(name) = typ
@@ -202,13 +202,14 @@ pub(super) fn match_parts<'a>(
         // matched both. Expanding in order keeps the original single scrutinee.
         let mut push = |pat: &'a syn::Pat| {
             let (pattern, binding) =
-                lower_arm_pattern(pat, locals, arm.guard.is_none().then_some(&mut covered))
-                    .unwrap_or_else(|failure| {
+                lower_arm_pattern(pat, arm.guard.is_none().then_some(&mut covered)).unwrap_or_else(
+                    |failure| {
                         (
                             format!("#unowned-enum-pattern:{}", failure.symbol()),
                             Some(pat),
                         )
-                    });
+                    },
+                );
             result.push((arm, pattern, binding));
         };
         if presence == type_aliases::Presence::Conditional {
@@ -247,12 +248,11 @@ pub(super) fn match_parts<'a>(
 
 fn lower_arm_pattern<'a>(
     pattern: &'a syn::Pat,
-    locals: &HashMap<String, String>,
     covered: Option<&mut HashMap<String, HashSet<String>>>,
 ) -> Result<(String, Option<&'a syn::Pat>), crate::core_ir::type_proofs::ResolutionFailure> {
     let ident;
     let path = match pattern {
-        syn::Pat::Paren(p) => return lower_arm_pattern(&p.pat, locals, covered),
+        syn::Pat::Paren(p) => return lower_arm_pattern(&p.pat, covered),
         syn::Pat::Lit(syn::ExprLit {
             lit: syn::Lit::Str(text),
             attrs,
@@ -274,25 +274,10 @@ fn lower_arm_pattern<'a>(
         }
         _ => return Ok((lower_pattern(pattern, covered)?, Some(pattern))),
     };
-    match type_aliases::resolve_pattern_value(path)? {
-        Some(PatternValue::Text { value, .. }) => {
-            if path
-                .get_ident()
-                .is_some_and(|name| locals.contains_key(&format!("{LENGTH_LOCAL}{name}")))
-                || path
-                    .segments
-                    .iter()
-                    .any(|s| !matches!(s.arguments, syn::PathArguments::None))
-            {
-                return Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "unproven constant pattern path".into(),
-                ));
-            }
-            let literal = crate::core_ir::MatchPattern::StringPat(value);
-            Ok((crate::core_bindings::render_pattern(&literal), None))
-        }
-        Some(PatternValue::Variant(variant)) => Ok((
-            variant_pattern(pattern, *variant, vec![], covered),
+    // A constant is no variant: the resolver refuses it as a value pattern.
+    match type_aliases::resolve_enum_variant(path, VariantUse::ValuePattern)? {
+        Some(variant) => Ok((
+            variant_pattern(pattern, variant, vec![], covered),
             Some(pattern),
         )),
         None => {
@@ -307,13 +292,10 @@ fn lower_arm_pattern<'a>(
 
 // A name in matches! may bind rather than compare. Only the same proven
 // literal alternatives as a match arm can be lowered without a binding scope.
-pub(super) fn text_predicate(
-    pattern: &syn::Pat,
-    locals: &HashMap<String, String>,
-) -> Option<Vec<MatchValueArm>> {
+pub(super) fn text_predicate(pattern: &syn::Pat) -> Option<Vec<MatchValueArm>> {
     let mut arms = Vec::new();
     let mut push = |pat: &syn::Pat| {
-        let (pattern, None) = lower_arm_pattern(pat, locals, None).ok()? else {
+        let (pattern, None) = lower_arm_pattern(pat, None).ok()? else {
             return None;
         };
         arms.push(MatchValueArm {
@@ -343,12 +325,12 @@ fn alternative_bindings(pattern: &syn::Pat) -> Option<HashMap<String, (bool, Typ
     match pattern {
         syn::Pat::Lit(_) | syn::Pat::Wild(_) => {}
         syn::Pat::Path(path) if path.qself.is_none() => {
-            type_aliases::resolve_pattern_value(&path.path).ok()??;
+            type_aliases::enum_variant(&path.path)?;
         }
         syn::Pat::Ident(value)
             if value.by_ref.is_none() && value.mutability.is_none() && value.subpat.is_none() =>
         {
-            type_aliases::resolve_pattern_value(&syn::Path::from(value.ident.clone())).ok()??;
+            type_aliases::enum_variant(&syn::Path::from(value.ident.clone()))?;
         }
         syn::Pat::TupleStruct(value) if value.qself.is_none() => {
             let (owner, variant, _) = type_aliases::enum_variant(&value.path)?;
