@@ -76,6 +76,7 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                 "unsupported Kotlin constructor or inheritance: {name}"
             ));
         }
+        let mut fields = Vec::new();
         let mut initializers = Vec::new();
         let mut methods = Vec::new();
         let mut members = class_body.walk();
@@ -98,9 +99,24 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                     {
                         return Err(format!("unsupported Kotlin property in {name}"));
                     }
-                    let value = int_literal(node_txt(src, literal), false)
-                        .ok_or("invalid Kotlin Int field initializer")?;
-                    initializers.push((node_txt(src, id).to_string(), Expr::IntLit(value.into())));
+                    let raw = node_txt(src, literal);
+                    let (ty, value) = if var.named_child_count() == 1 {
+                        let value = integer_magnitude(raw.strip_suffix('L').unwrap_or(raw))
+                            .ok_or("invalid Kotlin integer field initializer")?;
+                        let ty = if raw.ends_with('L') || value > i64::from(i32::MAX) {
+                            Typ::Named("Long".into())
+                        } else {
+                            Typ::Int
+                        };
+                        (ty, value)
+                    } else {
+                        let value = int_literal(raw, false)
+                            .ok_or("invalid Kotlin Int field initializer")?;
+                        (Typ::Int, i64::from(value))
+                    };
+                    let id = node_txt(src, id).to_string();
+                    fields.push((id.clone(), ty));
+                    initializers.push((id, Expr::IntLit(value)));
                 }
                 "function_declaration" => {
                     let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
@@ -128,10 +144,7 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         }
         decls.push(Decl::Class {
             name: name.into(),
-            fields: initializers
-                .iter()
-                .map(|(id, _)| (id.clone(), Typ::Int))
-                .collect(),
+            fields,
             methods,
             visibility: Visibility::Pub,
             extends: None,
@@ -233,11 +246,37 @@ fn kotlin_params<'a>(src: &[u8], fun: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if writes_local(src, body, &|decl| {
+        decl.child(0).is_some_and(|token| token.kind() == "val") && decl.named_child_count() > 1
+    }) {
+        return vec![super::extract::refused_stmt("Kotlin val reassignment")];
+    }
     ast_defined_body(src, body, KOTLIN_AST)
 }
 
-fn int_literal(raw: &str, negative: bool) -> Option<i32> {
-    // The grammar checks separators. Keep suffixes so Long and UInt fail parsing.
+fn writes_local(src: &[u8], node: Node<'_>, matches: &impl Fn(Node<'_>) -> bool) -> bool {
+    let target = match node.kind() {
+        "assignment" => node.child_by_field_name("left"),
+        "unary_expression"
+            if node
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.kind(), "++" | "--")) =>
+        {
+            node.child_by_field_name("argument")
+        }
+        _ => None,
+    };
+    if let Some(id) = target.filter(|id| id.kind() == "identifier")
+        && local_decl(src, node, node_txt(src, id)).is_some_and(matches)
+    {
+        return true;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| writes_local(src, child, matches))
+}
+
+fn integer_magnitude(raw: &str) -> Option<i64> {
     let digits = raw.replace('_', "");
     let (digits, radix) = match digits.as_bytes() {
         [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
@@ -245,8 +284,48 @@ fn int_literal(raw: &str, negative: bool) -> Option<i32> {
         [b'0', _, ..] => return None,
         _ => (digits.as_str(), 10),
     };
-    let value = i64::from_str_radix(digits, radix).ok()?;
+    i64::from_str_radix(digits, radix).ok()
+}
+
+fn int_literal(raw: &str, negative: bool) -> Option<i32> {
+    // Keep suffixes so Long and UInt fail parsing in an Int context.
+    let value = integer_magnitude(raw)?;
     i32::try_from(if negative { -value } else { value }).ok()
+}
+
+// Kotlin permits a fitting integer literal in a Byte or Short declaration.
+// Keep the promoted Int only when no subsequent store can change its width.
+pub(super) fn narrow_local(src: &[u8], decl: Node<'_>) -> Option<Stmt> {
+    let var = first_named(decl, "variable_declaration")?;
+    let ty = node_txt(src, first_named(var, "user_type")?);
+    if !matches!(ty, "Byte" | "Short") || decl.named_child_count() != 2 {
+        return None;
+    }
+    let init = decl.named_child(1)?;
+    let (literal, negative) = match init.kind() {
+        "number_literal" => (init, false),
+        "unary_expression" => {
+            let op = init.child_by_field_name("operator")?.kind();
+            if !matches!(op, "+" | "-") {
+                return None;
+            }
+            (first_named(init, "number_literal")?, op == "-")
+        }
+        _ => return None,
+    };
+    let n = int_literal(node_txt(src, literal), negative)?;
+    if (ty == "Byte" && i8::try_from(n).is_err())
+        || i16::try_from(n).is_err()
+        || writes_local(src, decl.parent()?, &|written| written == decl)
+    {
+        return None;
+    }
+    let name = node_txt(src, first_named(var, "identifier")?);
+    Some(Stmt::Let(
+        name.into(),
+        Some(Typ::Int),
+        crate::core_ir::Expr::IntLit(n.into()),
+    ))
 }
 
 pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
@@ -282,7 +361,7 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
         )
     }
 
-    fn operand(src: &[u8], stmt: Node<'_>, node: Node<'_>) -> Option<Expr> {
+    fn operand(src: &[u8], stmt: Option<Node<'_>>, node: Node<'_>) -> Option<Expr> {
         match node.kind() {
             "number_literal" => Some(Expr::IntLit(
                 int_literal(node_txt(src, node), false)?.into(),
@@ -300,12 +379,27 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
             }
             "identifier" => {
                 let name = node_txt(src, node);
-                let decl = int_local(src, stmt, name)?;
-                // A mutable local's initializer says nothing about its current value.
-                if decl.child(0)?.kind() == "val"
-                    && let Some(literal) = first_named(decl, "number_literal")
+                let decl = local_decl(src, stmt?, name)?;
+                let var = first_named(decl, "variable_declaration")?;
+                let ty = first_named(var, "user_type").map(|ty| node_txt(src, ty));
+                // Only fold self-contained initializers. A write in a nested
+                // branch or on a later loop iteration invalidates a var proof.
+                let init = super::extract::last_named(decl)?;
+                let constant = operand(src, None, init);
+                match (ty, &constant) {
+                    (Some("Byte" | "Short"), _) => {
+                        narrow_local(src, decl)?;
+                        return constant;
+                    }
+                    (None, Some(_)) if var.named_child_count() == 1 => (),
+                    (Some("Int"), _) => (),
+                    _ => return None,
+                }
+                if let Some(value) = constant
+                    && (decl.child(0)?.kind() == "val"
+                        || !writes_local(src, decl.parent()?, &|written| written == decl))
                 {
-                    return operand(src, decl, literal);
+                    return Some(value);
                 }
                 Some(Expr::Ident(name.into()))
             }
@@ -332,18 +426,34 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
     let value = operation(
         Expr::Ident(name.into()),
         op.kind().strip_suffix('=')?,
-        operand(src, stmt, stmt.child_by_field_name("right")?)?,
+        operand(src, Some(stmt), stmt.child_by_field_name("right")?)?,
     )?;
     Some(Stmt::Assign(name.into(), value))
 }
 
 fn int_local<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
-    // Resolve the nearest local before Core erases Kotlin's storage width.
+    let decl = local_decl(src, stmt, name)?;
+    let var = first_named(decl, "variable_declaration")?;
+    match first_named(var, "user_type") {
+        Some(ty) if node_txt(src, ty) == "Int" => (),
+        None if var.named_child_count() == 1 => {
+            int_literal(node_txt(src, first_named(decl, "number_literal")?), false)?;
+        }
+        _ => return None,
+    }
+    Some(decl)
+}
+
+fn local_decl<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
     let mut node = stmt;
     loop {
         let block = node.parent()?;
-        if block.kind() != "block" {
+        if block.kind() == "function_declaration" {
             return None;
+        }
+        if block.kind() != "block" {
+            node = block;
+            continue;
         }
         while let Some(prev) = node.prev_named_sibling() {
             node = prev;
@@ -354,18 +464,8 @@ fn int_local<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
             if node_txt(src, first_named(var, "identifier")?) != name {
                 continue;
             }
-            match first_named(var, "user_type") {
-                Some(ty) if node_txt(src, ty) == "Int" => (),
-                None if var.named_child_count() == 1 => {
-                    int_literal(node_txt(src, first_named(prev, "number_literal")?), false)?;
-                }
-                _ => return None,
-            }
             return Some(prev);
         }
-        node = block.parent()?;
-        if !matches!(node.kind(), "if_expression" | "while_statement") {
-            return None;
-        }
+        node = block;
     }
 }
