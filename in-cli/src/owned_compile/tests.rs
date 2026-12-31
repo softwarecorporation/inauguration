@@ -21566,6 +21566,52 @@ core::arch::global_asm!(
     assert_eq!(sci_names(&image, imports, imported), Vec::<String>::new());
 }
 
+#[test]
+fn sci_package_imports_a_rust_call_under_a_mangled_link_name() {
+    // The linker reports a symbol it can demangle under its demangled name,
+    // unless it is told not to. The link name is the name of the import.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"_Z11tagged_hookl\"]\n    fn tagged_hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_hook(x) }\n}\n";
+    let program = "extern c fn _Z11tagged_hookl(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-mangled", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["_Z11tagged_hookl".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
+    // A folder of the package carries the wording of the report of the linker
+    // in its name. Only the symbol of a diagnostic names an import.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest(
+        "sci-guest-path/undefined reference to `bogus`",
+        &[("guest", guest)],
+        program,
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged-report".to_owned()]
+    );
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table

@@ -1666,12 +1666,24 @@ mod tests {
 
     #[test]
     fn the_names_of_the_undefined_references_of_a_failed_link_are_read() {
-        let report = "/opt/homebrew/bin/x86_64-linux-gnu-ld: libguest.rlib(guest.o): in function `report':\n/var/folders/guest/src/lib.rs:3:(.text+0x5): undefined reference to `tagged-report'\nlibguest.rlib(guest.o): in function `again':\n/var/folders/guest/src/lib.rs:9:(.text+0xd): undefined reference to `tagged-report'\nx86_64-linux-gnu-ld: final link failed: 1 additional update relocation\n";
+        let report = "/private/var/folders/undefined reference to `path'/libguest.rlib(guest.o): in function `report':\n/private/var/folders/guest/src/lib.rs:3:(.text+0x5): undefined reference to `tagged-report'\nx86_64-linux-gnu-ld: cannot find /private/var/folders/undefined reference to `bogus'\nlibguest.rlib(guest.o): in function `again':\n/private/var/folders/guest/src/lib.rs:9:(.text+0xd): undefined reference to `tagged-report'\nx86_64-linux-gnu-ld: final link failed: 1 additional update relocation\n";
         assert_eq!(
             super::boot::undefined_references(report),
-            BTreeSet::from(["tagged-report".to_owned()])
+            BTreeSet::from(["bogus".to_owned(), "tagged-report".to_owned()]),
+            "the end of a line is the symbol, even of a path; the archive sorts that out"
         );
         assert!(super::boot::undefined_references("ld: cannot find kernel.o").is_empty());
+    }
+
+    #[test]
+    fn the_undefined_names_of_the_members_of_an_archive_are_read() {
+        let listed =
+            "libguest.rlib:\nguest.o:\n_Z11tagged_hookl U \ntagged-report U \nreport T 0 5 \n";
+        assert_eq!(
+            super::boot::archive_undefined(listed),
+            BTreeSet::from(["_Z11tagged_hookl".to_owned(), "tagged-report".to_owned()])
+        );
+        assert!(super::boot::archive_undefined("").is_empty());
     }
 
     #[test]

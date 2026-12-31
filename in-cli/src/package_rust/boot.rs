@@ -93,11 +93,14 @@ impl RustPackage {
             Ok(output.stdout)
         };
         let binutils = |tool: &str| {
-            if cfg!(target_os = "macos") {
+            let mut command = if cfg!(target_os = "macos") {
                 Command::new(format!("x86_64-linux-gnu-{tool}"))
             } else {
                 Command::new(tool)
-            }
+            };
+            // Its diagnostics are read. They are in English under this locale.
+            command.env("LC_ALL", "C");
+            command
         };
         let text = sci_base.unwrap_or(0x101100);
         let data_floor = if sci_base.is_some() { 0 } else { 0x200000 };
@@ -119,6 +122,9 @@ impl RustPackage {
                     "kernel.elf",
                 ])
                 .arg(format!("--defsym=table_size={table_size}"))
+                // A diagnostic names a symbol as the objects spell it, not
+                // under a demangled name.
+                .arg("--no-demangle")
                 .args(["kernel.o", "--start-group"])
                 .args(inputs)
                 .arg("--end-group");
@@ -288,6 +294,21 @@ impl RustPackage {
                     if undefined.is_empty() {
                         return Err(report);
                     }
+                    // The wording of a diagnostic can also be part of a path
+                    // that the report prints. A name counts only when a
+                    // member of the archive references it.
+                    let archive = inputs
+                        .first()
+                        .expect("the archive precedes the other inputs");
+                    let listed = run(binutils("nm")
+                        .args(["-g", "--undefined-only", "-P"])
+                        .arg(archive))?;
+                    let referenced = archive_undefined(&String::from_utf8_lossy(&listed));
+                    let undefined: Vec<String> =
+                        undefined.intersection(&referenced).cloned().collect();
+                    if undefined.is_empty() {
+                        return Err(report);
+                    }
                     for name in undefined {
                         // The program must declare the function, and that
                         // declaration states its parameters and result.
@@ -354,15 +375,32 @@ impl RustPackage {
 }
 
 /// The names in the report of a link that failed on references that nothing
-/// defines, as GNU `ld` writes each: `undefined reference to \`name'`.
+/// defines. GNU `ld` ends the line of such a diagnostic with the symbol of the
+/// reference in single quotes, after `undefined reference to`. Only the end
+/// of a line is that symbol: the wording can also be part of a path that the
+/// report prints.
 pub(super) fn undefined_references(report: &str) -> BTreeSet<String> {
     const MARK: &str = "undefined reference to `";
     report
-        .match_indices(MARK)
-        .filter_map(|(at, _)| {
-            report[at + MARK.len()..]
-                .split_once('\'')
-                .map(|(name, _)| name.to_owned())
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_suffix('\'')?;
+            let (_, name) = line.rsplit_once(MARK)?;
+            (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+/// The names that the members of an archive reference and that it does not
+/// define, as `nm -P -g --undefined-only` lists them. A line of a member
+/// name is no symbol.
+pub(super) fn archive_undefined(listed: &str) -> BTreeSet<String> {
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?;
+            matches!(fields.next(), Some("U")).then(|| name.to_owned())
         })
         .collect()
 }
