@@ -1,28 +1,14 @@
 # Native backend contract
 
-`inauguration` owns these backend paths today:
+`in execute` runs compiled machine code in memory. `in compile --target native`
+writes an artifact to disk. Both paths start from the same Core IR.
 
-1. **Bytecode VM subset** (all hosts): supported Core IR fronts lower to textual SIL, then to `.bca` bytecode assembly, then execute in the in-tree stack VM.
-2. **Native exit-stub subset** (`aarch64-apple-darwin` only): scalar-return entry functions in the Core IR subset are const-evaluated through the bytecode pipeline and emitted as a tiny owned Mach-O executable that exits with the evaluated code. No `swiftc`, `clang`, or linker invocation occurs on this path.
-3. **Target-triple object/module subsets**: selected non-host triples emit inspectable object, archive, module, or minimal executable artifacts for const-evaluable scalar entry functions without invoking an external linker or language compiler.
+On Apple Silicon macOS the host executable path lowers AArch64 function bodies
+and uses the system assembler and linker to produce Mach-O. On x86-64 Linux
+the compiler writes a static ELF executable directly. Explicit target triples
+select separate writers, some of which support only a pure scalar exit value.
 
-All languages including Swift go through the unified Core IR pipeline. The old `swiftc`/SwiftPM fallback has been removed — Swift is now a Tree-sitter Core IR front like all other languages.
-
-## Stable status
-
-### Bytecode backend
-
-| Field | Value |
-|-------|-------|
-| `name` | `bytecode` |
-| `implemented` | `true` (all hosts) |
-| `stage` | `owned-runtime-subset` |
-| `reason_code` | `bytecode-vm-subset` |
-| `reason` | `inauguration owns this bytecode assembly format, SIL-to-bytecode lowering path, and stack VM runtime for the supported Core IR subset` |
-| `input_stage` | `core-ir-to-textual-sil` |
-| `artifact_kind` | `bytecode-assembly` |
-
-### Native backend
+## Native compile reports
 
 | Host | `implemented` | `stage` | `reason_code` | `artifact_kind` |
 |------|---------------|---------|---------------|-----------------|
@@ -40,9 +26,15 @@ All languages including Swift go through the unified Core IR pipeline. The old `
 | `wasm32-unknown-unknown` staticlib | `true` | `owned-object-subset` | `native-object-subset` | `wasm-module` |
 | other | `false` | `contract-only` | `native-backend-not-implemented` | `none` |
 
-On Apple Silicon macOS, `in compile --path apps/polyglot-sample/sample.in --target native --entry answer --out target/in/answer-sample` produces an owned executable that exits `42`. On Linux and other hosts, the same command reports `native-backend-not-implemented` and bytecode remains the primary owned executable path.
+Run `bash scripts/check-native-answer-sample.sh` on Apple Silicon macOS or
+x86-64 Linux. It compiles `answer` in `apps/polyglot-sample/sample.in` and
+requires the emitted program to exit 42, even if the compile report already
+predicts that value.
 
-`in backend --path <file> --target bytecode --json` reports the owned bytecode backend and artifact facts for supported inputs. `in backend --target native --json` mirrors the host-specific native status above.
+`in backend --target native --json` describes the target registry. Its generic
+`native` entry still reports `contract-only` outside Apple Silicon macOS.
+Use `in compile --target native --json` with a source and output path to check
+what the compiler can emit for a particular program.
 
 The target registry also carries checked-in In target equivalents for the Rust target triple matrix. These names are compiler target identities for planning, reports, manifests, and future lowering work. They do not imply object emission, linking, ABI lowering, or a native runtime until a target-specific backend is implemented and tested in this repository.
 
@@ -91,11 +83,16 @@ it rejects missing or malformed records.
 
 `in compile --target native --target-triple aarch64-apple-darwin --linkage static-lib --entry answer --out target/libanswer.a` emits an `ar` archive containing a Mach-O ARM64 object member with an exported `_answer` symbol. The archive contains real Core IR function bodies, a linker index, and external call relocations. Integer parameters, multiple exports, and libc calls are verified by linking and running C callers. Writable-global references and degraded exports are rejected until the object writer can represent them.
 
-`in compile --target native --target-triple x86_64-unknown-linux-gnu --linkage executable --entry answer --out target/answer` emits a minimal ELF64 Linux executable that exits with the const-evaluated scalar value through the Linux `exit` syscall. This is not general x86_64 native lowering: it has no linker, libc, dynamic loader, relocations, argv/envp contract, heap, imports, or general function ABI support.
+`in compile --target native --target-triple x86_64-unknown-linux-gnu --linkage executable --entry answer --out target/answer`
+emits an ELF64 executable with function bodies, writable data and an error slot.
+The entry takes no arguments. The executable uses Linux syscalls directly and
+does not require libc or a dynamic loader. It reserves and grows word vectors
+in anonymous `mmap` storage. The mappings live until process exit, including
+old allocations after growth.
 
 A Linux executable with a lowered body embeds the machine-code routines for the
 calls the JIT resolves through its wrapper table where a Linux routine exists:
-`print`, `print-int`, `str-concat`, `str-contains`, `str-starts-with`,
+`print`, `print-int`, signed decimal `to-string`, `str-concat`, `str-contains`, `str-starts-with`,
 `str-ends-with` and `+` on strings, with `str-eq` expanded inline.
 Each routine keeps its JIT wrapper's contract, so a
 program prints and compares the same bytes in both builds. A call with another
@@ -112,7 +109,11 @@ including after a checked range such as `text[1..].starts_with("π")`.
 The range must still start and end on UTF-8 boundaries. This support does
 not implement arbitrary Rust `Pattern` types.
 
-`aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf` also emit minimal Linux executables for the same const-evaluated scalar subset. They use target-native Linux `exit` syscalls and are checked structurally on all hosts, with QEMU runtime checks when `qemu-aarch64` or `qemu-arm` is installed.
+`aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf` executables
+still use a pure scalar exit stub. `scripts/check-native-arm-linux-executables.sh`
+checks both ELF headers, then runs each binary with the matching QEMU user
+emulator or, if absent, Docker with support for that platform. The script
+reports a runtime skip when neither is available. A running binary must exit 42.
 
 `in compile --target native --target-triple x86_64-pc-windows-msvc --linkage executable --entry answer --out target/answer.exe` emits a PE32+ AMD64 console executable whose entry imports `kernel32.dll!ExitProcess` and exits with the const-evaluated scalar value. It does not link a CRT, emit unwind metadata, or claim Windows ABI/runtime coverage beyond this minimal process-exit artifact.
 
@@ -134,12 +135,12 @@ The runnable cross-artifact example lives in `apps/native-artifact-sample/`. Run
 
 ## Scope
 
-The native backend is the stage after source fronts, Core IR, textual SIL, and SIL analysis. It is responsible for turning a checked program into a runnable artifact without silently delegating code generation to a language toolchain.
+The native backend lowers checked Core IR to target code. Each artifact has its own entry, runtime and linkage constraints.
 
 | Area | First contract |
 |------|----------------|
 | Input | A checked Core IR subset with explicit functions, locals, calls, returns, and scalar values. |
-| Output | `.bca` bytecode assembly on all hosts; Mach-O exit stubs on `aarch64-apple-darwin` for const-evaluable scalar entry functions. |
+| Output | Host executables and the target-specific artifacts listed above. |
 | Runtime | Only the runtime pieces present in this repository may be claimed. |
 | Diagnostics | Unsupported constructs fail closed with `native-backend-not-implemented` or a narrower backend reason code. |
 | Observability | Backend reports include input language, frontend level, IR stage, backend stage, artifact kind, timing, jobs, cache hit, and reason codes. |
@@ -154,7 +155,7 @@ The native backend is the stage after source fronts, Core IR, textual SIL, and S
 
 - `docs/architecture/universal-compiler-roadmap.md`: keeps the native runtime spine and production-claim ladder honest.
 - `docs/architecture/general-compiler.md`: defines the current source front to Core IR to textual SIL path.
-- `in-cli/src/native_backend.rs`: owns backend status records for bytecode and native targets.
-- `in-cli/src/native_emit/`: emits the aarch64 Mach-O exit stub.
+- `in-cli/src/target.rs`: defines target registry entries.
+- `in-cli/src/native_emit/`: lowers native code and writes target artifacts.
 - `in-cli/src/compile_cache.rs`: owns compile metadata cache under `target/in/cache/`.
-- `in-cli/src/owned_compile.rs`: owned `in compile` pipeline and reports.
+- `in-cli/src/owned_compile/native.rs`: dispatches native compilation and reports artifact status.

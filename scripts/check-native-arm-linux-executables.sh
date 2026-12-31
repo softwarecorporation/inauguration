@@ -5,11 +5,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 SRC="apps/native-artifact-sample/answer.in"
-OUT="target/in/native-arm-linux-executables"
-mkdir -p "$OUT"
+OUT=$(mktemp -d "$ROOT/.native-arm-linux.XXXXXX")
+trap 'rm -rf "$OUT"' EXIT
 
-env in compile --path "$SRC" --target native --target-triple aarch64-unknown-linux-gnu --linkage executable --entry answer --out "$OUT/answer-aarch64" --json > "$OUT/aarch64.json"
-env in compile --path "$SRC" --target native --target-triple armv7-unknown-linux-gnueabihf --linkage executable --entry answer --out "$OUT/answer-armv7" --json > "$OUT/armv7.json"
+"${IN_BIN:-in}" compile --path "$SRC" --target native --target-triple aarch64-unknown-linux-gnu --linkage executable --entry answer --out "$OUT/answer-aarch64" --json > "$OUT/aarch64.json"
+"${IN_BIN:-in}" compile --path "$SRC" --target native --target-triple armv7-unknown-linux-gnueabihf --linkage executable --entry answer --out "$OUT/answer-armv7" --json > "$OUT/armv7.json"
 
 python3 - "$OUT" <<'PY'
 from pathlib import Path
@@ -19,7 +19,9 @@ import sys
 out = Path(sys.argv[1])
 
 def report(name):
-    return json.loads((out / name).read_text())
+    data = json.loads((out / name).read_text())
+    require(data.get("success") is True, f"{name}: {data.get('reason')}")
+    return data
 
 def require(condition, message):
     if not condition:
@@ -50,9 +52,9 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
     exit 1
   fi
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if docker run --rm --platform linux/arm64 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /bin/sh -c "exit 42" >/dev/null 2>&1; then
+  if docker run --rm --platform linux/arm64 alpine:3.20 /bin/true >/dev/null 2>&1; then
     set +e
-    docker run --rm --platform linux/arm64 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /work/answer-aarch64
+    docker run --rm --platform linux/arm64 -v "$OUT:/work:ro" alpine:3.20 /work/answer-aarch64
     code=$?
     set -e
     if [[ "$code" -ne 42 ]]; then
@@ -77,9 +79,9 @@ if command -v qemu-arm >/dev/null 2>&1; then
     exit 1
   fi
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if docker run --rm --platform linux/arm/v7 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /bin/sh -c "exit 42" >/dev/null 2>&1; then
+  if docker run --rm --platform linux/arm/v7 alpine:3.20 /bin/true >/dev/null 2>&1; then
     set +e
-    docker run --rm --platform linux/arm/v7 -v "$ROOT/$OUT:/work:ro" alpine:3.20 /work/answer-armv7
+    docker run --rm --platform linux/arm/v7 -v "$OUT:/work:ro" alpine:3.20 /work/answer-armv7
     code=$?
     set -e
     if [[ "$code" -ne 42 ]]; then
