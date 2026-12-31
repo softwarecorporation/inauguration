@@ -566,6 +566,22 @@ fn rust_copy_lexical_shadow_is_not_evidence() {
 }
 
 #[test]
+fn rust_copy_lexical_nested_module() {
+    crate::compiler::rust_front::parse_rust_source(
+        "enum E { A } impl Copy for E {} fn main() { mod nested { impl Clone for crate::E { fn clone(&self) -> Self { Self::A } } } }",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_lexical_nested_invalid_member() {
+    check_rust_refusal(
+        "enum E{A} fn main(){mod nested{impl Clone for crate::E{fn clone(&self)->bool{true}}}}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_scope_block_clone() {
     crate::compiler::rust_front::parse_rust_source(
         "enum E { A } impl Copy for E {} fn main() { impl Clone for E { fn clone(&self) -> Self { E::A } } }",
