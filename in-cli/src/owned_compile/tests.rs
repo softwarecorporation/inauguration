@@ -4907,6 +4907,20 @@ fn rust_format_path_requires_proven_borrowed_text() {
         ),
         (
             false,
+            r#"use std::path::Path;
+               fn take(s:String){}
+               fn main()->i64{let s=String::from("a");let p=Path::new(&s);take(s);
+                   if format!("{}",p.display())=="a" {42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"use std::path::Path;
+               fn take(s:String){}
+               fn main()->i64{let s=String::from("b");let p=Path::new(s.as_str());take(s);
+                   if format!("{}",p.display())=="b" {42}else{0}}"#,
+        ),
+        (
+            false,
             r#"fn main()->i64{let s=String::from("x");let p=std::path::Path::new(s);42}"#,
         ),
         (
@@ -4915,6 +4929,33 @@ fn rust_format_path_requires_proven_borrowed_text() {
                fn main()->i64{let s=Label{n:1};let p=std::path::Path::new(s.as_str());42}"#,
         ),
     ]);
+}
+
+#[test]
+fn rust_format_path_slices_cannot_escape_local_text() {
+    for body in [
+        "Path::new(&s[1..4])",
+        "let p: &Path = Path::new(&s[1..=3]); p",
+        "let slice: &str = &s[..]; let p = Path::new(slice); p",
+    ] {
+        let source = format!(
+            r#"use std::path::Path;
+               fn path()->&'static Path {{ let s = String::from("local"); {body} }}
+               fn main() {{ let _ = path(); }}"#
+        );
+        let parsed =
+            crate::compiler::rust_front::parse_rust_artifact_source(&source, "paths").unwrap();
+        let module = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let contracts = crate::core_ir_verifier::check_execution_contracts(&module);
+        assert!(
+            contracts.is_err_and(|reason| reason.contains("reference to local storage")),
+            "{source}: {:?}",
+            module.decls
+        );
+    }
 }
 
 #[test]
