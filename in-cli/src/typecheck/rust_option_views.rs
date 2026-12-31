@@ -116,10 +116,12 @@ pub(super) fn borrow_string_arguments(
         if !matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::SOME) {
             continue;
         }
-        let [Expr::Call {
-            callee,
-            args: receiver,
-        }] = payload.as_slice()
+        let [
+            Expr::Call {
+                callee,
+                args: receiver,
+            },
+        ] = payload.as_slice()
         else {
             continue;
         };
