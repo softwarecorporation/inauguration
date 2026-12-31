@@ -267,6 +267,7 @@ pub(super) fn lower(
                                         | "filter"
                                         | "or_else"
                                         | "unwrap_or"
+                                        | "unwrap_or_else"
                                         | "map"
                                         | "find"
                                         | "ok"
@@ -886,6 +887,25 @@ impl Lowering<'_> {
                     fallback,
                 )
             }
+            ("unwrap_or_else", []) if ret == &inferred || ret == payload => {
+                let path = rust_references::value_type(
+                    rust_references::SHARED_VALUE,
+                    Typ::Named(crate::core_ir::source_types::PATH.into()),
+                )?;
+                // A literal path borrows static text, never a closure local.
+                let Expr::Call { callee, args } = value else {
+                    return None;
+                };
+                if payload != &path
+                    || !matches!(callee.as_ref(), Expr::Ident(name) if name == rust_references::PATH_VIEW)
+                    || !matches!(args.as_slice(), [Expr::Unary { op, expr }]
+                        if op == rust_references::SHARED_VALUE && matches!(expr.as_ref(), Expr::StringLit(_)))
+                {
+                    return None;
+                }
+                result = Carrier::from_type(payload);
+                (field("tag"), field("value"), value.clone())
+            }
             ("or_else", []) if ret == &inferred || ret == &option => {
                 let mut fallback = value.clone();
                 self.expression(&mut fallback, locals);
@@ -1083,8 +1103,10 @@ impl Lowering<'_> {
         }
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(name) = callee.as_ref()
-            && let Some(method @ ("filter" | "or_else" | "and_then" | "is_some_and" | "is_none_or")) =
-                crate::core_ir::receiver_name(name)
+            && let Some(
+                method @ ("filter" | "or_else" | "unwrap_or_else" | "and_then" | "is_some_and"
+                | "is_none_or"),
+            ) = crate::core_ir::receiver_name(name)
             && let [receiver, callback] = args.as_mut_slice()
         {
             if let Carrier::Owned(Some(payload)) = self.expression(receiver, locals)

@@ -1114,7 +1114,12 @@ impl TypeChecker {
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
         )?;
-        if inferred_snapshot {
+        if inferred_snapshot
+            || returns.iter().any(|typ| {
+                crate::core_ir::rust_references::has_reference_proof(typ)
+                    && typ.canonical() == Typ::String
+            })
+        {
             // Canonical carriers erase both borrowed results and integer widths.
             let typ = returns.first()?;
             return returns
