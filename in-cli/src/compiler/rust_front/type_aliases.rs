@@ -288,6 +288,7 @@ struct Scope {
     conditional: bool,
     no_implicit_prelude: bool,
     shadowed_macros: HashSet<&'static str>,
+    thread_local_items: bool,
     unexpanded_items: bool,
     unknown_trait_items: bool,
     conversion_imports: Vec<String>,
@@ -296,6 +297,43 @@ struct Scope {
     imports_try_from: bool,
 }
 impl Scope {
+    // Initializers bypass ordinary lowering. This checks macro scope only,
+    // not the types or values of otherwise macro-free initializers.
+    fn macro_free_thread_local(mac: &syn::Macro) -> bool {
+        let Ok(body) = syn::parse2::<syn::File>(mac.tokens.clone()) else {
+            return false;
+        };
+        struct MacroFree(bool);
+        impl<'ast> syn::visit::Visit<'ast> for MacroFree {
+            fn visit_macro(&mut self, _: &'ast syn::Macro) {
+                self.0 = false;
+            }
+            fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+                let literal_doc = attr.path().is_ident("doc")
+                    && matches!(&attr.meta, syn::Meta::NameValue(doc)
+                        if matches!(&doc.value, syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_))));
+                let allow_dead_code = matches!(&attr.meta, syn::Meta::List(list)
+                    if list.path.is_ident("allow")
+                        && matches!(list.delimiter, syn::MacroDelimiter::Paren(_))
+                        && list.parse_args::<syn::Ident>().is_ok_and(|lint| lint == "dead_code"));
+                self.0 &= literal_doc || allow_dead_code;
+            }
+            // Verbatim syntax can hide invocations from the AST visitor.
+            fn visit_token_stream(&mut self, _: &'ast proc_macro2::TokenStream) {
+                self.0 = false;
+            }
+        }
+        let mut check = MacroFree(true);
+        syn::visit::Visit::visit_file(&mut check, &body);
+        check.0
+            && body.attrs.is_empty()
+            && !body.items.is_empty()
+            && body.items.iter().all(|item| {
+                matches!(item, syn::Item::Static(s)
+                if matches!(s.mutability, syn::StaticMutability::None))
+            })
+    }
+
     fn glob_sources(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
         match tree {
             syn::UseTree::Path(path) => {
@@ -356,9 +394,23 @@ impl Scope {
                 }) if mac.path.is_ident("macro_rules") => {
                     use syn::ext::IdentExt;
                     let id = id.unraw();
-                    scope
-                        .shadowed_macros
-                        .extend(PRELUDE_MACROS.into_iter().filter(|name| id == *name));
+                    scope.shadowed_macros.extend(
+                        PRELUDE_MACROS
+                            .into_iter()
+                            .chain(["thread_local"])
+                            .filter(|name| id == *name),
+                    );
+                }
+                syn::Item::Macro(item)
+                    if module.is_some()
+                        && presence == Presence::Active
+                        && item.attrs.is_empty()
+                        && item.ident.is_none()
+                        && item.mac.path.is_ident("thread_local")
+                        && Self::macro_free_thread_local(&item.mac) =>
+                {
+                    // Resolve only after all imports in this module are known.
+                    scope.thread_local_items = true;
                 }
                 syn::Item::Macro(_) => scope.shadowed_macros.extend(PRELUDE_MACROS),
                 syn::Item::Mod(item) if may_import(&item.attrs) => {
@@ -576,6 +628,7 @@ impl Catalog {
             modules: &mut HashMap<Vec<String>, Rc<Scope>>,
             conditional: bool,
             no_implicit_prelude: bool,
+            thread_local_shadowed: bool,
             mut trait_statics: Option<&mut trait_statics::Index>,
         ) {
             let mut scope = if let Some(index) = trait_statics.as_deref_mut() {
@@ -594,6 +647,18 @@ impl Catalog {
             scope.enums = derive_macros::enum_items(items);
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
+            // Standard thread_local! emits statics, not macro bindings. Only
+            // textual definitions reach children; check imports at the invocation.
+            let thread_local_shadowed =
+                thread_local_shadowed || scope.shadowed_macros.contains("thread_local");
+            if scope.thread_local_items
+                && (thread_local_shadowed
+                    || scope.glob
+                    || scope.imports.contains_key("thread_local")
+                    || scope.imports.contains_key("r#thread_local"))
+            {
+                scope.shadowed_macros.extend(PRELUDE_MACROS);
+            }
             for source_item in items {
                 let presence = item_presence(source_item);
                 if let syn::Item::Mod(item) = source_item
@@ -612,6 +677,7 @@ impl Catalog {
                                 .attrs
                                 .iter()
                                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
+                        thread_local_shadowed,
                         trait_statics.as_deref_mut(),
                     );
                 }
@@ -631,6 +697,7 @@ impl Catalog {
             file.attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
+            file.attrs.iter().any(|attr| attr.path().is_ident("no_std")),
             Some(&mut trait_statics),
         );
         if file
@@ -653,6 +720,7 @@ impl Catalog {
                 &mut modules,
                 attrs_presence(&source.attrs) != Presence::Active,
                 false,
+                true,
                 None,
             );
             Some(name.to_string())
@@ -3090,6 +3158,44 @@ mod tests {
     fn frame(source: &str) -> Frame {
         Frame::root(Catalog::new(&syn::parse_file(source).unwrap()))
     }
+    #[test]
+    fn rust_format_thread_local_requires_standard_macro_scope() {
+        let tls = "thread_local! { static N: u32 = 0; }";
+        let unchecked = "thread_local! { static M: u32 = unchecked!(); }";
+        for source in [
+            format!("{tls} {unchecked}"),
+            format!("{unchecked} {tls}"),
+            "thread_local! { static N: u32 = outer!(inner!()); }".into(),
+            "thread_local! { #[unknown] static N: u32 = 0; }".into(),
+            "thread_local! { #[allow(dead_code, nested!())] static N: u32 = 0; }".into(),
+            "thread_local! { static N: u32 = 0; static M: u32 = wrap(nested!()); }".into(),
+            "thread_local! { static N: u32 = const { unchecked!(); 0 }; }".into(),
+            "thread_local! { static N: u32 = ; }".into(),
+            "thread_local! { fn other() {} }".into(),
+            format!("{tls} use unknown::thread_local;"),
+            format!("{tls} use unknown::other as r#thread_local;"),
+            format!("{tls} use unknown::*;"),
+            format!("#![no_std] {tls}"),
+            format!("#![no_implicit_prelude] {tls}"),
+            format!("unknown!(); {tls}"),
+            format!("macro_rules! format {{ () => {{}} }} {tls}"),
+            format!("macro_rules! thread_local {{ () => {{}} }} {tls}"),
+        ] {
+            let root = frame(&format!("{source} mod child {{}}"));
+            assert!(!root.standard_macro("format"), "{source}");
+            assert!(!root.module("child").standard_macro("format"), "{source}");
+        }
+        let root = frame(&format!("{tls} mod child {{}}"));
+        assert!(root.module("child").standard_macro("format"));
+        let parent = frame(&format!(
+            "macro_rules! thread_local {{ () => {{}} }} mod child {{ {tls} }}"
+        ));
+        assert!(!parent.module("child").standard_macro("format"));
+        for import in ["use unknown::format;", "use unknown::*;"] {
+            assert!(!frame(&format!("{tls} {import}")).standard_macro("format"));
+        }
+    }
+
     fn query(frame: &Frame, path: &str) -> Result<Option<Typ>, Failure> {
         resolve_in(frame, &syn::parse_str(path).unwrap())
     }

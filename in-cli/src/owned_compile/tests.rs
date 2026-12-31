@@ -4881,6 +4881,40 @@ fn rust_format_reads_only_standard_path_display_views() {
 }
 
 #[test]
+fn rust_format_survives_standard_thread_local_and_same_named_function() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"thread_local! { static N: u32 = 0; }
+           fn format()->usize{42}
+           fn main()->i64{let n=format();if format!("n={n}")=="n=42"{42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_survives_macro_free_thread_local_constructors() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::cell::RefCell;
+           thread_local! {
+               #[allow(dead_code)] static N: u32 = 0;
+               /// Pending names.
+               pub(crate) static NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+               static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
+           }
+           fn main()->i64{let n=42usize;if format!("n={n}")=="n=42"{42}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_format_refuses_unchecked_thread_local_initializer() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"thread_local! { static N: String = format!("{missing}"); }
+           fn main()->i64{let n=42usize;if format!("n={n}")=="n=42"{42}else{0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_format_path_requires_proven_borrowed_text() {
     check_rust_execution_cases(&[
         (
