@@ -578,13 +578,22 @@ pub(super) fn validate_copy_clone_impl(
         return Ok(());
     }
     for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
-        if !frame.standard_trait(path, module, name) {
+        let standard = frame.standard_trait(path, module, name);
+        if standard == Some(false) {
             continue;
         }
         let Ok(signature) = type_aliases::copy_pattern(&implementation.self_ty) else {
             obligations.unresolved_owners.insert(name);
             continue;
         };
+        if standard.is_none() {
+            if let Typ::Named(ty) = signature
+                && let Some(owner) = CopyOwner::from_signature(&ty)
+            {
+                obligations.generic_impls.insert((owner.identity, name));
+            }
+            continue;
+        }
         if implementation.unsafety.is_some() {
             return Err(format!("unsafe impl of safe standard trait `{name}`"));
         }

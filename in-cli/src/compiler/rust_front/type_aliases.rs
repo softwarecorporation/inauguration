@@ -704,9 +704,15 @@ impl Frame {
         path.push(name.to_owned());
         Some(path)
     }
-    pub(super) fn standard_trait(&self, path: &syn::Path, module: &str, name: &str) -> bool {
+    // None means this path could be a reexport of the standard trait.
+    pub(super) fn standard_trait(
+        &self,
+        path: &syn::Path,
+        module: &str,
+        name: &str,
+    ) -> Option<bool> {
         if path.segments.iter().any(|s| !s.arguments.is_empty()) {
-            return false;
+            return None;
         }
         let mut parts: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         let mut absolute = path.leading_colon.is_some();
@@ -719,26 +725,37 @@ impl Frame {
             .chain(&self.locals)
             .collect();
         'lookup: while let Some(first) = parts.first() {
-            let matches_path = parts.len() == 3 && parts[1] == module && parts[2] == name;
+            let standard = match parts.as_slice() {
+                [_, m, n] if m == module && n == name => Some(true),
+                [_, m, n] if (m == "marker" && n == "Copy") || (m == "clone" && n == "Clone") => {
+                    Some(false)
+                }
+                _ => None,
+            };
+            let local = |binding: &Binding| {
+                (parts.len() == 1 && matches!(binding, Binding::Visible(inner, _) if matches!(inner.as_ref(), Binding::Nominal(_)))).then_some(false)
+            };
             if !absolute {
                 for (index, scope) in scopes.iter().enumerate().rev() {
                     if scope.standard_externs.contains(first) {
-                        return matches_path;
+                        return standard;
                     }
-                    if scope.bindings.contains_key(first)
-                        || scope.bindings.contains_key(&format!("r#{first}"))
+                    if let Some(binding) = scope
+                        .bindings
+                        .get(first)
+                        .or_else(|| scope.bindings.get(&format!("r#{first}")))
                     {
-                        return false;
+                        return local(binding);
                     }
                     if let Some(imports) = scope.imports.get(first) {
                         let [Binding::Visible(binding, _)] = imports.as_slice() else {
-                            return false;
+                            return None;
                         };
                         let Binding::Import(prefix, rooted) = binding.as_ref() else {
-                            return false;
+                            return None;
                         };
                         if !visited.insert((index, first.clone())) {
-                            return false;
+                            return None;
                         }
                         parts.splice(..1, prefix.iter().cloned());
                         absolute = *rooted;
@@ -747,16 +764,42 @@ impl Frame {
                         continue 'lookup;
                     }
                     if scope.glob {
-                        return false;
+                        let mut declared = self.clone();
+                        declared.locals.truncate(index);
+                        let mut candidates = std::collections::BTreeSet::new();
+                        glob_candidates(
+                            scope,
+                            &declared,
+                            first,
+                            &self.module,
+                            &mut HashSet::new(),
+                            &mut HashSet::new(),
+                            &mut candidates,
+                        )
+                        .ok()?;
+                        if candidates.len() > 1 {
+                            return None;
+                        }
+                        if !candidates.is_empty() {
+                            let source = self.catalog.modules.get(candidates.first()?)?;
+                            return local(source.bindings.get(first)?);
+                        }
                     }
                 }
-                if parts.len() == 1 && first == name && visited.is_empty() {
-                    return self.unshadowed_prelude_name(name);
+                if parts.len() == 1
+                    && visited.is_empty()
+                    && self.catalog.owns_crate_root
+                    && self.implicit_prelude()
+                {
+                    return Some(first == name);
                 }
             }
-            return matches_path && matches!(self.extern_prelude(first), Some("std" | "core"));
+            return match self.extern_prelude(first) {
+                Some("std" | "core") => standard,
+                _ => None,
+            };
         }
-        false
+        None
     }
 
     pub(super) fn extern_prelude(&self, name: &str) -> Option<&str> {
