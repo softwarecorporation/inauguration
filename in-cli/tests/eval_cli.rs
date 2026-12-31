@@ -70,6 +70,62 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_integer_boundaries() {
+    for ty in ["Byte", "Short"] {
+        for body in [
+            "return y",
+            "val z = y; return z",
+            "var x: Int = 0; x = y; return x",
+        ] {
+            let (ok, report) = polyglot_report(
+                "narrow-return.kt",
+                &format!("fun answer(): Int {{ val y: {ty} = 2; {body} }}"),
+            );
+            assert!(!ok && report["eval_result"].is_null(), "{ty}: {report}");
+        }
+        let (ok, report) = polyglot_report(
+            "narrow-call.kt",
+            &format!(
+                "fun take(n: Int): Int {{ return n }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y) }}"
+            ),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{ty}: {report}");
+        for (source, expected) in [
+            (
+                format!("fun answer(): {ty} {{ val y: {ty} = 2; return y }}"),
+                2,
+            ),
+            (
+                format!(
+                    "fun take(n: {ty}): Int {{ return n + 1 }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y) }}"
+                ),
+                3,
+            ),
+            (
+                format!(
+                    "fun take(n: Int): Int {{ return n }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y + 1) }}"
+                ),
+                3,
+            ),
+        ] {
+            let (ok, report) = polyglot_report("narrow.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], expected);
+        }
+    }
+    for source in [
+        "fun answer(): Int { var x: Int = 0; val y = 1L; x = y; return x }",
+        "fun answer(): Long { val y = 2; return y }",
+        "fun answer(): Int { val y = 2; val z: Byte = y; return z + 1 }",
+        "fun answer(): Int { val y = 1L; return y + 1 }",
+    ] {
+        let (ok, report) = polyglot_report("wrong-width.kt", source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_val_reassignment() {
     for body in [
         "val y = 2; y = 0; return y",
@@ -98,7 +154,18 @@ fn polyglot_kotlin_val_reassignment() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_kotlin_compound_divisors() {
+    for (start, op, expected) in [(8, "/=", -2), (8, "%=", 2), (-8, "%=", -2)] {
+        let (ok, report) = polyglot_report(
+            "negative.kt",
+            &format!("fun answer(): Int {{ var x: Int = {start}; x {op} -3; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
     for (local, update, expected) in [
+        ("val y: Byte = (2)", "/=", 4),
+        ("val y: Short = (2)", "/=", 4),
+        ("var y: Int = 2; if (false) { y = 0 }", "/=", 4),
         ("val y: Int = -2", "/=", -4),
         ("val y = -2", "/=", -4),
         ("val y: Int = (1 + 1)", "/=", 4),
@@ -116,6 +183,8 @@ fn polyglot_kotlin_compound_divisors() {
         assert_eq!(report["eval_result"]["Int"], expected, "{local}");
     }
     for local in [
+        "val y: Byte = (1 + 1)",
+        "val y: Short = (1 + 1)",
         "var y: Int = 2; y = 0",
         "var y: Int = 2; if (x > 0) { y = 0 }",
         "val y: Int = (1 - 1)",
