@@ -22,9 +22,12 @@ jobs:
           persist-credentials: false
       - name: Test backend differential oracle
         run: bash scripts/test-backend-differential.sh
+      - name: Test native target gates
+        run: bash scripts/test-native-target-gates.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: x86_64-unknown-none
       - name: Format
         run: cargo fmt --check
         working-directory: in-cli
@@ -36,13 +39,25 @@ jobs:
         working-directory: in-cli
       - name: Link and execute native ELF objects
         run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-native-linkable-objects.sh
+      - name: Link a crate of Rust into a native package
+        run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-rust-package.sh --online
       - name: Install boot test tools
         run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86
+      - name: Boot Rust and C++ package dependencies
+        run: IN_BIN="$PWD/in-cli/target/debug/in" bash scripts/check-boot-package.sh
+      - name: Render the Inuit fixture through the hosted JIT
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/in-cli/target
+          INUIT_LIB_DIR: ${{ github.workspace }}/in-cli/target/release
+        run: |
+          cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked
+          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --lib inuit
+          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --bin in inuit
       - name: Execute i386 and i686 writable boot data
         run: python3 scripts/check-i386-boot-data.py --compiler in-cli/target/debug/in
 
   ecosystem-execution:
-    name: Ecosystem import execution (known gap)
+    name: Ecosystem import execution
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -93,6 +108,13 @@ jobs:
         run: ./scripts/check-icore-sample.sh
       - name: in build (Swift sample)
         run: ./scripts/check-native-subset-sample.sh
+      - name: Link a crate of Rust into a native package
+        run: PATH="$PWD/in-cli/target/release:$PATH" bash scripts/check-rust-package.sh
+      - name: Compare native Inuit output with inuit render
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pixels"
+          "$RUNNER_TEMP/pixels/bin/python" -m pip install Pillow==12.1.1
+          PATH="$RUNNER_TEMP/pixels/bin:$PATH" bash scripts/check-rust-package-inuit.sh
 
   jit-conformance:
     name: JIT conformance
@@ -111,6 +133,27 @@ jobs:
         run: echo "$PWD/in-cli/target/release" >> "$GITHUB_PATH"
       - name: Run conformance suite
         run: ./scripts/run-conformance.sh
+
+  linux-backend-differential:
+    name: Backend differential (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+      - name: Build in binary
+        run: cargo build --release --locked --bin in --features extended
+        working-directory: in-cli
+      - name: Add to PATH
+        run: echo "$PWD/in-cli/target/release" >> "$GITHUB_PATH"
+      - name: Static coverage
+        run: bash scripts/check-coverage.sh
+      - name: Backend differential
+        run: bash scripts/check-backend-differential.sh
 
   self-host:
     name: Self-host

@@ -59,6 +59,7 @@ pub fn polyglot_sample_for(entry: &LanguageSupport) -> Option<&'static str> {
         "PHP" => Some("apps/polyglot-sample/sample.php"),
         "Perl" => Some("apps/polyglot-sample/sample.pl"),
         "Zig" => Some("apps/polyglot-sample/sample.zig"),
+        "Blood" => Some("apps/polyglot-sample/sample.blood"),
         #[cfg(feature = "parse-extended")]
         "Dart" => Some("apps/polyglot-sample/sample.dart"),
         "Lua" => Some("apps/polyglot-sample/sample.lua"),

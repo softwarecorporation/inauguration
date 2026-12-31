@@ -378,6 +378,13 @@ fn format_expr(expr: &Expr) -> String {
         ),
         Expr::BoolLit(value) => value.to_string(),
         Expr::Ident(name) => name.clone(),
+        // A decimal literal that kept its digits is written as it was read.
+        Expr::Unary { op, expr, .. }
+            if op == crate::core_ir::float32::LITERAL
+                && let Expr::StringLit(digits) = expr.as_ref() =>
+        {
+            digits.clone()
+        }
         // Preserve expression boundaries independently of the surrounding
         // operator or postfix call/index/field position.
         Expr::Unary { op, expr, .. } => format!("({op}{})", format_expr(expr)),

@@ -361,7 +361,14 @@ pub(crate) fn lower_stmt(
             kind: LoopKind::While,
             cond: Some(cond),
             body,
-        } => lower_while(emitter, ctx, cond, body, pending, frame),
+        } => lower_while(emitter, ctx, Some(cond), body, pending, frame),
+        // An endless loop has no condition to test, so only a `break`
+        // leaves it. A `while let` is lowered to one.
+        Stmt::Loop {
+            kind: LoopKind::Infinite,
+            cond: None,
+            body,
+        } => lower_while(emitter, ctx, None, body, pending, frame),
         Stmt::Loop { kind, .. } => Err(format!(
             "thumb-lower: unsupported loop {:?} in `{}`",
             kind, ctx.fn_name
@@ -494,20 +501,25 @@ fn lower_if(
     Ok(())
 }
 
+/// Lower a loop whose condition is tested at the top of every turn. A loop
+/// without a condition is left only by a `break`.
 fn lower_while(
     emitter: &mut CodeEmitter,
     ctx: &mut LowerCtx<'_>,
-    cond: &Expr,
+    cond: Option<&Expr>,
     body: &[Stmt],
     pending: &mut Vec<PendingCall>,
     frame: u32,
 ) -> Result<(), String> {
     let outer_types = ctx.local_types.clone();
     let loop_head = emitter.len();
-    lower_expr_into(emitter, ctx, cond, R0, pending)?;
-    emitter.emit_u16(thumb::cmp_imm8(R0, 0));
-    let beq_site = emitter.len();
-    emitter.emit_u32_thumb(thumb::b_cond_wide(COND_EQ, 0));
+    let mut exit = None;
+    if let Some(cond) = cond {
+        lower_expr_into(emitter, ctx, cond, R0, pending)?;
+        emitter.emit_u16(thumb::cmp_imm8(R0, 0));
+        exit = Some(emitter.len());
+        emitter.emit_u32_thumb(thumb::b_cond_wide(COND_EQ, 0));
+    }
 
     ctx.break_sites.push(Vec::new());
     ctx.loop_heads.push(loop_head);
@@ -522,7 +534,9 @@ fn lower_while(
     patch_b(emitter, b_back, loop_head)?;
 
     let end = emitter.len();
-    patch_b_cond(emitter, beq_site, end)?;
+    if let Some(site) = exit {
+        patch_b_cond(emitter, site, end)?;
+    }
 
     ctx.loop_heads.pop();
     let breaks = ctx.break_sites.pop().expect("break site stack");

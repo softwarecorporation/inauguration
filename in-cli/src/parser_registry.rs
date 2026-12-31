@@ -56,6 +56,7 @@ pub enum ParserId {
     Rust,
     Swift,
     Zig,
+    Blood,
     Dart,
     Lua,
     // More OO / FP fronts (stubs)
@@ -105,6 +106,7 @@ impl ParserId {
             ParserId::Rust => "rust",
             ParserId::Swift => "swift",
             ParserId::Zig => "zig",
+            ParserId::Blood => "blood",
             ParserId::Dart => "dart",
             ParserId::Lua => "lua",
             ParserId::Clojure => "clojure",
@@ -139,9 +141,12 @@ impl ParserId {
                 "dynamic OO / scripting"
             }
             ParserId::JavaScript | ParserId::TypeScript => "ECMAScript-shaped",
-            ParserId::Go | ParserId::V | ParserId::Rust | ParserId::Swift | ParserId::Zig => {
-                "systems / curly-brace"
-            }
+            ParserId::Go
+            | ParserId::V
+            | ParserId::Rust
+            | ParserId::Swift
+            | ParserId::Zig
+            | ParserId::Blood => "systems / curly-brace",
             ParserId::Dart | ParserId::Lua => "OO / embeddable",
             ParserId::Clojure
             | ParserId::Elixir
@@ -183,6 +188,7 @@ impl ParserId {
             ParserId::Rust => "rs",
             ParserId::Swift => "swift",
             ParserId::Zig => "zig",
+            ParserId::Blood => "blood",
             ParserId::Dart => "dart",
             ParserId::Lua => "lua",
             ParserId::Clojure => "clj",
@@ -233,6 +239,7 @@ pub fn parser_id_from_extension(ext: &str) -> Option<ParserId> {
         "v" => Some(ParserId::V),
         "rs" => Some(ParserId::Rust),
         "zig" => Some(ParserId::Zig),
+        "blood" => Some(ParserId::Blood),
         "dart" => Some(ParserId::Dart),
         "lua" => Some(ParserId::Lua),
         "clj" | "cljs" | "cljc" => Some(ParserId::Clojure),
@@ -314,6 +321,7 @@ pub fn parser_id_from_cli_token(token: &str) -> Option<ParserId> {
             "rust" | "rs" => Some(ParserId::Rust),
             "swift" => Some(ParserId::Swift),
             "zig" => Some(ParserId::Zig),
+            "blood" => Some(ParserId::Blood),
             "dart" => Some(ParserId::Dart),
             "lua" => Some(ParserId::Lua),
             "clojure" | "clj" => Some(ParserId::Clojure),

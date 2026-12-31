@@ -119,6 +119,21 @@ pub(crate) fn decode_trait_bounds(op: &str) -> Option<Vec<TraitObligation>> {
 pub(crate) fn is_trait_bounds(op: &str) -> bool {
     op.starts_with(TRAIT_BOUNDS)
 }
+const DEFERRED_BOUNDS: &str = "#rust-generic-deferred-bounds:";
+/// Bounds on traits that the declaring file's catalog cannot see. They are not
+/// proved up front: a specialization proves each one where its body uses it.
+pub(crate) fn deferred_bounds(receivers: &[Typ]) -> String {
+    format!(
+        "{DEFERRED_BOUNDS}{}",
+        serde_json::to_string(receivers).expect("type metadata serializes")
+    )
+}
+pub(crate) fn decode_deferred_bounds(op: &str) -> Option<Vec<Typ>> {
+    serde_json::from_str(op.strip_prefix(DEFERRED_BOUNDS)?).ok()
+}
+pub(crate) fn is_deferred_bounds(op: &str) -> bool {
+    op.starts_with(DEFERRED_BOUNDS)
+}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CallableObligation {

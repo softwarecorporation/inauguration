@@ -23,12 +23,19 @@ case "$1" in
       void|native-void-malformed|void-native-status|void-jit-status) printf 'INR1\003\000\000\000\000\000\000\000\000' >&3 ;;
       jit-float-truncated) printf 'INR1\004\001' >&3 ;;
       jit-float-malformed) printf 'INR1\004\001\000\000\000\000\000\370\177\000' >&3 ;;
+      jit-string-truncated) printf 'INR1\005\006\000\000\000\000\000\000\000h\303\251' >&3 ;;
+      string-empty) printf 'INR1\005\000\000\000\000\000\000\000\000' >&3 ;;
+      string-unicode) printf 'INR1\005\006\000\000\000\000\000\000\000\316\273\000\351\233\252' >&3 ;;
+      string-disagree) printf 'INR1\005\006\000\000\000\000\000\000\000h\303\251llo' >&3 ;;
+      native-string-*) printf 'INR1\005\006\000\000\000\000\000\000\000h\303\251llo' >&3 ;;
+      string*) printf 'INR1\005\006\000\000\000\000\000\000\000h\303\251llo' >&3 ;;
       float-zero) printf 'INR1\004\000\000\000\000\000\000\000\000' >&3 ;;
       float*|native-float-truncated|native-float-malformed) printf 'INR1\004\001\000\000\000\000\000\370\177' >&3 ;;
       bool) printf 'INR1\002\001\000\000\000\000\000\000\000' >&3 ;;
       *) printf 'INR1\001\007\001\000\000\000\000\000\000' >&3 ;;
     esac
     case "$CASE" in void|native-void-malformed|void-native-status|float|float-bits|float-zero|float-native-status|*-float-truncated|*-float-malformed) exit 0 ;; esac
+    case "$CASE" in string|native-string-*|string-empty|string-unicode|string-disagree|string-native-status) exit 0 ;; esac
     [[ "$CASE" != jit-status-mismatch ]] || exit 0
     echo 'in: program exited with status 7' >&2
     exit 1
@@ -54,6 +61,13 @@ case "$CASE" in
   float*|jit-float-truncated|jit-float-malformed) printf 'INR1\004\001\000\000\000\000\000\370\177' >&3 ;;
   bool) printf 'INR1\002\001\000\000\000\000\000\000\000' >&3 ;;
   full-width) printf 'INR1\001\007\002\000\000\000\000\000\000' >&3 ;;
+  string|string-native-status|jit-string-truncated) printf 'INR1\005\006\000\000\000\000\000\000\000h\303\251llo' >&3 ;;
+  string-empty) printf 'INR1\005\000\000\000\000\000\000\000\000' >&3 ;;
+  string-unicode) printf 'INR1\005\006\000\000\000\000\000\000\000\316\273\000\351\233\252' >&3 ;;
+  string-disagree|string-jit-status) printf 'INR1\005\005\000\000\000\000\000\000\000hello' >&3 ;;
+  native-string-truncated) printf 'INR1\005\006\000\000\000\000\000\000\000h\303\251' >&3 ;;
+  native-string-extra) printf 'INR1\005\005\000\000\000\000\000\000\000hello!' >&3 ;;
+  native-string-negative) printf 'INR1\005\377\377\377\377\377\377\377\377\000\000\000\000\000\000\000\000' >&3 ;;
   *) printf 'INR1\001\007\001\000\000\000\000\000\000' >&3 ;;
 esac
 case "$CASE" in
@@ -61,6 +75,7 @@ case "$CASE" in
   exit-mismatch) exit 8 ;;
   stdout-mismatch) echo different ;;
   void|void-jit-status) exit 0 ;;
+  string|string-empty|string-unicode|string-disagree|string-jit-status|jit-string-truncated) exit 0 ;;
   float|float-bits|float-zero|float-jit-status|*-float-truncated|*-float-malformed) exit 0 ;;
   float-native-status) exit 1 ;;
   void-native-status|bool) exit 1 ;;
@@ -91,6 +106,12 @@ check void agree
 check void-native-status disagree
 check void-jit-status disagree
 check float agree
+check string agree
+check string-empty agree
+check string-unicode agree
+check string-disagree disagree
+check string-native-status disagree
+check string-jit-status disagree
 check float-bits disagree
 check float-zero disagree
 check float-native-status disagree
@@ -112,6 +133,11 @@ check jit-float-truncated jit-frame-malformed --update-baseline
 check native-float-truncated native-frame-malformed --update-baseline
 check jit-float-malformed jit-frame-malformed --update-baseline
 check native-float-malformed native-frame-malformed --update-baseline
+grep -qx 'agree conformance/example.in' "$tmp/repo/conformance/backend-differential.txt"
+check jit-string-truncated jit-frame-malformed --update-baseline
+check native-string-truncated native-frame-malformed --update-baseline
+check native-string-extra native-frame-malformed --update-baseline
+check native-string-negative native-frame-malformed --update-baseline
 grep -qx 'agree conformance/example.in' "$tmp/repo/conformance/backend-differential.txt"
 check refused native-refused --update-baseline
 grep -qx 'agree conformance/example.in' "$tmp/repo/conformance/backend-differential.txt"

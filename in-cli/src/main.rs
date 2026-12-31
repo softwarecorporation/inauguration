@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
+use crate::inuit::InuitCommand;
 use clap::{Parser, Subcommand, ValueEnum};
 use inauguration::parser_registry::ParserCli;
 use thiserror::Error;
@@ -253,6 +254,12 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Draw a screen with Inuit, the renderer of `.inui` files.
+    #[command(about = "Draw a screen with Inuit, the renderer of .inui files")]
+    Inuit {
+        #[command(subcommand)]
+        command: InuitCommand,
+    },
     #[command(
         about = "Install package dependencies from registries or local paths",
         visible_aliases = ["get", "stall", "i"]
@@ -448,10 +455,15 @@ enum Commands {
         #[command(subcommand)]
         action: PackCommands,
     },
-    #[command(about = "Summarize hotreload metrics")]
+    #[command(about = "Summarize hotreload metrics or compare installed toolchains")]
     Bench {
-        #[arg(long, default_value = DEFAULT_BENCH_METRICS)]
-        metrics: String,
+        #[arg(long)]
+        metrics: Option<String>,
+        #[arg(
+            long,
+            help = "Run the checkout's cross-language benchmarks (requires Python 3)"
+        )]
+        compare: bool,
     },
     #[command(about = "Manage installable optimization plugins")]
     Plugin {
@@ -539,6 +551,8 @@ pub mod doctor;
 pub mod eval;
 #[path = "main/graph.rs"]
 pub mod graph;
+#[path = "main/inuit.rs"]
+pub mod inuit;
 #[path = "main/pack.rs"]
 pub mod pack;
 #[path = "main/package.rs"]
@@ -570,6 +584,7 @@ impl Commands {
         use crate::doctor::cmd_doctor;
         use crate::eval::cmd_eval_source_or_path;
         use crate::graph::cmd_graph;
+        use crate::inuit::cmd_inuit;
         use crate::pack::cmd_pack;
         use crate::package::{cmd_install, cmd_package, cmd_package_lock};
         use crate::plugin::cmd_plugin;
@@ -652,6 +667,7 @@ impl Commands {
             Commands::Canonicalize { path, check } => {
                 cmd_canonicalize(invocation_cwd, &path, check)
             }
+            Commands::Inuit { command } => cmd_inuit(command),
             Commands::Graph {
                 path,
                 module_id,
@@ -839,8 +855,21 @@ impl Commands {
             } => cmd_eval_source_or_path(invocation_cwd, source, parser, verbose, debug),
             Commands::Doctor => cmd_doctor(),
             Commands::Pack { action } => cmd_pack(invocation_cwd, action),
-            Commands::Bench { metrics } => {
-                cmd_bench(&workspace_root(invocation_cwd.to_path_buf())?, &metrics)
+            Commands::Bench { metrics, compare } => {
+                if compare && metrics.is_some() {
+                    return Err(InError::Message(
+                        "--compare conflicts with --metrics".into(),
+                    ));
+                }
+                let root = workspace_root(invocation_cwd.to_path_buf())?;
+                if compare {
+                    return crate::util::run_cmd(
+                        std::process::Command::new("python3")
+                            .arg(root.join("scripts/benchmarks/compare.py"))
+                            .arg(std::env::current_exe()?),
+                    );
+                }
+                cmd_bench(&root, metrics.as_deref().unwrap_or(DEFAULT_BENCH_METRICS))
             }
             Commands::Plugin { action } => {
                 cmd_plugin(&workspace_root(invocation_cwd.to_path_buf())?, action)
