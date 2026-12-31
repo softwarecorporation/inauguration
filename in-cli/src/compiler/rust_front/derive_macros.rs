@@ -331,13 +331,7 @@ fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
         type_aliases::source_signature_type(actual),
     ) {
         (Ok(expected), Ok(found)) => expected != found,
-        _ => {
-            matches!(actual, syn::Type::Tuple(t) if t.elems.is_empty())
-                || matches!(actual, syn::Type::Path(p) if p.path.get_ident().is_some_and(|id| {
-                    type_aliases::current().is_some_and(|frame| frame.unshadowed_root_name(&id.to_string()))
-                        && crate::core_ir::rust_integer_type_name(&id.to_string()).is_some()
-                }))
-        }
+        _ => false,
     }
 }
 
@@ -349,6 +343,7 @@ pub(super) struct CopyObligations<'a> {
     copies: Vec<CopyOwner>,
     clones: HashSet<CopyOwner>,
     generic_impls: HashSet<(String, &'static str)>,
+    unresolved_owners: HashSet<&'static str>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -358,6 +353,34 @@ struct CopyOwner {
 }
 
 impl CopyOwner {
+    fn may_cover(&self, target: &Self) -> bool {
+        fn matches_type(pattern: &Typ, actual: &Typ) -> bool {
+            if pattern == actual {
+                return true;
+            }
+            let (Typ::Named(p), Typ::Named(a)) = (pattern, actual) else {
+                return false;
+            };
+            if p == "#rust-source-signature:ref" && a == "#rust-source-signature:ref-static" {
+                return true;
+            }
+            let (Some(p), Some(a)) = (
+                crate::core_ir::tuples::fields(p),
+                crate::core_ir::tuples::fields(a),
+            ) else {
+                return false;
+            };
+            p.len() == a.len() && p.iter().zip(&a).all(|((_, p), (_, a))| matches_type(p, a))
+        }
+        self.identity == target.identity
+            && self.arguments.len() == target.arguments.len()
+            && self
+                .arguments
+                .iter()
+                .zip(&target.arguments)
+                .all(|(p, a)| matches_type(p, a))
+    }
+
     fn from_signature(name: &str) -> Option<Self> {
         use crate::core_ir::source_types::nominal_identity;
         if let Some(identity) = nominal_identity(name) {
@@ -446,7 +469,8 @@ impl<'a> CopyObligations<'a> {
             let Some(item) = self.declarations.get(owner) else {
                 continue;
             };
-            if !explicit.contains(&ty)
+            if !explicit.iter().any(|p| p.may_cover(&ty))
+                && !self.unresolved_owners.contains("Copy")
                 && !self.generic_impls.contains(&(owner.clone(), "Copy"))
                 && !may_derive(item.attrs, "Copy")
             {
@@ -454,7 +478,8 @@ impl<'a> CopyObligations<'a> {
                     "standard Copy requires Copy fields: `{owner}` is not Copy"
                 ));
             }
-            if !self.clones.contains(&ty)
+            if !self.clones.iter().any(|p| p.may_cover(&ty))
+                && !self.unresolved_owners.contains("Clone")
                 && !self.generic_impls.contains(&(owner.clone(), "Clone"))
                 && !may_derive(item.attrs, "Clone")
             {
@@ -484,7 +509,7 @@ impl<'a> CopyObligations<'a> {
                     continue;
                 }
                 if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
-                    || type_aliases::source_signature_type(&field.ty)
+                    || type_aliases::copy_pattern(&field.ty)
                         .is_ok_and(|ty| non_copy_field(&ty, &mut children))
                 {
                     return Err(format!("standard Copy requires Copy fields in `{owner}`"));
@@ -556,6 +581,10 @@ pub(super) fn validate_copy_clone_impl(
         if !frame.standard_trait(path, module, name) {
             continue;
         }
+        let Ok(signature) = type_aliases::copy_pattern(&implementation.self_ty) else {
+            obligations.unresolved_owners.insert(name);
+            continue;
+        };
         if implementation.unsafety.is_some() {
             return Err(format!("unsafe impl of safe standard trait `{name}`"));
         }
@@ -613,7 +642,7 @@ pub(super) fn validate_copy_clone_impl(
         if name == "Clone" && !has_clone {
             return Err("standard Clone requires a clone method".into());
         }
-        if let Ok(Typ::Named(ty)) = type_aliases::source_signature_type(&implementation.self_ty)
+        if let Typ::Named(ty) = signature
             && let Some(owner) = CopyOwner::from_signature(&ty)
         {
             if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()

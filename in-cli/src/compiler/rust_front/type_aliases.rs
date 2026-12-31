@@ -9,6 +9,7 @@ mod declarations;
 mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
+pub(super) use source_signatures::copy_pattern;
 mod trait_statics;
 #[cfg(test)]
 fn validate_declarations(file: &syn::File, catalog: Rc<Catalog>) -> Vec<ResolutionFailure> {
