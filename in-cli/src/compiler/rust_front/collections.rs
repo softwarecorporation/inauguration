@@ -198,7 +198,7 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                         }
                         ("#rust-source-signature:std:vec:Vec", [_, item]) => {
                             let element =
-                                type_aliases::owned_vector_scalar((*item).clone()).ok()?;
+                                type_aliases::owned_vector_element((*item).clone()).ok()?;
                             return Some(Typ::Vector(Box::new(element)));
                         }
                         ("#rust-source-signature:std:option:Option", [_, value]) => {
