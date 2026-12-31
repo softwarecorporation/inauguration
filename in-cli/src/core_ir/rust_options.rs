@@ -490,6 +490,9 @@ pub(crate) fn permitted_method(expr: &mut Expr, arguments: &[Option<Typ>]) -> Op
         return None;
     };
     // Restore ordinary lookup even for an unrelated same-named method.
+    if name.contains("unwrap_or") {
+        eprintln!("unwrap resolve {name} {arguments:?} {args:?}");
+    }
     let original = name.strip_suffix(PERMITTED)?;
     name.truncate(original.len());
     let method = super::receiver_name(name)?;

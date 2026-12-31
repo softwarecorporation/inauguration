@@ -1102,6 +1102,7 @@ impl Lowering<'_> {
         {
             let owner = self.expression(receiver, locals);
             self.expression(fallback, locals);
+            eprintln!("unwrap owner {:?} {:?}", receiver, match &owner { Carrier::Owned(item) => Some(item), _ => None });
             // Result<Option<T>, E> shares this storage. Require the original
             // Option before the scoped pass verifies both argument types.
             if let Carrier::Owned(Some(payload)) = owner
