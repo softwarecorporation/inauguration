@@ -8,9 +8,20 @@ use std::process::Command;
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_d_benchmark_answer() {
-    let sample =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/polyglot-sample/sample.d");
-    let out = std::env::temp_dir().join(format!("in-d-answer-{}", std::process::id()));
+    native_benchmark_answer("d");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_clojure_benchmark_answer() {
+    native_benchmark_answer("clj");
+}
+
+#[cfg(feature = "parse-extended")]
+fn native_benchmark_answer(extension: &str) {
+    let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../apps/polyglot-sample/sample.{extension}"));
+    let out = std::env::temp_dir().join(format!("in-{extension}-answer-{}", std::process::id()));
     let mut compile = Command::new(env!("CARGO_BIN_EXE_in"));
     compile
         .args([

@@ -635,28 +635,42 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
-fn d_integer_return(name: &str, source: &str) -> Option<Expr> {
-    let (header, body) = source.trim().split_once('{')?;
-    if header
-        .trim_end()
-        .strip_prefix("int ")?
-        .strip_suffix("()")?
-        .trim()
-        != name
-    {
-        return None;
+fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
+    let source = source.trim();
+    let value = match id {
+        ParserId::D => {
+            let (header, body) = source.split_once('{')?;
+            let function = header.trim_end().strip_prefix("int ")?.strip_suffix("()")?;
+            if function.trim() != name {
+                return None;
+            }
+            body.strip_suffix('}')?
+                .trim()
+                .strip_prefix("return ")?
+                .strip_suffix(';')?
+        }
+        ParserId::Clojure => {
+            let (header, body) = source.strip_suffix(')')?.split_once("[]")?;
+            let function = header
+                .strip_prefix("(defn ")
+                .or_else(|| header.strip_prefix("(defn- "))?;
+            if function.trim() != name {
+                return None;
+            }
+            body
+        }
+        _ => return None,
     }
-    let value = body
-        .strip_suffix('}')?
-        .trim()
-        .strip_prefix("return ")?
-        .strip_suffix(';')?
-        .trim();
+    .trim();
     let digits = value.trim_start_matches(['+', '-']);
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
-    Some(Expr::IntLit(i64::from(value.parse::<i32>().ok()?)))
+    let n = value.parse::<i64>().ok()?;
+    if id == ParserId::D {
+        i32::try_from(n).ok()?;
+    }
+    Some(Expr::IntLit(n))
 }
 
 fn textual_fn(name: String, body_src: &str) -> Decl {
@@ -797,10 +811,9 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
     let mut decls = Vec::new();
     for (idx, (name, start)) in headers.iter().enumerate() {
         let end = headers.get(idx + 1).map(|(_, n)| *n).unwrap_or(lines.len());
-        // A D function can put its entire body on the header line, which
-        // slice_lines omits. Preserve the declared int type for native entries.
-        if id == ParserId::D
-            && let Some(value) = d_integer_return(name, &lines[*start..end].join("\n"))
+        // Both forms can put the entire body on the header line, which slice_lines omits.
+        if matches!(id, ParserId::D | ParserId::Clojure)
+            && let Some(value) = textual_integer_return(id, name, &lines[*start..end].join("\n"))
         {
             decls.push(Decl::Function {
                 name: name.clone(),
