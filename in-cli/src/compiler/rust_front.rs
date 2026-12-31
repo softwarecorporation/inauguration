@@ -3841,7 +3841,7 @@ fn lower_remaining_macro(mac: &syn::Macro, local_types: &HashMap<String, String>
         if let Ok((value, pattern, None)) = &parsed
             && mac.path.is_ident("matches")
             && type_aliases::current().is_some_and(|frame| frame.unshadowed_prelude_name("matches"))
-            && let Some(arms) = enums::text_predicate(pattern, local_types)
+            && let Some(arms) = enums::text_predicate(pattern)
         {
             return Expr::MatchValue {
                 scrutinee: Box::new(enums::text_scrutinee(lower_expr_with_types(

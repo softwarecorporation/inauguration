@@ -202,13 +202,14 @@ pub(super) fn match_parts<'a>(
         // matched both. Expanding in order keeps the original single scrutinee.
         let mut push = |pat: &'a syn::Pat| {
             let (pattern, binding) =
-                lower_arm_pattern(pat, locals, arm.guard.is_none().then_some(&mut covered))
-                    .unwrap_or_else(|failure| {
+                lower_arm_pattern(pat, arm.guard.is_none().then_some(&mut covered)).unwrap_or_else(
+                    |failure| {
                         (
                             format!("#unowned-enum-pattern:{}", failure.symbol()),
                             Some(pat),
                         )
-                    });
+                    },
+                );
             result.push((arm, pattern, binding));
         };
         if presence == type_aliases::Presence::Conditional {
@@ -247,12 +248,11 @@ pub(super) fn match_parts<'a>(
 
 fn lower_arm_pattern<'a>(
     pattern: &'a syn::Pat,
-    locals: &HashMap<String, String>,
     covered: Option<&mut HashMap<String, HashSet<String>>>,
 ) -> Result<(String, Option<&'a syn::Pat>), crate::core_ir::type_proofs::ResolutionFailure> {
     let ident;
     let path = match pattern {
-        syn::Pat::Paren(p) => return lower_arm_pattern(&p.pat, locals, covered),
+        syn::Pat::Paren(p) => return lower_arm_pattern(&p.pat, covered),
         syn::Pat::Lit(syn::ExprLit {
             lit: syn::Lit::Str(text),
             attrs,
@@ -292,13 +292,10 @@ fn lower_arm_pattern<'a>(
 
 // A name in matches! may bind rather than compare. Only the same proven
 // literal alternatives as a match arm can be lowered without a binding scope.
-pub(super) fn text_predicate(
-    pattern: &syn::Pat,
-    locals: &HashMap<String, String>,
-) -> Option<Vec<MatchValueArm>> {
+pub(super) fn text_predicate(pattern: &syn::Pat) -> Option<Vec<MatchValueArm>> {
     let mut arms = Vec::new();
     let mut push = |pat: &syn::Pat| {
-        let (pattern, None) = lower_arm_pattern(pat, locals, None).ok()? else {
+        let (pattern, None) = lower_arm_pattern(pat, None).ok()? else {
             return None;
         };
         arms.push(MatchValueArm {
