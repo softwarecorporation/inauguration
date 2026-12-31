@@ -545,6 +545,23 @@ fn rust_nested_declaration_imports_and_shadowing() {
 }
 
 #[test]
+fn rust_copy_cfg_raw_standard_crate() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate r#core; #[derive(Clone)] struct S; impl core::marker::Copy for S {}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_standard_clone_alias() {
+    check_rust_refusal(
+        "extern crate r#core as c; struct S; impl c::clone::Clone for S { fn clone(&self) -> bool { false } }",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_cfg_raw_extern() {
     crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; pub mod clone { pub trait Clone { fn clone(&self)->bool; } } struct S; impl ::r#core::clone::Clone for S { fn clone(&self)->bool { false } }").unwrap();
 }

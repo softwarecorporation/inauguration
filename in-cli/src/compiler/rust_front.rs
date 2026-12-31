@@ -929,13 +929,11 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
                     .unwrap_or(&value.ident);
                 check_name(alias)?;
                 let alias = alias.unraw();
+                let source = value.ident.unraw();
                 // A self alias has a known identity. Keep the folding guard if
                 // the source actually refers to its primitive namespace.
-                if (alias == "std" || alias == "core")
-                    && value.ident != "std"
-                    && value.ident != "core"
-                {
-                    if value.ident == "self" {
+                if (alias == "std" || alias == "core") && source != "std" && source != "core" {
+                    if source == "self" {
                         use syn::visit::Visit;
                         struct PrimitiveUse<'a>(&'a syn::Ident, bool);
                         impl<'ast> Visit<'ast> for PrimitiveUse<'_> {

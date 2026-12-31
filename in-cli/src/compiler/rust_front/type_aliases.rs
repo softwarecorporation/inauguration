@@ -469,18 +469,20 @@ impl Scope {
                     None
                 }
                 syn::Item::ExternCrate(item) => {
+                    use syn::ext::IdentExt;
+                    let source = item.ident.unraw();
                     let name = item
                         .rename
                         .as_ref()
                         .map(|(_, name)| name)
                         .unwrap_or(&item.ident)
+                        .unraw()
                         .to_string();
-                    if presence == Presence::Active
-                        && matches!(item.ident.to_string().as_str(), "std" | "core")
-                    {
+                    let standard = source == "std" || source == "core";
+                    if presence == Presence::Active && standard {
                         scope.standard_externs.insert(name.clone());
                     }
-                    if item.ident == name && matches!(name.as_str(), "std" | "core") {
+                    if source == name && standard {
                         None
                     } else {
                         Some((name, Binding::External))
