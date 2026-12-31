@@ -159,7 +159,7 @@ impl State<'_> {
                 // The binding has the scrutinee's type. The type of the whole
                 // match may be unknown when another arm returns early.
                 let shared = matches!(
-                    expr_type(scrutinee, facts, &self.types),
+                    &expr_type(scrutinee, facts, &self.types),
                     Some(Typ::Named(name)) if rust_references::decode(name)
                         .is_some_and(|view| !view.mutable)
                 );

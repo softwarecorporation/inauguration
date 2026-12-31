@@ -2750,13 +2750,13 @@ impl TypeChecker {
             // An arm binding takes the scrutinee's type, which lets a nested
             // text match be checked on that binding. A borrowed String
             // scrutinee is proven by its carrier.
-            let text = rust_references::shared_str();
+            let text = crate::core_ir::rust_references::shared_str();
             let borrowed = matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
                 || matches!(
-                    rust_references::TextPlace::operand(argument, None, &|value| {
+                    crate::core_ir::rust_references::TextPlace::operand(argument, None, &|value| {
                         self.expr_type(value, facts, env)
                     }),
-                    Some((rust_references::TextPlace::StrRef, _))
+                    Some((crate::core_ir::rust_references::TextPlace::StrRef, _))
                 );
             if borrowed {
                 return ResolvedValue {
