@@ -706,6 +706,8 @@ fn lift_borrowed_visitors(module: &mut UnifiedModule) {
     }
     let mut items = Vec::new();
     let mut names = crate::core_bindings::module_names(&module.decls);
+    let checker = super::TypeChecker::new();
+    let facts = checker.collect_facts(module);
     let mut next = 0;
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
         if let Expr::Call { callee, args } = expr
@@ -726,9 +728,38 @@ fn lift_borrowed_visitors(module: &mut UnifiedModule) {
             && captures.is_empty()
             && matches!(params.as_slice(), [(_, Typ::Generic(hole))] if hole == "_")
             && matches!(ret, Typ::Generic(hole) if hole == "_")
-            && matches!(body.last(), Some(Stmt::Return(None)))
             && crate::lower_core::collect_free_vars(body, params).is_empty()
         {
+            // A braced body ends in a unit return. An expression body is a
+            // unit visitor only when its expression itself has unit type,
+            // which is what rustc requires of the closure.
+            let unit = match body.last() {
+                Some(Stmt::Return(None)) => true,
+                Some(Stmt::Return(Some(value))) => {
+                    // A store always has unit type; the checker cannot type
+                    // the compiler's own store calls.
+                    let store = matches!(value, Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(name) if matches!(name.as_str(),
+                            crate::core_ir::FIELD_MODIFY_VALUE_FIRST
+                                | crate::core_ir::FIELD_MODIFY_PLACE_FIRST
+                                | crate::core_ir::INDEX_MODIFY_VALUE_FIRST
+                                | crate::core_ir::INDEX_MODIFY_PLACE_FIRST
+                                | crate::core_ir::INDEX_ASSIGN_VALUE_FIRST)));
+                    store || {
+                        let types = HashMap::from([(params[0].0.clone(), parameter.clone())]);
+                        checker
+                            .expr_type(value, &facts, &types)
+                            .is_some_and(|typ| typ == Typ::Void)
+                    }
+                }
+                _ => false,
+            };
+            if !unit {
+                return;
+            }
+            if let Some(Stmt::Return(Some(value))) = body.pop() {
+                body.push(Stmt::Expr(value));
+            }
             // One underscore per earlier visitor keeps every name distinct.
             let mut name = String::from("#rust-visitor:");
             for _ in 0..next {
