@@ -415,15 +415,21 @@ pub(crate) fn archive_symbols(file: &mut std::fs::File, macho: bool) -> Option<B
 }
 
 /// The index of GNU `ar`: a count and that many offsets to the members that
-/// define the symbols, of `stride` bytes each and both in the reverse order,
-/// followed by the names. The offsets lead to members, not to the names.
-fn gnu_symbols(text: &[u8], stride: usize) -> Option<BTreeSet<String>> {
-    let count = u32::from_be_bytes(text.get(..4)?.try_into().ok()?) as usize;
-    let names = text.get(4 + stride * count..)?;
+/// define the symbols, followed by the names. Every number has `width` bytes,
+/// from the far end to the near one. An index of eight-byte offsets,
+/// `/SYM64/`, counts in eight bytes as well. No more names are read than the
+/// count declares.
+fn gnu_symbols(text: &[u8], width: usize) -> Option<BTreeSet<String>> {
+    let count = match width {
+        4 => u32::from_be_bytes(text.get(..4)?.try_into().ok()?) as usize,
+        _ => u64::from_be_bytes(text.get(..8)?.try_into().ok()?) as usize,
+    };
+    let names = text.get(width.checked_mul(count)?.checked_add(width)?..)?;
     Some(
         names
             .split(|byte| *byte == 0)
             .filter(|name| !name.is_empty())
+            .take(count)
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .collect(),
     )
@@ -1766,6 +1772,21 @@ mod tests {
         assert_eq!(
             read_archive(&archive, false),
             Some(BTreeSet::from(["_shared".to_owned(), "__two".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn a_gnu_index_with_wide_counts_and_offsets_is_read() {
+        // An index of eight-byte counts and offsets, `/SYM64/`, holds one
+        // symbol that a member at an offset beyond four bytes defines.
+        let mut index = 1u64.to_be_bytes().to_vec();
+        index.extend_from_slice(&200u64.to_be_bytes());
+        index.extend_from_slice(b"shared\0");
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member("/SYM64/", &index));
+        assert_eq!(
+            read_archive(&archive, false),
+            Some(BTreeSet::from(["shared".to_owned()]))
         );
     }
 
