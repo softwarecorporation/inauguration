@@ -108,10 +108,31 @@ pub fn base_report(
 }
 
 pub fn finalize_report(
+    report: OwnedCompileReport,
+    started: Instant,
+    cwd: &std::path::Path,
+    frontend_hash: &str,
+) -> OwnedCompileReport {
+    finalize(report, started, cwd, frontend_hash, true)
+}
+
+/// `finalize_report` for a compile that overwrites an artifact an entry of the
+/// cache still describes: it reads no entry, so it keeps none of its own.
+pub fn finalize_report_uncached(
+    report: OwnedCompileReport,
+    started: Instant,
+    cwd: &std::path::Path,
+    frontend_hash: &str,
+) -> OwnedCompileReport {
+    finalize(report, started, cwd, frontend_hash, false)
+}
+
+fn finalize(
     mut report: OwnedCompileReport,
     started: Instant,
     cwd: &std::path::Path,
     frontend_hash: &str,
+    keep_entry: bool,
 ) -> OwnedCompileReport {
     report.external_invocations = external_guard::ExternalInvocationGuard::active_invocations();
     if let Err(reason) =
@@ -124,7 +145,7 @@ pub fn finalize_report(
     }
     report.timing_micros = started.elapsed().as_micros();
     report.timing_waves_us = Some(timing_waves_for_jobs(report.jobs, report.timing_micros));
-    if !report.cache_hit {
+    if keep_entry && !report.cache_hit {
         if let Err(e) = compile_cache::write_cached_report(cwd, frontend_hash, &report) {
             eprintln!("[cache] warning: failed to write compile cache: {e}");
         }

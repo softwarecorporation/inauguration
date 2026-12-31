@@ -125,6 +125,45 @@ check_sci_binding sci_ambiguous_provider shared 'defines `shared` twice' || fail
 mv "$tmp/one-provider" "$tmp/inauguration.package"
 test "$failed" = 0
 
+# A call reaches the export that rustc checked. A module of the crate owns
+# the raw symbol `shared`; the root of the crate re-exports another function
+# of that name, and the program must reach that one.
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+#[no_mangle]
+pub extern "C" fn rust_add(x: i64, y: i64) -> i64 { x + y }
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn shared(x: i64) -> i64 { x + 24 }
+}
+pub use checked::shared;
+mod checked {
+    pub extern "C" fn shared(x: i64) -> i64 { x + 23 }
+}
+EOF
+cat > "$tmp/checked.inx" <<'EOF'
+extern c fn shared(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return shared(x); }
+EOF
+rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+"$IN" compile --path "$tmp/checked.inx" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/checked.sci"
+python3 - "$tmp/checked.sci" "$tmp/trampoline" <<'PY'
+import struct, subprocess, sys
+image = open(sys.argv[1], 'rb').read()
+magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+# The bridge to the checked export is linked into the image, so nothing is
+# left for the loader to import.
+assert ni == 0, imports
+open(sys.argv[1] + '.elf', 'wb').write(open(sys.argv[2], 'rb').read() + image[64:])
+guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1] + '.elf', '-m', '32M',
+    '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
+    '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
+assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
+print('QEMU: a call reaches the export rustc checked, not the raw symbol')
+PY
+
 # A warm SCI build reads the archive after its last Cargo run. A manifest
 # that gains a packed wrapper links that wrapper instead of leaving it to
 # the loader as an import. The wrapper option must be gone again before a

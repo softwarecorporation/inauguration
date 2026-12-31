@@ -288,6 +288,7 @@ fn run_pipeline_for_path(
         if let Some((package, lock)) = prepared {
             package
                 .link(
+                    &request,
                     &lock,
                     &out_path,
                     release,
