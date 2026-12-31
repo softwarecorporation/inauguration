@@ -5466,6 +5466,169 @@ fn rust_option_try_as_ref_on_a_shared_option() {
     ]);
 }
 
+macro_rules! shared_option_probe {
+    ($check:expr, $($item:item),+) => {{
+        $($item)*
+        assert_eq!(main(), 42);
+        $check(stringify!($($item)*));
+    }};
+}
+
+fn check_shared_option_slice(source: &str) {
+    let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    assert!(
+        !crate::core_ir::type_proofs::present(&module.decls),
+        "{module:?}"
+    );
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("shared-option.rs");
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_file(path).unwrap();
+    if report.success {
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+    } else {
+        assert!(cfg!(target_arch = "x86_64") && !report.execution_started
+            && report.reason.as_deref().is_some_and(|reason| reason.contains(
+                "IN3001: `read` was not compiled to native code (x86_64-lower: struct value needs a known scalar-field layout)"
+            )), "{source}: {report:?}");
+    }
+}
+
+#[test]
+fn rust_option_try_borrows_shared_slice_lookups_once() {
+    shared_option_probe!(
+        check_shared_option_slice,
+        static mut CALLS: i64 = 0;,
+        fn index(i: usize) -> usize {
+            unsafe {
+                CALLS += 1;
+            }
+            i
+        },
+        fn read(xs: &[Option<i64>], i: usize) -> Option<i64> {
+            let first = xs.first()?.as_ref()?;
+            let other = xs.get(index(i))?.as_ref()?;
+            Some(*first + *other)
+        },
+        fn main() -> i64 {
+            let missing: Option<i64> = None;
+            if read(&[], 0).is_some() || read(&[missing], 0).is_some() {
+                return 1;
+            }
+            if read(&[Some(7i64)], 1).is_some() || read(&[Some(7i64), missing], 1).is_some() {
+                return 2;
+            }
+            match read(&[Some(8i64), Some(31i64)], 1) {
+                Some(n) => n + unsafe { CALLS },
+                None => 3,
+            }
+        }
+    );
+}
+
+#[test]
+fn rust_option_try_borrows_shared_slice_loop_elements() {
+    shared_option_probe!(
+        check_shared_option_slice,
+        fn read(xs: &[Option<i64>]) -> Option<i64> {
+            let mut sum = 0i64;
+            for x in xs {
+                let n = x.as_ref()?;
+                sum += *n;
+            }
+            Some(sum)
+        },
+        fn main() -> i64 {
+            let missing: Option<i64> = None;
+            if read(&[Some(5i64), missing, Some(9i64)]).is_some() {
+                return 1;
+            }
+            read(&[Some(7i64), Some(12i64), Some(23i64)]).unwrap_or(2)
+        }
+    );
+}
+
+#[test]
+fn rust_option_try_clones_only_proven_shared_payloads() {
+    let run = |source| check_rust_execution_cases(&[(true, source)]);
+    shared_option_probe!(
+        run,
+        fn read(input: &Option<Vec<i64>>) -> Option<i64> {
+            let mut copy = input.clone()?;
+            copy[0] = 11;
+            Some(copy[0] + copy[1])
+        },
+        fn main() -> i64 {
+            let original: Option<Vec<i64>> = Some(vec![23i64, 8]);
+            let missing: Option<Vec<i64>> = None;
+            if read(&missing).is_some() {
+                return 1;
+            }
+            let score = read(&original).unwrap_or(2);
+            match original {
+                Some(v) => v[0] + score,
+                None => 3,
+            }
+        }
+    );
+    shared_option_probe!(
+        run,
+        fn read(input: &Option<String>) -> Option<i64> {
+            let text = input.clone()?;
+            Some(text.len() as i64 + 39)
+        },
+        fn main() -> i64 {
+            let original = Some("πa".to_string());
+            read(&original).unwrap_or(1)
+        }
+    );
+    shared_option_probe!(
+        check_shared_option_slice,
+        fn read(types: &[Option<String>]) -> Option<i64> {
+            let selected = types.first()?.clone()?;
+            Some(selected.len() as i64 + 40)
+        },
+        fn main() -> i64 {
+            let missing: Option<String> = None;
+            if read(&[]).is_some() || read(&[missing]).is_some() {
+                return 1;
+            }
+            read(&[Some("ab".to_string())]).unwrap_or(2)
+        }
+    );
+    let refuse = |source| {
+        let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        assert!(
+            format!("{module:?}")
+                .contains("Option ? requires an owned Option operand and Option return")
+        );
+        check_rust_execution_cases(&[(false, source)]);
+    };
+    shared_option_probe!(
+        refuse,
+        #[derive(Clone)]
+        struct Row {
+            bytes: Vec<i64>,
+        },
+        fn read(input: &Option<Row>) -> Option<i64> {
+            let row = input.clone()?;
+            Some(row.bytes[0])
+        },
+        fn main() -> i64 {
+            let original = Some(Row { bytes: vec![42i64] });
+            read(&original).unwrap_or(1)
+        }
+    );
+}
+
 #[test]
 fn rust_option_try_rejects_bare_shared_slice_options() {
     check_rust_execution_cases(&[(

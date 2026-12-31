@@ -1506,12 +1506,12 @@ impl Lowering<'_> {
             };
             match &mut stmt {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
-                    // In `xs.first()?.as_ref()?` the inner try is a block.
+                    // In `xs.first()?.as_ref()?` or `xs.first()?.clone()?` the inner try is a block.
                     // Resolve it once, before projecting the shared Option.
                     if returns_option
                         && matches!(statements.as_slice(), [Stmt::Propagate, ..])
                         && let Expr::Call { callee, args } = value
-                        && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_ref"))
+                        && matches!(callee.as_ref(), Expr::Ident(name) if matches!(crate::core_ir::receiver_name(name), Some("as_ref" | "clone")))
                         && let [place] = args.as_mut_slice()
                         && matches!(place, Expr::Block { body, .. } if matches!(body.as_slice(), [Stmt::Let(..), Stmt::Propagate]))
                     {
@@ -1568,8 +1568,42 @@ impl Lowering<'_> {
                     {
                         statements.next();
                         // Only a stable shared place can be projected twice.
-                        // Test its tag before taking the payload's address.
+                        // Test its tag before borrowing or cloning the payload.
                         let mut view = None;
+                        let mut cloned = None;
+                        if let Some([place @ Expr::Ident(id)]) = method_args(value, "clone")
+                            && let Some(Carrier::Borrowed {
+                                payload,
+                                mutable: false,
+                            }) = locals.get(id)
+                        {
+                            let source = Expr::Field {
+                                base: Box::new(place.clone()),
+                                name: "value".into(),
+                            };
+                            cloned = match payload {
+                                Typ::String => Some(Expr::Call {
+                                    callee: Box::new(Expr::Ident(
+                                        crate::core_ir::rust_arrays::SLICE_FROM.into(),
+                                    )),
+                                    args: vec![source, Expr::IntLit(0)],
+                                }),
+                                Typ::Vector(item) if crate::core_ir::rust_arrays::scalar(item) => {
+                                    Some(Expr::Unary {
+                                        op: "vector-clone".into(),
+                                        expr: Box::new(source),
+                                    })
+                                }
+                                scalar if crate::core_ir::rust_arrays::scalar(scalar) => {
+                                    Some(source)
+                                }
+                                _ => None,
+                            };
+                            if cloned.is_some() {
+                                view = Some(place.clone());
+                                carrier = Carrier::Owned(Some(payload.clone()));
+                            }
+                        }
                         if let Some([place]) = method_args(value, "as_ref")
                             && let Some(payload) = (match place {
                                 Expr::Field { base, name } if matches!(base.as_ref(), Expr::Ident(id) if id == "self") => {
@@ -1604,7 +1638,9 @@ impl Lowering<'_> {
                                 ),
                                 name: name.into(),
                             };
-                            if view.is_some() {
+                            if let Some(copy) = cloned {
+                                *value = copy;
+                            } else if view.is_some() {
                                 *value = Expr::Unary {
                                     op: rust_references::SHARED_VALUE.into(),
                                     expr: Box::new(Expr::Call {
