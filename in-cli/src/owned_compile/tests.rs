@@ -452,6 +452,7 @@ fn rust_text_scrutinee_bindings_borrow_fields_and_match_results() {
 // Diagnostic only: prints how the compiler shapes these programs.
 #[test]
 fn probe_match_shapes() {
+    let mut shapes = Vec::new();
     for source in [
         r#"fn main()->i64{let mut s=String::from("ab");let v=match s.as_str(){""=>return 0,t=>t};s=String::from("x");v.len() as i64+40}"#,
         r#"fn make()->String{String::from("ab")}
@@ -491,8 +492,9 @@ fn probe_match_shapes() {
                 break;
             }
         }
-        panic!("SHAPE {short}");
+        shapes.push(short);
     }
+    panic!("SHAPE {}", shapes.join("\nSHAPE "));
 }
 
 #[test]
