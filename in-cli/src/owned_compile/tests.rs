@@ -20378,3 +20378,172 @@ fn rust_conversions_distinguish_owned_nontrait_imports_from_competing_traits() {
         ),
     ]);
 }
+
+#[test]
+fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod keys { pub const RIGHT: &str = "π"; }
+               use keys::RIGHT as SECOND;
+               const FIRST: &str = "a";
+               fn score(s: &str) -> i64 {
+                   match s { FIRST | SECOND => 20, "ab" => 2, _ => 0 }
+               }
+               fn main() -> i64 { score("a") + score("π") + score("ab") + score("other") }"#,
+        ),
+        (
+            false,
+            r#"mod keys { const HIDDEN: &str = "no"; }
+               use keys::HIDDEN as KEY;
+               fn main() -> i64 { match "other" { KEY => 42, _ => 0 } }"#,
+        ),
+        (
+            true,
+            r#"mod keys { pub const K: &str = "a\x7cb"; }
+               mod alias { pub use crate::keys::K as LABEL; }
+               use alias::LABEL as KEY;
+               fn score(s:&str)->i64 { let n:i64; match s { KEY => n=40, "a" => n=2, _ => n=0 } n }
+               fn main()->i64 { score("a|b") + score("a") + score("a|c") }"#,
+        ),
+        (
+            false,
+            r#"mod keys { pub const K: &str = "x"; }
+               mod alias { use crate::keys::K; }
+               use alias::K;
+               fn main()->i64 { match "other" { K => 42, _ => 7 } }"#,
+        ),
+        (
+            false,
+            r#"const K:&str="x"tag; fn main()->i64 { match "x" { K => 42, _ => 7 } }"#,
+        ),
+        (
+            false,
+            r#"const K:&str="x"; fn main()->i64 { match String::from("x") { K => 42, _ => 7 } }"#,
+        ),
+        (
+            false,
+            r#"const K:&str="x"; fn main()->i64 { let s=String::from("x");
+               let n:i64; match s { K => n=42, _ => n=7 } n }"#,
+        ),
+        (
+            true,
+            "fn main()->i64{let mut calls=0;let n=11i64;(match n{11|11 if {calls+=1;calls==2}=>40,_=>5})+calls}",
+        ),
+        (
+            true,
+            "enum E{L(i64,i64),R(i64,i64),End}fn read(e:E)->i64{match e{E::End=>5,E::L(x,_)|E::R(_,x)=>x}}fn main()->i64{read(E::L(13,7))+read(E::R(8,29))}",
+        ),
+        (
+            false,
+            "enum E{L(i64),R(u8)}fn main()->i64{match E::L(13){E::L(x)|E::R(x)=>42,_=>9}}",
+        ),
+        (
+            false,
+            "enum E{L(i64),R(i64),End}fn main()->i64{match E::R(42){E::L(x)|E::R(x) if x>7=>x,E::End=>9}}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_format_captures_read_text_and_unsigned_indices() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main()->i64{
+                   let mut text="old";
+                   let out=format!("{text}{}", { text="new"; "!" });
+                   if out=="new!" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"const PREFIX:&str="array-copy:";
+               fn operation(count:usize)->String{format!("{PREFIX}{count}")}
+               fn main()->i64{
+                   if operation(42)=="array-copy:42" && operation(usize::MAX)=="array-copy:18446744073709551615" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn describe(s:String,n:usize)->i64{
+                   let text=format!("λ{{{s}}}:{}:{s}",n);
+                   if text=="λ{ok}:7:ok" && s=="ok" {42}else{0}
+               }
+               fn main()->i64{describe(String::from("ok"),7)}"#,
+        ),
+        (
+            true,
+            r#"fn decimal(n:i64,id:u32,big:u64)->String{format!("INT64_C({n}):{id}:{big}")}
+               fn main()->i64{
+                   if decimal(i64::MIN,u32::MAX,u64::MAX)=="INT64_C(-9223372036854775808):4294967295:18446744073709551615"
+                       && decimal(0,0,0)=="INT64_C(0):0:0"{42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let mut n=1i64;
+                   let text=format!("{}:{}",{n+=1;n},{n*=10;n});
+                   if text=="2:20" && n==20 {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{
+                   macro_rules! format { ($s:expr) => { String::from("macro") }; }
+                   let s="ordinary"; if format!("{s}")=="macro" {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"use core::stringify as format;
+               fn main()->i64{let x=42usize;let _=format!("{x}");42}"#,
+        ),
+        (false, r#"fn main()->i64{let text=format!("{missing}");42}"#),
+        (false, r#"fn main()->i64{let text=format!("broken {");42}"#),
+        (
+            false,
+            r#"fn main()->i64{let n=42usize;let text=format!("{n}"tag);if text=="42"{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn describe(hash:u64,n:usize)->String{format!("{hash:016x}:{n:04x}:{:x}",u64::MAX)}
+               fn main()->i64{
+                   if describe(42,2)=="000000000000002a:0002:ffffffffffffffff"{42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let mut n=0x122u32;
+                   let text=format!("{:02x}:{:x}:{}",{n+=1;n},0u8,7usize);
+                   if text=="123:0:7" && n==0x123 {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n="hi";let text=format!("{n:x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=-1i64;let text=format!("{n:x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=1u32;let text=format!("{n:#x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=1usize;let text=format!("{n:0n$x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=1u32;let text=format!("{n:065536x}");42}"#,
+        ),
+        (
+            false,
+            r#"struct String{n:usize}fn main()->i64{let x=String{n:1};let s=format!("{x}");42}"#,
+        ),
+    ]);
+}

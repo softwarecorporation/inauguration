@@ -7478,6 +7478,75 @@ fn leaf() -> Result<i64, i64> { return Err(4); }
 fn main() -> Result<i64, i64> {
     let value: i64 = leaf()?;
     return Ok(value + 1);
+
+    #[test]
+    fn string_constant_patterns_resolve_in_declaration_scope_and_never_bind() {
+        use crate::core_ir::MatchPattern;
+        let source = r#"
+            mod keys { pub const RIGHT: &'static str = "r\x7c\""; }
+            use keys::RIGHT as B;
+            const A: &str = "outside";
+            fn score(s: &str) -> i64 {
+                const A: &str = "left";
+                let n: i64;
+                match s { A | B => n = 2, "outside" => n = 5, other => n = 7 }
+                n
+            }
+        "#;
+        let module = parse_rust_source(source).unwrap();
+        crate::core_ir_verifier::check_definite_initialization(&module).unwrap();
+        let arms = module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Function { name, body, .. } if name == "score" => {
+                    body.iter().find_map(|stmt| match stmt {
+                        Stmt::Match { arms, .. } => Some(arms),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            arms.iter()
+                .map(|arm| MatchPattern::parse(&arm.pattern).unwrap())
+                .collect::<Vec<_>>(),
+            [
+                MatchPattern::StringPat("left".into()),
+                MatchPattern::StringPat("r|\"".into()),
+                MatchPattern::StringPat("outside".into()),
+                MatchPattern::IdentPat("other".into())
+            ]
+        );
+        let missing = parse_rust_source(&source.replace("other => n = 7", "_ => {}")).unwrap();
+        let error = crate::core_ir_verifier::check_definite_initialization(&missing).unwrap_err();
+        assert!(error.contains("before assignment"), "{error}");
+    }
+
+    #[test]
+    fn string_constant_patterns_refuse_unproven_values_instead_of_binding() {
+        for declarations in [
+            r#"const SOURCE: &str = "x"; const KEY: &str = SOURCE;"#,
+            r#"mod keys { type str = u32; pub const KEY: &str = "x"; } use keys::KEY;"#,
+            r#"mod keys { const HIDDEN: &str = "x"; } use keys::HIDDEN as KEY;"#,
+            r#"mod a { pub const KEY: &str = "x"; } mod b { pub const KEY: &str = "x"; } use a::*; use b::*;"#,
+        ] {
+            let source = format!(
+                "{declarations} fn score(s: &str) -> i64 {{
+                let n: i64; match s {{ KEY => n = 2, _ => n = 7 }} n
+            }}"
+            );
+            let module = parse_rust_source(&source).unwrap();
+            let errors = crate::core_ir_verifier::initialization_errors_by_function(&module.decls);
+            assert!(
+                errors
+                    .get("score")
+                    .is_some_and(|error| error.contains("match pattern")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
 }
 "#,
         )
