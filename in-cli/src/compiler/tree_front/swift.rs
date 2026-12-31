@@ -87,7 +87,7 @@ fn norm_swift_type(raw: &str) -> Typ {
         "Bool" => Typ::Bool,
         "Float" | "Double" | "Float32" | "Float64" | "CGFloat" => Typ::Float,
         "Void" | "()" => Typ::Void,
-        other => Typ::Named(other.to_string()),
+        other => Typ::Named(value::identifier(other).to_string()),
     }
 }
 
@@ -180,6 +180,32 @@ mod tests {
         let f = "func f(_ self: Int) -> Int { self + 1 }";
         parse(&format!("{src}\n{f}")).unwrap();
         assert!(parse(&format!("struct Op {{ {f} }}")).is_err());
+    }
+
+    #[test]
+    fn swift_escaped_types_match_their_declarations() {
+        let src = r#"
+            struct Op { let n: Int; func copy() -> Op { self } }
+            func read(_ x: Op) -> Int { x.n }
+        "#;
+        let plain = parse(src).unwrap();
+        assert_eq!(parse(&src.replace("Op", "`Op`")).unwrap(), plain);
+        let named = parse(&src.replace("Op", "`Int`")).unwrap();
+        assert!(named.iter().any(|decl| matches!(decl,
+            Decl::Function { ret: Typ::Named(name), .. } if name == "Int"
+        )));
+    }
+
+    #[test]
+    fn swift_escaped_underscores_cannot_alias_discards() {
+        let src = "struct Op { func read(_ n: Int) -> Int { let _ = 7\nreturn n } }";
+        parse(src).unwrap();
+        let escaped = src.replace("return n", "return `_`");
+        assert!(parse(&escaped.replace("_ n:", "_ `_`:")).is_err());
+        assert!(parse(&escaped.replace("let _", "let `_` = n\nlet _")).is_err());
+        let field = escaped.replace("struct Op {", "struct Op { let `_`: Int;");
+        let explicit = field.replace("return `_`", "return self.`_`");
+        assert_eq!(parse(&field).unwrap(), parse(&explicit).unwrap());
     }
 
     #[test]

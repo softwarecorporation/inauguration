@@ -15,7 +15,7 @@ fn field<'a>(src: &'a [u8], n: Node<'a>, key: &str) -> Option<&'a str> {
     Some(node_txt(src, n.child_by_field_name(key)?))
 }
 
-fn identifier(text: &str) -> &str {
+pub(super) fn identifier(text: &str) -> &str {
     text.trim_matches('`')
 }
 
@@ -144,8 +144,12 @@ struct Function<'a> {
 
 impl Function<'_> {
     fn binding<'a>(&self, text: &'a str) -> Option<&'a str> {
-        // Only methods reserve `self` for the implicit receiver.
         let name = identifier(text);
+        // An escaped underscore names a value, unlike the discard pattern.
+        if name == "_" && text != "_" {
+            return None;
+        }
+        // Only methods reserve `self` for the implicit receiver.
         (self.owner.is_none() || name != "self").then_some(name)
     }
 
@@ -363,7 +367,9 @@ impl Module<'_> {
                         Expr::Ident(id) => locals.get(id)?.clone(),
                         _ => Typ::Int,
                     };
-                    locals.insert(name.into(), ty.clone());
+                    if name != "_" {
+                        locals.insert(name.into(), ty.clone());
+                    }
                     Stmt::Let(name.into(), Some(ty), value)
                 }
                 "control_transfer_statement" if node_txt(src, stmt).starts_with("return") => {
