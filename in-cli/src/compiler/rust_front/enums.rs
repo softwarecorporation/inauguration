@@ -1,5 +1,6 @@
 //! Source-owned enum constructors and discriminant patterns.
 use super::*;
+use crate::core_ir::rust_options;
 use type_aliases::VariantUse;
 
 pub(super) fn zero(typ: &Typ) -> Option<Expr> {
@@ -25,11 +26,19 @@ pub(super) fn zero(typ: &Typ) -> Option<Expr> {
 // Only scalar leaves can pad this inner record; never follow a recursive edge.
 fn enum_padding(field: &syn::Field, typ: &Typ) -> Option<Expr> {
     let Typ::Named(name) = typ else { return None };
+    if type_aliases::attrs_presence(&field.attrs) != type_aliases::Presence::Active {
+        return None;
+    }
+    let source = type_aliases::source_signature_type(&field.ty).ok()?;
+    if let Some(payload) = rust_options::payload(name) {
+        if collections::storage(&source).as_ref() != Some(typ) {
+            return None;
+        }
+        return Some(rust_options::value(name.clone(), false, zero(&payload)?));
+    }
     let (frame, declared) = type_aliases::enum_declaration(name)?;
     let identity = name.strip_prefix("crate::").unwrap_or(name);
-    if type_aliases::source_signature_type(&field.ty).ok()?
-        != crate::core_ir::source_types::nominal(identity)
-        || type_aliases::attrs_presence(&field.attrs) != type_aliases::Presence::Active
+    if source != crate::core_ir::source_types::nominal(identity)
         || !frame.source_is_active()
         || type_aliases::attrs_presence(&declared.item.attrs) != type_aliases::Presence::Active
         || !declared.item.generics.params.is_empty()
@@ -456,22 +465,28 @@ pub(super) fn record_value(
     let mut bindings = HashMap::new();
     for (index, field) in value.fields.iter().enumerate() {
         let name = compact_rust_tokens(&field.member);
-        let temporary = format!("#enum-field-{index}");
-        if bindings.insert(name, temporary.clone()).is_some() {
+        let input = lower_expr_with_types(&field.expr, locals);
+        // None has no effects and needs the constructor parameter's type.
+        // Stage every other field in source order before reordering arguments.
+        let argument = if matches!(&input, Expr::Call { callee, args } if args.is_empty()
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::NONE))
+        {
+            input
+        } else {
+            let temporary = format!("#enum-field-{index}");
+            body.push(Stmt::Let(temporary.clone(), None, input));
+            Expr::Ident(temporary)
+        };
+        if bindings.insert(name, argument).is_some() {
             return Some(failure());
         }
-        body.push(Stmt::Let(
-            temporary,
-            None,
-            lower_expr_with_types(&field.expr, locals),
-        ));
     }
     let args = fields
         .named
         .iter()
         .map(|field| {
             let name = field.ident.as_ref()?.to_string();
-            Some(Expr::Ident(bindings.get(&name)?.clone()))
+            bindings.remove(&name)
         })
         .collect::<Option<Vec<_>>>();
     let Some(args) = args else {

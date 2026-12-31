@@ -259,6 +259,34 @@ fn rust_fieldless_matches_cover_only_active_unguarded_variants_of_one_enum() {
 }
 
 #[test]
+fn rust_enum_option_fields_preserve_typed_none_and_inactive_slots() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Item { Text(Option<String>), Empty }
+               fn text(skip: bool) -> Option<String> {
+                   if skip { return None; }
+                   Some("ok".to_string())
+               }
+               fn score(item: Item) -> i64 {
+                   match item {
+                       Item::Text(s) => if s.is_none() { 17 } else { 20 },
+                       Item::Empty => 5,
+                   }
+               }
+               fn main() -> i64 {
+                   score(Item::Text(text(true))) + score(Item::Text(text(false))) + score(Item::Empty)
+               }"#,
+        ),
+        (
+            false,
+            r#"enum Item { Build { text: Option<String>, code: i64 } }
+               fn main() -> i64 { let item = Item::Build { code: None, text: None }; 42 }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
     for (pattern, value) in [
         ("E::U(op)", r#"E::U("two".to_string())"#),
