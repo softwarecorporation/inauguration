@@ -63,6 +63,16 @@ fn polyglot_hare_inline_integer_returns() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_php_incomplete_expressions() {
+    check_diagnostic(
+        "stored.php",
+        "<?php function answer(): int { $fn = function () { return 42; }; return $fn(); }",
+        "#unsupported-syntax:expression_statement",
+    );
+    check_diagnostic(
+        "plain.php",
+        "<?php function answer(): int { return match (7) { 7 => 42, default => 3 }; }",
+        "#unsupported-syntax:return_statement",
+    );
     check_refused(
         "match.php",
         "<?php function answer(): int { return match (7) { 7 => 9223372036854775807 + 1 - 9223372036854775807, default => 3 }; }",
@@ -331,6 +341,22 @@ fn polyglot_go_refused_composite_argument() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_go_composite_element_types() {
+    // Go gives 0, not 256. Until the read carries uint8 through arithmetic,
+    // refuse instead of performing the addition at machine width.
+    check_diagnostic(
+        "wrap-element.go",
+        "package main\nfunc answer() uint8 { a := []uint8{255}; return a[0] + 1 }\n",
+        "narrow Go collection element arithmetic",
+    );
+    check_refused(
+        "element-local.go",
+        "package main\nfunc answer() int8 { a := [1]int8{127}; n := a[0]; return n + 1 }\n",
+    );
+    check_integer_answers(&[(
+        "direct-element.go",
+        "package main\nfunc answer() uint8 { a := []uint8{255}; return a[0] }\n",
+        255,
+    )]);
     check_refused(
         "type.go",
         "package main\nfunc answer() int { a := []string{7}; return len(a) }\n",
@@ -702,6 +728,18 @@ fn polyglot_java_conditional_values() {
             6,
         ),
     ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_ocaml_operator_boundaries() {
+    check_diagnostic(
+        "operator.ml",
+        "let answer () = 1--2\n",
+        "OCaml infix operator",
+    );
+    check_refused("nested.ml", "let answer () = 4 * (1--2)\n");
+    check_integer_answers(&[("subtract.ml", "let answer () = 1 - -2\n", 3)]);
 }
 
 #[cfg(feature = "parse-extended")]
@@ -1428,6 +1466,23 @@ func answer() -> Int {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_abstract_receiver() {
+    let (ok, report) = polyglot_report(
+        "abstract.kt",
+        "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("abstract Kotlin class: Counter"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn scalar_compound_assignments_keep_the_previous_value() {
     let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -1535,6 +1590,24 @@ fn c_family_ascii_character_literals_preserve_values() {
         assert_eq!(report["eval_result"]["Int"], 80, "{file}: {report}");
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_compound_width() {
+    for decl in ["var x: Int", "var x"] {
+        let (ok, report) = polyglot_report(
+            "wrap.kt",
+            &format!("fun answer(): Int {{ {decl} = 2147483647; x += 1; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], -2147483648_i64);
+    }
+    let (ok, report) = polyglot_report(
+        "long.kt",
+        "fun answer(): Long { var x: Long = 2147483647; x += 1; return x }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
 }
 
 #[test]
