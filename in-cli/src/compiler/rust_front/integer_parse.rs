@@ -3,7 +3,8 @@ use super::*;
 
 pub(super) const U64_PARSE: &str = "#rust-parse-u64";
 pub(super) const USIZE_OPTION: &str = "#rust-parse-usize-option";
-pub(super) const USIZE_TEXT: &str = "#rust-format-usize";
+pub(crate) const USIZE_TEXT: &str = "#rust-format-usize";
+pub(crate) const USIZE_HEX: &str = "#rust-format-usize-hex";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
 pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
 pub(crate) const REPLACE: &str = "#rust-str-replace";
@@ -76,6 +77,7 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut needed = false;
     let mut parse_index = false;
     let mut format_index = false;
+    let mut format_hex = false;
     let mut split = false;
     let mut replace = false;
     let mut first_line = false;
@@ -84,7 +86,9 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
         if let Expr::Ident(name) = expr {
             needed |= name == U64_PARSE;
             parse_index |= name == USIZE_OPTION;
-            format_index |= name == USIZE_TEXT;
+            // The type checker can select the unsigned helper after this scan.
+            format_index |= name == USIZE_TEXT || name == FORMAT_VALUE;
+            format_hex |= name == FORMAT_HEX;
             replace |= crate::core_ir::receiver_name(name) == Some("replace");
             split |= matches!(
                 crate::core_ir::receiver_name(name)
@@ -221,6 +225,29 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
             if value <= isize::MAX as usize { return __in_format_signed(value as isize); }
             __in_str_concat(__in_format_signed((value / 10) as isize),
                             __in_format_signed((value % 10) as isize))
+        }
+        "#,
+        )?;
+    }
+    if format_hex {
+        add_helper(
+            module,
+            USIZE_HEX,
+            r#"
+        fn format_hex(value: usize, width: usize) -> String {
+            let digits = "0123456789abcdef";
+            let mut result = "".to_string();
+            let mut remaining = value;
+            while remaining != 0 || result.len() == 0 {
+                let i = remaining % 16;
+                result = __in_str_concat(&digits[i..i+1], result);
+                remaining = remaining / 16;
+            }
+            if width <= result.len() { return result; }
+            let needed = width - result.len();
+            let mut zeros = "0".to_string();
+            while zeros.len() < needed { zeros = __in_str_concat(&zeros, &zeros); }
+            __in_str_concat(&zeros[..needed], result)
         }
         "#,
         )?;

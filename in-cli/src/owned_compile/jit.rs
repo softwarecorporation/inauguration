@@ -155,6 +155,20 @@ pub(crate) fn resolve_module_dependencies_with_bindings(
     crate::lower_core::desugar_module(&mut validation);
     if let Some(entry) = entry {
         validation = super::native::native_entry_module(&validation, entry);
+        // Import only the functions selected for validation. Otherwise the caller's
+        // verifier sees unrelated Rust bodies that dependency resolution skipped.
+        let reachable: std::collections::HashSet<_> = validation
+            .decls
+            .iter()
+            .filter_map(|decl| match decl {
+                Decl::Function { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        normalized.decls.retain(|decl| match decl {
+            Decl::Function { name, .. } => reachable.contains(name.as_str()),
+            _ => true,
+        });
     }
     for decl in &mut validation.decls {
         match decl {

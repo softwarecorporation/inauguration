@@ -1172,6 +1172,9 @@ fn collect_strings_from_expr(expr: &Expr, out: &mut Vec<String>) {
         Expr::MatchValue { scrutinee, arms } => {
             collect_strings_from_expr(scrutinee, out);
             for arm in arms {
+                if let Some(value) = parse_string_match_pattern(&arm.pattern) {
+                    out.push(value);
+                }
                 if let Some(guard) = &arm.guard {
                     collect_strings_from_expr(guard, out);
                 }
@@ -1271,6 +1274,9 @@ fn collect_strings_from_stmt(stmt: &Stmt, out: &mut Vec<String>) {
             for arm in arms {
                 if let Some(value) = parse_string_match_pattern(&arm.pattern) {
                     out.push(value);
+                }
+                if let Some(guard) = &arm.guard {
+                    collect_strings_from_expr(guard, out);
                 }
                 for s in &arm.body {
                     collect_strings_from_stmt(s, out);
@@ -5864,33 +5870,23 @@ fn lower_unary_expr(
     if let Some(count) = crate::core_ir::array_copy::count(op) {
         return lower_array_copy(emitter, ctx, target_reg, expr, count, pending_calls);
     }
-    if op == "vector-clone"
-        && !matches!(scalar_expr_type(expr, ctx), Some(Typ::Vector(item)) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
-    {
-        return Err("x86_64-lower: vector clone requires scalar vector elements".into());
+    if op == "vector-clone" {
+        if !matches!(scalar_expr_type(expr, ctx), Some(Typ::Vector(item)) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
+        {
+            return Err("x86_64-lower: vector clone requires scalar vector elements".into());
+        }
+        // Cloning a scalar vector copies its live words, not its spare capacity.
+        return lower_shared_slice(
+            emitter,
+            ctx,
+            target_reg,
+            std::slice::from_ref(expr),
+            crate::core_ir::rust_arrays::TO_VEC,
+            pending_calls,
+        );
     }
     lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
     match op {
-        "vector-clone" => {
-            if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
-                return Err("x86_64-lower: vector clone requires the 64-bit JIT runtime".into());
-            }
-            emitter.emit_insns(&x86_64::mov_r_m(RDX, RAX, 0));
-            emitter.emit_insns(&x86_64::mov_rr(RSI, RAX));
-            emitter.emit_insns(&x86_64::add_rmi8(RSI, 16));
-            emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
-            emitter.emit_insns(&x86_64::load_i64(
-                RAX,
-                crate::jit_runtime::clone_array as *const () as i64,
-            ));
-            emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
-            emitter.emit_insns(&x86_64::load_i64(10, -16));
-            emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
-            emitter.emit_insns(&x86_64::sub_rsp_i8(16));
-            emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-            emitter.emit_insns(&[0xFF, 0xD0]);
-            emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
-        }
         "float-cast-f32" | "float-cast-f64" => {
             if scalar_expr_type(expr, ctx) != Some(Typ::Float) {
                 return Err("x86_64-lower: floating width cast needs Float".into());
