@@ -4381,12 +4381,31 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
 #[test]
 fn rust_optional_shared_slice_preserves_alias_element_widths() {
     check_rust_execution_cases(&[
+        // Only AArch64 supports slice headers in record fields.
         #[cfg(target_arch = "aarch64")]
         (
             true,
             "type Item = Option<i64>;
             fn score(resolved: Option<&[Item]>) -> i64 {
-                match resolved { Some(items) => items.len() as i64 + 40, None => 9 }
+                match resolved { Some(items) => items.len() as i64 + 2, None => 4 }
+            }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { score(None) * 10 + read(&[]) }",
+        ),
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "type Item = Option<i64>;
+            fn score(resolved: Option<&[Item]>) -> i64 {
+                match resolved {
+                    Some(items) => {
+                        if items.len() != 2 { return 8; }
+                        let first = match items[0] { Some(n) => n, None => 0 };
+                        let second = match items[1] { Some(n) => n, None => 0 };
+                        if first == 19 && second == 23 { first + second } else { 7 }
+                    }
+                    None => 9,
+                }
             }
             fn read(items: &[Item]) -> i64 { score(Some(items)) }
             fn main() -> i64 { read(&[Some(19i64), Some(23i64)]) }",
