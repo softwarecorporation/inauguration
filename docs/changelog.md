@@ -4,21 +4,57 @@ Release notes for **inauguration** — the `in` CLI, the crates.io crate `inaugu
 
 **Install**
 
-```bash
-cargo install inauguration
-# or, from a checkout:
-./install.sh
-```
+Choose one source (versions as of 2026-12-30):
 
-Prebuilt tarballs (Linux x86_64, macOS aarch64) and SHA-256 sidecars: [GitHub Releases](https://github.com/softwarecorporation/inauguration/releases).
+- [GitHub Releases](https://github.com/softwarecorporation/inauguration/releases) (v0.9.322): prebuilt tarballs for Linux x86_64 and macOS ARM64 with SHA-256 sidecars.
+- Homebrew (v0.9.322): `brew install softwarecorporation/tap/inauguration`
+- crates.io (0.9.11): `cargo install inauguration --locked`
+- Local checkout (`main` is at 0.9.323, unreleased): run `cargo install --path in-cli --locked` or `./install.sh` from the repository root.
+
+Check the version on your PATH with `env in --version`. Use `env in` because `in` is a shell keyword.
 
 This page is written for humans and coding agents. Each version lists *why it mattered*, not every commit. Git history remains authoritative for drive-by tests and refactors.
 
 ---
 
+## 0.9.322 — 2026-10-30
+
+[Published GitHub release v0.9.322](https://github.com/softwarecorporation/inauguration/releases/tag/v0.9.322)
+provides macOS ARM64 and Linux x86_64 binaries with SHA-256 sidecars.
+The Homebrew formula `softwarecorporation/tap/inauguration` builds this tagged source with
+`--locked`. Its Linux source install, formula test, and installed version check
+passed. The release checks did not verify macOS source installation.
+
+The tagged source passed all 119 conformance cases on both release platforms.
+Packaging checks verified the archive checksum, contents, version, and a fresh
+native executable that exited 42. These checks do not prove self-hosting or
+complete language support.
+
+### Known limitations in v0.9.322
+
+- The tagged compiler cannot compile its complete Rust source and dependencies.
+  Self-hosting stops at the unresolved `ToTokens` trait constraint in
+  `compact_rust_tokens<syn::Path>`. An entry-less `jit-ir-only` success report
+  does not prove native compilation.
+- In v0.9.322, `compile --json` can report `success: false` while exiting with status 0,
+  including an explicit-main compile failure. Automation must check `success`,
+  the fresh requested artifact, and the executable itself when execution matters.
+- The published `x86_64-unknown-linux-gnu` binary has mandatory glibc 2.34
+  symbol-version requirements. It cannot load on glibc below 2.34. This floor
+  does not guarantee compatibility with every newer Linux distribution.
+  Missing weak `GLIBC_2.39` versions for optional `pidfd_spawnp` and
+  `pidfd_getpid` imports produce benign warnings on glibc 2.36.
+
+The binary's glibc floor does not describe Homebrew source builds, which use
+the installation environment's toolchain and libraries. See the
+[release notes](https://github.com/softwarecorporation/inauguration/releases/tag/v0.9.322)
+for the release checks and included compiler fixes.
+
+---
+
 ## 0.9.8 — 2026-09-16
 
-**Current crates.io and GitHub release.** Tag `v0.9.8`.
+Published as tag `v0.9.8`. The notes below describe that historical release.
 
 This is the first public ship after a long stretch of compiler work on `master` that never made it into 0.9.6 (July). Treat 0.9.8 as the real 0.9-line feature drop.
 
@@ -247,5 +283,3 @@ Native/vector work in this era (0.7.4–0.7.10), still relevant:
 ## Older than 0.7.4
 
 Tags `v0.7.3` … `v0.7.0` and earlier exist on GitHub for archaeology. The public site and crates.io story starts in practice at **0.7.4** (docs + tsc.hk) and **0.9.0** (Thumb + 0.9 crate line).
-
-Prefer **0.9.8** for current `in`.
