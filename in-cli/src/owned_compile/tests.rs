@@ -4891,6 +4891,28 @@ fn rust_format_survives_standard_thread_local_and_same_named_function() {
 }
 
 #[test]
+fn rust_format_path_cannot_escape_through_second_reference() {
+    let source = r#"use std::path::Path;
+        fn path()->&'static Path {
+            let s = String::from("local");
+            let p = Path::new(&s);
+            let outer = &p;
+            *outer
+        }"#;
+    let parsed = crate::compiler::rust_front::parse_rust_artifact_source(source, "paths").unwrap();
+    let module = crate::typecheck::normalize_module(
+        crate::parser_registry::ParserId::Rust,
+        &parsed.semantic,
+    );
+    let contracts = crate::core_ir_verifier::check_execution_contracts(&module);
+    assert!(
+        contracts.is_err_and(|reason| reason.contains("reference to local storage")),
+        "{source}: {:?}",
+        module.decls
+    );
+}
+
+#[test]
 fn rust_format_path_requires_proven_borrowed_text() {
     check_rust_execution_cases(&[
         (
