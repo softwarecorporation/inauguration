@@ -580,6 +580,18 @@ fn rust_copy_last_raw_shadow() {
 }
 
 #[test]
+fn rust_copy_last_repeated_parameter() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,i64)>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_uncertain_lifetime() {
     crate::compiler::rust_front::parse_rust_source(
         "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
