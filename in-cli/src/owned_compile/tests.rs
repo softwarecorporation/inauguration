@@ -552,7 +552,7 @@ fn rust_copy_cfg_unrelated_primitive_import() {
 #[test]
 fn rust_copy_cfg_inactive_primitive_import() {
     crate::compiler::rust_front::parse_rust_source(
-        "extern crate self as core; #[cfg(any())] use core::primitive::u8;",
+        "extern crate self as core; #[cfg(any())] use core::primitive::u8; pub fn probe() {}",
     )
     .unwrap();
 }
