@@ -175,9 +175,9 @@ impl State<'_> {
                 }
             }
             // Moving a field ends the borrows of that field.
-            Expr::Field { .. } if state.moving_calls.is_some() => {
+            Expr::Field { .. } if self.moving_calls.is_some() => {
                 if let Some((root, field)) = borrowed_place(value) {
-                    state.access(root, field, true);
+                    self.access(root, field, true);
                 }
             }
             Expr::Ident(source)
