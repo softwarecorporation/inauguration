@@ -400,17 +400,29 @@ fn copy_declaration<'a>(file: &'a syn::File, owner: &str) -> Option<CopyDeclarat
 }
 
 fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg_attr")
-            || attr.path().is_ident("derive")
-                && attr
-                    .parse_args_with(DeriveList::parse_terminated)
-                    .is_ok_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|path| path.segments.last().is_some_and(|s| s.ident == name))
-                    })
-    })
+    // Unknown conditions can defer a missing-impl diagnostic, never prove a use.
+    fn applies(meta: &syn::Meta, name: &str) -> bool {
+        let syn::Meta::List(list) = meta else {
+            return false;
+        };
+        if list.path.is_ident("cfg_attr") {
+            return type_aliases::meta_arguments(list).is_some_and(|args| {
+                args.split_first().is_some_and(|(condition, attrs)| {
+                    type_aliases::cfg_predicate(condition) != type_aliases::Presence::Inactive
+                        && attrs.iter().any(|attr| applies(attr, name))
+                })
+            });
+        }
+        list.path.is_ident("derive")
+            && list
+                .parse_args_with(DeriveList::parse_terminated)
+                .is_ok_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|path| path.segments.last().is_some_and(|s| s.ident == name))
+                })
+    }
+    attrs.iter().any(|attr| applies(&attr.meta, name))
 }
 
 impl CopyObligations {
