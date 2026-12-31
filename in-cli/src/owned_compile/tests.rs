@@ -4561,6 +4561,56 @@ fn rust_borrowed_text_consumers_require_the_source_result_destination() {
 }
 
 #[test]
+fn rust_match_block_imported_result_discards_only_checked_errors() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod util { pub fn read() -> Result<i64, u8> { Ok(42) } }
+               fn main() -> i64 {
+                   use crate::util::read as load;
+                   match load() { Ok(n) => n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"enum Error { Message(String) }
+               type Result<T> = std::result::Result<T, Error>;
+               mod util {
+                   use crate::{Error, Result};
+                   use std::path::PathBuf;
+                   pub(crate) fn workspace_root(start: Option<PathBuf>) -> Result<PathBuf> {
+                       let Some(path) = start else { return Err(Error::Message("missing".to_string())); };
+                       Ok(path)
+                   }
+               }
+               fn main() -> i64 {
+                   use crate::util::workspace_root;
+                   let start: Option<std::path::PathBuf> = None;
+                   match workspace_root(start) { Ok(_root) => 0, Err(_) => 42 }
+               }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Missing }
+               fn read(fail: bool) -> Result<std::path::PathBuf, Error> {
+                   if fail { return Err(3u8); }
+                   Err(Error::Missing)
+               }
+               fn main() -> i64 { match read(false) { Ok(_) => 0, Err(_) => 42 } }"#,
+        ),
+        (
+            false,
+            r#"mod util { pub fn read() -> i64 { 42 } }
+               fn read() -> Result<i64, u8> { Ok(42) }
+               fn main() -> i64 {
+                   use crate::util::read;
+                   match read() { Ok(n) => n, Err(_) => 0 }
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_path() {
     check_rust_execution_cases(&[
         (

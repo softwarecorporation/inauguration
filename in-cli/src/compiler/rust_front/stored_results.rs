@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const CAPTURE: &str = "#rust-capture-result:";
-pub(super) const CAPTURE_DISCARD_ERR: &str = "#rust-capture-result-discard-err:";
+pub(super) const CAPTURE_DISCARD_ERR: &str = "#rust-capture-result-discard-err";
 const OK: &str = "#rust-stored-ok";
 const ERR: &str = "#rust-stored-err";
 const MATCHED: &str = "#rust-matched-result";
@@ -164,14 +164,14 @@ pub(super) fn matched(
     let err_name = if left_ok { &right_name } else { &left_name };
     let (typ, input) = if let Some(target) = result_call_target(&value.expr, locals) {
         let marker = if err_name.is_none() {
-            CAPTURE_DISCARD_ERR
+            CAPTURE_DISCARD_ERR.into()
         } else {
-            CAPTURE
+            format!("{CAPTURE}{target}")
         };
         (
             None,
             Expr::Call {
-                callee: Box::new(Expr::Ident(format!("{marker}{target}"))),
+                callee: Box::new(Expr::Ident(marker)),
                 args: vec![lower_fallible_expr(&value.expr, locals)],
             },
         )
@@ -187,8 +187,8 @@ pub(super) fn matched(
     // A direct wildcard catch uses the same Option as Result::ok().
     let discard = typ.is_none() && err_name.is_none();
     let tag = if discard { "tag" } else { "_0" };
-    // A wildcard leaves the owned error in place. The only supported Ok
-    // bindings are Copy, so no temporary needs to move the scrutinee.
+    // A stored Result with a wildcard error only binds Copy successes.
+    // A direct call instead owns the temporary containing its success.
     let (mut body, subject) = match input {
         Expr::Ident(name) if err_name.is_none() => (Vec::new(), name),
         _ => (vec![Stmt::Let(MATCHED.into(), typ, input)], MATCHED.into()),

@@ -387,16 +387,23 @@ fn lower_file_items_at(
             {
                 result_patterns.insert(target.clone());
             }
+            // Block imports rewrite the inner call, not a compiler marker.
+            // Check the error paths of the same resolved function we catch.
+            if let Expr::Call { callee, args } = expr
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == stored_results::CAPTURE_DISCARD_ERR)
+                && let [Expr::Call { callee, .. }] = args.as_slice()
+                && let Expr::Ident(target) = callee.as_ref()
+            {
+                captured.insert(target.clone());
+                result_patterns.insert(target.clone());
+            }
             if let Expr::Ident(name) = expr {
                 if let Some(target) = name
                     .strip_prefix(LET_OK)
                     .or_else(|| name.strip_prefix(RESULT_OK))
                     .or_else(|| name.strip_prefix(stored_results::CAPTURE))
-                    .or_else(|| name.strip_prefix(stored_results::CAPTURE_DISCARD_ERR))
                 {
-                    if name.starts_with(stored_results::CAPTURE)
-                        || name.starts_with(stored_results::CAPTURE_DISCARD_ERR)
-                    {
+                    if name.starts_with(stored_results::CAPTURE) {
                         captured.insert(target.to_owned());
                     }
                     result_patterns.insert(target.to_owned());
@@ -4513,9 +4520,16 @@ fn resolve_result_patterns(
                 .map(|((_, typ), source)| collections::storage(source).filter(|storage| storage == typ))
                 .collect::<Vec<_>>();
             parameters.insert(name.clone(), destinations);
-            let (payload, _) = source_result(&signature.result)?;
+            let (payload, error) = source_result(&signature.result)?;
             let success = collections::storage(&payload)?;
-            let discard_err = source_scalar_result(&signature.result).is_some() && success == *ret;
+            // A wildcard never stores or exposes E. Captured callees still
+            // check each throw against E before writing the error slot.
+            let discard_err = success == *ret
+                && (stored_results::scalar_payload(&payload)
+                    || matches!(&payload, Typ::Named(name) if name == crate::core_ir::source_types::PATH_BUF))
+                && (stored_results::scalar_payload(&error)
+                    || source_owned_string(&error)
+                    || matches!(&error, Typ::Named(name) if crate::core_ir::source_types::nominal_identity(name).is_some()));
             (success == *ret
                 || (success == Typ::String
                     && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
@@ -4578,10 +4592,10 @@ fn resolve_result_patterns(
             }
             return;
         }
-        if let Some(target) = marker.strip_prefix(stored_results::CAPTURE_DISCARD_ERR) {
-            if let Some((success, _, true)) = payloads.get(target)
-                && let [call] = args.as_slice()
-                && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+        if marker == stored_results::CAPTURE_DISCARD_ERR {
+            if let [call @ Expr::Call { callee, .. }] = args.as_slice()
+                && let Expr::Ident(target) = callee.as_ref()
+                && let Some((success, _, true)) = payloads.get(target)
             {
                 *expr =
                     catch_result_call(call.clone(), destinations(target), success.clone(), None);
