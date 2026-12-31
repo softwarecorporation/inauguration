@@ -1290,9 +1290,12 @@ fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
         .or_else(|| {
             // Kotlin nests the binding in variable_declaration; a direct
             // identifier in `val c = b` is the initializer, not the name.
-            first_named(var, "variable_declaration")
-                .filter(|_| var.kind() == "property_declaration")
-                .and_then(|binding| first_named(binding, "identifier"))
+            if var.kind() == "property_declaration"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*var.language())
+            {
+                return first_named(first_named(var, "variable_declaration")?, "identifier");
+            }
+            None
         })
         .or_else(|| first_named(var, "identifier"))
         .or_else(|| named_descendant(var, "identifier"))?;
