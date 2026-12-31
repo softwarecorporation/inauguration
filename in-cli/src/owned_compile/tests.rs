@@ -3069,6 +3069,72 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     ]);
 }
 
+#[test]
+fn rust_optiontry_shape_vector_control() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"mod data{pub fn fields()->Option<Vec<i64>>{Some(vec![7i64,9])}}
+           fn count()->Option<i64>{let rows=data::fields()?;Some(rows.len() as i64+40)}
+           fn main()->i64{match count(){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_optiontry_shape_vector_record() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"mod data{pub fn fields()->Option<Vec<(String,i64)>>{Some(vec![(String::from("a"),7),(String::from("b"),9)])}}
+           fn count()->Option<i64>{let rows=data::fields()?;Some(rows.len() as i64+40)}
+           fn main()->i64{match count(){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_optiontry_shape_nested_view() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(xs:&[Option<i64>])->Option<i64>{let x=xs.first()?.as_ref()?;Some(*x+2)}
+           fn main()->i64{match read(&[Some(40)]){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_optiontry_shape_text_view() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(x:Option<String>)->Option<i64>{let v=x.as_deref()?;Some(v.len() as i64+40)}
+           fn main()->i64{match read(Some(String::from("ab"))){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_optiontry_shape_parent() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::Path;
+           fn read(x:&Path)->Option<i64>{let p=x.parent()?;Some(if p==Path::new("ab"){42}else{0})}
+           fn main()->i64{match read(Path::new("ab/c")){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_optiontry_shape_find() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(s:&str)->Option<i64>{let n=s.find('@')?;Some(n as i64+40)}
+           fn main()->i64{match read("ab@c"){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_optiontry_shape_parse() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(s:&str)->Option<i64>{let n=s.parse::<i64>().ok()?;Some(n+2)}
+           fn main()->i64{match read("40"){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
 fn check_rust_execution_cases(cases: &[(bool, &str)]) {
     let targets = [
         (CompileTarget::Jit, super::jit::host_supports_jit()),
