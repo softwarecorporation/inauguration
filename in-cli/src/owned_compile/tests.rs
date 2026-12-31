@@ -3571,6 +3571,52 @@ fn rust_option_str_borrows_a_string_bound_by_an_enum_pattern() {
 }
 
 #[test]
+fn rust_as_deref_match_borrow_ends_before_the_final_move() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Build { out: Option<String> } }
+               fn plan(view: Option<&str>) -> i64 {
+                   let Some(s) = view else { return 0; };
+                   s.len() as i64
+               }
+               fn build(out: Option<String>, n: i64) -> i64 {
+                   if out.is_some() { 39 + n } else { 1 }
+               }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd { Command::Build { out } => {
+                       let n = plan(out.as_deref());
+                       build(out, n)
+                   } }
+               }
+               fn main() -> i64 { execute(Command::Build { out: Some("πx".to_string()) }) }"#,
+        ),
+        (
+            false,
+            r#"enum Command { Build { out: Option<String> } }
+               fn build(view: Option<&str>, out: Option<String>) -> i64 { 42 }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd { Command::Build { out } => build(out.as_deref(), out) }
+               }
+               fn main() -> i64 { execute(Command::Build { out: None }) }"#,
+        ),
+        (
+            false,
+            r#"enum Command { Build { out: Option<String> } }
+               fn build(out: Option<String>) -> i64 { 42 }
+               fn plan(view: Option<&str>) -> i64 { 42 }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd { Command::Build { out } => {
+                       let n = build(out);
+                       plan(out.as_deref())
+                   } }
+               }
+               fn main() -> i64 { execute(Command::Build { out: None }) }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_as_deref_borrows_match_fields_for_owned_result_calls() {
     check_rust_execution_cases(&[
         (

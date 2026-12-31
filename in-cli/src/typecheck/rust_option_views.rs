@@ -475,10 +475,35 @@ fn prepare_body(
                 if let Some(bindings) =
                     checker.pattern_environment(&arm.pattern, typ, facts, &HashMap::new())
                 {
+                    let tail = match arm.body.as_slice() {
+                        [Stmt::Expr(Expr::Block { body, result: None })] => body.last(),
+                        body => body.last(),
+                    };
+                    // An earlier borrow can end before a final move, but
+                    // a borrow in a sibling argument lasts through the call.
+                    let mut moves = HashSet::new();
+                    let mut siblings = HashSet::new();
+                    if let Some(Stmt::Return(Some(Expr::Call { callee, args }))) = tail
+                        && let Expr::Ident(target) = callee.as_ref()
+                        && let Some((params, _)) = facts.functions.get(target)
+                        && params.len() == args.len()
+                    {
+                        for (arg, (_, typ)) in args.iter().zip(params) {
+                            if let Expr::Ident(name) = arg
+                                && typ == &owned
+                                && moves.insert(name)
+                            {
+                                continue;
+                            }
+                            crate::core_bindings::reserve_expr(arg, &mut siblings);
+                        }
+                    }
                     for (binding, field) in bindings {
                         if field == owned {
+                            let final_move =
+                                moves.contains(&binding) && !siblings.contains(&binding);
                             env.insert(binding.clone(), field);
-                            matched.push((owner, binding));
+                            matched.push((owner, binding, final_move));
                         }
                     }
                 }
@@ -552,8 +577,15 @@ fn prepare_body(
         .chain(reads.keys().filter(|name| sources.contains(*name)))
         .cloned()
         .collect();
-    for (owner, binding) in matched {
-        if stable.contains(owner) && can_borrow(&binding) {
+    for (owner, binding, final_move) in matched {
+        if stable.contains(owner)
+            && (can_borrow(&binding)
+                || final_move
+                    && !assigned.contains(&binding)
+                    && reads
+                        .get(&binding)
+                        .is_some_and(|&(total, borrowed)| total == borrowed + 1))
+        {
             stable.insert(binding);
         }
     }
