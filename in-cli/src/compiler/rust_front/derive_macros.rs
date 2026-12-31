@@ -288,14 +288,15 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
         for path in paths {
             let spelling = compact_rust_tokens(&path);
             let name = match spelling.as_str() {
-                "std::clone::Clone" | "::std::clone::Clone"
+                "std::clone::Clone"
                     if frame.unshadowed_root_name("std")
                         && !file.attrs.iter().any(|attr| attr.path().is_ident("no_std")) =>
                 {
                     "Clone"
                 }
-                "core::clone::Clone" | "::core::clone::Clone"
-                    if frame.unshadowed_root_name("core") =>
+                "core::clone::Clone" if frame.unshadowed_root_name("core") => "Clone",
+                "::std::clone::Clone" | "::core::clone::Clone"
+                    if unary_methods::standard_trait(&path, file, "clone", "Clone") =>
                 {
                     "Clone"
                 }
@@ -304,7 +305,9 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
                 }
                 _ => return false,
             };
-            if !frame.unshadowed_root_name(name) || !derives.insert(name.to_owned()) {
+            if (path.leading_colon.is_none() && !frame.unshadowed_root_name(name))
+                || !derives.insert(name.to_owned())
+            {
                 return false;
             }
         }

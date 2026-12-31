@@ -560,6 +560,14 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
         );
     }
 
+    check_rust_execution_cases(&[(
+        true,
+        r#"mod core {} use std::fmt::Debug as Clone;
+           #[derive(::core::clone::Clone)] enum Flag { On, Off }
+           fn duplicate(x: &Flag) -> Flag { x.clone() }
+           fn main() -> i64 { match duplicate(&Flag::On) { Flag::On => 42, _ => 9 } }"#,
+    )]);
+
     for declaration in [
         "enum Flag { On, Off }",
         "use std::fmt::Debug as Clone; #[derive(Clone)] enum Flag { On, Off }",
