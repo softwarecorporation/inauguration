@@ -138,6 +138,10 @@ pub(crate) struct Facts {
     bound_trait_methods: Vec<crate::core_ir::rust_generics::TraitObligation>,
     callable_alias_origins: HashMap<String, Option<String>>,
     neg_implementations: Vec<(String, crate::core_ir::rust_generics::NegImplementation)>,
+    /// Functions that take `self`, indexed by the nominal type of that
+    /// parameter and then by method name. An unresolved method call resolves
+    /// through exactly one of them.
+    implementations: HashMap<String, HashMap<String, Vec<String>>>,
     structs: HashMap<String, Vec<(String, Typ)>>,
     closures: HashMap<String, String>,
     closure_environments: std::collections::HashSet<String>,
@@ -180,6 +184,15 @@ impl Facts {
         let (params, ret) = self.functions.get(target)?;
         (resolved_closure_type(ret) && params.iter().all(|(_, typ)| resolved_closure_type(typ)))
             .then_some(target.as_str())
+    }
+
+    /// The functions that provide `method` with a `self` parameter of the
+    /// nominal type `owner`.
+    fn implementations_of<'a>(&'a self, owner: &str, method: &str) -> &'a [String] {
+        self.implementations
+            .get(owner)
+            .and_then(|methods| methods.get(method))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn value_receiver_index(&self, function: &str) -> Option<usize> {
@@ -2297,6 +2310,26 @@ impl TypeChecker {
             {
                 // shortcut: owned iterator adapters keep their receiver until iterator values are modeled.
                 *expr = args[0].clone();
+            } else if matches!(method, "is_some" | "is_none")
+                && args.len() == 1
+                && let Typ::Named(name) =
+                    crate::core_ir::rust_references::aggregate_referent(&receiver)
+                        .as_ref()
+                        .unwrap_or(&receiver)
+                && crate::core_ir::rust_options::payload(name).is_some()
+            {
+                let tag = Expr::Field {
+                    base: Box::new(args.remove(0)),
+                    name: "tag".into(),
+                };
+                *expr = if method == "is_none" {
+                    Expr::Unary {
+                        op: "!".into(),
+                        expr: Box::new(tag),
+                    }
+                } else {
+                    tag
+                };
             } else if crate::core_atomic::Kind::from_type(&receiver).is_some()
                 || matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
             {
@@ -2305,6 +2338,42 @@ impl TypeChecker {
                 } else {
                     format!("__method__{method}")
                 });
+            }
+        }
+        // A method that no rule above claimed resolves through the
+        // implementations in the module: the functions whose `self` parameter
+        // has the receiver's type. Exactly one of them may provide it.
+        if let Expr::Call { callee, args } = expr
+            && facts.unary_methods.is_none()
+            && let Expr::Ident(name) = callee.as_mut()
+            && let Some(method) = name.strip_prefix(crate::core_ir::METHOD_PREFIX)
+            && let Some(receiver) = args.first().and_then(|arg| self.expr_type(arg, facts, env))
+            && let Some(owner) = crate::core_ir::rust_references::receiver_identity(&receiver)
+            && let Some(owner) = crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+            && facts.structs.contains_key(owner)
+        {
+            let providers = facts.implementations_of(owner, method);
+            let failure = match providers {
+                [] => Some(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    format!(
+                        "no implementation in this module provides method `{method}` for type `{owner}`"
+                    ),
+                )),
+                [only] => {
+                    **callee = Expr::Ident(only.clone());
+                    None
+                }
+                _ => {
+                    let names = providers.join("`, `");
+                    Some(crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        format!(
+                            "several implementations provide method `{method}` for type `{owner}`: `{names}`"
+                        ),
+                    ))
+                }
+            };
+            if let Some(failure) = failure {
+                **callee = Expr::Ident(failure.symbol());
             }
         }
         if let Expr::Call { callee, args } = expr {
@@ -3025,9 +3094,18 @@ impl TypeChecker {
                         crate::core_ir::rust_options::pattern(&mut arm.pattern, &typ, &|name| {
                             facts.structs.get(name).cloned()
                         });
-                        let mut inner = self
-                            .pattern_environment(&arm.pattern, &typ, facts, env)
-                            .unwrap_or_else(|| env.clone());
+                        let mut inner =
+                            match self.pattern_environment(&arm.pattern, &typ, facts, env) {
+                                Some(inner) => inner,
+                                // An opaque pattern can hide an outer argument or callee.
+                                // Only parsed binders were renamed by core_bindings.
+                                None if policy == ResolvePolicy::RustGenericArguments
+                                    && MatchPattern::parse(&arm.pattern).is_err() =>
+                                {
+                                    continue;
+                                }
+                                None => env.clone(),
+                            };
                         if let Some(guard) = &mut arm.guard {
                             self.resolve_typed_expr(guard, facts, &inner, policy, return_type);
                         }
@@ -3118,6 +3196,7 @@ impl TypeChecker {
         let mut callable_signatures = HashMap::new();
         let mut callable_alias_origins = HashMap::new();
         let mut neg_implementations = Vec::new();
+        let mut implementations: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
 
         for decl in decls {
             match decl {
@@ -3165,6 +3244,23 @@ impl TypeChecker {
                     }
                     generic_parameters.insert(name.clone(), type_params.clone());
                     functions.insert(name.clone(), (params.clone(), ret.clone()));
+                    if let Some((parameter, receiver)) = params.first()
+                        && parameter == "self"
+                        && let Some(owner) =
+                            crate::core_ir::rust_references::receiver_identity(receiver)
+                        && let Some(owner) =
+                            crate::core_ir::rust_references::receiver_nominal_identity(&owner)
+                        && let Some(method) = name.rsplit("::").next()
+                    {
+                        let providers = implementations
+                            .entry(owner.to_owned())
+                            .or_default()
+                            .entry(method.to_owned())
+                            .or_default();
+                        if !providers.contains(name) {
+                            providers.push(name.clone());
+                        }
+                    }
                 }
                 Decl::Class {
                     name,
@@ -3207,6 +3303,7 @@ impl TypeChecker {
             bound_trait_methods: vec![],
             callable_alias_origins,
             neg_implementations,
+            implementations,
             structs,
             closures: HashMap::new(),
             closure_environments: Default::default(),
@@ -4909,7 +5006,8 @@ fn is_builtin_fn(name: &str) -> bool {
             | "store8" | "store16" | "store32" | "store64"
             | "hlt" | "cli" | "sti" | "pause"
             | "lidt" | "lgdt" | "ltr" | "invlpg" | "read-cr2" | "read-cr3" | "cr3-read"
-            | "write-cr3" | "cr3-write" | "rdmsr" | "wrmsr" | "wrmsr64" | "mem-fill64" | "mem-copy64"
+            | "write-cr3" | "cr3-write" | "rdmsr" | "wrmsr" | "wrmsr64" | "cpuid" | "rdrand64"
+            | "mem-fill8" | "mem-copy8" | "mem-fill64" | "mem-copy64"
             | "invoke" | "invoke1" | "invoke2" | "invoke-native" | "invoke-native1" | "invoke-native2" | "invoke_native" | "invoke_native1" | "invoke_native2"
     )
 }
@@ -4922,9 +5020,9 @@ fn builtin_return_type(name: &str) -> Typ {
         "len" | "str-len" | "array-len" | "array_len" | "vector-capacity" | "bool-to-int"
         | "to-int" | "str-to-int" | "str-index-of" | "str-table-get-int" | "inb" | "inw"
         | "inl" | "load8" | "load16" | "load32" | "load64" | "read-cr2" | "read-cr3"
-        | "cr3-read" | "rdmsr" | "invoke" | "invoke1" | "invoke2" | "invoke-native"
-        | "invoke-native1" | "invoke-native2" | "invoke_native" | "invoke_native1"
-        | "invoke_native2" => Typ::Int,
+        | "cr3-read" | "rdmsr" | "rdrand64" | "invoke" | "invoke1" | "invoke2"
+        | "invoke-native" | "invoke-native1" | "invoke-native2" | "invoke_native"
+        | "invoke_native1" | "invoke_native2" => Typ::Int,
         "str-eq" | "str-contains" | "str-starts-with" | "str-is-int" | "str-table-has"
         | "int-to-bool" => Typ::Bool,
         "str-concat" | "str-trim" | "str-slice" | "to-string" => Typ::String,
@@ -5820,6 +5918,113 @@ fn normalize_parser_type(parser_id: ParserId, typ: &Typ) -> Typ {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn result_payload_preserves_qualified_input_identity() {
+        let checker = TypeChecker::new();
+        let call = Expr::Call {
+            callee: Box::new(Expr::Ident("convert".into())),
+            args: vec![Expr::Ident("x".into())],
+        };
+        let infer = |source: &str| {
+            let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+            let facts = checker.collect_facts(&module);
+            let shadow = HashMap::from([("convert".into(), Typ::Bool)]);
+            assert_eq!(checker.expr_type(&call, &facts, &shadow), None);
+            checker.expr_type(&call, &facts, &HashMap::new()).unwrap()
+        };
+        for (source, owner) in [
+            ("fn convert(x:&syn::Path)->syn::Path{loop{}}", "syn::Path"),
+            (
+                "struct Path{} fn convert(x:&Path)->Result<Path,bool>{loop{}}",
+                "Path",
+            ),
+            (
+                "fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}",
+                "syn::Path",
+            ),
+            (
+                "enum Fault{Bad} fn convert(x:other::Path)->core::result::Result<other::Path,crate::Fault>{loop{}}",
+                "other::Path",
+            ),
+        ] {
+            assert_eq!(infer(source), Typ::Named(owner.into()), "{source}");
+        }
+        for source in [
+            "fn convert(x:&other::Path)->Result<syn::Path,bool>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path,Missing>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path>{loop{}}",
+            "mod syn{} fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path,Result<other::Path,bool>>{loop{}}",
+            "fn convert(x:&syn::Path)->Result<syn::Path,Result<syn::Path,bool>>{loop{}}",
+        ] {
+            assert!(
+                crate::core_ir::type_proofs::failure_in_type(&infer(source)).is_some(),
+                "{source}"
+            );
+        }
+        let source = "fn convert(x:&syn::Path)->Result<syn::Path,bool>{loop{}}";
+        let payload = infer(source);
+        let facts =
+            checker.collect_facts(&crate::compiler::rust_front::parse_rust_source(source).unwrap());
+        for name in ["Ok", "Path", "syn::Path"] {
+            let pattern = crate::core_ir::MatchPattern::StructPat {
+                name: name.into(),
+                fields: vec![],
+            };
+            assert!(
+                pattern
+                    .typed_bindings(&payload, &|name| facts.structs.get(name).map(Vec::as_slice))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn result_payload_rejects_erased_wrapper_evidence() {
+        for input in [
+            "vendor::Result<dep::Item,bool>",
+            "&vendor::Result<dep::Item,bool>",
+        ] {
+            let module = crate::compiler::rust_front::parse_rust_source(&format!(
+                "fn convert(x:{input})->Result<dep::Item,bool>{{loop{{}}}}"
+            ))
+            .unwrap();
+            let facts = TypeChecker::new().collect_facts(&module);
+            let (_, result) = &facts.functions["convert"];
+            assert!(
+                crate::core_ir::type_proofs::failure_in_type(result).is_some(),
+                "{input}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn result_payload_cannot_borrow_a_sibling_schema() {
+        let module = crate::compiler::rust_front::parse_rust_source(
+            "mod dep { pub struct Item { pub local: bool } } mod consumer { pub fn convert(x: dep::Item) -> Result<dep::Item,bool> { Ok(x) } }"
+        ).unwrap();
+        let facts = TypeChecker::new().collect_facts(&module);
+        let schema = |name: &str| facts.structs.get(name).map(Vec::as_slice);
+        let pattern = crate::core_ir::MatchPattern::StructPat {
+            name: "dep::Item".into(),
+            fields: vec![(
+                "local".into(),
+                crate::core_ir::MatchPattern::IdentPat("x".into()),
+            )],
+        };
+        assert!(
+            pattern
+                .typed_bindings(&Typ::Named("dep::Item".into()), &schema)
+                .is_ok()
+        );
+        let (_, result) = &facts.functions["consumer::convert"];
+        assert!(
+            pattern.typed_bindings(result, &schema).is_err(),
+            "{result:?}"
+        );
+        assert!(crate::core_ir::type_proofs::failure_in_type(result).is_some());
+    }
+
     #[test]
     fn option_schemas_coalesce_only_after_metadata_erasure() {
         for source in [

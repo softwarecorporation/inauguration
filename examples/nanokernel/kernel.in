@@ -1,0 +1,21 @@
+// Each task yields after logging its ID and remaining quanta on COM1.
+fn dispatch(id: Int, remaining: Int) -> Int {
+  outb(0x3f8, id)
+  outb(0x3f8, 48 + remaining)
+  return remaining - 1
+}
+
+fn main() -> Int {
+  let a = 3
+  let b = 2
+  while a + b > 0 {
+    if a > 0 {
+      a = dispatch(65, a)
+    }
+    if b > 0 {
+      b = dispatch(66, b)
+    }
+  }
+  outb(0x3f8, 10)
+  return 0
+}

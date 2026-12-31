@@ -18,6 +18,7 @@ enum EntryResultKind {
     Bool,
     Float,
     String,
+    Void,
     None,
 }
 
@@ -279,6 +280,7 @@ pub(super) fn compile_jit_with_execution_state(
                     crate::core_ir::Typ::Bool => EntryResultKind::Bool,
                     crate::core_ir::Typ::Float => EntryResultKind::Float,
                     crate::core_ir::Typ::String => EntryResultKind::String,
+                    crate::core_ir::Typ::Void => EntryResultKind::Void,
                     _ => EntryResultKind::None,
                 })
             }
@@ -297,7 +299,7 @@ pub(super) fn compile_jit_with_execution_state(
     let lowered = if let Some(lowered) = scalar_mir {
         Ok(lowered)
     } else if cfg!(target_arch = "x86_64") {
-        x86_64_lower::lower_jit_module(module, &resolved_entry, compile_only).map(|result| {
+        x86_64_lower::lower_jit_module(module, &resolved_entry).map(|result| {
             native_emit::lower::LoweredModule {
                 code: result.code,
                 data: result.data,
@@ -305,6 +307,7 @@ pub(super) fn compile_jit_with_execution_state(
                 global_relocs: result.global_relocs,
                 entry_offset: Some(result.entry_offset),
                 exports: vec![],
+                internal_refs: Vec::new(),
                 function_offsets: result.exports.into_iter().collect(),
                 relocations: result
                     .relocations
@@ -417,9 +420,14 @@ pub(super) fn compile_jit_with_execution_state(
                 // The decoded string is the value; the pointer is not an exit status.
                 (Some(0), Some(EvalValue::Str(string)))
             }
+            EntryResultKind::Void
+                if matches!(request.emit, Some(super::OwnedEmit::ResultChannel)) =>
+            {
+                (Some(0), Some(EvalValue::Void))
+            }
+            EntryResultKind::Void => (Some(0), None),
             EntryResultKind::None => {
-                // The entry returns something an exit status cannot carry (Void,
-                // an aggregate). Run it for its effects, report no result.
+                // Unsupported result shapes remain distinct from Void.
                 (Some(0), None)
             }
         }

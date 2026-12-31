@@ -4,6 +4,7 @@ pub mod decl;
 pub mod expr;
 pub mod lexer;
 pub mod module;
+mod record_view;
 pub mod stmt;
 pub mod surface;
 #[cfg(test)]

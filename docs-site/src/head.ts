@@ -1,6 +1,6 @@
 export const seoTitle = "inauguration — inlang & hybrid compiler docs";
 export const seoDescription =
-  "Ultrafast Core IR → native JIT pipeline for .in (inlang) and polyglot fronts. Documentation built with crepuscularity.";
+  "Core IR → native JIT pipeline for .in (inlang) and polyglot fronts. Documentation built with crepuscularity.";
 
 export const headHtml = `<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -17,8 +17,19 @@ export const headHtml = `<meta charset="utf-8">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&display=swap" rel="stylesheet">
 <script src="/static/splash.js" defer></script>
+<link rel="stylesheet" href="/static/page-switcher.css">
+<script src="/static/page-switcher.js" defer></script>
 <script src="/static/vendor/unocss.js"></script>
 <script>window.addEventListener("load",function(){document.querySelectorAll("[data-crepus-root]").forEach(function(n){n.classList.add("ready")})})</script>
+<noscript><style>
+[data-crepus-root] { opacity: 1 !important; }
+.in-docs-page { padding: 24px; }
+.site-header, .site-header > div:first-child, .header-links { display: flex; gap: 12px; }
+.site-header, .header-links { flex-wrap: wrap; }
+.site-header img { width: 32px; height: 32px; }
+.in-docs-page a { color: #60a5fa; }
+.site-header a { color: #a1a1aa; }
+</style></noscript>
 <style>
 html { scroll-behavior: smooth; }
 html, body { margin: 0; }
@@ -82,6 +93,10 @@ body {
 .in-docs-page a:focus-visible {
   outline: 2px solid var(--cp-accent);
   outline-offset: 3px;
+}
+@media (max-width: 360px) {
+  #benchmarks { margin-inline: -12px; }
+  #benchmarks td + td { padding-left: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .crepus-entrance { animation: none !important; }

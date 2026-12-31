@@ -257,6 +257,7 @@ enum Binding {
 #[derive(Clone, Default)]
 struct Scope {
     aliases: Vec<syn::Ident>,
+    input_owners: Vec<Typ>,
     parameters: bool,
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
@@ -431,7 +432,11 @@ impl Scope {
                 };
                 let value_only = matches!(&binding, Binding::Value | Binding::Constant(..));
                 let binding = if presence == Presence::Conditional {
-                    Binding::Conditional
+                    if value_only {
+                        Binding::Visible(Box::new(Binding::Conditional), visibility.clone())
+                    } else {
+                        Binding::Conditional
+                    }
                 } else {
                     Binding::Visible(Box::new(binding), visibility.clone())
                 };
@@ -629,15 +634,24 @@ pub(super) fn current() -> Option<Frame> {
     CURRENT.with(|value| value.borrow().clone())
 }
 
-/// Variant value lookup is separate from type lookup: enum globs export no types.
-pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path).ok().flatten()
+#[derive(Clone, Copy)]
+pub(super) enum VariantUse {
+    Expression,
+    ValuePattern,
+    StructPattern,
 }
 
-pub(super) fn enum_pattern_variant(
+pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
+    enum_variants::resolve(path, VariantUse::Expression)
+        .ok()
+        .flatten()
+}
+
+pub(super) fn resolve_enum_variant(
     path: &syn::Path,
+    usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path)
+    enum_variants::resolve(path, usage)
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
@@ -688,6 +702,58 @@ pub(super) fn block_scope(block: &syn::Block) -> Option<Guard> {
 }
 pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
     current().map(|frame| frame.generics(generics).enter())
+}
+
+/// Give the existing output lookup the signature's input owners. The guard
+/// restores the original generic frame before any body annotations resolve.
+pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]) -> Option<Guard> {
+    if let syn::ReturnType::Type(_, output) = &signature.output
+        && let syn::Type::Path(path) = output.as_ref()
+        && path.qself.is_none()
+        && path
+            .path
+            .segments
+            .last()
+            .is_some_and(|part| part.ident == "Result")
+        && let Some(mut frame) = current()
+        && let Some(scope) = frame.locals.last_mut()
+    {
+        Rc::make_mut(scope).input_owners = signature
+            .inputs
+            .iter()
+            .zip(params)
+            .filter_map(|(input, (_, typ))| {
+                let source = match input {
+                    syn::FnArg::Typed(input) => input.ty.as_ref(),
+                    syn::FnArg::Receiver(_) => return None,
+                };
+                let (source, lowered) = match (source, typ) {
+                    (syn::Type::Reference(reference), Typ::Named(name)) => (
+                        reference.elem.as_ref(),
+                        crate::core_ir::rust_references::decode(name)?.referent,
+                    ),
+                    (source, typ) => (source, typ.clone()),
+                };
+                if let syn::Type::Path(source) = source
+                    && source.qself.is_none()
+                    && source.path.leading_colon.is_none()
+                    && source.path.segments.len() == 2
+                    && source
+                        .path
+                        .segments
+                        .iter()
+                        .all(|part| matches!(part.arguments, syn::PathArguments::None))
+                    && lowered == Typ::Named(super::nominal_path_name(&source.path))
+                {
+                    Some(lowered)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        return Some(frame.enter());
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -759,6 +825,7 @@ enum Resolved {
     Type(Typ),
     Module(Vec<String>),
     Nominal(Vec<NominalObligation>),
+    ImportedTrait(String),
     Value,
     Constant(SourceConstant),
     Missing,
@@ -959,81 +1026,83 @@ fn scope_binding(
     if matches!(typ, Some(Binding::Duplicate)) {
         return Ok((typ, value));
     }
-    for import in scope.imports.get(name).into_iter().flatten() {
-        let Binding::Visible(binding, visibility) = import else {
-            return Err(unsupported("import presence or namespace is unresolved"));
-        };
-        let Binding::Import(path, absolute) = binding.as_ref() else {
-            return Err(unsupported("import namespace is not proven by source"));
-        };
-        // A same-named import can name the external crate prelude, which this catalog does not own.
-        if !absolute
-            && path.first().is_some_and(|root| root == name)
-            && !scope.bindings.contains_key(name)
-        {
-            return Err(unsupported(
-                "import root identity is outside the owned source catalog",
-            ));
-        }
-        let key = (declared.module.clone(), depth, name.to_string());
-        if !active.insert(key.clone()) {
-            // `mod answer; use answer::answer;` binds a module and a value.
-            // Probing the value import's prefix must use the existing module,
-            // not recursively probe that same import as a competing type.
-            if matches!(&typ, Some(Binding::Visible(binding, _)) if matches!(binding.as_ref(), Binding::Module(_)))
+    if let Some(imports) = scope.imports.get(name) {
+        for import in imports {
+            let Binding::Visible(binding, visibility) = import else {
+                return Err(unsupported("import presence or namespace is unresolved"));
+            };
+            let Binding::Import(path, absolute) = binding.as_ref() else {
+                return Err(unsupported("import namespace is not proven by source"));
+            };
+            // A same-named import can name the external crate prelude, which this catalog does not own.
+            if !absolute
+                && path.first().is_some_and(|root| root == name)
+                && !scope.bindings.contains_key(name)
             {
-                continue;
-            }
-            return Err(Failure::Invalid(format!("cyclic type alias `{name}`")));
-        }
-        let target = resolve_parts(
-            path,
-            *absolute,
-            false,
-            declared,
-            &declared.module,
-            active,
-            LookupContext {
-                arguments: None,
-                caller_active: None,
-                declaration: true,
-                alias_target: true,
-                source_qualified: false,
-                ordinary_value_owner: false,
-                constant_value,
-                trait_position: false,
-                nominal_arguments: 0,
-                unsupported_nominal_arguments: false,
-            },
-        );
-        active.remove(&key);
-        let (target, extent) = target?.visibility();
-        if !extent.includes(&visibility_extent(visibility, &declared.module)?) {
-            return Err(Failure::Invalid(format!(
-                "source import `{name}` widens target visibility"
-            )));
-        }
-        if matches!(target, Resolved::Value | Resolved::Constant(_)) {
-            value = Some(import.clone());
-        } else if matches!(target, Resolved::Missing) {
-            if typ.is_none() {
-                // Preserve the existing ordinary std/core import fallback. An alias RHS
-                // still rejects a missing target after the normal import resolver runs.
-                typ = Some(import.clone());
-            } else {
-                return Err(unsupported(format!(
-                    "import namespace is unresolved for `{name}`"
-                )));
-            }
-        } else if typ.is_some() {
-            if matches!(typ, Some(Binding::Conditional)) {
                 return Err(unsupported(
-                    "source type binding depends on unresolved cfg predicates",
+                    "import root identity is outside the owned source catalog",
                 ));
             }
-            typ = Some(Binding::Duplicate);
-        } else {
-            typ = Some(import.clone());
+            let key = (declared.module.clone(), depth, name.to_string());
+            if !active.insert(key.clone()) {
+                // `mod answer; use answer::answer;` binds a module and a value.
+                // Probing the value import's prefix must use the existing module,
+                // not recursively probe that same import as a competing type.
+                if matches!(&typ, Some(Binding::Visible(binding, _)) if matches!(binding.as_ref(), Binding::Module(_)))
+                {
+                    continue;
+                }
+                return Err(Failure::Invalid(format!("cyclic type alias `{name}`")));
+            }
+            let target = resolve_parts(
+                path,
+                *absolute,
+                false,
+                declared,
+                &declared.module,
+                active,
+                LookupContext {
+                    arguments: None,
+                    caller_active: None,
+                    declaration: true,
+                    alias_target: true,
+                    source_qualified: false,
+                    ordinary_value_owner: false,
+                    constant_value,
+                    trait_position: false,
+                    nominal_arguments: 0,
+                    unsupported_nominal_arguments: false,
+                },
+            );
+            active.remove(&key);
+            let (target, extent) = target?.visibility();
+            if !extent.includes(&visibility_extent(visibility, &declared.module)?) {
+                return Err(Failure::Invalid(format!(
+                    "source import `{name}` widens target visibility"
+                )));
+            }
+            if matches!(target, Resolved::Value | Resolved::Constant(_)) {
+                value = Some(import.clone());
+            } else if matches!(target, Resolved::Missing) {
+                if typ.is_none() {
+                    // Preserve the existing ordinary std/core import fallback. An alias RHS
+                    // still rejects a missing target after the normal import resolver runs.
+                    typ = Some(import.clone());
+                } else {
+                    return Err(unsupported(format!(
+                        "import namespace is unresolved for `{name}`"
+                    )));
+                }
+            } else if typ.is_some() {
+                if matches!(typ, Some(Binding::Conditional)) {
+                    return Err(unsupported(
+                        "source type binding depends on unresolved cfg predicates",
+                    ));
+                }
+                typ = Some(Binding::Duplicate);
+            } else {
+                typ = Some(import.clone());
+            }
         }
     }
     Ok((typ, value))
@@ -1586,7 +1655,11 @@ fn resolve_parts(
                                 Some("std" | "core")
                             ) =>
                         {
-                            Err(unsupported(format!("unresolved imported type `{first}`")))
+                            if context.trait_position {
+                                Ok(Resolved::ImportedTrait(first.clone()))
+                            } else {
+                                Err(unsupported(format!("unresolved imported type `{first}`")))
+                            }
                         }
                         result => Ok(result.with_dependencies(dependencies)),
                     }
@@ -1739,6 +1812,47 @@ fn runtime_enum(
         let syn::GenericArgument::Type(argument) = argument else {
             return Err(Failure::Invalid(format!("{name} requires type arguments")));
         };
+        // The error slot returns T directly. A parameter proves its opaque
+        // identity, not a layout, and cannot supply E or nested alias arguments.
+        if name == "Result"
+            && index == 0
+            && !context.alias_target
+            && (parts.len() > 1 || frame.implicit_prelude())
+            && let Some(scope) = frame.locals.last()
+            && !scope.input_owners.is_empty()
+            && let syn::Type::Path(ok) = argument
+            && ok.qself.is_none()
+            && ok.path.leading_colon.is_none()
+            && ok.path.segments.len() == 2
+            && ok
+                .path
+                .segments
+                .iter()
+                .all(|part| matches!(part.arguments, syn::PathArguments::None))
+        {
+            let root = ok.path.segments[0].ident.to_string();
+            let identity = Typ::Named(super::nominal_path_name(&ok.path));
+            if scope.input_owners.contains(&identity)
+                // Sibling modules share the same flattened schema names as external paths.
+                && !frame.catalog.modules.contains_key(std::slice::from_ref(&root))
+                && !matches!(
+                    root.as_str(),
+                    "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc"
+                )
+                && !frame
+                    .locals
+                    .iter()
+                    .chain(frame.catalog.modules.get(&frame.module))
+                    .any(|scope| {
+                        scope.glob
+                            || scope.bindings.contains_key(&root)
+                            || scope.imports.contains_key(&root)
+                    })
+            {
+                payload = Some(identity);
+                continue;
+            }
+        }
         let value = generic_aliases::rhs_type(argument, frame, active)?;
         dependencies.merge(value.dependencies());
         if let Some(failure) = structural_failure(value.clone()) {
@@ -1788,20 +1902,33 @@ fn primitive(parts: &[String], generic: bool) -> Result<Resolved, Failure> {
         {
             Some("String")
         }
+        // A path is its text, as `str` and `String` are. The library's own
+        // definition of these aliases depends on the target and is not read.
+        [root, module, name]
+            if matches!(root.as_str(), "std" | "alloc")
+                && module == "path"
+                && matches!(name.as_str(), "Path" | "PathBuf") =>
+        {
+            Some("Path")
+        }
         _ => None,
     };
     let path = syn::parse_str::<syn::Path>(&parts.join("::"))
         .map_err(|_| unsupported("unresolved type path"))?;
     let integer = rust_integer_path(&path);
     if generic
-        && (integer.is_some() || matches!(builtin, Some("bool" | "f32" | "f64" | "str" | "String")))
+        && (integer.is_some()
+            || matches!(
+                builtin,
+                Some("bool" | "f32" | "f64" | "str" | "String" | "Path")
+            ))
     {
         return Err(Failure::Invalid(
             "primitive type requires zero generic arguments".into(),
         ));
     }
     match builtin {
-        Some("String" | "str") => return Ok(Resolved::Type(Typ::String)),
+        Some("String" | "str" | "Path") => return Ok(Resolved::Type(Typ::String)),
         Some("bool") => return Ok(Resolved::Type(Typ::Bool)),
         Some("f32") => {
             return Ok(Resolved::Type(crate::core_ir::rust_floats::typ(
@@ -1845,6 +1972,9 @@ pub(super) fn resolve_in(frame: &Frame, path: &syn::Path) -> Result<Option<Typ>,
         }
         Resolved::Value | Resolved::Constant(_) | Resolved::Missing | Resolved::Module(_) => {
             Ok(None)
+        }
+        Resolved::ImportedTrait(name) => {
+            Err(unsupported(format!("unresolved imported type `{name}`")))
         }
         Resolved::Visible(..) | Resolved::Dependencies(..) => {
             Err(unsupported("nested source resolution wrapper"))
@@ -1995,7 +2125,7 @@ pub(super) fn trait_path_failure(path: &syn::Path) -> Option<Failure> {
 
 pub(super) fn generic_trait_bounds(
     function: &syn::ItemFn,
-) -> Result<Option<Vec<crate::core_ir::rust_generics::TraitObligation>>, Failure> {
+) -> Result<Option<trait_statics::bounds::Bounds>, Failure> {
     let Some(frame) = current() else {
         return Ok(None);
     };
@@ -2494,6 +2624,36 @@ mod tests {
             Some(Typ::Named(format!("#rust-integer-{kind}")))
         );
     }
+
+    #[test]
+    fn path_types_resolve_to_their_text_without_the_library_source() {
+        for name in ["std::path::PathBuf", "std::path::Path"] {
+            let root = frame("type Unused=u8;");
+            assert_eq!(query(&root, name), Ok(Some(Typ::String)), "{name}");
+        }
+        // A path is the payload of a `Result`, written out in full or named
+        // by an alias, as the functions of a program that return a path use it.
+        for (source, path) in [
+            (
+                "use std::path::PathBuf;type Back=std::result::Result<PathBuf,u64>;",
+                "Back",
+            ),
+            (
+                "type Back<T>=std::result::Result<T,u64>;type Paths=Back<std::path::PathBuf>;",
+                "Paths",
+            ),
+        ] {
+            let root = frame(source);
+            assert_eq!(query(&root, path), Ok(Some(Typ::String)), "{source}");
+        }
+        // A path type takes no type arguments.
+        let root = frame("type Unused=u8;");
+        assert!(matches!(
+            query(&root, "std::path::PathBuf<u8>"),
+            Err(Failure::Invalid(_))
+        ));
+    }
+
     #[test]
     fn current_module_identity_distinguishes_absence_root_and_nested_scope() {
         {

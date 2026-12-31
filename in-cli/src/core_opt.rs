@@ -2501,6 +2501,20 @@ fn is_stdlib_or_reserved(name: &str) -> bool {
             | "str-to-int"
             | "str-trim"
             | "to-string"
+            | "clap-exit"
+            | "clap-matches"
+            | "clap-count"
+            | "clap-enum-index"
+            | "clap-subcommand"
+            | "clap-sub-matches"
+            | "clap-value"
+            | "clap-value-at"
+            | "clap-values"
+            | "clap-present"
+            | "clap-flag"
+            | "clap-float-bits"
+            | "clap-float32-bits"
+            | "clap-int"
     ) || name.starts_with("in_")
         || name.starts_with("std.")
 }

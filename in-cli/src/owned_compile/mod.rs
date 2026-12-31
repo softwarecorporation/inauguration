@@ -48,6 +48,10 @@ pub enum CompileTarget {
 pub enum OwnedEmit {
     /// Emit a raw SCI component binary loaded at the given virtual base address.
     Sci { base: u64 },
+    /// Emit a Linux executable that writes its typed result to descriptor 3.
+    ResultChannel,
+    /// Emit the program object that supplies `main` to the package linker.
+    PackageProgram,
 }
 
 /// Value an executed entry point produced, in the shape the source declared.
@@ -63,6 +67,7 @@ pub enum EvalValue {
     Bool(bool),
     Float(f64),
     Str(String),
+    Void,
 }
 
 impl EvalValue {
@@ -71,7 +76,7 @@ impl EvalValue {
         match self {
             EvalValue::Int(value) => Some(*value),
             EvalValue::Bool(value) => Some(i64::from(*value)),
-            EvalValue::Float(_) | EvalValue::Str(_) => None,
+            EvalValue::Float(_) | EvalValue::Str(_) | EvalValue::Void => None,
         }
     }
 }
@@ -103,6 +108,14 @@ pub struct OwnedCompileReport {
     pub module_id: String,
     #[serde(default)]
     pub package_name: Option<String>,
+    /// Whether a static-library input declares a Rust dependency. The linker
+    /// compares this with the package it prepared, even on a cache hit.
+    #[serde(skip)]
+    pub rust_crate: bool,
+    /// Bodyless declarations over eight parameters, before link resolution.
+    /// Neither a reference nor a provider is implied by a declaration.
+    #[serde(skip)]
+    pub wide_externs: Vec<(String, usize)>,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -117,13 +130,16 @@ pub struct OwnedCompileReport {
     pub external_invocations: Vec<String>,
     pub reason_code: Option<String>,
     pub reason: Option<String>,
+    /// Includes compile-only IR analysis that emits no machine code. In that
+    /// case `backend_level` is `owned-core-ir-only` and `reason_code` is
+    /// `jit-ir-only`; success alone does not prove code generation.
     pub success: bool,
     pub artifact_path: Option<String>,
     pub executable_path: Option<String>,
     pub abi_path: Option<String>,
-    /// Functions the lowerer replaced with a runtime trap. Empty means the
-    /// artifact contains no substituted code. Check this rather than `success`
-    /// when a build must be fully compiled.
+    /// Functions the lowerer replaced with a runtime trap. Empty is omitted
+    /// from JSON; absent and empty both mean no trap substitutions, not that
+    /// machine code exists. Check the backend and reason code as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degradations: Vec<LoweringDegradation>,
     pub parsed_function_count: usize,
@@ -181,6 +197,25 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         }
     }
 
+    let mut report = base_report(request, jobs, started);
+    // Resolve dependencies before parsing. A failed frontend and a cache hit
+    // both need the current manifest, which can change independently of source.
+    report.rust_crate = request.target == CompileTarget::Native
+        && request.linkage == NativeLinkage::StaticLib
+        && std::iter::once(request.path.as_path())
+            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "in"))
+            .filter_map(crate::package_manifest::discover_package_root)
+            .filter_map(|root| {
+                crate::package_manifest::load_package_manifest(&root.manifest_path).ok()
+            })
+            .any(|manifest| {
+                manifest
+                    .dependencies
+                    .values()
+                    .any(crate::package_manifest::PackageDependency::is_rust)
+            });
+
     let source = if is_multi {
         multi_sources[0].1.clone()
     } else {
@@ -191,7 +226,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     reason_code: Some("frontend-read-failed".to_string()),
                     reason: Some(err.to_string()),
                     error: Some(err.to_string()),
-                    ..base_report(request, jobs, started)
+                    ..report
                 };
             }
         }
@@ -201,7 +236,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         request.target != CompileTarget::Jit && request.profile == EmitProfile::Default;
     let _guard = ExternalInvocationGuard::enter();
 
-    let mut report = base_report(request, jobs, started);
     report.timing_micros = 0;
     report.frontend_hash = Some(frontend_hash.clone());
 
@@ -608,6 +642,29 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     } else {
         crate::target::integer_semantics(request.target_triple.as_deref())
     };
+    // `f32` takes its exact meaning in ordinary Core IR before any other
+    // step reads the types, so that each of them sees the `Float` it expects.
+    // The `.in` and JSON fronts give values the type. The Rust front gives the
+    // floats of Rust their exact meaning in Core IR of its own.
+    let mut float_signatures = crate::core_ir::float32::FloatSignatures::default();
+    // Rust's floor, ceil and trunc of a float that is not a number follow the
+    // processor: they leave the float quiet on AArch64 and with its bits on
+    // x86_64.
+    let quiet_nan = request.target_triple.as_deref().map_or_else(
+        || cfg!(target_arch = "aarch64"),
+        |triple| triple.starts_with("aarch64") || triple.starts_with("arm64"),
+    );
+    if let parser_registry::ResolvedBuildParser::CoreIr(
+        parser_registry::ParserId::In | parser_registry::ParserId::Icore,
+    ) = resolved
+        && let Err(error) = crate::core_ir::float32::lower_module(&mut module, quiet_nan)
+            .map(|signatures| float_signatures = signatures)
+    {
+        report.reason_code = Some("frontend-parse-failed".into());
+        report.reason = Some(error.clone());
+        report.error = Some(error);
+        return finalize_report(report, started, &cwd, &frontend_hash);
+    }
     // Desugaring and optimization must evaluate constants in the same target word.
     crate::lower_core::desugar_module_with_semantics(&mut module, integer_semantics);
     if let parser_registry::ResolvedBuildParser::CoreIr(parser_id) = resolved
@@ -703,7 +760,21 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.call_edge_count = verify_report.call_edges.len();
     }
 
-    if reuse_cache && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+    if request.target == CompileTarget::Native && request.linkage == NativeLinkage::StaticLib {
+        for decl in &module.decls {
+            if let Decl::Function {
+                name, params, body, ..
+            } = decl
+                && body.is_empty()
+                && params.len() > 8
+            {
+                report.wide_externs.push((name.clone(), params.len()));
+            }
+        }
+    }
+    if reuse_cache
+        && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+        && cached.success
     {
         let requested_out = request.out.as_ref().map(|path| path.display().to_string());
         let cached_out = cached
@@ -726,6 +797,8 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 .unwrap_or(true);
             if artifact_present {
                 cached.cache_hit = true;
+                cached.rust_crate = report.rust_crate;
+                cached.wide_externs = report.wide_externs;
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
@@ -807,16 +880,21 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             }
         };
         crate::native_emit::x86_64::set_32bit(false);
-        match crate::native_emit::sci::emit_sci_binary(&module, entry_name, base) {
-            Ok(bytes) => {
-                if let Err(err) = std::fs::write(out_path, &bytes) {
+        match crate::native_emit::sci::emit_sci_image(&module, entry_name, base) {
+            Ok(image) => {
+                if let Err(err) = std::fs::write(out_path, &image.bytes) {
                     let err = format!("write SCI binary `{}`: {err}", out_path.display());
                     report.reason_code = Some("sci-write-failed".to_string());
                     report.reason = Some(err.clone());
                     report.error = Some(err);
                     return finalize_report(report, started, &cwd, &frontend_hash);
                 }
-                metadata::emit_component_metadata_sidecar(&module, entry_name, out_path);
+                metadata::emit_component_metadata_with_layout(
+                    &module,
+                    entry_name,
+                    out_path,
+                    Some(&image.layout),
+                );
                 report.success = true;
                 report.backend_level = "owned-native-subset-freestanding".to_string();
                 report.runtime_level = "sci-component".to_string();
@@ -841,6 +919,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
 
+    // Native code passes a float as the convention of C says, which needs the
+    // width that a signature no longer carries.
+    let _float_signatures = crate::core_ir::float32::SignatureGuard::lend(float_signatures);
     match request.target {
         CompileTarget::Native => match compile_native(&module, &request.module_id, request) {
             Ok(native_result) => {

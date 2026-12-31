@@ -496,6 +496,12 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) param_stores: Vec<(u8, u32)>,
     /// Stack-based params: (incoming_stack_offset, local_stack_offset)
     pub(crate) stack_params: Vec<(u32, u32)>,
+    /// The parameters that the convention of C passes in a register of floats:
+    /// the register, the slot of the parameter and the width of the float in bits.
+    pub(crate) float_params: Vec<(usize, u32, u8)>,
+    /// The width in bits of a float result that the convention of C returns
+    /// in a register of floats.
+    pub(crate) float_result: Option<u8>,
     pub(crate) locals: HashMap<String, LocalSlot>,
     pub(crate) match_values: HashMap<usize, (String, Typ, Vec<(Expr, Vec<Stmt>)>)>,
     pub(crate) globals: &'a HashMap<String, u64>,
@@ -747,6 +753,8 @@ impl<'a> LowerCtx<'a> {
             param_types: HashMap::new(),
             param_stores: Vec::new(),
             stack_params: Vec::new(),
+            float_params: Vec::new(),
+            float_result: None,
             locals: HashMap::new(),
             match_values: HashMap::new(),
             globals,
@@ -1365,6 +1373,52 @@ impl<'a> LowerCtx<'a> {
 
     pub(crate) fn stack_reserve(&self) -> u32 {
         self.stack_size.next_multiple_of(16)
+    }
+
+    /// Moves the float parameters, of the given widths in the order of the
+    /// parameters, from the registers of integers to registers of floats, as
+    /// the convention of C passes them. The other parameters keep the
+    /// registers of integers, and the stack after the eighth, in their order.
+    pub(crate) fn pass_floats_in_float_registers(&mut self, widths: &[u8]) {
+        self.float_params.clear();
+        let mut register = 0usize;
+        let mut moved: Vec<u32> = Vec::new();
+        for ((name, _), bits) in self._params_src.iter().zip(widths) {
+            if *bits == 0 {
+                continue;
+            }
+            let Some(offset) = self.params.get(name).copied() else {
+                continue;
+            };
+            self.float_params.push((register, offset, *bits));
+            register += 1;
+            moved.push(offset);
+        }
+        if moved.is_empty() {
+            return;
+        }
+        // Every parameter that stays, in the order it had: a register first, then the stack.
+        let mut kept: Vec<(usize, u32)> = self
+            .param_stores
+            .iter()
+            .filter(|(_, offset)| !moved.contains(offset))
+            .map(|(reg, offset)| (usize::from(*reg), *offset))
+            .collect();
+        kept.extend(
+            self.stack_params
+                .iter()
+                .filter(|(_, offset)| !moved.contains(offset))
+                .map(|(index, offset)| (8 + *index as usize, *offset)),
+        );
+        self.param_stores.clear();
+        self.stack_params.clear();
+        for (index, (_, offset)) in kept.into_iter().enumerate() {
+            if index < 8 {
+                self.param_stores.push((index as u8, offset));
+            } else {
+                self.stack_params.push(((index - 8) as u32, offset));
+            }
+        }
     }
 
     pub(crate) fn scalar_type(&self, name: &str) -> Option<Typ> {

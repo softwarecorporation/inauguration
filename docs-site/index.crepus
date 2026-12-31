@@ -2,20 +2,20 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 	div max-w-4xl mx-auto flex flex-col gap-10
 		
 		# Header
-		div flex items-center justify-between border-b border-zinc-800 pb-6 crepus-entrance crepus-e1
+		div site-header flex items-center justify-between border-b border-zinc-800 pb-6 crepus-entrance crepus-e1
 			div flex items-center gap-3
 				img src="./static/favicon.svg" alt="" w-8 h-8 rounded bg-zinc-900 border border-zinc-800 p-1
 				div
 					div text-zinc-100 text-base font-semibold tracking-wider
 						"inauguration"
 					div text-xs text-zinc-500 mt-0.5
-						"ultrafast hybrid compile · hot reload · JIT"
-			nav flex gap-4 text-xs
+						"hybrid compile · hot reload · JIT"
+			nav header-links flex gap-4 text-xs
 				a href="./docs/in-language.html" no-underline text-zinc-400 hover:text-white transition-colors
 					"Docs"
 				a href="./docs/changelog.html" no-underline text-zinc-400 hover:text-white transition-colors
 					"Changelog"
-				a href="https://github.com/tschk/inauguration" no-underline text-zinc-400 hover:text-white transition-colors rel="noopener noreferrer" target="_blank"
+				a href="https://github.com/softwarecorporation/inauguration" no-underline text-zinc-400 hover:text-white transition-colors rel="noopener noreferrer" target="_blank"
 					"GitHub"
 				a href="https://crates.io/crates/inauguration" no-underline text-zinc-400 hover:text-white transition-colors rel="noopener noreferrer" target="_blank"
 					"Crates.io"
@@ -26,9 +26,9 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 				p block text-blue-400 font-semibold tracking-widest text-xs uppercase mb-2
 					"THE STACK: INLANG + CREPUSCULARITY"
 				h1 block text-2xl sm:text-3xl font-semibold text-zinc-100 tracking-tight leading-snug mb-4
-					"Ultrafast compiler pipeline for OOP and systems languages"
+					"Native compiler pipeline for OOP and systems languages"
 				p text-zinc-400 leading-relaxed mb-6
-					"A single unified Core IR → MIR → native JIT emitter. No LLVM, no bytecode VM. Experience sub-millisecond compile loops, live code injection, and seamless GUI integration using the "
+					"A single unified Core IR → MIR → native JIT emitter. No LLVM, no bytecode VM. Use hot reload and live code injection with the "
 					span text-zinc-200 font-semibold
 						"inlang (.in)"
 					" systems language coupled with "
@@ -38,7 +38,7 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 				div flex gap-3
 					a href="./docs/in-language.html" no-underline inline-flex items-center px-4 py-2 bg-zinc-100 text-zinc-950 hover:bg-white text-xs font-semibold rounded transition-colors
 						"Get Started"
-					a href="https://github.com/tschk/inauguration" no-underline inline-flex items-center px-4 py-2 border border-zinc-800 hover:bg-zinc-900 text-zinc-300 hover:text-white text-xs font-semibold rounded transition-colors
+					a href="https://github.com/softwarecorporation/inauguration" no-underline inline-flex items-center px-4 py-2 border border-zinc-800 hover:bg-zinc-900 text-zinc-300 hover:text-white text-xs font-semibold rounded transition-colors
 						"View GitHub"
 			
 			# Terminal preview
@@ -54,40 +54,40 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 					span text-zinc-500
 						"# Run an .in script"
 					br
-					"$ in eval hello.in"
+					"$ env in execute hello.in"
 					br
 					br
 					span text-zinc-500
-						"# Run the test suite"
+						"# Test from an Inauguration checkout"
 					br
-					"$ in test"
+					"$ env in test"
 					br
 					br
 					span text-zinc-500
-						"# Update the compiler toolchain"
+						"# Reinstall the CLI from that checkout"
 					br
-					"$ in self-update"
+					"$ env in self-update"
 
 		section border-t border-zinc-800 pt-8
 			div text-zinc-100 font-semibold tracking-wider mb-4
 				"INSTALL v0.9.322"
-			p text-zinc-400 leading-relaxed mb-4
-				"The published release provides macOS ARM64 and Linux x86_64 binaries. Homebrew builds the tagged source with --locked."
-			pre p-4 m-0 font-mono text-xs leading-relaxed text-zinc-400 overflow-x-auto border border-zinc-800 rounded bg-zinc-900
-				"brew install tschk/tap/inauguration"
+			p block text-zinc-400 leading-relaxed mb-4
+				"GitHub provides v0.9.322 binaries for macOS ARM64 and Linux x86_64. Homebrew builds the same tag with --locked. As of 2026-12-30, crates.io offers 0.9.11."
+			pre p-4 m-0 font-mono text-xs leading-relaxed text-zinc-400 whitespace-nowrap overflow-x-auto border border-zinc-800 rounded bg-zinc-900
+				"brew install softwarecorporation/tap/inauguration"
 				br
-				"in --version"
-			p text-zinc-400 leading-relaxed mt-4
-				"Linux Homebrew source installation and formula tests passed. macOS source installation remains unverified. All 119 conformance cases passed on both release platforms; this is not a self-hosting compiler release."
-			ul text-zinc-400 leading-relaxed
+				"env in --version"
+			p block text-zinc-400 leading-relaxed mt-4
+				"Linux Homebrew source installation and formula tests passed. The release checks did not verify macOS source installation. All 119 conformance cases passed on both release platforms; this is not a self-hosting compiler release."
+			ul text-zinc-400 leading-relaxed break-words
 				li
-					"Self-hosting stops at the unresolved ToTokens constraint in compact_rust_tokens<syn::Path>. An entry-less jit-ir-only success report does not prove native compilation."
+					"In v0.9.322, self-hosting stops at the unresolved ToTokens constraint in compact_rust_tokens<syn::Path>. An entry-less jit-ir-only success report does not prove native compilation."
 				li
-					"compile --json can report success: false while exiting 0. Check JSON success and the fresh requested artifact; run the executable when execution matters."
+					"In v0.9.322, compile --json can report success: false while exiting 0. Check JSON success and the fresh requested artifact; run the executable when execution matters."
 				li
-					"The published Linux x86_64 GNU binary requires glibc 2.34 symbols. It cannot load below glibc 2.34; that floor is not a guarantee of broad Linux compatibility and does not describe Homebrew source builds."
+					"The v0.9.322 Linux x86_64 GNU binary requires glibc 2.34 symbols. It cannot load below glibc 2.34; that floor is not a guarantee of broad Linux compatibility and does not describe Homebrew source builds."
 			div flex gap-4 mt-4
-				a href="https://github.com/tschk/inauguration/releases/tag/v0.9.322" no-underline text-blue-400
+				a href="https://github.com/softwarecorporation/inauguration/releases/tag/v0.9.322" no-underline text-blue-400
 					"Release notes and binary checksums"
 				a href="./docs/changelog.html" no-underline text-blue-400
 					"Changelog and limitations"
@@ -111,7 +111,12 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 					div text-zinc-100 font-semibold text-xs mb-2 uppercase tracking-wide
 						"3. Native JIT Emitters"
 					p text-zinc-400 text-xs leading-relaxed m-0
-						"Direct machine code emission for AArch64 (ARM64) and x86_64. Native page allocation maps binary targets to executable memory, running JIT compiles in microseconds."
+						"Direct machine code emission for AArch64 (ARM64) and x86_64. Native page allocation maps binary targets to executable memory."
+
+		section id="benchmarks" border-t border-zinc-800 pt-8 crepus-entrance crepus-e4
+			"BENCHMARK_TABLE"
+			a href="./docs/benchmarks/polyglot-compilers.html" inline-block mt-4 text-xs text-blue-400 hover:text-white transition-colors
+				"Full results and methodology →"
 
 		# Docs Directory
 		section border-t border-zinc-800 pt-8 crepus-entrance crepus-e4
@@ -197,7 +202,7 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 								span name
 									"polyglot-compilers.md"
 								span desc
-									" — execution metrics across diverse tree-sitter parser targets"
+									" — compiler wall times, output checks and failed samples"
 							a doc-item href="./docs/benchmarks/self-host-vs-native.html"
 								span name
 									"self-host-vs-native.md"
@@ -246,7 +251,7 @@ div min-h-screen bg-zinc-950 text-zinc-300 p-6 sm:p-12 text-sm leading-relaxed i
 				span
 					"inauguration docs-site · built with crepuscularity + moonshine"
 			div flex gap-4
-				a href="https://github.com/tschk/inauguration" no-underline text-zinc-500 hover:text-zinc-300 transition-colors rel="noopener noreferrer" target="_blank"
+				a href="https://github.com/softwarecorporation/inauguration" no-underline text-zinc-500 hover:text-zinc-300 transition-colors rel="noopener noreferrer" target="_blank"
 					"GitHub"
 				a href="https://crates.io/crates/inauguration" no-underline text-zinc-500 hover:text-zinc-300 transition-colors rel="noopener noreferrer" target="_blank"
 					"Crates.io"

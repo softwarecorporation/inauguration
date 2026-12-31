@@ -202,8 +202,9 @@ fn emit_fn(
             } else {
                 out.push_str(&format!("func {}({}) {} {{\n", sanitize(name), ps, r));
             }
+            let mut loops = Loops::default();
             for s in body {
-                stmt(out, lang, s, 1);
+                stmt(out, lang, s, 1, &mut loops);
             }
             out.push_str("}\n\n");
         }
@@ -225,8 +226,9 @@ fn emit_fn(
                 ps,
                 type_str(lang, ret)
             ));
+            let mut loops = Loops::default();
             for s in body {
-                stmt(out, lang, s, if recv.is_some() { 2 } else { 1 });
+                stmt(out, lang, s, if recv.is_some() { 2 } else { 1 }, &mut loops);
             }
             out.push_str(&format!("{indent}}}\n\n"));
         }
@@ -321,8 +323,9 @@ fn expr(lang: SourceLang, e: &Expr) -> String {
         ),
         Expr::Block { body, result } => {
             let mut out = String::from("{\n");
+            let mut loops = Loops::default();
             for statement in body {
-                stmt(&mut out, lang, statement, 1);
+                stmt(&mut out, lang, statement, 1, &mut loops);
             }
             if let Some(result) = result {
                 out.push_str(&expr(lang, result));
@@ -403,8 +406,9 @@ fn expr(lang: SourceLang, e: &Expr) -> String {
             SourceLang::Go => {
                 let ps = params_go(params);
                 let mut inner = String::new();
+                let mut loops = Loops::default();
                 for s in body {
-                    stmt(&mut inner, lang, s, 2);
+                    stmt(&mut inner, lang, s, 2, &mut loops);
                 }
                 format!("func({ps}) {{\n{inner}\t}}")
             }
@@ -412,8 +416,9 @@ fn expr(lang: SourceLang, e: &Expr) -> String {
                 let move_kw = if captures.is_empty() { "" } else { "move " };
                 let ps = params_rust(params);
                 let mut inner = String::new();
+                let mut loops = Loops::default();
                 for s in body {
-                    stmt(&mut inner, lang, s, 2);
+                    stmt(&mut inner, lang, s, 2, &mut loops);
                 }
                 format!("{move_kw}|{ps}| {{\n{inner}    }}")
             }
@@ -428,7 +433,50 @@ fn pad(lang: SourceLang, indent: usize) -> String {
     }
 }
 
-fn stmt(out: &mut String, lang: SourceLang, s: &Stmt, indent: usize) {
+/// The loops a statement is nested in, for a language whose `break` inside a
+/// `switch` or `select` leaves only that statement and not the loop.
+#[derive(Default)]
+struct Loops {
+    /// The label of each enclosing loop, when the loop has one.
+    labels: Vec<Option<String>>,
+    /// How many loops have been labelled in the current function.
+    labelled: usize,
+}
+
+/// Whether a loop body holds a `break` of its own. One inside a nested
+/// loop belongs to that loop.
+fn owns_break(body: &[Stmt]) -> bool {
+    body.iter().any(|statement| match statement {
+        Stmt::Break => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => owns_break(then_body) || owns_break(else_body),
+        Stmt::Match { arms, .. } => arms.iter().any(|arm| owns_break(&arm.body)),
+        Stmt::Try { body, catches } => {
+            owns_break(body) || catches.iter().any(|catch| owns_break(&catch.body))
+        }
+        Stmt::Loop { .. } => false,
+        _ => false,
+    })
+}
+
+impl Loops {
+    /// The label a loop takes in Go when a `break` of its own has to leave a
+    /// `switch` inside it. A loop is pushed for every language, so that a
+    /// `break` always knows the innermost loop.
+    fn enter(&mut self, lang: SourceLang, body: &[Stmt]) -> Option<String> {
+        let label = (lang == SourceLang::Go && owns_break(body)).then(|| {
+            self.labelled += 1;
+            format!("loop{}", self.labelled)
+        });
+        self.labels.push(label.clone());
+        label
+    }
+}
+
+fn stmt(out: &mut String, lang: SourceLang, s: &Stmt, indent: usize, loops: &mut Loops) {
     let p = pad(lang, indent);
     let semi = if lang == SourceLang::Rust { ";" } else { "" };
     match s {
@@ -497,71 +545,58 @@ fn stmt(out: &mut String, lang: SourceLang, s: &Stmt, indent: usize) {
         } => {
             out.push_str(&format!("{p}if {} {{\n", expr(lang, cond)));
             for s in then_body {
-                stmt(out, lang, s, indent + 1);
+                stmt(out, lang, s, indent + 1, loops);
             }
             if !else_body.is_empty() {
                 out.push_str(&format!("{p}}} else {{\n"));
                 for s in else_body {
-                    stmt(out, lang, s, indent + 1);
+                    stmt(out, lang, s, indent + 1, loops);
                 }
             }
             out.push_str(&format!("{p}}}\n"));
         }
-        Stmt::Loop { kind, cond, body } => match (lang, kind) {
-            (SourceLang::Go, LoopKind::For { binding }) => {
-                let iter = cond
-                    .as_ref()
-                    .map(|c| expr(lang, c))
-                    .unwrap_or_else(|| "nil".into());
-                out.push_str(&format!(
-                    "{p}for _, {} := range {iter} {{\n",
-                    sanitize(binding)
-                ));
-                for s in body {
-                    stmt(out, lang, s, indent + 1);
+        Stmt::Loop { kind, cond, body } => {
+            let label = loops.enter(lang, body);
+            let label = label.map(|label| format!("{label}: ")).unwrap_or_default();
+            match (lang, kind) {
+                (SourceLang::Go, LoopKind::For { binding }) => {
+                    let iter = cond
+                        .as_ref()
+                        .map(|c| expr(lang, c))
+                        .unwrap_or_else(|| "nil".into());
+                    out.push_str(&format!(
+                        "{p}{label}for _, {} := range {iter} {{\n",
+                        sanitize(binding)
+                    ));
                 }
-                out.push_str(&format!("{p}}}\n"));
+                (SourceLang::Go, _) => match cond {
+                    Some(c) => out.push_str(&format!("{p}{label}for {} {{\n", expr(lang, c))),
+                    None => out.push_str(&format!("{p}{label}for {{\n")),
+                },
+                (SourceLang::Rust, LoopKind::For { binding }) => {
+                    let iter = cond
+                        .as_ref()
+                        .map(|c| expr(lang, c))
+                        .unwrap_or_else(|| "[]".into());
+                    out.push_str(&format!("{p}for {} in {iter} {{\n", sanitize(binding)));
+                }
+                (SourceLang::Rust, LoopKind::While) => {
+                    let c = cond
+                        .as_ref()
+                        .map(|c| expr(lang, c))
+                        .unwrap_or_else(|| "true".into());
+                    out.push_str(&format!("{p}while {c} {{\n"));
+                }
+                (SourceLang::Rust, LoopKind::Infinite) => {
+                    out.push_str(&format!("{p}loop {{\n"));
+                }
             }
-            (SourceLang::Go, _) => {
-                match cond {
-                    Some(c) => out.push_str(&format!("{p}for {} {{\n", expr(lang, c))),
-                    None => out.push_str(&format!("{p}for {{\n")),
-                }
-                for s in body {
-                    stmt(out, lang, s, indent + 1);
-                }
-                out.push_str(&format!("{p}}}\n"));
+            for s in body {
+                stmt(out, lang, s, indent + 1, loops);
             }
-            (SourceLang::Rust, LoopKind::For { binding }) => {
-                let iter = cond
-                    .as_ref()
-                    .map(|c| expr(lang, c))
-                    .unwrap_or_else(|| "[]".into());
-                out.push_str(&format!("{p}for {} in {iter} {{\n", sanitize(binding)));
-                for s in body {
-                    stmt(out, lang, s, indent + 1);
-                }
-                out.push_str(&format!("{p}}}\n"));
-            }
-            (SourceLang::Rust, LoopKind::While) => {
-                let c = cond
-                    .as_ref()
-                    .map(|c| expr(lang, c))
-                    .unwrap_or_else(|| "true".into());
-                out.push_str(&format!("{p}while {c} {{\n"));
-                for s in body {
-                    stmt(out, lang, s, indent + 1);
-                }
-                out.push_str(&format!("{p}}}\n"));
-            }
-            (SourceLang::Rust, LoopKind::Infinite) => {
-                out.push_str(&format!("{p}loop {{\n"));
-                for s in body {
-                    stmt(out, lang, s, indent + 1);
-                }
-                out.push_str(&format!("{p}}}\n"));
-            }
-        },
+            out.push_str(&format!("{p}}}\n"));
+            loops.labels.pop();
+        }
         Stmt::Match { scrutinee, arms } => match lang {
             SourceLang::Go => {
                 out.push_str(&format!("{p}switch {} {{\n", expr(lang, scrutinee)));
@@ -575,7 +610,7 @@ fn stmt(out: &mut String, lang: SourceLang, s: &Stmt, indent: usize) {
                         out.push_str(&format!("{p}default: // pattern\n"));
                     }
                     for s in &arm.body {
-                        stmt(out, lang, s, indent + 1);
+                        stmt(out, lang, s, indent + 1, loops);
                     }
                 }
                 out.push_str(&format!("{p}}}\n"));
@@ -587,7 +622,7 @@ fn stmt(out: &mut String, lang: SourceLang, s: &Stmt, indent: usize) {
                     let pat = if is_safe_pattern(pat) { pat } else { "_" };
                     out.push_str(&format!("{p}    {pat} => {{\n"));
                     for s in &arm.body {
-                        stmt(out, lang, s, indent + 2);
+                        stmt(out, lang, s, indent + 2, loops);
                     }
                     out.push_str(&format!("{p}    }}\n"));
                 }
@@ -604,19 +639,23 @@ fn stmt(out: &mut String, lang: SourceLang, s: &Stmt, indent: usize) {
         Stmt::Try { body, catches } => {
             out.push_str(&format!("{p}// try\n{p}{{\n"));
             for s in body {
-                stmt(out, lang, s, indent + 1);
+                stmt(out, lang, s, indent + 1, loops);
             }
             out.push_str(&format!("{p}}}\n"));
             for c in catches {
                 out.push_str(&format!("{p}// catch {}\n", sanitize_line(&c.pattern)));
                 for s in &c.body {
-                    stmt(out, lang, s, indent);
+                    stmt(out, lang, s, indent, loops);
                 }
             }
         }
         Stmt::Propagate => out.push_str(&format!("{p}// propagate\n")),
         Stmt::Expr(e) => out.push_str(&format!("{p}{}{semi}\n", expr(lang, e))),
-        Stmt::Break => out.push_str(&format!("{p}break{semi}\n")),
+        Stmt::Break => {
+            let label = loops.labels.last().and_then(|label| label.as_deref());
+            let label = label.map(|label| format!(" {label}")).unwrap_or_default();
+            out.push_str(&format!("{p}break{label}{semi}\n"));
+        }
         Stmt::Continue => out.push_str(&format!("{p}continue{semi}\n")),
     }
 }
@@ -868,6 +907,92 @@ mod tests {
                 .unwrap()
                 .contains("emit aborted")
         );
+    }
+
+    #[test]
+    fn a_break_inside_a_go_switch_leaves_its_loop() {
+        // A `while let` is lowered to an endless loop around a match that
+        // breaks when the value no longer matches. In Go a `break` inside a
+        // `switch` leaves only the switch, so a loop that owns such a break
+        // takes a label and the break names it.
+        let switching = |scrutinee: Expr| Stmt::Match {
+            scrutinee,
+            arms: vec![crate::core_ir::MatchArm {
+                guard: None,
+                pattern: "_".into(),
+                body: vec![Stmt::Break],
+            }],
+        };
+        let module = UnifiedModule::new(vec![Decl::Function {
+            name: "main".into(),
+            params: vec![],
+            ret: Typ::Void,
+            body: vec![
+                Stmt::Loop {
+                    kind: LoopKind::Infinite,
+                    cond: None,
+                    body: vec![
+                        Stmt::Loop {
+                            kind: LoopKind::Infinite,
+                            cond: None,
+                            body: vec![Stmt::Break],
+                        },
+                        switching(Expr::BoolLit(false)),
+                    ],
+                },
+                Stmt::Loop {
+                    kind: LoopKind::For {
+                        binding: "item".into(),
+                    },
+                    cond: Some(Expr::Ident("items".into())),
+                    body: vec![switching(Expr::Ident("item".into()))],
+                },
+                // A loop with no `break` of its own takes no label, because
+                // Go refuses a label that nothing uses.
+                Stmt::Loop {
+                    kind: LoopKind::While,
+                    cond: Some(Expr::BoolLit(true)),
+                    body: vec![Stmt::Return(None)],
+                },
+            ],
+            type_params: vec![],
+        }]);
+        let go = emit_source_module(&module, SourceLang::Go).unwrap();
+        assert!(
+            go.contains(
+                "\tloop1: for {\n\
+                 \t\tloop2: for {\n\
+                 \t\t\tbreak loop2\n\
+                 \t\t}\n\
+                 \t\tswitch false {\n\
+                 \t\tdefault:\n\
+                 \t\t\tbreak loop1\n\
+                 \t\t}\n\
+                 \t}\n"
+            ),
+            "{go}"
+        );
+        assert!(
+            go.contains(
+                "\tloop3: for _, item := range items {\n\
+                 \t\tswitch item {\n\
+                 \t\tdefault:\n\
+                 \t\t\tbreak loop3\n"
+            ),
+            "{go}"
+        );
+        assert!(go.contains("\tfor true {\n\t\treturn\n\t}\n"), "{go}");
+        assert!(!go.contains("break\n"), "{go}");
+        assert!(!go.contains("loop4"), "{go}");
+        // In Rust a `break` inside a `match` already leaves the loop.
+        let rust = emit_source_module(&module, SourceLang::Rust).unwrap();
+        assert!(
+            rust.contains("        loop {\n            break;\n"),
+            "{rust}"
+        );
+        assert!(rust.contains("    for item in items {\n"), "{rust}");
+        assert!(rust.contains("    while true {\n"), "{rust}");
+        assert!(!rust.contains("loop1"), "{rust}");
     }
 
     #[test]

@@ -1,0 +1,132 @@
+// =============================================================================
+// host.in — Inuit's hosted interface for programs written in `.in`
+//
+// A program draws a screen into a picture and an element tree by calling
+// Inuit inside the process it runs in. No child process runs.
+//
+// This needs a hosted 64-bit macOS or Linux JIT, the `inuit` Cargo feature,
+// and `in` built with the archive of shared/inuit/host. Only run trusted
+// programs with it: nothing checks the memory behind a pointer.
+//
+// Import:  import "shared/inuit/host.in"
+//
+// The caller lends a request of 216 bytes and a report of 32 bytes, and
+// fills the request with the functions below. The offsets are those of
+// Inuit's header inuit_host.h. A pointer or a length is a word of eight
+// bytes. The bits of each 32-bit float are stored as a word of four, so no
+// float passes in a register.
+// =============================================================================
+
+package inuit-host;
+
+// Draws the screen that the request describes. Returns the code of the
+// report: 0 when the picture and the element tree are written, 4 when the
+// buffers lent for them are too small, and 1 when Inuit refused the screen.
+// The report says how long each output is.
+extern c fn inuit-host-render(request: Int, report: Int) -> Int;
+
+// The room a request and a report take, in bytes.
+fn inuit-host-request-size() -> Int {
+  return 216;
+}
+
+fn inuit-host-report-size() -> Int {
+  return 32;
+}
+
+// Prepares the request in the bytes the caller lends: every byte zero, then
+// version 1. The screen is a template until `inuit-host-view-ir` is called.
+fn inuit-host-start(request: Int) -> Int {
+  let i: Int = 0;
+  while i < 216 {
+    store8(request + i, 0);
+    i = i + 1;
+  }
+  store32(request, 1);
+  return 0;
+}
+
+// Says that the screen is View IR as JSON, and not a template.
+fn inuit-host-view-ir(request: Int) -> Int {
+  store32(request + 4, 1);
+  return 0;
+}
+
+// The screen: a UTF-8 template, or View IR as JSON.
+fn inuit-host-screen(request: Int, data: Int, len: Int) -> Int {
+  store64(request + 8, data);
+  store64(request + 16, len);
+  return 0;
+}
+
+// The data: one JSON object that the bindings of the screen name.
+fn inuit-host-context(request: Int, data: Int, len: Int) -> Int {
+  store64(request + 24, data);
+  store64(request + 32, len);
+  return 0;
+}
+
+// The UTF-8 directory that relative names of pictures are read from.
+fn inuit-host-folder(request: Int, data: Int, len: Int) -> Int {
+  store64(request + 40, data);
+  store64(request + 48, len);
+  return 0;
+}
+
+// A font file and the face of it to draw with. The slot is 0 for the default
+// font, which is the font of the system when no file is given, 1 for the
+// bold weight, 2 for monospace and 3 for the glyphs a font lacks. Any other
+// slot stores nothing and returns 1.
+fn inuit-host-font(request: Int, slot: Int, data: Int, len: Int, index: Int) -> Int {
+  if slot < 0 || slot > 3 {
+    return 1;
+  }
+  let font: Int = request + 56 + slot * 24;
+  store64(font, data);
+  store64(font + 8, len);
+  store32(font + 16, index);
+  return 0;
+}
+
+// The size of the screen in points, and the device pixels in a point.
+fn inuit-host-size(request: Int, width: f32, height: f32, scale: f32) -> Int {
+  store32(request + 152, width.to_bits());
+  store32(request + 156, height.to_bits());
+  store32(request + 160, scale.to_bits());
+  return 0;
+}
+
+// The outputs the caller lends: the picture as a PNG file, the element tree
+// as JSON and the message of a refusal as UTF-8. A capacity of zero measures
+// how much is needed: the call then returns 4 and the report gives the
+// exact capacities to lend to a second call.
+fn inuit-host-outputs(request: Int, png: Int, png-capacity: Int, tree: Int, tree-capacity: Int, message: Int, message-capacity: Int) -> Int {
+  store64(request + 168, png);
+  store64(request + 176, png-capacity);
+  store64(request + 184, tree);
+  store64(request + 192, tree-capacity);
+  store64(request + 200, message);
+  store64(request + 208, message-capacity);
+  return 0;
+}
+
+// The code of the report.
+fn inuit-host-code(report: Int) -> Int {
+  return load32(report);
+}
+
+// How many bytes the picture takes.
+fn inuit-host-png-length(report: Int) -> Int {
+  return load64(report + 8);
+}
+
+// How many bytes the element tree takes.
+fn inuit-host-tree-length(report: Int) -> Int {
+  return load64(report + 16);
+}
+
+// How many bytes the message of a refusal takes, even when the buffer lent
+// for it is shorter.
+fn inuit-host-message-length(report: Int) -> Int {
+  return load64(report + 24);
+}

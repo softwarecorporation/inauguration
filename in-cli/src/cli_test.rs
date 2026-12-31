@@ -170,9 +170,10 @@ fn in_compile_jit_command(root: &Path, path: &str) -> TestCommand {
     }
 }
 
-fn toolchain_test_step_names() -> [&'static str; 2] {
+fn toolchain_test_step_names() -> [&'static str; 3] {
     [
         "protocol models (scripts/check-protocol-models.sh)",
+        "rust packages (scripts/check-rust-package.sh)",
         "in-cli (cargo test)",
     ]
 }
@@ -182,6 +183,11 @@ fn external_parity_test_step_names() -> [&'static str; 1] {
 }
 
 fn in_lang_test_groups(root: &Path) -> Vec<TestGroup> {
+    // Keep self-hosting blocking like CI. Entry-less compile can succeed with IR only.
+    let mut self_host = in_build_command(root, "in-cli/src/main.rs", "auto");
+    self_host
+        .args
+        .extend(["--module-id", "InCli", "--verbose"].map(String::from));
     vec![
         TestGroup {
             name: ".in lang compile (hello.in)",
@@ -205,7 +211,7 @@ fn in_lang_test_groups(root: &Path) -> Vec<TestGroup> {
         },
         TestGroup {
             name: "self-host compile",
-            commands: vec![in_compile_jit_command(root, "in-cli/src/main.rs")],
+            commands: vec![self_host],
         },
         TestGroup {
             name: "owned polyglot compile",
@@ -257,6 +263,10 @@ fn toolchain_test_groups(root: &Path) -> Vec<TestGroup> {
         },
         TestGroup {
             name: toolchain_test_step_names()[1],
+            commands: vec![bash_command(root, "scripts/check-rust-package.sh")],
+        },
+        TestGroup {
+            name: toolchain_test_step_names()[2],
             commands: vec![TestCommand {
                 program: "cargo".to_string(),
                 args: vec!["test".to_string()],

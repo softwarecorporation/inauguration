@@ -25,6 +25,8 @@ pub fn default_linkage_label() -> String {
 pub fn emit_label(emit: Option<&OwnedEmit>) -> String {
     match emit {
         Some(OwnedEmit::Sci { base }) => format!("sci:0x{base:x}"),
+        Some(OwnedEmit::ResultChannel) => "result-channel".to_string(),
+        Some(OwnedEmit::PackageProgram) => "package-program".to_string(),
         None => "default".to_string(),
     }
 }
@@ -70,6 +72,10 @@ mod tests {
         assert_eq!(
             emit_label(Some(&OwnedEmit::Sci { base: 0x1000 })),
             "sci:0x1000"
+        );
+        assert_eq!(
+            emit_label(Some(&OwnedEmit::PackageProgram)),
+            "package-program"
         );
         assert_eq!(emit_label(None), "default");
     }
