@@ -1,19 +1,22 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { env, rows } from "../../docs/benchmarks/polyglot-compilers.json";
 
-const wins = rows
-  .filter(
-    (row) =>
-      row.mode === "object" &&
-      row.status === "ok" &&
-      row.in_ms_max < row.native_ms_min,
-  )
-  .map((row) => ({
-    ...row,
-    speedup: Math.floor((row.native_ms / row.in_ms) * 10) / 10,
-  }));
+const wins = rows.flatMap((row) => {
+  if (
+    row.mode !== "object" ||
+    row.status !== "ok" ||
+    typeof row.in_ms_max !== "number" ||
+    typeof row.native_ms_min !== "number" ||
+    typeof row.in_ms !== "number" ||
+    typeof row.native_ms !== "number" ||
+    row.in_ms_max >= row.native_ms_min
+  ) {
+    return [];
+  }
+  const speedup = Math.floor((row.native_ms / row.in_ms) * 10) / 10;
+  return [{ ...row, speedup }];
+});
 const ratios = wins.map((row) => row.speedup);
-const [os, version, arch] = env.host.split("-");
 
 export const benchmarkHtml = renderToStaticMarkup(
   <>
@@ -71,9 +74,8 @@ export const benchmarkHtml = renderToStaticMarkup(
       </>
     )}
     <p className="text-xs text-zinc-400 leading-relaxed mt-4 mb-0">
-      {env.generated_at_utc.slice(0, 10)} UTC · {env.cpu} · {os} {version}{" "}
-      {arch} · {env.version} release · 1-minute load {env.load_before[0]} at
-      start
+      {env.generated_at_utc.slice(0, 10)} UTC · {env.cpu} · {env.host} ·{" "}
+      {env.version} release · 1-minute load {env.load_before[0]} at start
     </p>
     <p className="text-xs text-zinc-400 leading-relaxed mt-2 mb-0">
       After {env.warmup_runs} warm-up per tool, the tools alternated for{" "}
