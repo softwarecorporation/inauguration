@@ -216,11 +216,13 @@ fn merge_module(into: &mut UnifiedModule, from: UnifiedModule) {
                 _ => false,
             })
         {
+            into.interrupt_fns.remove(name);
             *slot = decl;
             continue;
         }
         into.decls.push(decl);
     }
+    into.interrupt_fns.extend(from.interrupt_fns);
 }
 
 #[cfg(test)]
@@ -394,6 +396,18 @@ parser = \"c\"
             .collect();
         assert_eq!(answers.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_a_function_also_replaces_its_calling_convention() {
+        use crate::in_lang_parse::parse_in_library_source;
+        let ordinary = parse_in_library_source("fn tick() -> void { return; }").unwrap();
+        let handler = parse_in_library_source("interrupt fn tick() -> void { return; }").unwrap();
+        let mut module = ordinary.clone();
+        merge_module(&mut module, handler.clone());
+        assert_eq!(module, handler);
+        merge_module(&mut module, ordinary.clone());
+        assert_eq!(module, ordinary);
     }
 
     #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]

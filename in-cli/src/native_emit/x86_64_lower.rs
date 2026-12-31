@@ -659,7 +659,7 @@ fn lower_module_impl(
         }
         let offset = emitter.len();
         function_offsets.insert(name.clone(), offset);
-        let is_interrupt = crate::core_ir::is_interrupt_fn(&func.name);
+        let is_interrupt = module.interrupt_fns.contains(&func.name);
         let calls_start = all_pending_calls.len();
         let pending = lower_function(
             &mut emitter,
@@ -7664,6 +7664,7 @@ fn main() -> void { return }
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("values".into(), Typ::Array(Box::new(Typ::Int)))],

@@ -383,6 +383,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             Ok(imported) => {
                 for imp in imported {
                     module.regions.extend(imp.regions);
+                    module.interrupt_fns.extend(imp.interrupt_fns);
                     module.decls.extend(imp.decls);
                 }
                 // Re-inline constants after merging imported modules.

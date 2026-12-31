@@ -2375,6 +2375,7 @@ mod tests {
         let mut module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Component {
                 name: "TestComponent".into(),
                 target: "wasm".into(),
@@ -2398,6 +2399,7 @@ mod tests {
         let mut module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Interface {
                 name: "TestInterface".into(),
                 methods: vec![],
@@ -2414,6 +2416,7 @@ mod tests {
         let mut module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Class {
                 name: "TestClass".into(),
                 fields: vec![("x".into(), Typ::Int)],
@@ -2480,6 +2483,7 @@ mod tests {
             let mut module = UnifiedModule {
                 identity: Default::default(),
                 regions: vec![],
+                interrupt_fns: Default::default(),
                 decls: vec![Decl::Function {
                     name: "main".into(),
                     params: vec![],
@@ -2588,6 +2592,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Function {
                     name: "main".into(),
@@ -2624,6 +2629,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Function {
                     name: "main".into(),
@@ -2653,6 +2659,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Struct {
                     name: "S".into(),
@@ -2698,6 +2705,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Function {
                     name: "twice".into(),
@@ -2729,6 +2737,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Function {
                     name: "helper".into(),
@@ -2759,6 +2768,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("unused".into(), Typ::Int)],
@@ -2783,6 +2793,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![],
@@ -2805,6 +2816,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![],
@@ -2840,6 +2852,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![],
@@ -2883,6 +2896,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("tag".into(), Typ::Int)],
@@ -2922,6 +2936,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Class {
                 name: "Point".into(),
                 fields: vec![("x".into(), Typ::Int), ("y".into(), Typ::Int)],
@@ -2954,6 +2969,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Class {
                 name: "Point".into(),
                 fields: vec![("x".into(), Typ::Int), ("y".into(), Typ::Int)],
@@ -2992,6 +3008,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Class {
                     name: "Point".into(),
@@ -3053,6 +3070,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("x".into(), Typ::Int)],
@@ -3094,6 +3112,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("x".into(), Typ::Int), ("y".into(), Typ::Int)],
@@ -3138,6 +3157,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("x".into(), Typ::Int)],
@@ -3186,6 +3206,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("x".into(), Typ::Int)],
@@ -3239,6 +3260,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![],
@@ -3358,6 +3380,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("p".into(), Typ::Named("Point".into()))],
@@ -3399,6 +3422,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("arr".into(), Typ::Array(Box::new(Typ::Int)))],
@@ -3441,6 +3465,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![("pair".into(), Typ::Named("Tuple".into()))],
@@ -3477,6 +3502,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Interface {
                     name: "Drawable".into(),
@@ -3521,6 +3547,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Interface {
                     name: "Drawable".into(),
@@ -3586,6 +3613,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![
                 Decl::Interface {
                     name: "Drawable".into(),
@@ -3658,6 +3686,7 @@ mod tests {
         let mut module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![],

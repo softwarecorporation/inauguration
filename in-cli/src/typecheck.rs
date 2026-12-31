@@ -5267,6 +5267,7 @@ pub fn normalize_module_with_semantics(
         .collect();
     let mut normalized = UnifiedModule::with_identity(decls, module.identity.clone());
     normalized.regions.clone_from(&module.regions);
+    normalized.interrupt_fns.clone_from(&module.interrupt_fns);
     if parser_id == ParserId::Lua {
         crate::core_opt::map_decl_exprs_mut(&mut normalized.decls, &mut |expr| {
             match expr {

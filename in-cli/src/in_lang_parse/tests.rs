@@ -793,27 +793,39 @@ fn parallel_imports_keep_the_interrupt_abi_in_the_root_and_its_dependencies() {
     .unwrap();
     let module = parse_in_file(&main).unwrap();
     fs::remove_dir_all(dir).unwrap();
-    let lowered = crate::native_emit::x86_64_lower::lower_native_module(&module, "main").unwrap();
-    for (name, interrupt) in [
-        ("root_irq", true),
-        ("imported_irq", true),
-        ("plain", false),
-        ("main", false),
-    ] {
-        let mut exports = lowered.exports.iter().skip_while(|(n, _)| n != name);
-        let start = exports.next().unwrap().1 as usize;
-        let end = exports
-            .next()
-            .map_or(lowered.code.len(), |(_, n)| *n as usize);
-        let code = &lowered.code[start..end];
-        // Only an interrupt handler saves RAX on entry and returns with IRETQ.
-        assert_eq!(code.starts_with(&[0x50]), interrupt, "{name}");
-        assert_eq!(
-            code.windows(2).any(|op| op == [0x48, 0xcf]),
-            interrupt,
-            "{name}"
-        );
-    }
+    let check = |module: &crate::core_ir::UnifiedModule, handlers: bool| {
+        let lowered =
+            crate::native_emit::x86_64_lower::lower_native_module(module, "main").unwrap();
+        for (name, interrupt) in [
+            ("root_irq", handlers),
+            ("imported_irq", handlers),
+            ("plain", false),
+            ("main", false),
+        ] {
+            let mut exports = lowered.exports.iter().skip_while(|(n, _)| n != name);
+            let start = exports.next().unwrap().1 as usize;
+            let end = exports
+                .next()
+                .map_or(lowered.code.len(), |(_, n)| *n as usize);
+            let code = &lowered.code[start..end];
+            // Only an interrupt handler saves RAX on entry and returns with IRETQ.
+            assert_eq!(code.starts_with(&[0x50]), interrupt, "{name}");
+            assert_eq!(
+                code.windows(2).any(|op| op == [0x48, 0xcf]),
+                interrupt,
+                "{name}"
+            );
+        }
+    };
+    check(&module, true);
+    // The compiler daemon can process both requests on the same thread.
+    let ordinary = parse_in_source(
+        "fn plain() -> void { return; }\nfn imported_irq() -> void { return; }\n\
+         fn root_irq() -> void { return; }\nfn main() -> void { return; }\n",
+    )
+    .unwrap();
+    check(&ordinary, false);
+    std::thread::scope(|scope| scope.spawn(|| check(&module, true)).join().unwrap());
 }
 
 #[test]

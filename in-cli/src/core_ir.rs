@@ -84,20 +84,7 @@ pub(crate) fn is_compiler_callee(name: &str) -> bool {
 }
 
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::HashSet;
-
-thread_local! {
-    static INTERRUPT_FNS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-}
-
-pub fn register_interrupt_fn(name: &str) {
-    INTERRUPT_FNS.with(|fns| fns.borrow_mut().insert(name.to_string()));
-}
-
-pub fn is_interrupt_fn(name: &str) -> bool {
-    INTERRUPT_FNS.with(|fns| fns.borrow().contains(name))
-}
+use std::collections::BTreeSet;
 
 /// Source position span.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1471,6 +1458,8 @@ pub struct UnifiedModule {
     pub identity: CoreModuleIdentity,
     pub decls: Vec<Decl>,
     pub regions: Vec<BorrowRegion>,
+    /// Functions that use the interrupt ABI in this module, including its imports.
+    pub interrupt_fns: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1490,11 +1479,7 @@ pub struct ModuleIdentityReport {
 impl UnifiedModule {
     #[must_use]
     pub fn new(decls: Vec<Decl>) -> Self {
-        Self {
-            identity: CoreModuleIdentity::default(),
-            decls,
-            regions: Vec::new(),
-        }
+        Self::with_identity(decls, CoreModuleIdentity::default())
     }
 
     #[must_use]
@@ -1503,6 +1488,7 @@ impl UnifiedModule {
             identity,
             decls,
             regions: Vec::new(),
+            interrupt_fns: BTreeSet::new(),
         }
     }
 
@@ -2628,10 +2614,15 @@ mod tests {
     // ─── Interrupt FNs ──────────────────────────────────────────────────
 
     #[test]
-    fn interrupt_fn_registration() {
-        register_interrupt_fn("my_isr");
-        assert!(is_interrupt_fn("my_isr"));
-        assert!(!is_interrupt_fn("not_registered"));
+    fn interrupt_abi_distinguishes_otherwise_identical_modules_in_the_cache() {
+        use crate::in_lang_parse::parse_in_library_source;
+        let ordinary = parse_in_library_source("fn tick() -> void { return; }").unwrap();
+        let handler = parse_in_library_source("interrupt fn tick() -> void { return; }").unwrap();
+        assert_eq!(ordinary.decls, handler.decls);
+        assert_ne!(
+            crate::compile_cache::resolved_frontend_hash("same-source", &ordinary),
+            crate::compile_cache::resolved_frontend_hash("same-source", &handler)
+        );
     }
 
     // ─── Visibility / Import / MethodSig ───────────────────────────────
