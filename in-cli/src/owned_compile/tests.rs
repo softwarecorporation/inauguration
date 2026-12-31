@@ -449,6 +449,40 @@ fn rust_text_scrutinee_bindings_borrow_fields_and_match_results() {
     ]);
 }
 
+// Diagnostic only: prints how the compiler shapes these programs.
+#[test]
+fn probe_match_shapes() {
+    for source in [
+        r#"fn main()->i64{let mut s=String::from("ab");let v=match s.as_str(){""=>return 0,t=>t};s=String::from("x");v.len() as i64+40}"#,
+        r#"fn make()->String{String::from("ab")}
+           fn main()->i64{let v=match make().as_str(){""=>return 0,t=>t};v.len() as i64+40}"#,
+        r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,
+    ] {
+        let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        let normalized = crate::typecheck::normalize_module_with_semantics(
+            crate::parser_registry::ParserId::Rust,
+            &module,
+            crate::integer_semantics::IntegerSemantics::Word64,
+        );
+        let main = normalized
+            .decls
+            .iter()
+            .find(|decl| matches!(decl, crate::core_ir::Decl::Function { name, .. } if name == "main"))
+            .unwrap();
+        let text = format!("{main:?}");
+        let mut short = String::new();
+        for word in text.split("in-rust-") {
+            if short.len() > 90 {
+                short.push_str(" ...");
+                break;
+            }
+            short.push_str(word);
+            short.push_str("in-rust-");
+        }
+        panic!("SHAPE {short}");
+    }
+}
+
 #[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
