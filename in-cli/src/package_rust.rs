@@ -5,6 +5,11 @@
 //! share one Rust runtime. `in build` compiles the program of the package to an
 //! object for the same target, links the two with `cc`, and an `extern c fn` of
 //! the program calls a function that a crate exports with a C interface.
+//!
+//! rustc checks each export that a declaration names against that declaration.
+//! The generated library then gives the export a bridge with a name of its
+//! own, and the program calls the bridge. The linker binds the program to the
+//! function rustc checked, not to whichever item of a crate owns the raw name.
 
 use crate::core_ir::{Decl, Typ, UnifiedModule};
 use crate::native_emit::NativeLinkage;
@@ -12,7 +17,7 @@ use crate::owned_compile::{OwnedCompileRequest, OwnedEmit};
 use crate::package_manifest::{
     PackageDependency, PackageManifest, PackageRoot, discover_package_root, load_package_manifest,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -124,26 +129,114 @@ const STATED_PARAMETERS: usize = 16;
 /// holds an address as well as a whole number, so an export may take a raw
 /// pointer for it. An `Int` result comes back as a whole number, or as an
 /// unsigned 32-bit value. A declaration with no result accepts only `()`.
-const STATEMENTS: &str = r#"trait InArgument {}
-impl InArgument for i64 {}
-impl InArgument for u64 {}
-impl InArgument for isize {}
-impl InArgument for usize {}
-impl<T> InArgument for *const T {}
-impl<T> InArgument for *mut T {}
-trait InNumber {}
-impl InNumber for i64 {}
-impl InNumber for u64 {}
-impl InNumber for isize {}
-impl InNumber for usize {}
-impl InNumber for u32 {}
+///
+/// `in_stated!` states a binding: a statement that names an export with the
+/// calling convention, the number of arguments and the kind of result it must
+/// have. `in_bridge!` calls one. Each argument reaches the export through
+/// `InArgument`, and the result comes back through `InNumber`. An `InInt` is an
+/// argument on its way, marked with the type the export takes, so that rustc
+/// learns that type from the export itself.
+const STATEMENTS: &str = r#"#[allow(dead_code)]
+trait InArgument {
+    fn from_int(value: i64) -> Self;
+}
+impl InArgument for i64 {
+    fn from_int(value: i64) -> Self {
+        value
+    }
+}
+impl InArgument for u64 {
+    fn from_int(value: i64) -> Self {
+        value as u64
+    }
+}
+impl InArgument for isize {
+    fn from_int(value: i64) -> Self {
+        value as isize
+    }
+}
+impl InArgument for usize {
+    fn from_int(value: i64) -> Self {
+        value as usize
+    }
+}
+impl<T> InArgument for *const T {
+    fn from_int(value: i64) -> Self {
+        value as usize as *const T
+    }
+}
+impl<T> InArgument for *mut T {
+    fn from_int(value: i64) -> Self {
+        value as usize as *mut T
+    }
+}
+#[allow(dead_code)]
+trait InNumber {
+    fn to_int(self) -> i64;
+}
+impl InNumber for i64 {
+    fn to_int(self) -> i64 {
+        self
+    }
+}
+impl InNumber for u64 {
+    fn to_int(self) -> i64 {
+        self as i64
+    }
+}
+impl InNumber for isize {
+    fn to_int(self) -> i64 {
+        self as i64
+    }
+}
+impl InNumber for usize {
+    fn to_int(self) -> i64 {
+        self as i64
+    }
+}
+impl InNumber for u32 {
+    fn to_int(self) -> i64 {
+        i64::from(self)
+    }
+}
+#[allow(dead_code)]
 trait InNothing {}
 impl InNothing for () {}
+#[allow(dead_code)]
+struct InInt<T>(i64, core::marker::PhantomData<T>);
+impl<T> InInt<T> {
+    fn new(value: i64) -> Self {
+        Self(value, core::marker::PhantomData)
+    }
+}
+#[allow(unused_macros)]
 macro_rules! in_stated {
     ($name:ident, $abi:literal, [$($parameter:ident),*] $result_bound:ident $result:ident) => {
+        #[allow(dead_code)]
         const fn $name<$($parameter,)* $result>(
             _export: unsafe extern $abi fn($($parameter,)*) -> $result,
         ) where $($parameter: InArgument,)* $result: $result_bound {}
+    };
+}
+#[allow(unused_macros)]
+macro_rules! in_bridge {
+    ($name:ident, $abi:literal, [$(($parameter:ident, $argument:ident)),* InNumber]) => {
+        #[allow(dead_code)]
+        fn $name<$($parameter: InArgument,)* R: InNumber>(
+            export: unsafe extern $abi fn($($parameter,)*) -> R,
+            $($argument: InInt<$parameter>),*
+        ) -> i64 {
+            unsafe { export($($parameter::from_int($argument.0)),*) }.to_int()
+        }
+    };
+    ($name:ident, $abi:literal, [$(($parameter:ident, $argument:ident)),* InNothing]) => {
+        #[allow(dead_code)]
+        fn $name<$($parameter: InArgument,)*>(
+            export: unsafe extern $abi fn($($parameter,)*) -> (),
+            $($argument: InInt<$parameter>),*
+        ) {
+            unsafe { export($($parameter::from_int($argument.0)),*) }
+        }
     };
 }
 "#;
@@ -272,18 +365,102 @@ impl<'a> Stated<'a> {
             && result
     }
 
-    fn text(&self) -> String {
-        let spelling = match (self.abi, self.declaration.void) {
+    /// The family of statements and bridges that fits this export: `c`
+    /// returns a number and lets no panic cross it, `u` returns a number and
+    /// lets one cross, `cn` returns nothing and lets no panic cross it, and
+    /// `un` returns nothing and lets one cross.
+    fn spelling(&self) -> &'static str {
+        match (self.abi, self.declaration.void) {
             ("C", false) => "c",
             (_, false) => "u",
             ("C", true) => "cn",
             (_, true) => "un",
-        };
+        }
+    }
+
+    /// The statement that asks rustc whether the dependency exports the
+    /// declaration with this calling convention.
+    pub(super) fn text(&self) -> String {
         format!(
-            "const _: () = {{ in_{spelling}{}(dep{}::{}); }};",
-            self.declaration.arguments, self.dependency, self.declaration.name
+            "const _: () = {{ in_{}{}(dep{}::{}); }};",
+            self.spelling(),
+            self.declaration.arguments,
+            self.dependency,
+            self.declaration.name
         )
     }
+
+    /// The symbol of the bridge to this export. The program calls it in place
+    /// of the raw name, which another item of a dependency may own.
+    pub(crate) fn bridge(&self) -> String {
+        format!("in_bridge{}_{}", self.dependency, self.declaration.name)
+    }
+
+    /// The bridge: a function with that symbol which calls the item rustc
+    /// checked. Its body states the binding as the statement does, and the
+    /// call to it goes to the item itself, whatever its symbol.
+    fn bridge_text(&self) -> String {
+        let count = self.declaration.arguments;
+        let parameters = (0..count)
+            .map(|index| format!("p{index}: i64"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let arguments = (0..count)
+            .map(|index| format!(", InInt::new(p{index})"))
+            .collect::<Vec<_>>()
+            .concat();
+        let result = if self.declaration.void { "" } else { " -> i64" };
+        let abi = if self.abi == "C" { "C" } else { "C-unwind" };
+        format!(
+            "#[no_mangle]\npub unsafe extern \"{abi}\" fn {}({parameters}){result} {{ in_call_{}{count}(dep{}::{}{arguments}) }}\n",
+            self.bridge(),
+            self.spelling(),
+            self.dependency,
+            self.declaration.name
+        )
+    }
+}
+
+/// The helpers of `STATEMENTS` that the bridges of `stated` call.
+fn bridges(stated: &[Stated<'_>]) -> String {
+    let mut text = STATEMENTS.to_owned();
+    let families = stated
+        .iter()
+        .map(|statement| (statement.spelling(), statement.declaration.arguments))
+        .collect::<BTreeSet<_>>();
+    for (spelling, count) in families {
+        let bound = if spelling == "c" || spelling == "u" {
+            "InNumber"
+        } else {
+            "InNothing"
+        };
+        let pairs = (0..count)
+            .map(|index| format!("(P{index}, a{index})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let abi = if spelling.starts_with("c") {
+            "C"
+        } else {
+            "C-unwind"
+        };
+        writeln!(
+            text,
+            "in_bridge!(in_call_{spelling}{count}, \"{abi}\", [{pairs} {bound}]);"
+        )
+        .unwrap();
+    }
+    for statement in stated {
+        text.push_str(&statement.bridge_text());
+    }
+    text
+}
+
+/// The archive that `RustPackage::checked_library` leaves, with the bridge
+/// of each binding the program declares, by the name of that binding.
+pub(super) struct LinkedLibrary {
+    pub archive: PathBuf,
+    pub messages: Vec<u8>,
+    pub bridges: BTreeMap<String, String>,
 }
 
 /// The Rust dependencies of one package.
@@ -565,8 +742,8 @@ impl RustPackage {
     /// The source of that package's library. Each crate is named, so that Rust
     /// keeps the code of each one in the static library. `stated` names each
     /// binding of the program with the dependency that exports it; the library
-    /// states each one as `Stated` describes. A freestanding target has no
-    /// standard library and needs a panic handler.
+    /// gives each one a bridge to that export, as `Stated` describes. A
+    /// freestanding target has no standard library and needs a panic handler.
     fn library(&self, target: &str, stated: &[Stated<'_>]) -> String {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
@@ -611,10 +788,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
             }
         }
         if !stated.is_empty() {
-            lib.push_str(&statements());
-            for statement in stated {
-                writeln!(lib, "{}", statement.text()).unwrap();
-            }
+            lib.push_str(&bridges(stated));
         }
         if target == BOOT_TARGET {
             lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
@@ -769,8 +943,13 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
     }
 
     /// Compile the crates with Cargo and link the hosted executable.
+    ///
+    /// `request` compiled the program object that this links. The object names
+    /// each export by its raw symbol, so a program with a bridge to an export
+    /// is lowered once more, with each of those calls named after its bridge.
     pub fn link(
         &self,
+        request: &OwnedCompileRequest,
         lock: &File,
         out: &Path,
         release: bool,
@@ -782,9 +961,32 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         // The hosted linker takes each member that an object still needs, so
         // a symbol of two dependencies is as ambiguous as in a freestanding
         // image. Every declaration counts as a request here.
-        let (archive, messages) =
-            self.checked_library(lock, &dir, host_target()?, release, declarations)?;
+        let library = self.checked_library(lock, &dir, host_target()?, release, declarations)?;
+        let LinkedLibrary {
+            archive,
+            messages,
+            bridges,
+        } = library;
         let io = |err: std::io::Error| format!("link package `{}`: {err}", self.manifest.name);
+        // The linker would bind a call to the raw name. Lower the program
+        // again, so that a call names the bridge to the export rustc checked.
+        // The compile cache keeps a fingerprint of the object it wrote, so an
+        // object that names bridges matches no entry of it: the next build
+        // writes the object again, and a package without bridges links that.
+        let lowered;
+        let wide_externs = if bridges.is_empty() {
+            wide_externs
+        } else {
+            lowered = crate::owned_compile::compile_with_extern_names(request, &bridges);
+            if !lowered.success {
+                return Err(format!(
+                    "lower the program of `{}` to call the exports of its Rust dependencies: {}",
+                    self.manifest.name,
+                    lowered.error.or(lowered.reason).unwrap_or_default()
+                ));
+            }
+            &lowered.wide_externs
+        };
         let flags = archive.with_file_name("native-static-libs");
         let libs =
             fs::read_to_string(&flags).map_err(|err| format!("read {}: {err}", flags.display()))?;
@@ -838,7 +1040,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
             }
             if check_wide {
                 let table = String::from_utf8_lossy(&output.stdout);
-                check_providers(&table, &object, &archive, wide_externs)?;
+                check_providers(&table, &object, &archive, wide_externs, &bridges)?;
             }
             self.check_manifest()?;
             self.check_output(out)?;
@@ -852,11 +1054,14 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
 }
 
 // GNU ld lists the definition first and the referring files on indented lines.
+// A wide binding that has a bridge refers to the archive under the name of
+// that bridge.
 fn check_providers(
     table: &str,
     object: &Path,
     archive: &Path,
     wide: &[(String, usize)],
+    bridges: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let (_, rows) = table
         .split_once("Cross Reference Table")
@@ -877,7 +1082,10 @@ fn check_providers(
                 .split_once(char::is_whitespace)
                 .and_then(|(symbol, file)| {
                     if file.trim_start().starts_with(&provider) {
-                        wide.iter().find(|(name, _)| name == symbol)
+                        wide.iter().find(|(name, _)| {
+                            name == symbol
+                                || bridges.get(name).is_some_and(|bridge| bridge == symbol)
+                        })
                     } else {
                         None
                     }
@@ -977,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn the_library_states_each_binding_with_the_spelling_rustc_names() {
+    fn the_library_bridges_each_binding_with_the_spelling_rustc_names() {
         let (_folder, found) = package(ADDER);
         let package = found.unwrap();
         let declaration = |name: &str, arguments: usize, void: bool| ExternDeclaration {
@@ -991,15 +1199,27 @@ mod tests {
         let mut unwinding = Stated::assumed(0, &add);
         unwinding.abi = "C-unwind";
         let source = package.library("host", &[unwinding.clone(), Stated::assumed(0, &release)]);
-        // Each spelling, kind of result and number of arguments has one statement.
+        // Each export has a bridge with the convention rustc named, and each
+        // family of helpers that a bridge calls is defined once.
+        for expected in [
+            "#[no_mangle]\npub unsafe extern \"C-unwind\" fn in_bridge0_fixture_add(p0: i64, p1: i64) -> i64 { in_call_u2(dep0::fixture_add, InInt::new(p0), InInt::new(p1)) }\n",
+            "#[no_mangle]\npub unsafe extern \"C\" fn in_bridge0_fixture_release(p0: i64) { in_call_cn1(dep0::fixture_release, InInt::new(p0)) }\n",
+            "in_bridge!(in_call_u2, \"C-unwind\", [(P0, a0), (P1, a1) InNumber]);",
+            "in_bridge!(in_call_cn1, \"C\", [(P0, a0) InNothing]);",
+        ] {
+            assert!(source.contains(expected), "{expected}");
+        }
+        // A family that no bridge calls is left out.
+        assert_eq!(source.matches("in_bridge!(").count(), 2);
+        assert!(!source.contains("in_call_c2"));
+        // A statement still asks rustc about an export, so that it is found.
+        let probe = statements();
         for expected in [
             "in_stated!(in_cn0, \"C\", [] InNothing R);",
             "in_stated!(in_u16, \"C-unwind\", [P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15] InNumber R);",
-            "impl<T> InArgument for *const T {}",
-            "const _: () = { in_u2(dep0::fixture_add); };",
-            "const _: () = { in_cn1(dep0::fixture_release); };",
+            "impl<T> InArgument for *const T {",
         ] {
-            assert!(source.contains(expected), "{expected}");
+            assert!(probe.contains(expected), "{expected}");
         }
         assert!(!package.library("host", &[]).contains("InArgument"));
         assert_eq!(

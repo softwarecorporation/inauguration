@@ -18,17 +18,17 @@ impl RustPackage {
         Ok((has_cpp || !package.crates.is_empty()).then_some(package))
     }
 
+    /// Link the kernel of a boot image with the crates of the package. The
+    /// kernel is left with each call to a checked export named after its
+    /// bridge, as `link_freestanding` describes.
     pub fn link_boot(
         &self,
-        kernel: &X86_64CompileResult,
+        kernel: &mut X86_64CompileResult,
         table_size: usize,
         module: &UnifiedModule,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let declarations = extern_declarations(module);
-        let requested = requested(kernel);
-        self.link_freestanding(None, table_size, &declarations, &requested, |_| {
-            x86_object_bytes(kernel, &kernel.exports, true)
-        })
+        self.link_freestanding(kernel, None, table_size, &declarations)
     }
 
     pub(crate) fn link_sci(
@@ -40,43 +40,27 @@ impl RustPackage {
         if !base.is_multiple_of(16) {
             return Err("SCI package code requires a 16-byte aligned base".into());
         }
-        let requested = requested(image);
-        let (code, data) = self.link_freestanding(
-            Some(base),
-            0,
-            declarations,
-            &requested,
-            |symbols: &std::collections::HashSet<String>| {
-                // Leave non-archive calls as E8 placeholders for the SCI loader.
-                // Only the ELF linker sees relocations for calls the archive can
-                // satisfy.
-                let dynamic = image
-                    .extern_calls
-                    .extract_if(.., |(name, _)| !symbols.contains(name))
-                    .collect();
-                let imports = image
-                    .externs
-                    .extract_if(.., |name| !symbols.contains(name))
-                    .collect();
-                let object = x86_object_bytes(image, &image.exports, true)?;
-                image.extern_calls = dynamic;
-                image.externs = imports;
-                Ok(object)
-            },
-        )?;
+        let (code, data) = self.link_freestanding(image, Some(base), 0, declarations)?;
         image.code = code;
         image.data = data;
         Ok(())
     }
 
+    /// Link the program in `image` with the crates of the package. A call to
+    /// an export that rustc checked is named after its bridge, so that the
+    /// linker binds it to the item rustc checked and not to whichever item
+    /// owns the raw name. A boot image reserves `table_size` bytes after its
+    /// text for its export table. An SCI image is linked to load at
+    /// `sci_base`; its calls that the archive does not satisfy are left for
+    /// its loader, and it returns with only those calls.
     fn link_freestanding(
         &self,
+        image: &mut X86_64CompileResult,
         sci_base: Option<u64>,
         table_size: usize,
         declarations: &[ExternDeclaration],
-        requested: &BTreeSet<String>,
-        object: impl FnOnce(&std::collections::HashSet<String>) -> Result<Vec<u8>, String>,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let requested = requested(image);
         let dir = self.location.root.join(if sci_base.is_some() {
             ".build/sci"
         } else {
@@ -128,19 +112,36 @@ impl RustPackage {
         .args(["kernel.o", "--start-group"]);
         let mut symbols = std::collections::HashSet::new();
         if !self.crates.is_empty() {
-            let (archive, _) =
-                self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations)?;
+            let library = self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations)?;
             // GNU binutils reads the ELF archive on every host. It lists the
-            // library as the last Cargo run left it, wrappers included.
+            // library as the last Cargo run left it, bridges included.
             let listed = run(binutils("nm")
                 .args(["-g", "--defined-only", "-P"])
-                .arg(&archive))?;
+                .arg(&library.archive))?;
             symbols = symbols_of(&String::from_utf8_lossy(&listed));
-            ld.arg(archive);
+            ld.arg(library.archive);
+            for name in image
+                .extern_calls
+                .iter_mut()
+                .map(|(name, _)| name)
+                .chain(image.externs.iter_mut())
+            {
+                if let Some(bridge) = library.bridges.get(name) {
+                    *name = bridge.clone();
+                }
+            }
+            for bridge in library.bridges.values() {
+                if !symbols.contains(bridge) {
+                    return Err(format!(
+                        "the Rust library of `{}` defines no `{bridge}`, the bridge to an export it checked",
+                        self.manifest.name
+                    ));
+                }
+            }
         }
         // A call to an export of the archive needs a declaration that states
         // its signature. Refuse before the calls of the program are relocated.
-        for name in requested {
+        for name in &requested {
             if symbols.contains(name)
                 && !declarations
                     .iter()
@@ -151,7 +152,11 @@ impl RustPackage {
                 ));
             }
         }
-        fs::write(dir.join("kernel.o"), object(&symbols)?).map_err(io)?;
+        fs::write(
+            dir.join("kernel.o"),
+            x86_object_bytes(image, &image.exports, true)?,
+        )
+        .map_err(io)?;
         for (index, (name, dep)) in self.manifest.dependencies.iter().enumerate() {
             if sci_base.is_some() || dep.kind.as_deref() != Some("cpp") {
                 continue;
@@ -214,6 +219,15 @@ impl RustPackage {
         };
         let code = section(".text")?;
         let data = section(".data")?;
+        if sci_base.is_some() {
+            // Leave the calls the archive did not satisfy as E8 placeholders
+            // for the SCI loader. Only the ELF linker saw relocations for the
+            // others.
+            let _ = image
+                .extern_calls
+                .extract_if(.., |(name, _)| symbols.contains(name));
+            let _ = image.externs.extract_if(.., |name| symbols.contains(name));
+        }
         self.check_manifest()?;
         Ok((code, data))
     }
@@ -316,8 +330,9 @@ pub(super) fn refused_blocks<'a>(
 impl RustPackage {
     /// Build the generated crate as it stands, so that an unchanged program
     /// links a cached archive; ask rustc which dependency exports each name
-    /// the program declares; then leave a library that states each binding
-    /// and return its archive with the messages of the last Cargo run.
+    /// the program declares; then leave a library with a bridge to each export
+    /// and return its archive, the messages of the last Cargo run and the
+    /// bridge of each binding, by the name the program declares.
     pub(super) fn checked_library(
         &self,
         lock: &File,
@@ -325,7 +340,7 @@ impl RustPackage {
         target: &str,
         release: bool,
         declarations: &[ExternDeclaration],
-    ) -> Result<(PathBuf, Vec<u8>), String> {
+    ) -> Result<LinkedLibrary, String> {
         let standing = fs::read_to_string(dir.join("lib.rs")).ok();
         let (archive, messages) = match self.build_crates(lock, dir, target, release, None) {
             Ok(built) => built,
@@ -347,15 +362,25 @@ impl RustPackage {
                 })
             })
             .collect::<Vec<_>>();
-        if stated.is_empty() {
+        let (archive, messages) = if stated.is_empty() {
             // No binding names an export of a dependency. The library then
-            // needs none of the statements, whatever an earlier program left.
+            // needs none of the bridges, whatever an earlier program left.
             if standing.as_deref() != Some(self.library(target, &[]).as_str()) {
-                return self.build_crates(lock, dir, target, release, Some(&[]));
+                self.build_crates(lock, dir, target, release, Some(&[]))?
+            } else {
+                (archive, messages)
             }
-            return Ok((archive, messages));
-        }
-        self.build_crates(lock, dir, target, release, Some(&stated))
+        } else {
+            self.build_crates(lock, dir, target, release, Some(&stated))?
+        };
+        Ok(LinkedLibrary {
+            archive,
+            messages,
+            bridges: stated
+                .iter()
+                .map(|statement| (statement.declaration.name.clone(), statement.bridge()))
+                .collect(),
+        })
     }
 
     /// Ask rustc which dependency exports each name the program declares.

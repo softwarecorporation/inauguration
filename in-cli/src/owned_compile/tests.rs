@@ -4033,6 +4033,7 @@ fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
             "struct A{n:i64}async fn plan()->Result<A,i64>{Ok(A{n:42})}
             fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
         ),
+            ),
         (
             false,
             "struct A{n:&'static str}fn plan()->Result<A,i64>{Err(1)}
@@ -20100,6 +20101,7 @@ fn host_link(crates: &[(&str, &str, &str)], program: &str, name: &str) -> Result
             return Err(report.error.or(report.reason).unwrap_or_default());
         }
         package.link(
+            &request,
             &lock,
             &folder.join("demo"),
             false,
@@ -20210,11 +20212,118 @@ fn hosted_link_keeps_the_convention_of_each_export_it_checked() {
         "hosted-link-mixed",
     )
     .unwrap();
-    // The library of the package states each export with the convention
-    // rustc named, so that a later build compiles no Rust.
+    // Each bridge of the package calls its export with the convention rustc
+    // named, so that a later build compiles no Rust.
     let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
-    assert!(library.contains("in_c1(dep0::answer);"), "{library}");
-    assert!(library.contains("in_u1(dep1::again);"), "{library}");
+    assert!(
+        library.contains(
+            "extern \"C\" fn in_bridge0_answer(p0: i64) -> i64 { in_call_c1(dep0::answer, InInt::new(p0)) }"
+        ),
+        "{library}"
+    );
+    assert!(
+        library.contains(
+            "extern \"C-unwind\" fn in_bridge1_again(p0: i64) -> i64 { in_call_u1(dep1::again, InInt::new(p0)) }"
+        ),
+        "{library}"
+    );
     assert_eq!(exit_code(&folder.join("demo")), Some(42));
     fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_calls_the_export_that_rustc_checked() {
+    // A module of the crate exports `total`. The root of the crate re-exports
+    // another function of that name, whose symbol is mangled.
+    let export = "mod hidden {\n    #[no_mangle]\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 1\n    }\n}\npub use checked::total;\nmod checked {\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 41\n    }\n}\n";
+    let program = "extern c fn total(x: Int) -> Int;\nfn main() -> Int { return total(1); }\n";
+    let folder = host_link(
+        &[("first", export, "")],
+        program,
+        "hosted-link-checked-item",
+    )
+    .unwrap();
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_a_symbol_that_two_libraries_of_one_name_export() {
+    // Cargo identifies each dependency by its package, although both
+    // libraries have the name `same`.
+    let first = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 11 }\n";
+    let second = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 42 }\n";
+    let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n";
+    let error = host_link(
+        &[("first", first, "same"), ("second", second, "same")],
+        program,
+        "hosted-link-two-library-names",
+    )
+    .expect_err("a binding cannot choose between two exports of `shared`");
+    assert!(error.contains("defines `shared` twice"), "{error}");
+}
+
+#[test]
+fn hosted_link_calls_the_raw_symbol_again_once_no_bridge_is_left() {
+    // The first build calls a bridge to an export the crate states at its
+    // root. The crate then keeps the symbol in a module only. The next build
+    // must call the raw symbol again, and the program must still run.
+    let folder = temp_path("hosted-link-no-bridge-left");
+    let _ = fs::remove_dir_all(&folder);
+    let sources = folder.join("first/src");
+    fs::create_dir_all(&sources).unwrap();
+    fs::write(
+        folder.join("first/Cargo.toml"),
+        "[package]\nname = \"first\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: sample\nversion: 0.1.0\ndependencies:\n  first:\n    kind: rust\n    version: 0.1.0\n    source: path:./first\n",
+    )
+    .unwrap();
+    let source = folder.join("main.in");
+    fs::write(
+        &source,
+        "extern c fn total(x: Int) -> Int;\nfn main() -> Int { return total(1); }\n",
+    )
+    .unwrap();
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source).unwrap();
+    let package = package.unwrap();
+    let link = |request: &OwnedCompileRequest| {
+        let mut request = request.clone();
+        let lock = package.prepare(&mut request).unwrap();
+        let report = compile_owned(&request);
+        assert!(report.success, "{report:?}");
+        package
+            .link(
+                &request,
+                &lock,
+                &folder.join("demo"),
+                false,
+                &report.wide_externs,
+                &report.extern_declarations,
+            )
+            .unwrap();
+        report
+    };
+    let request = default_request(source, CompileTarget::Native, Some("main"), None);
+    fs::write(
+        sources.join("lib.rs"),
+        "#[no_mangle]\npub extern \"C\" fn total(x: i64) -> i64 { x + 41 }\n",
+    )
+    .unwrap();
+    // The crate states the export at its root, so the program calls a bridge.
+    link(&request);
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    // The crate keeps the symbol in a module and no longer states it at its
+    // root. The raw symbol still resolves.
+    fs::write(
+        sources.join("lib.rs"),
+        "mod hidden {\n    #[no_mangle]\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 41\n    }\n}\n",
+    )
+    .unwrap();
+    link(&request);
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(folder).unwrap();
 }
