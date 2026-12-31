@@ -805,12 +805,7 @@ fn verify_archive_checksum(path: &Path, checksum: &ArtifactChecksum) -> Result<(
                 let f = archive.by_index(i).map_err(|err| {
                     format!("failed to read zip entry {}: {}", path.display(), err)
                 })?;
-                // Go's dirhash ignores directories (they are inherently skipped or
-                // we shouldn't hash directory entries). Wait, Go's HashZip says:
-                // "Only the file names and their contents are included in the hash"
-                if f.is_dir() {
-                    continue;
-                }
+                // Go's dirhash.HashZip includes explicit directory entries as empty files.
                 let name = f.name().map_err(|err| {
                     format!("failed to read zip entry name {}: {}", path.display(), err)
                 })?;
@@ -1126,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_go_module_checksum_hashes_sorted_files() {
+    fn verify_go_module_checksum_includes_explicit_directories_in_sorted_order() {
         use std::io::Write;
 
         let dir = tempfile_dir("verify-go-checksum");
@@ -1146,12 +1141,15 @@ mod tests {
         archive.write_all(b"first\n").unwrap();
         archive.finish().unwrap();
 
+        // `go mod download -json` for the same ZIP with and without the directory entry.
         let checksum = ArtifactChecksum::GoModuleSum(
-            "h1:DLWuhv6jzSFl7OKjMctc8W2AQRgS3XWtz8qahxhxu0I=".to_string(),
+            "h1:PGYFeBGfzXPP0Uzu8xDdf+X6bTZCLlFvg+fF5pC5VQQ=".to_string(),
         );
         verify_archive_checksum(&path, &checksum).unwrap();
-        let wrong_checksum = ArtifactChecksum::GoModuleSum("h1:invalid".to_string());
-        assert!(verify_archive_checksum(&path, &wrong_checksum).is_err());
+        let without_directory = ArtifactChecksum::GoModuleSum(
+            "h1:DLWuhv6jzSFl7OKjMctc8W2AQRgS3XWtz8qahxhxu0I=".to_string(),
+        );
+        assert!(verify_archive_checksum(&path, &without_directory).is_err());
 
         fs::remove_dir_all(dir).unwrap();
     }
