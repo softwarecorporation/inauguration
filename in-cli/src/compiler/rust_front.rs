@@ -2562,7 +2562,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             let mut local_types = signature_locals;
             // Add self type to local types for method dispatch
             for (pname, pty) in &params {
-                local_types.insert(pname.clone(), type_to_string(pty));
+                record_parameter(&mut local_types, pname, pty);
             }
             let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
             mark_option_reborrow(&f.sig, &params, &ret, &mut body);
@@ -2899,7 +2899,7 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
                     .unwrap_or_else(|| format!("arg_{}", params_fallback_idx(&pat_ty.pat)));
                 // Track parameter types for method dispatch
                 let ty = binding_type(&pat_ty.ty);
-                local_types.insert(pname.clone(), type_to_string(&ty));
+                record_parameter(&mut local_types, &pname, &ty);
                 (pname, ty)
             }
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
@@ -3658,6 +3658,21 @@ fn map_type(ty: &syn::Type) -> Typ {
 }
 
 const LENGTH_LOCAL: &str = "#rust-length-local:";
+const SCALAR_VECTOR_PARAM: &str = "scalar-vector-param";
+
+fn record_parameter(locals: &mut HashMap<String, String>, name: &str, typ: &Typ) {
+    // Keep the existing by-value scalar vector index ABI without granting
+    // permission to rebind the parameter or take a mutable borrow.
+    if let Typ::Vector(item) = typ
+        && (crate::core_ir::rust_arrays::scalar(item) || **item == Typ::String)
+        && let Some(mode) = locals.get_mut(&format!("{LENGTH_LOCAL}{name}"))
+        && mode.is_empty()
+    {
+        *mode = SCALAR_VECTOR_PARAM.into();
+    }
+    locals.insert(name.into(), type_to_string(typ));
+}
+
 // These keys already track lexical bindings independently of type hints. Keep
 // the binding mode here until dot calls can carry it through name resolution.
 fn binding_mode(pattern: &syn::Pat) -> String {
