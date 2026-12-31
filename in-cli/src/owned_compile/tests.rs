@@ -4881,6 +4881,16 @@ fn rust_format_reads_only_standard_path_display_views() {
 }
 
 #[test]
+fn rust_format_survives_standard_thread_local_and_same_named_function() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"thread_local! { static N: u32 = 0; }
+           fn format()->usize{42}
+           fn main()->i64{let n=format();if format!("n={n}")=="n=42"{42}else{0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_format_path_requires_proven_borrowed_text() {
     check_rust_execution_cases(&[
         (
