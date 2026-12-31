@@ -380,8 +380,10 @@ of the crate.
 
 When a crate itself calls a function that no library of the build defines, the
 program must declare that function, with `Int` parameters and an `Int` or no
-result. A shared library image then imports it, and its loader binds the call
-as it binds a call made in the program. A name that a library of the build
+result. The item of the crate that calls it has a name of its own and reaches
+the function through `#[link_name]`, because a declaration of the program may
+not name a private item of a dependency. A shared library image then imports
+it, and its loader binds the call as it binds a call made in the program. A name that a library of the build
 defines is linked to it and is not imported. A boot image has no loader, so
 its link still fails on such a call.
 

@@ -322,6 +322,8 @@ grep 'operator new' "$tmp/error"
 # The Rust code of a crate calls a function that no library of the build
 # defines. A shared library image imports it through a stub that calls the
 # provider: the Rust code reaches the stub, and a loader binds its call.
+# The item of the crate has a name of its own and a link name, since a
+# declaration of the program may not name a private item of a dependency.
 cat > "$tmp/inauguration.package" <<'EOF'
 name: kernel
 version: 0.1.0
@@ -334,11 +336,12 @@ EOF
 cat > "$tmp/adder/src/lib.rs" <<'EOF'
 #![no_std]
 extern "C" {
-    fn host_hook(x: i64) -> i64;
+    #[link_name = "host_hook"]
+    fn loader_hook(x: i64) -> i64;
 }
 #[no_mangle]
 pub extern "C" fn report(x: i64) -> i64 {
-    unsafe { host_hook(x) }
+    unsafe { loader_hook(x) }
 }
 EOF
 cat > "$tmp/guest.in" <<'EOF'
