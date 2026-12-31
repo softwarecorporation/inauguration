@@ -4379,6 +4379,50 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
 }
 
 #[test]
+fn rust_optional_record_borrows_require_live_owners() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    for source in [
+        "struct Control<'a> { source: &'a i64, n: i64 }
+         fn apply(input: Option<&mut Control<'_>>) -> i64 {
+             match input { Some(c) => c.n, None => 9 }
+         }
+         fn main() -> i64 {
+             let value = 7i64;
+             let mut c = Control { source: &value, n: 19 };
+             let saved = Some(&mut c);
+             c = Control { source: &value, n: 42 };
+             apply(saved)
+         }",
+        "struct Row { n: i64 }
+         type Item = Row;
+         fn score(input: Option<&'static [Item]>) -> i64 {
+             match input { Some(rows) => rows[0].n, None => 9 }
+         }
+         fn main() -> i64 {
+             let rows = [Row { n: 42 }];
+             score(Some(&rows))
+         }",
+    ] {
+        let path = temp_path("record-borrow.rs");
+        let out = temp_path("record-borrow-native");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(
+            !report.success && !report.execution_started && !out.exists(),
+            "{source}: {report:?}"
+        );
+    }
+}
+
+#[test]
 fn rust_optional_borrow_of_lifetime_record_preserves_mutability() {
     check_rust_execution_cases(&[
         (
