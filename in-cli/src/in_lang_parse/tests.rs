@@ -258,6 +258,20 @@ fn rejects_malformed_param_without_type() {
 }
 
 #[test]
+fn human_vector_initializers_use_the_declared_layout() {
+    for source in [
+        "main:\n  let v: Vec<Int> = [20, 22]\n  return v[0] + v[1]\n",
+        "main:\n  return total()\nfn total() -> Int:\n  let v: Vec<Int> = [20, 22]\n  return v[0] + v[1]\n",
+    ] {
+        parse_in_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+    let error =
+        parse_in_source("main:\n  let a: [Int] = [20, 22]\n  let v: Vec<Int> = a\n  return v[0]\n")
+            .unwrap_err();
+    assert!(error.contains("type conflict"), "{error}");
+}
+
+#[test]
 fn human_signatures_and_locals_become_explicit_after_inference() {
     let source =
         "main:\n  let total = add(2, 3)\n  return total\n@pure\nadd(a, b):\n  return a + b\n";
