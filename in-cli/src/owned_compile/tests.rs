@@ -403,6 +403,53 @@ fn rust_text_borrows_through_fields_and_elements_stay_valid() {
 }
 
 #[test]
+fn rust_text_scrutinee_bindings_borrow_fields_and_match_results() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            r#"struct Row{name:String}
+               fn main()->i64{let mut row=Row{name:String::from("ab")};match row.name.as_str(){""=>0,t=>{row.name=String::from("x");t.len() as i64+40}}}"#,
+        ),
+        (
+            false,
+            r#"struct Row{name:String}
+               fn main()->i64{let mut row=Row{name:String::from("ab")};match row.name.as_str(){""=>0,t=>{let moved=row.name;t.len() as i64+40}}}"#,
+        ),
+        (
+            true,
+            r#"struct Row{name:String}
+               fn main()->i64{let mut row=Row{name:String::from("ab")};let r=match row.name.as_str(){""=>0,t=>t.len() as i64};row.name=String::from("xy");r+row.name.len() as i64+38}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=String::from("ab");let v=match s.as_str(){""=>return 0,t=>t};let moved=s;v.len() as i64+40}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let s=String::from("ab");let v=match s.as_str(){""=>0,t=>t.len() as i64};let moved=s;v+moved.len() as i64+38}"#,
+        ),
+        // rustc accepts this program and it gives 42, because the program's
+        // own as_str method runs. This compiler cannot yet bind a method call
+        // on String, a built-in type, so it refuses the call. What must not
+        // happen is the built-in borrow being taken instead, which gave 0.
+        (
+            false,
+            r#"trait Own{fn as_str(self)->&'static str;}
+               impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
+               fn main()->i64{let s=String::from("ab");match s.as_str(){"own"=>42,_=>0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=String::from("ab");match s.as_str(){""=>0,t=>match t{"ab"=>{let moved=s;t.len() as i64+40},_=>1}}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let s=String::from("ab");match s.as_str(){""=>0,t=>match t{"ab"=>t.len() as i64+40,_=>1}}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
         (

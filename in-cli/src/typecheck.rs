@@ -2743,15 +2743,28 @@ impl TypeChecker {
         // Some(match ...) needs arm types before the callable pass checks and
         // removes the text-pattern marker. Preserve the actual scrutinee type.
         if policy == ResolvePolicy::RustGenericArguments
-            && let Expr::Call { callee, .. } = expr
+            && let Expr::Call { callee, args } = expr
             && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::compiler::rust_front::MATCH_TEXT)
-            && let Some([typ]) = resolved_arguments.as_deref()
+            && let [argument] = args.as_slice()
         {
-            return ResolvedValue {
-                typ: typ.clone(),
-                c_kind,
-                values: None,
-            };
+            // An arm binding takes the scrutinee's type, which lets a nested
+            // text match be checked on that binding. A borrowed String
+            // scrutinee is proven by its carrier.
+            let text = crate::core_ir::rust_references::shared_str();
+            let borrowed = matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
+                || matches!(
+                    crate::core_ir::rust_references::TextPlace::operand(argument, None, &|value| {
+                        self.expr_type(value, facts, env)
+                    }),
+                    Some((crate::core_ir::rust_references::TextPlace::StrRef, _))
+                );
+            if borrowed {
+                return ResolvedValue {
+                    typ: Some(text),
+                    c_kind,
+                    values: None,
+                };
+            }
         }
         // unwrap_or needs the borrowed payload now. Leave pattern validation and
         // lowering to the callable pass, which also checks competing methods.
@@ -2803,14 +2816,24 @@ impl TypeChecker {
                 // String and &str have the same storage, but a literal pattern
                 // accepts only the latter. Check before erasing references.
                 let text = rust_references::shared_str();
-                if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text) {
+                // A program's own as_str method keeps its meaning. The call
+                // then stands as the scrutinee and resolves as that method.
+                let own_as_str = competing_text_method(&Typ::String, "as_str")
+                    || facts.functions.iter().any(|(target, (params, _))| {
+                        target
+                            .rsplit_once("::")
+                            .is_some_and(|(_, name)| name == "as_str")
+                            && matches!(params.first(), Some((arg, _)) if arg == "self")
+                    });
+                if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
+                    || own_as_str
+                {
                     *expr = args.remove(0);
                 } else if let [call @ Expr::Call { .. }] = args.as_slice()
                     && let Some((rust_references::TextPlace::StrRef, carrier)) =
                         rust_references::TextPlace::operand(call, None, &|value| {
                             self.expr_type(value, facts, env)
                         })
-                    && !competing_text_method(&Typ::String, "as_str")
                 {
                     *expr = Expr::Unary {
                         op: rust_references::SHARED_VALUE.into(),
@@ -6664,6 +6687,27 @@ impl TypeChecker {
                 }
             }
             Expr::Call { callee, args } => {
+                // A text pattern matches borrowed text: a &str value, a
+                // literal, or a borrowed String. Arm bindings take this type,
+                // so one of them can be the scrutinee of a nested match.
+                if let Expr::Ident(name) = callee.as_ref()
+                    && name == crate::compiler::rust_front::MATCH_TEXT
+                    && let [argument] = args.as_slice()
+                {
+                    let text = crate::core_ir::rust_references::shared_str();
+                    let borrowed = self.expr_type(argument, facts, env).as_ref() == Some(&text)
+                        || matches!(
+                            crate::core_ir::rust_references::TextPlace::operand(
+                                argument,
+                                None,
+                                &|value| self.expr_type(value, facts, env)
+                            ),
+                            Some((crate::core_ir::rust_references::TextPlace::StrRef, _))
+                        );
+                    if borrowed {
+                        return Some(text);
+                    }
+                }
                 if let Some(typ) = rust_floats::call_type(self, expr, facts, env) {
                     return Some(typ);
                 }
