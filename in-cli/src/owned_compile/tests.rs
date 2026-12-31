@@ -5129,6 +5129,32 @@ fn rust_borrowed_slices_preserve_lengths_and_element_values() {
 }
 
 #[test]
+fn rust_option_try_borrows_slice_records_only_in_bounds() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Row { left:i64, right:i64 }
+               fn read(xs:&[Row], i:usize)->Option<i64>{
+                   let a=xs.first()?;
+                   let b=xs.get(i)?;
+                   Some(b.right-a.left)
+               }
+               fn score(xs:&[Row], i:usize)->i64{match read(xs,i){Some(n)=>n,None=>5}}
+               fn main()->i64{
+                   let rows=[Row{left:3,right:9},Row{left:11,right:35}];
+                   score(&rows,1)+score(&rows,2)+score(&[],0)
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Row { value:i64 }
+               fn read(xs:&[Row])->Option<i64>{let r=xs.first()?;r.value=42;Some(r.value)}
+               fn main()->i64{match read(&[Row{value:1}]){Some(n)=>n,None=>0}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_slice_get_borrows_only_in_bounds_and_evaluates_the_index_once() {
     check_rust_execution_cases(&[
         (
