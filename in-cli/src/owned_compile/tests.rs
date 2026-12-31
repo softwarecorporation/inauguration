@@ -21537,6 +21537,35 @@ fn sci_package_refuses_a_rust_call_to_a_declaration_of_other_types() {
     );
 }
 
+#[test]
+fn sci_package_binds_a_call_to_the_default_version_of_a_symbol() {
+    // A crate defines a symbol under a version that is the default one. The
+    // linker binds a call to the name without the version to it.
+    let guest = r#"#![no_std]
+core::arch::global_asm!(
+    ".globl versioned_hook",
+    ".symver versioned_hook, hook@@V1",
+    "versioned_hook:",
+    "mov eax, edi",
+    "add eax, 41",
+    "ret",
+);
+"#;
+    let program =
+        "extern c fn hook(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return hook(x); }\n";
+    let Some(image) = compile_guest("sci-guest-versioned", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The archive defines the function. The image imports nothing.
+    assert_eq!(sci_names(&image, imports, imported), Vec::<String>::new());
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table

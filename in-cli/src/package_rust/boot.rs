@@ -385,17 +385,30 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
 }
 
 /// The names that `nm -P -g --defined-only` lists for an archive, each with
-/// the number of members that define it.
+/// the number of members that define it. A symbol under its default version,
+/// `name@@version`, defines the name without the version, and is no second
+/// definition of it: the linker binds a reference to that name.
 pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
     let mut defined = HashMap::new();
+    let mut versioned = BTreeSet::new();
     for line in listed.lines() {
         let mut fields = line.split_whitespace();
         let Some(name) = fields.next() else {
             continue;
         };
-        if matches!(fields.next(), Some("T" | "W")) {
-            *defined.entry(name.to_owned()).or_default() += 1;
+        if !matches!(fields.next(), Some("T" | "W")) {
+            continue;
         }
+        match name.split_once("@@") {
+            Some((plain, _)) => {
+                versioned.insert(plain.to_owned());
+            }
+            None => *defined.entry(name.to_owned()).or_default() += 1,
+        }
+    }
+    for name in versioned {
+        let count = defined.entry(name).or_default();
+        *count = (*count).max(1);
     }
     defined
 }

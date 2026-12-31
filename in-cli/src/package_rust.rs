@@ -1674,6 +1674,23 @@ mod tests {
         assert!(super::boot::undefined_references("ld: cannot find kernel.o").is_empty());
     }
 
+    #[test]
+    fn a_default_version_of_a_symbol_defines_its_name_once() {
+        // GNU nm lists a symbol that a `.symver` directive gives a default
+        // version under `name@@version`. The linker binds the name without
+        // the version to it, and the alias is no second definition.
+        let counts = super::boot::symbols_of("hook@@V1 T 0 5\n");
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook".to_owned()]);
+        assert_eq!(counts["hook"], 1);
+        let counts = super::boot::symbols_of("hook@@V1 T 0 5\nhook T 0 10\nshared W 0 5\n");
+        assert_eq!(counts["hook"], 1);
+        // A version that is not the default defines no name without it.
+        let counts = super::boot::symbols_of("hook@V1 T 0 5\n");
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook@V1".to_owned()]);
+    }
+
     /// An archive with one member, as `ar` writes it: a header of 60 bytes
     /// with a name, a modification time, an owner, a group, a mode, a size and
     /// an ending, then the bytes of the member, padded to an even place.
