@@ -6,6 +6,8 @@ use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
+mod types;
+
 const KOTLIN_AST: AstShape = AstShape {
     block_kinds: &["block", "control_structure_body"],
     return_kinds: &["return_expression"],
@@ -37,6 +39,7 @@ const KOTLIN_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    types::check(src, root)?;
     let mut decls = Vec::new();
     let mut method_names = HashSet::new();
     let mut constructors = HashMap::new();
@@ -246,7 +249,7 @@ fn kotlin_params<'a>(src: &[u8], fun: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
-    if writes_local(src, body, &|decl| {
+    if writes_local(src, body, false, &|decl| {
         decl.child(0).is_some_and(|token| token.kind() == "val") && decl.named_child_count() > 1
     }) {
         return vec![super::extract::refused_stmt("Kotlin val reassignment")];
@@ -254,7 +257,12 @@ fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     ast_defined_body(src, body, KOTLIN_AST)
 }
 
-fn writes_local(src: &[u8], node: Node<'_>, matches: &impl Fn(Node<'_>) -> bool) -> bool {
+fn writes_local(
+    src: &[u8],
+    node: Node<'_>,
+    reachable_only: bool,
+    matches: &impl Fn(Node<'_>) -> bool,
+) -> bool {
     let target = match node.kind() {
         "assignment" => node.child_by_field_name("left"),
         "unary_expression"
@@ -271,9 +279,19 @@ fn writes_local(src: &[u8], node: Node<'_>, matches: &impl Fn(Node<'_>) -> bool)
     {
         return true;
     }
+    // Unreachable writes still violate val immutability, but cannot change a var.
+    let dead = if reachable_only
+        && node.kind() == "if_expression"
+        && let Some(cond) = node.child_by_field_name("condition")
+        && node_txt(src, cond) == "false"
+    {
+        cond.next_named_sibling().filter(|n| !n.is_extra())
+    } else {
+        None
+    };
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
-        .any(|child| writes_local(src, child, matches))
+        .any(|child| Some(child) != dead && writes_local(src, child, reachable_only, matches))
 }
 
 fn integer_magnitude(raw: &str) -> Option<i64> {
@@ -291,41 +309,6 @@ fn int_literal(raw: &str, negative: bool) -> Option<i32> {
     // Keep suffixes so Long and UInt fail parsing in an Int context.
     let value = integer_magnitude(raw)?;
     i32::try_from(if negative { -value } else { value }).ok()
-}
-
-// Kotlin permits a fitting integer literal in a Byte or Short declaration.
-// Keep the promoted Int only when no subsequent store can change its width.
-pub(super) fn narrow_local(src: &[u8], decl: Node<'_>) -> Option<Stmt> {
-    let var = first_named(decl, "variable_declaration")?;
-    let ty = node_txt(src, first_named(var, "user_type")?);
-    if !matches!(ty, "Byte" | "Short") || decl.named_child_count() != 2 {
-        return None;
-    }
-    let init = decl.named_child(1)?;
-    let (literal, negative) = match init.kind() {
-        "number_literal" => (init, false),
-        "unary_expression" => {
-            let op = init.child_by_field_name("operator")?.kind();
-            if !matches!(op, "+" | "-") {
-                return None;
-            }
-            (first_named(init, "number_literal")?, op == "-")
-        }
-        _ => return None,
-    };
-    let n = int_literal(node_txt(src, literal), negative)?;
-    if (ty == "Byte" && i8::try_from(n).is_err())
-        || i16::try_from(n).is_err()
-        || writes_local(src, decl.parent()?, &|written| written == decl)
-    {
-        return None;
-    }
-    let name = node_txt(src, first_named(var, "identifier")?);
-    Some(Stmt::Let(
-        name.into(),
-        Some(Typ::Int),
-        crate::core_ir::Expr::IntLit(n.into()),
-    ))
 }
 
 pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
@@ -387,17 +370,13 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
                 let init = super::extract::last_named(decl)?;
                 let constant = operand(src, None, init);
                 match (ty, &constant) {
-                    (Some("Byte" | "Short"), _) => {
-                        narrow_local(src, decl)?;
-                        return constant;
-                    }
                     (None, Some(_)) if var.named_child_count() == 1 => (),
-                    (Some("Int"), _) => (),
+                    (Some("Byte" | "Short" | "Int"), _) => (),
                     _ => return None,
                 }
                 if let Some(value) = constant
                     && (decl.child(0)?.kind() == "val"
-                        || !writes_local(src, decl.parent()?, &|written| written == decl))
+                        || !writes_local(src, decl.parent()?, true, &|written| written == decl))
                 {
                     return Some(value);
                 }
