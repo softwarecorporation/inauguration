@@ -260,7 +260,7 @@ fn lower_file_items_at(
         access,
     } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0, &mut obligations)?;
     if owns_crate_root {
-        obligations.check()?;
+        obligations.check(file)?;
     }
     let module = &mut artifact.semantic;
     // A standard library function the engine owns is called through its

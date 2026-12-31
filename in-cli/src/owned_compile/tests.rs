@@ -570,6 +570,45 @@ fn rust_copy_scope_block_invalid_member() {
 }
 
 #[test]
+fn rust_copy_scope_struct_clone() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] struct S; impl Copy for S{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "struct S; impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_union_clone() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] union U{n:i64} impl Copy for U{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "union U{n:i64} impl Copy for U{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_struct_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] struct S(i64); impl Copy for S{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] struct S(String); impl Copy for S{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_declaration_missing_clone() {
     check_rust_execution_cases(&[
         (

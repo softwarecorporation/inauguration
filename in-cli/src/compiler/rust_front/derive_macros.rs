@@ -349,20 +349,64 @@ pub(super) struct CopyObligations {
     clones: HashSet<String>,
 }
 
+struct CopyDeclaration<'a> {
+    scope: type_aliases::Frame,
+    attrs: &'a [syn::Attribute],
+    fields: Vec<&'a syn::Field>,
+}
+
+// The resolved identity is relative to the crate root, even when the impl is
+// elsewhere. External module files have already been loaded into this tree.
+fn copy_declaration<'a>(file: &'a syn::File, owner: &str) -> Option<CopyDeclaration<'a>> {
+    use type_aliases::Presence;
+    let mut scope = type_aliases::current()?.root_frame();
+    let mut items = &file.items;
+    let (path, name) = owner.rsplit_once("::").unwrap_or(("", owner));
+    for part in path.split_terminator("::") {
+        items = items.iter().find_map(|item| match item {
+            syn::Item::Mod(m)
+                if m.ident == part && type_aliases::item_presence(item) == Presence::Active =>
+            {
+                Some(&m.content.as_ref()?.1)
+            }
+            _ => None,
+        })?;
+        scope = scope.module(part);
+    }
+    for item in items {
+        if type_aliases::item_presence(item) != Presence::Active {
+            continue;
+        }
+        let (attrs, fields): (_, Vec<_>) = match item {
+            syn::Item::Struct(s) if s.ident == name => (&s.attrs, s.fields.iter().collect()),
+            syn::Item::Union(u) if u.ident == name => (&u.attrs, u.fields.named.iter().collect()),
+            syn::Item::Enum(e) if e.ident == name => (
+                &e.attrs,
+                e.variants
+                    .iter()
+                    .filter(|v| type_aliases::attrs_presence(&v.attrs) == Presence::Active)
+                    .flat_map(|v| v.fields.iter())
+                    .collect(),
+            ),
+            _ => continue,
+        };
+        return Some(CopyDeclaration {
+            scope,
+            attrs,
+            fields,
+        });
+    }
+    None
+}
+
 impl CopyObligations {
-    pub(super) fn check(self) -> Result<(), String> {
+    pub(super) fn check(self, file: &syn::File) -> Result<(), String> {
         use type_aliases::Presence;
         for owner in self.copies {
-            let Some((scope, declaration)) = type_aliases::enum_declaration(&owner) else {
+            let Some(item) = copy_declaration(file, &owner) else {
                 continue;
             };
-            let _scope = scope.enter();
-            let item = &declaration.item;
-            if !scope.source_is_active()
-                || type_aliases::attrs_presence(&item.attrs) != Presence::Active
-            {
-                continue;
-            }
+            let _scope = item.scope.enter();
             // A conditional derive may supply Clone, but never proves a copy use.
             let derives_clone = item.attrs.iter().any(|attr| {
                 attr.path().is_ident("cfg_attr")
@@ -378,20 +422,15 @@ impl CopyObligations {
             if !derives_clone && !self.clones.contains(&owner) {
                 return Err(format!("standard Copy requires Clone for `{owner}`"));
             }
-            for variant in &item.variants {
-                if type_aliases::attrs_presence(&variant.attrs) != Presence::Active {
+            for field in item.fields {
+                if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
                     continue;
                 }
-                for field in &variant.fields {
-                    if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
-                        continue;
-                    }
-                    if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
-                        || type_aliases::source_signature_type(&field.ty)
-                            .is_ok_and(|ty| non_copy_field(&ty))
-                    {
-                        return Err(format!("standard Copy requires Copy fields in `{owner}`"));
-                    }
+                if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
+                    || type_aliases::source_signature_type(&field.ty)
+                        .is_ok_and(|ty| non_copy_field(&ty))
+                {
+                    return Err(format!("standard Copy requires Copy fields in `{owner}`"));
                 }
             }
         }

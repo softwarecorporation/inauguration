@@ -832,7 +832,7 @@ impl Frame {
             .first()
             .is_some_and(|name| Some(name) == self.catalog.library.as_ref())
     }
-    fn root_frame(&self) -> Self {
+    pub(super) fn root_frame(&self) -> Self {
         let root = Self::root(self.catalog.clone());
         if self.in_library() {
             root.module(&self.module[0])
