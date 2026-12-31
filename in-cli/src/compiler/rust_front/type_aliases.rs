@@ -281,6 +281,7 @@ struct Scope {
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
     imports: HashMap<String, Vec<Binding>>,
+    standard_externs: HashSet<String>,
     values: HashMap<String, Binding>,
     enums: HashMap<String, Rc<derive_macros::DeclaredEnum>>,
     active_types: HashSet<String>,
@@ -473,6 +474,11 @@ impl Scope {
                         .map(|(_, name)| name)
                         .unwrap_or(&item.ident)
                         .to_string();
+                    if presence == Presence::Active
+                        && matches!(item.ident.to_string().as_str(), "std" | "core")
+                    {
+                        scope.standard_externs.insert(name.clone());
+                    }
                     if item.ident == name && matches!(name.as_str(), "std" | "core") {
                         None
                     } else {
@@ -672,6 +678,61 @@ pub(super) struct Frame {
     locals: Vec<Rc<Scope>>,
 }
 impl Frame {
+    pub(super) fn standard_trait(&self, path: &syn::Path, module: &str, name: &str) -> bool {
+        if path.segments.iter().any(|s| !s.arguments.is_empty()) {
+            return false;
+        }
+        let mut parts: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let mut absolute = path.leading_colon.is_some();
+        let mut visited = HashSet::new();
+        let mut scopes: Vec<_> = self
+            .catalog
+            .modules
+            .get(&self.module)
+            .into_iter()
+            .chain(&self.locals)
+            .collect();
+        'lookup: while let Some(first) = parts.first() {
+            let matches_path = parts.len() == 3 && parts[1] == module && parts[2] == name;
+            if !absolute {
+                for (index, scope) in scopes.iter().enumerate().rev() {
+                    if scope.standard_externs.contains(first) {
+                        return matches_path;
+                    }
+                    if scope.bindings.contains_key(first)
+                        || scope.bindings.contains_key(&format!("r#{first}"))
+                    {
+                        return false;
+                    }
+                    if let Some(imports) = scope.imports.get(first) {
+                        let [Binding::Visible(binding, _)] = imports.as_slice() else {
+                            return false;
+                        };
+                        let Binding::Import(prefix, rooted) = binding.as_ref() else {
+                            return false;
+                        };
+                        if !visited.insert((index, first.clone())) {
+                            return false;
+                        }
+                        parts.splice(..1, prefix.iter().cloned());
+                        absolute = *rooted;
+                        // Resolve an import where it was declared, outside any inner shadows.
+                        scopes.truncate(index + 1);
+                        continue 'lookup;
+                    }
+                    if scope.glob {
+                        return false;
+                    }
+                }
+                if parts.len() == 1 && first == name && visited.is_empty() {
+                    return self.unshadowed_prelude_name(name);
+                }
+            }
+            return matches_path && matches!(self.extern_prelude(first), Some("std" | "core"));
+        }
+        false
+    }
+
     pub(super) fn extern_prelude(&self, name: &str) -> Option<&str> {
         self.catalog.extern_prelude.get(name).map(String::as_str)
     }

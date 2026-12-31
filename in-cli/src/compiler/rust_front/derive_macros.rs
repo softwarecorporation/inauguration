@@ -506,7 +506,6 @@ fn non_copy_field(ty: &Typ, pending: &mut Vec<String>) -> bool {
 // paths and unsupported signatures still cannot supply an ownership proof.
 pub(super) fn validate_copy_clone_impl(
     implementation: &syn::ItemImpl,
-    file: &syn::File,
     obligations: &mut CopyObligations,
 ) -> Result<(), String> {
     use type_aliases::Presence;
@@ -522,8 +521,7 @@ pub(super) fn validate_copy_clone_impl(
         return Ok(());
     }
     for (module, name) in [("marker", "Copy"), ("clone", "Clone")] {
-        let prelude = path.is_ident(name) && frame.unshadowed_prelude_name(name);
-        if !prelude && !unary_methods::standard_trait(path, file, module, name) {
+        if !frame.standard_trait(path, module, name) {
             continue;
         }
         if implementation.unsafety.is_some() {

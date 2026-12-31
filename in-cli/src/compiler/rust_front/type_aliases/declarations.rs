@@ -269,7 +269,6 @@ struct Validator<'a> {
     failures: Vec<Failure>,
     obligations: &'a mut derive_macros::CopyObligations,
     impl_error: Option<String>,
-    imports: syn::File,
 }
 impl Validator<'_> {
     fn aliases(&mut self, scope: &Scope) {
@@ -302,15 +301,6 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         let Some(path) = self.modules.get(&node(module)) else {
             return;
         };
-        let outer = std::mem::take(&mut self.imports.items);
-        if let Some((_, items)) = &module.content {
-            self.imports.items.extend(
-                items
-                    .iter()
-                    .filter(|item| matches!(item, syn::Item::Use(_) | syn::Item::ExternCrate(_)))
-                    .cloned(),
-            );
-        }
         let frame = Frame {
             catalog: self.frame.catalog.clone(),
             module: path.clone(),
@@ -328,7 +318,6 @@ impl<'ast> Visit<'ast> for Validator<'_> {
             }
             visit::visit_item_mod(visitor, module);
         });
-        self.imports.items = outer;
     }
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let Some(scope) = self.blocks.get(&node(block)).cloned() else {
@@ -338,31 +327,16 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         frame.locals.push(scope.clone());
         self.scoped(frame, |visitor| {
             visitor.aliases(&scope);
-            let outer = visitor.imports.items.len();
-            visitor
-                .imports
-                .items
-                .extend(block.stmts.iter().filter_map(|stmt| match stmt {
-                    syn::Stmt::Item(item @ (syn::Item::Use(_) | syn::Item::ExternCrate(_))) => {
-                        Some(item.clone())
-                    }
-                    _ => None,
-                }));
             for stmt in &block.stmts {
                 if let syn::Stmt::Item(syn::Item::Impl(item)) = stmt
                     && visitor.impl_error.is_none()
                 {
                     let _scope = visitor.frame.enter();
-                    visitor.impl_error = derive_macros::validate_copy_clone_impl(
-                        item,
-                        &visitor.imports,
-                        visitor.obligations,
-                    )
-                    .err();
+                    visitor.impl_error =
+                        derive_macros::validate_copy_clone_impl(item, visitor.obligations).err();
                 }
             }
             visit::visit_block(visitor, block);
-            visitor.imports.items.truncate(outer);
         });
     }
     fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
@@ -421,16 +395,6 @@ pub(super) fn validate(
         failures: vec![],
         obligations,
         impl_error: None,
-        imports: syn::File {
-            shebang: None,
-            attrs: vec![],
-            items: file
-                .items
-                .iter()
-                .filter(|item| matches!(item, syn::Item::Use(_) | syn::Item::ExternCrate(_)))
-                .cloned()
-                .collect(),
-        },
     };
     validator.aliases(&root);
     validator.visit_file(file);
