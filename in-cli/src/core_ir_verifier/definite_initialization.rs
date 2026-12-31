@@ -236,6 +236,7 @@ impl State<'_> {
                     && mutable
                     && let Expr::Ident(id) = inner
                 {
+                    self.inherit_loans(holder, id, None);
                     self.access(id, None, true);
                     self.flow.unreadable.insert(id.clone());
                     return;
@@ -1558,6 +1559,30 @@ mod tests {
                  }}"
             ))
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn wrapping_a_named_mutable_reference_preserves_the_loan_and_moves_it() {
+        let check = |tail: &str| {
+            rust_contract(&format!(
+                "fn main()->i64 {{ let mut v=vec![42u8]; let r=&mut v[0];
+                let saved=Some(r); let forwarded=saved; {tail} }}"
+            ))
+        };
+        check("let n=forwarded.is_some(); v.push(7); if n {42} else {0}").unwrap();
+        for (tail, name) in [
+            ("*r as i64", "r"),
+            (
+                "v.push(7); if forwarded.is_some() {42} else {0}",
+                "forwarded",
+            ),
+        ] {
+            let error = check(tail).unwrap_err();
+            assert!(
+                error.contains(&format!("moved or uninitialized `{name}`")),
+                "{error}"
+            );
         }
     }
 
