@@ -39,6 +39,46 @@ const KOTLIN_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    // kotlin-ng requires a separator after the last class member. Without it
+    // recovery can swallow the rest of the file. Probe for class boundaries,
+    // then insert separators only there, never in literals or comments.
+    if root.has_error() && src.windows(5).any(|s| s == b"class") {
+        let mut probe = Vec::with_capacity(src.len());
+        let mut braces = Vec::new();
+        for (at, &byte) in src.iter().enumerate() {
+            if byte == b'}' {
+                probe.push(b'\n');
+                braces.push((probe.len(), at));
+            }
+            probe.push(byte);
+        }
+        let tree = parse_kotlin(&probe)?;
+        let mut fixed = Vec::with_capacity(src.len());
+        let mut start = 0;
+        for (offset, at) in braces {
+            if let Some(token) = tree
+                .root_node()
+                .descendant_for_byte_range(offset, offset + 1)
+                && token.kind() == "}"
+                && token.parent().is_some_and(|n| n.kind() == "class_body")
+            {
+                fixed.extend_from_slice(&src[start..at]);
+                fixed.push(b'\n');
+                start = at;
+            }
+        }
+        if start != 0 {
+            fixed.extend_from_slice(&src[start..]);
+            let tree = parse_kotlin(&fixed)?;
+            if !tree.root_node().has_error() {
+                return scoped_declarations(&fixed, tree.root_node());
+            }
+        }
+    }
+    scoped_declarations(src, root)
+}
+
+fn scoped_declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     // Only scoped names need rewriting. Use the checker's exact token offsets,
     // never textual substitution in comments, literals or unrelated scopes.
     let mut prefixes = types::check(src, root)?;
@@ -66,14 +106,18 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         start = at;
     }
     renamed.extend_from_slice(&src[start..]);
+    let tree = parse_kotlin(&renamed)?;
+    declarations(&renamed, tree.root_node())
+}
+
+fn parse_kotlin(src: &[u8]) -> Result<tree_sitter::Tree, String> {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
         .map_err(|e| e.to_string())?;
-    let tree = parser
-        .parse(&renamed, None)
-        .ok_or("cannot parse scoped Kotlin names")?;
-    declarations(&renamed, tree.root_node())
+    parser
+        .parse(src, None)
+        .ok_or_else(|| "cannot parse Kotlin declarations".into())
 }
 
 fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
