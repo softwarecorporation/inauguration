@@ -89,6 +89,39 @@ func answer() -> Int {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_inferred_long_fields() {
+    for fields in [
+        "var total = 1L",
+        "var total = 2147483648",
+        "var total = 1L\n var offset: Int = 2\n var value = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "inferred.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(ok, "{fields}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 42);
+    }
+    for fields in [
+        "var total = 9223372036854775808",
+        "var total = 1L\n var offset: Int = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "invalid-long.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{fields}: {report}");
+    }
+    let (ok, report) = polyglot_report(
+        "read-long.kt",
+        "class Counter {\n var total = 2147483648\n fun value(): Long { return total }\n}\nfun answer(): Long { val c = Counter(); return c.value() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_abstract_receiver() {
     let (ok, report) = polyglot_report(
         "unused.kt",

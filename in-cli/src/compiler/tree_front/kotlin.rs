@@ -76,6 +76,7 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                 "unsupported Kotlin constructor or inheritance: {name}"
             ));
         }
+        let mut fields = Vec::new();
         let mut initializers = Vec::new();
         let mut methods = Vec::new();
         let mut members = class_body.walk();
@@ -98,9 +99,24 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                     {
                         return Err(format!("unsupported Kotlin property in {name}"));
                     }
-                    let value = int_literal(node_txt(src, literal), false)
-                        .ok_or("invalid Kotlin Int field initializer")?;
-                    initializers.push((node_txt(src, id).to_string(), Expr::IntLit(value.into())));
+                    let raw = node_txt(src, literal);
+                    let (ty, value) = if var.named_child_count() == 1 {
+                        let value = integer_magnitude(raw.strip_suffix('L').unwrap_or(raw))
+                            .ok_or("invalid Kotlin integer field initializer")?;
+                        let ty = if raw.ends_with('L') || value > i64::from(i32::MAX) {
+                            Typ::Named("Long".into())
+                        } else {
+                            Typ::Int
+                        };
+                        (ty, value)
+                    } else {
+                        let value = int_literal(raw, false)
+                            .ok_or("invalid Kotlin Int field initializer")?;
+                        (Typ::Int, i64::from(value))
+                    };
+                    let id = node_txt(src, id).to_string();
+                    fields.push((id.clone(), ty));
+                    initializers.push((id, Expr::IntLit(value)));
                 }
                 "function_declaration" => {
                     let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
@@ -128,10 +144,7 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         }
         decls.push(Decl::Class {
             name: name.into(),
-            fields: initializers
-                .iter()
-                .map(|(id, _)| (id.clone(), Typ::Int))
-                .collect(),
+            fields,
             methods,
             visibility: Visibility::Pub,
             extends: None,
@@ -263,8 +276,7 @@ fn writes_local(src: &[u8], node: Node<'_>, matches: &impl Fn(Node<'_>) -> bool)
         .any(|child| writes_local(src, child, matches))
 }
 
-fn int_literal(raw: &str, negative: bool) -> Option<i32> {
-    // The grammar checks separators. Keep suffixes so Long and UInt fail parsing.
+fn integer_magnitude(raw: &str) -> Option<i64> {
     let digits = raw.replace('_', "");
     let (digits, radix) = match digits.as_bytes() {
         [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
@@ -272,7 +284,12 @@ fn int_literal(raw: &str, negative: bool) -> Option<i32> {
         [b'0', _, ..] => return None,
         _ => (digits.as_str(), 10),
     };
-    let value = i64::from_str_radix(digits, radix).ok()?;
+    i64::from_str_radix(digits, radix).ok()
+}
+
+fn int_literal(raw: &str, negative: bool) -> Option<i32> {
+    // Keep suffixes so Long and UInt fail parsing in an Int context.
+    let value = integer_magnitude(raw)?;
     i32::try_from(if negative { -value } else { value }).ok()
 }
 
