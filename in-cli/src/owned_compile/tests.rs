@@ -4612,6 +4612,79 @@ fn rust_format_reads_proven_references_and_booleans() {
 }
 
 #[test]
+fn rust_format_reads_only_standard_path_display_views() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main()->i64{let p=std::path::Path::new("a");if format!("{}",p.display())=="a" {42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"use std::path::Path as FilePath;
+               fn label(path:&FilePath)->String{format!("file:{}",path.display())}
+               fn main()->i64{if label(FilePath::new("λ//b"))=="file:λ//b" {42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{p}");42}"#,
+        ),
+        (
+            false,
+            r#"struct Path{n:usize} impl Path{fn display(&self)->&Self{self}}
+               fn main()->i64{let p=Path{n:1};let s=format!("{}",p.display());42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_format_path_views_cannot_escape_local_text() {
+    for (function, escapes) in [
+        (
+            r#"fn path()->&'static Path{let s=String::from("local");Path::new(&s[..])}"#,
+            true,
+        ),
+        (
+            r#"fn path()->&'static Path{let s=String::from("local");
+            let p:&Path=Path::new(&s[..]);p}"#,
+            true,
+        ),
+        (
+            r#"fn path()->&'static Path{let s=String::from("local");
+            let slice:&str=&s[..];let p=Path::new(slice);p}"#,
+            true,
+        ),
+        (
+            r#"fn path()->&'static Path{let p:&Path=Path::new("literal");p}"#,
+            false,
+        ),
+        (
+            "fn path(input:&str)->&Path{let p=Path::new(input);p}",
+            false,
+        ),
+    ] {
+        let source = format!("use std::path::Path;{function}");
+        let parsed =
+            crate::compiler::rust_front::parse_rust_artifact_source(&source, "paths").unwrap();
+        let module = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let contracts = crate::core_ir_verifier::check_execution_contracts(&module);
+        if escapes {
+            assert!(
+                contracts.is_err_and(|reason| reason.contains("reference to local storage")),
+                "{source}: {:?}",
+                module.decls
+            );
+        } else {
+            assert!(contracts.is_ok(), "{source}: {contracts:?}");
+            let report = crate::core_ir_verifier::verify_for_entry(&module, "path");
+            assert!(report.ok, "{source}: {report:?}");
+        }
+    }
+}
+
+#[test]
 fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (

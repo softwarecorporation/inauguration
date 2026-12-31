@@ -101,6 +101,7 @@ fn mutates_place(name: &str) -> bool {
 
 // Sibling fields are disjoint, but an index can alias any other index.
 fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
+    use crate::core_ir::rust_arrays::{SLICE, SLICE_FROM, SLICE_INCLUSIVE};
     match expr {
         Expr::Ident(name) => Some((name, None)),
         Expr::Field { base, name } => {
@@ -112,6 +113,14 @@ fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
             if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
                 && let [place] = args.as_slice() =>
         {
+            // SLICE_FROM also creates owned copies. Follow a range only under
+            // an explicit borrow, where its first operand owns the storage.
+            if let Expr::Call { callee, args } = place
+                && let Expr::Ident(name) = callee.as_ref()
+                && matches!(name.as_str(), SLICE | SLICE_FROM | SLICE_INCLUSIVE)
+            {
+                return borrowed_place(args.first()?);
+            }
             borrowed_place(place)
         }
         _ => None,
@@ -199,6 +208,11 @@ impl State<'_> {
                 return;
             };
             view.mutable
+        };
+        // Path::new preserves the input's loan, including a named text view.
+        let value = match value {
+            Expr::Unary { op, expr } if op == rust_references::PATH_VIEW => expr.as_ref(),
+            _ => value,
         };
         let source = match value {
             Expr::Ident(alias) => {
@@ -835,7 +849,7 @@ fn statement(
                 if state.moving_calls.is_some()
                     && function_sig(context.facts, owner)
                         .is_some_and(|sig| rust_references::has_reference_proof(sig.ret))
-                    && let Some(root) = crate::core_opt::place_root(value)
+                    && let Some((root, _)) = borrowed_place(value)
                     && (matches!(state.types.get(root), Some(Typ::String | Typ::Vector(_)))
                         || state.flow.loans.iter().any(|loan| {
                             loan.holder == root

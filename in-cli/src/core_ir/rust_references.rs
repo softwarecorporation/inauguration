@@ -9,6 +9,7 @@ const ADDRESS_PREFIX: &str = "#rust-reference-address:";
 pub(crate) const NEGATE_VALUE: &str = "#rust-negate";
 pub(crate) const COPY_ENUM: &str = "#rust-copy-enum";
 pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
+pub(crate) const PATH_VIEW: &str = "#rust-path-view";
 // A direct Result call uses an error slot. Its text carrier is not an owned
 // String until `?` propagates the error or a handler selects the success arm.
 pub(crate) const STRING_RESULT: &str = "#rust-string-result";
@@ -83,8 +84,27 @@ pub(crate) fn shared_str() -> Typ {
     })
 }
 
+pub(crate) fn shared_str_operand(op: &str, expr: &Expr) -> bool {
+    op == SHARED_VALUE
+        && (matches!(expr, Expr::StringLit(_))
+            || matches!(expr, Expr::Call { callee, .. }
+                if matches!(callee.as_ref(), Expr::Ident(name) if name == super::rust_arrays::TRIM)))
+}
+
+pub(crate) fn shared_path() -> Typ {
+    typ(ReferenceType {
+        mutable: false,
+        referent: Typ::Named(super::source_types::PATH.into()),
+        runtime: Typ::String,
+    })
+}
+
 pub(crate) fn shared_view(value: &Typ) -> bool {
     matches!(value, Typ::Named(name) if decode(name).is_some_and(|view| !view.mutable))
+}
+
+pub(crate) fn shared_text(value: &Typ) -> bool {
+    shared_view(value) && super::string_view(value)
 }
 
 // Equality borrows both places. A dereference here reads the text carrier,
@@ -340,7 +360,7 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
 
 pub(crate) fn erase_value(value: &mut Expr) {
     if let Expr::Unary { op, expr } = value {
-        if matches!(op.as_str(), VIEW_READ | STRING_SUCCESS) {
+        if matches!(op.as_str(), VIEW_READ | STRING_SUCCESS | PATH_VIEW) {
             *value = std::mem::replace(expr.as_mut(), Expr::UnitLit);
             return;
         }

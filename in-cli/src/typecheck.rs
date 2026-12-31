@@ -2791,8 +2791,7 @@ impl TypeChecker {
             use crate::core_ir::{
                 self, rust_arrays, rust_references, type_proofs::ResolutionFailure,
             };
-            let shared_text =
-                |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
+            use rust_references::shared_text;
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
             // A trait method on String can win before dereferencing to str.
             let competing_text_method = |receiver: &Typ, method: &str| {
@@ -2834,7 +2833,18 @@ impl TypeChecker {
                 };
             }
             let hex = name == crate::compiler::rust_front::FORMAT_HEX;
-            if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
+            if name == rust_references::PATH_VIEW {
+                if matches!(resolved_arguments.as_deref(), Some([Some(source)]) if *source == rust_references::shared_str())
+                {
+                    *expr = Expr::Unary {
+                        op: rust_references::PATH_VIEW.into(),
+                        expr: Box::new(args.remove(0)),
+                    };
+                } else {
+                    *name =
+                        ResolutionFailure::unsupported_symbol("Path::new requires a proven &str");
+                }
+            } else if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
                 // Formatting forwards through references. Use the same source
                 // proof as an explicit dereference, never the erased ABI type.
                 if let Some([Some(source), ..]) = resolved_arguments.as_deref_mut()
@@ -2852,6 +2862,20 @@ impl TypeChecker {
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.
                 if !hex
+                    && let [Expr::Call { callee, args: operands }] = args.as_mut_slice()
+                    && matches!(callee.as_ref(), Expr::Ident(n) if core_ir::receiver_name(n) == Some("display"))
+                    && let [path] = operands.as_mut_slice()
+                    && let Some(receiver) = self.expr_type(path, facts, env)
+                    && let Typ::Named(owner) = &receiver
+                    && (owner == core_ir::source_types::PATH_BUF
+                        || rust_references::decode(owner).is_some_and(|r| {
+                            r.runtime == Typ::String && matches!(r.referent, Typ::Named(n) if core_ir::source_types::is_path(&n))
+                        }))
+                    && !competing_text_method(&receiver, "display")
+                {
+                    // Only this immediate Display adapter borrows the UTF-8 carrier.
+                    *expr = std::mem::replace(path, Expr::UnitLit);
+                } else if !hex
                     && matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
                 {
                     *expr = args.remove(0);
@@ -6521,10 +6545,7 @@ impl TypeChecker {
                 Some(crate::core_ir::rust_arrays::typ(element, length))
             }
             Expr::Unary { op, expr }
-                if op == crate::core_ir::rust_references::SHARED_VALUE
-                    && (matches!(expr.as_ref(), Expr::StringLit(_))
-                        || matches!(expr.as_ref(), Expr::Call { callee, .. }
-                            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))) =>
+                if crate::core_ir::rust_references::shared_str_operand(op, expr) =>
             {
                 Some(crate::core_ir::rust_references::shared_str())
             }
@@ -6591,6 +6612,9 @@ impl TypeChecker {
             }
             Expr::Unary { op, expr, .. } => match op.as_str() {
                 crate::core_ir::rust_references::STRING_SUCCESS => Some(Typ::String),
+                crate::core_ir::rust_references::PATH_VIEW => {
+                    Some(crate::core_ir::rust_references::shared_path())
+                }
                 // Preserve the complement diagnostic instead of mistaking
                 // an invalid operand for the source of a borrowed string.
                 "complement" => self
