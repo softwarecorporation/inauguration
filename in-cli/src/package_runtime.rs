@@ -199,6 +199,7 @@ pub(crate) fn lower_string_adapter(
         callee: Box::new(Expr::Ident(name.into())),
         args,
     };
+    let mut statements = Vec::with_capacity(params.len() + 3);
     let mut arguments = Expr::StringLit("[".into());
     for (index, (name, _)) in params.iter().enumerate() {
         if index != 0 {
@@ -211,11 +212,15 @@ pub(crate) fn lower_string_adapter(
                 call(STRING_QUOTE, vec![Expr::Ident(name.clone())]),
             ],
         );
+        // Finish each append before the next one reserves more call argument slots.
+        let prefix = format!("arguments_{index}");
+        statements.push(Stmt::Let(prefix.clone(), Some(Typ::String), arguments));
+        arguments = Expr::Ident(prefix);
     }
     arguments = call(STRING_CONCAT, vec![arguments, Expr::StringLit("]".into())]);
     let descriptor = serde_json::to_string(runtime)
         .map_err(|err| format!("encode package invocation: {err}"))?;
-    *body = vec![
+    statements.extend([
         Stmt::Let(
             "result".into(),
             Some(Typ::String),
@@ -227,7 +232,8 @@ pub(crate) fn lower_string_adapter(
             else_body: vec![],
         },
         Stmt::Return(Some(Expr::Ident("result".into()))),
-    ];
+    ]);
+    *body = statements;
     Ok(true)
 }
 

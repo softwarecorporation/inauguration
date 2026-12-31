@@ -14387,6 +14387,12 @@ fn installed_string_adapters_execute_through_jit_with_arguments_and_errors() {
             vec!["left", "right"],
             Ok("right|left"),
         ),
+        (
+            4,
+            "exports.greet = (a, b, c, d) => `${d}|${b}|${c}|${a}`;",
+            vec!["first", "雪", "", "last,\"quoted\""],
+            Ok("last,\"quoted\"|雪||first"),
+        ),
         (0, "exports.greet = () => 'zero';", vec![], Ok("zero")),
         (
             1,
@@ -14432,6 +14438,21 @@ fn installed_string_adapters_execute_through_jit_with_arguments_and_errors() {
             .join(", ");
         let source = root.join("main.in");
         fs::write(&source, format!("package package-argument;\nmodule package-argument.main;\nuse npm:demo;\nfn main() -> String {{ return demo_greet({arguments}); }}\n")).unwrap();
+        // The host JIT on x86-64 does not exercise AArch64's call staging limit.
+        if expected.is_ok() {
+            let module = crate::in_lang_parse::parse_in_file(&source).unwrap();
+            let lowered = crate::native_emit::lower::lower_module(
+                &module,
+                &resolve_jit_entry(&module, "main"),
+                NativeLinkage::Executable,
+            )
+            .expect("lower string adapter for AArch64");
+            assert!(
+                lowered.degradations.is_empty(),
+                "{:?}",
+                lowered.degradations
+            );
+        }
         let report = compile_owned(&default_request(
             source,
             CompileTarget::Jit,
@@ -14552,20 +14573,12 @@ fn installed_string_adapter_failure_stops_dependent_effects() {
         !package_marker.exists(),
         "dependent package executed after failure"
     );
-    fs::write(&source, format!("use npm:demo;\nfn consume_local(value:String)->String{{write-file({},value);return consume(value);}}\nfn main()->String{{try{{return consume_local(fail());}}catch _{{return \"caught\";}}}}", serde_json::to_string(&marker).unwrap())).unwrap();
-    let report = compile_owned(&default_request(
-        source.clone(),
-        CompileTarget::Jit,
-        Some("main"),
-        None,
-    ));
-    assert!(report.success && report.execution_started, "{report:?}");
-    assert_eq!(report.eval_result, Some(EvalValue::Str("caught".into())));
-    assert!(!marker.exists());
-    assert!(!package_marker.exists());
     fs::write(
         &source,
-        "use npm:demo;\nfn main()->String{return __in_package_invocation_error();}",
+        format!(
+            "use npm:demo;\nfn consume_local(value:String)->String{{write-file({},value);return consume(value);}}\nfn main()->String{{try{{return consume_local(fail());}}catch _{{return __in_package_invocation_error();}}}}",
+            serde_json::to_string(&marker).unwrap()
+        ),
     )
     .unwrap();
     let report = compile_owned(&default_request(
@@ -14576,5 +14589,7 @@ fn installed_string_adapter_failure_stops_dependent_effects() {
     ));
     assert!(report.success && report.execution_started, "{report:?}");
     assert_eq!(report.eval_result, Some(EvalValue::Str(String::new())));
+    assert!(!marker.exists());
+    assert!(!package_marker.exists());
     fs::remove_dir_all(root).unwrap();
 }
