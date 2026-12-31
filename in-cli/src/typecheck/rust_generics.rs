@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 fn borrowed_dependency_field(
     arg: &Expr,
+    declared: &Typ,
+    bindings: &HashMap<String, Typ>,
     facts: &super::Facts,
     env: &HashMap<String, Typ>,
 ) -> Option<Typ> {
@@ -33,7 +35,21 @@ fn borrowed_dependency_field(
     if facts.structs.contains_key(&owner) {
         return None;
     }
-    refs::value_type(op, crate::cargo_linker::dependency_field(&owner, name)?)
+    let field = crate::cargo_linker::dependency_field(&owner, name)?;
+    // An earlier argument can fix &T to &U. A field of type Box<U>
+    // can then deref-coerce, so its declared type is not contrary evidence.
+    if let Typ::Named(reference) = declared
+        && let Some(view) = refs::decode(reference)
+        && !view.mutable
+        && let Typ::Generic(parameter) = view.referent
+        && let Some(bound) = bindings.get(&parameter)
+        && let Typ::Named(owner) = &field
+        && let Some(payload) = crate::core_ir::rust_boxes::payload(owner)
+        && refs::same_source_type(bound, &payload)
+    {
+        return None;
+    }
+    refs::value_type(op, field)
 }
 
 /// Infer only complete source-owned substitutions. An absent result means the
@@ -68,18 +84,6 @@ pub(super) fn infer_call(
             "generic call `{target}` has incompatible argument count"
         ))));
     }
-    let mut evidence = std::borrow::Cow::Borrowed(arguments);
-    for (index, (arg, actual)) in args.iter().zip(arguments).enumerate() {
-        // A concrete destination can coerce &Box<U> to &U. The field's
-        // declared type alone cannot establish a contradiction there.
-        if actual.is_none()
-            && contains_generic(&signature[index].1)
-            && let Some(typ) = borrowed_dependency_field(arg, facts, env)
-        {
-            evidence.to_mut()[index] = Some(typ);
-        }
-    }
-    let arguments = evidence.as_ref();
     let names = parameters.iter().cloned().collect::<HashSet<_>>();
     let mut bindings = HashMap::new();
     let mut failures = None;
@@ -89,8 +93,16 @@ pub(super) fn infer_call(
             unify_source(result, expected, &names, &mut bindings, 0).err(),
         );
     }
-    for ((_, declared), actual) in signature.iter().zip(arguments) {
-        if let Some(actual) = actual {
+    let mut evidence = std::borrow::Cow::Borrowed(arguments);
+    for (index, (_, declared)) in signature.iter().enumerate() {
+        if arguments[index].is_none()
+            && contains_generic(declared)
+            && let Some(arg) = args.get(index)
+            && let Some(typ) = borrowed_dependency_field(arg, declared, &bindings, facts, env)
+        {
+            evidence.to_mut()[index] = Some(typ);
+        }
+        if let Some(actual) = &evidence[index] {
             failures = crate::core_ir::type_proofs::prefer_failure(
                 failures,
                 crate::core_ir::type_proofs::failure_in_type(actual),
@@ -104,6 +116,7 @@ pub(super) fn infer_call(
     if let Some(failure) = failures {
         return Some(Err(failure));
     }
+    let arguments = evidence.as_ref();
     let types = parameters
         .iter()
         .map(|name| bindings.get(name).cloned())
@@ -1626,7 +1639,7 @@ mod implicit_argument_tests {
     }
 
     #[test]
-    fn dependency_fields_defer_after_shadowing_or_in_concrete_positions() {
+    fn dependency_fields_defer_after_shadowing_or_bound_box_coercion() {
         let _fields = crate::cargo_linker::dependency_field_scope(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
             None,
@@ -1635,6 +1648,9 @@ mod implicit_argument_tests {
             r#"
             fn consume<T>(value: &T) -> bool { true }
             fn concrete<T>(value: T, node: &syn::Type) -> bool { true }
+            fn same<T>(a: &T, b: &T) -> bool { true }
+            fn fixed(node: &syn::Type, i: &syn::ItemImpl) -> bool { same(node, &i.self_ty) }
+            fn mismatch(node: &syn::Expr, i: &syn::ItemImpl) -> bool { same(node, &i.self_ty) }
             fn shadow(i: &syn::ItemImpl, other: &other::Holder) -> bool {
                 let i = &other.child;
                 consume(&i.self_ty)
@@ -1671,6 +1687,11 @@ mod implicit_argument_tests {
         assert!(callee("direct").starts_with("#rust-specialization:consume:"));
         assert_eq!(callee("shadow"), "consume");
         assert_eq!(callee("coerce"), "concrete");
+        assert_eq!(callee("fixed"), "same");
+        assert!(
+            crate::core_ir::type_proofs::decode(callee("mismatch"))
+                .is_some_and(|failure| failure.is_invalid())
+        );
     }
     fn infer(
         source: &str,
