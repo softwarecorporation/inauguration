@@ -62,13 +62,17 @@ pub fn depends_on_rust(source: &Path) -> bool {
     })
 }
 
-/// A C function that the program declares. `params` and `ret` are its
-/// signature in the program, to compare with the export of a crate.
+/// A C function that the program declares. The library can state the binding
+/// when each argument is an `Int` and the result is an `Int` or nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternDeclaration {
     name: String,
-    params: Vec<Typ>,
-    ret: Typ,
+    /// The number of arguments.
+    arguments: usize,
+    /// Whether each argument is an `Int` and the result an `Int` or nothing.
+    supported: bool,
+    /// Whether the program declares no result.
+    void: bool,
 }
 
 /// The declarations of a program that links its Rust dependencies. A
@@ -91,29 +95,24 @@ pub(crate) fn extern_declarations(module: &UnifiedModule) -> Vec<ExternDeclarati
                 .iter()
                 .any(|declaration| declaration.name == *name)
         {
+            let void = matches!(ret, Typ::Void);
+            let supported = (void || matches!(ret, Typ::Int))
+                && params.iter().all(|(_, typ)| matches!(typ, Typ::Int));
             declarations.push(ExternDeclaration {
                 name: name.clone(),
-                params: params.iter().map(|(_, typ)| typ.clone()).collect(),
-                ret: ret.clone(),
+                arguments: params.len(),
+                supported,
+                void,
             });
         }
     }
     declarations
 }
 
-/// Why Cargo could not build the dependencies of a package. `diagnostics` is
-/// what Cargo wrote to standard error.
-pub(crate) struct Unbuilt {
-    pub message: String,
-    pub diagnostics: String,
-}
-
-impl From<String> for Unbuilt {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            diagnostics: String::new(),
-        }
+impl ExternDeclaration {
+    /// The number of arguments, when the library can state this binding.
+    pub(crate) fn stated(&self) -> Option<usize> {
+        (self.supported && self.arguments <= STATED_PARAMETERS).then_some(self.arguments)
     }
 }
 
@@ -123,8 +122,8 @@ const STATED_PARAMETERS: usize = 16;
 
 /// What the generated library needs to state a binding. An `Int` argument
 /// holds an address as well as a whole number, so an export may take a raw
-/// pointer for it. An export may return a 32-bit value, which the machine
-/// reports as a whole number without a sign.
+/// pointer for it. An `Int` result comes back as a whole number, or as an
+/// unsigned 32-bit value. A declaration with no result accepts only `()`.
 const STATEMENTS: &str = r#"trait InArgument {}
 impl InArgument for i64 {}
 impl InArgument for u64 {}
@@ -132,34 +131,41 @@ impl InArgument for isize {}
 impl InArgument for usize {}
 impl<T> InArgument for *const T {}
 impl<T> InArgument for *mut T {}
-trait InResult {}
-impl InResult for i64 {}
-impl InResult for u64 {}
-impl InResult for isize {}
-impl InResult for usize {}
-impl InResult for u32 {}
-impl InResult for () {}
+trait InNumber {}
+impl InNumber for i64 {}
+impl InNumber for u64 {}
+impl InNumber for isize {}
+impl InNumber for usize {}
+impl InNumber for u32 {}
+trait InNothing {}
+impl InNothing for () {}
 macro_rules! in_stated {
-    ($name:ident, $abi:literal, [$($parameter:ident),*] $result:ident) => {
+    ($name:ident, $abi:literal, [$($parameter:ident),*] $result_bound:ident $result:ident) => {
         const fn $name<$($parameter,)* $result>(
             _export: unsafe extern $abi fn($($parameter,)*) -> $result,
-        ) where $($parameter: InArgument,)* $result: InResult {}
+        ) where $($parameter: InArgument,)* $result: $result_bound {}
     };
 }
 "#;
 
-/// The declarations of `STATEMENTS` for each number of parameters and each
-/// spelling of the C calling convention: `in_c3` lets no panic cross and
-/// `in_u3` lets one cross.
+/// The statements of `STATEMENTS` for each number of parameters: `in_c3`
+/// returns a number and lets no panic cross, `in_u3` returns a number and
+/// lets one cross, `in_cn3` returns nothing and lets no panic cross, and
+/// `in_un3` returns nothing and lets one cross.
 fn statements() -> String {
     let mut text = STATEMENTS.to_owned();
-    for (spelling, abi) in [("c", "C"), ("u", "C-unwind")] {
+    for (spelling, abi, bound) in [
+        ("c", "C", "InNumber"),
+        ("u", "C-unwind", "InNumber"),
+        ("cn", "C", "InNothing"),
+        ("un", "C-unwind", "InNothing"),
+    ] {
         for parameters in 0..=STATED_PARAMETERS {
             let names = (0..parameters)
                 .map(|index| format!("P{index}"))
                 .collect::<Vec<_>>();
             text.push_str(&format!(
-                "in_stated!(in_{spelling}{parameters}, \"{abi}\", [{}] R);\n",
+                "in_stated!(in_{spelling}{parameters}, \"{abi}\", [{}] {bound} R);\n",
                 names.join(", ")
             ));
         }
@@ -170,8 +176,8 @@ fn statements() -> String {
 /// How the generated library states one binding: the dependency that exports
 /// it and the spelling of the C calling convention, which Rust writes `C` or,
 /// when a panic may cross it, `C-unwind`. The statement refers to the export
-/// with that convention and the declared number of arguments, and rustc
-/// refuses an export that takes or returns anything but what an `Int` holds.
+/// with that convention, the declared number of arguments and the declared
+/// kind of result, and rustc refuses an export that differs in any of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stated<'a> {
     pub dependency: usize,
@@ -232,20 +238,6 @@ fn reported_all(diagnostics: &str) -> Vec<(&str, &str, &str, &str)> {
     found
 }
 
-/// Whether each type that rustc named for an export is one a declaration of
-/// `Int` arguments and an `Int` result accepts. The statement already matched
-/// the number of arguments, since rustc names the types of a coercion it
-/// refused for the calling convention.
-fn acceptable((_, params, ret, _): (&str, &str, &str, &str)) -> bool {
-    let whole = |typ: &str| {
-        matches!(typ, "_" | "i64" | "u64" | "isize" | "usize")
-            || typ.starts_with("*const ")
-            || typ.starts_with("*mut ")
-    };
-    (params.is_empty() || params.split(", ").all(whole))
-        && matches!(ret, "_" | "i64" | "u64" | "isize" | "usize" | "u32")
-}
-
 impl<'a> Stated<'a> {
     /// The statement of a binding with the calling convention that lets no
     /// panic cross it.
@@ -257,66 +249,39 @@ impl<'a> Stated<'a> {
         }
     }
 
-    /// Whether the library can state this binding.
-    fn states(declaration: &ExternDeclaration) -> bool {
-        declaration.params.len() <= STATED_PARAMETERS
-    }
-
-    /// The statement a library already holds for this binding.
-    fn remembered(
-        line: &str,
-        dependency: usize,
-        declaration: &'a ExternDeclaration,
-    ) -> Option<Self> {
-        let export = format!("(dep{dependency}::{}); }};", declaration.name);
-        let call = line
-            .trim_end()
-            .strip_prefix("const _: () = { in_")?
-            .strip_suffix(&export)?;
-        let at = call.find(|byte: char| byte.is_ascii_digit())?;
-        let (spelling, parameters) = call.split_at(at);
-        let abi = match spelling {
-            "c" => "C",
-            "u" => "C-unwind",
-            _ => return None,
+    /// Whether the signature rustc named for an export is one this
+    /// declaration accepts.
+    fn fits(&self, (_, params, ret, _): (&str, &str, &str, &str)) -> bool {
+        let whole = |typ: &str| {
+            matches!(typ, "_" | "i64" | "u64" | "isize" | "usize")
+                || typ.starts_with("*const ")
+                || typ.starts_with("*mut ")
         };
-        (parameters == declaration.params.len().to_string()).then_some(Self {
-            dependency,
-            abi,
-            declaration,
-        })
-    }
-
-    /// The statement for this binding once rustc refused the previous one and
-    /// named the signature of the export, which the next statement uses when
-    /// it is one the declaration accepts. `None` when it is not.
-    fn learned(&self, found: (&str, &str, &str, &str)) -> Option<Self> {
-        let (_, params, _, _) = found;
-        // A coercion rustc refused for its types names them all. One it
-        // refused for another number of arguments names the types as well.
         let arguments = if params.is_empty() {
             0
         } else {
             params.split(", ").count()
         };
-        let abi = match found.0 {
-            "C" => "C",
-            "C-unwind" => "C-unwind",
-            _ => return None,
+        let result = if self.declaration.void {
+            matches!(ret, "_" | "()")
+        } else {
+            matches!(ret, "_" | "i64" | "u64" | "isize" | "usize" | "u32")
         };
-        (arguments == self.declaration.params.len() && acceptable(found)).then_some(Self {
-            abi,
-            ..self.clone()
-        })
+        arguments == self.declaration.arguments
+            && (params.is_empty() || params.split(", ").all(whole))
+            && result
     }
 
     fn text(&self) -> String {
-        let spelling = if self.abi == "C" { "c" } else { "u" };
+        let spelling = match (self.abi, self.declaration.void) {
+            ("C", false) => "c",
+            (_, false) => "u",
+            ("C", true) => "cn",
+            (_, true) => "un",
+        };
         format!(
             "const _: () = {{ in_{spelling}{}(dep{}::{}); }};",
-            self.declaration.params.len(),
-            self.dependency,
-            self.declaration.name
+            self.declaration.arguments, self.dependency, self.declaration.name
         )
     }
 }
@@ -600,8 +565,9 @@ impl RustPackage {
     /// The source of that package's library. Each crate is named, so that Rust
     /// keeps the code of each one in the static library. `stated` names each
     /// binding of the program with the dependency that exports it; the library
-    /// states each one as `Stated` describes.
-    fn lib_source(&self, stated: &[Stated<'_>]) -> String {
+    /// states each one as `Stated` describes. A freestanding target has no
+    /// standard library and needs a panic handler.
+    fn library(&self, target: &str, stated: &[Stated<'_>]) -> String {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
             writeln!(lib, "pub extern crate dep{index};").unwrap();
@@ -649,6 +615,9 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
             for statement in stated {
                 writeln!(lib, "{}", statement.text()).unwrap();
             }
+        }
+        if target == BOOT_TARGET {
+            lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
         }
         lib
     }
@@ -725,7 +694,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         target: &str,
         release: bool,
         stated: Option<&[Stated<'_>]>,
-    ) -> Result<(PathBuf, Vec<u8>), Unbuilt> {
+    ) -> Result<(PathBuf, Vec<u8>), String> {
         let io = |err: std::io::Error| {
             format!(
                 "build the Rust dependencies of `{}` in {}: {err}",
@@ -734,14 +703,12 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
             )
         };
         let mut manifest = self.cargo_manifest();
-        // `None` keeps a library that an earlier program stated bindings in.
-        let keep_library = stated.is_none();
-        let stated = stated.unwrap_or(&[]);
-        let mut lib = self.lib_source(stated);
         if target == BOOT_TARGET {
             manifest.push_str("\n[profile.release]\npanic = \"abort\"\n");
-            lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
         }
+        // `None` keeps a library that an earlier program stated bindings in.
+        let keep_library = stated.is_none();
+        let lib = self.library(target, stated.unwrap_or(&[]));
         for (file, text) in [("Cargo.toml", manifest.as_str()), ("lib.rs", lib.as_str())] {
             let current = fs::read_to_string(dir.join(file)).ok();
             let keep = keep_library && file == "lib.rs" && current.is_some();
@@ -793,13 +760,10 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         })?;
         std::io::stderr().write_all(&output.stderr).map_err(io)?;
         if !output.status.success() {
-            return Err(Unbuilt {
-                message: format!(
-                    "Cargo did not build the Rust dependencies of `{}`: {}",
-                    self.manifest.name, output.status
-                ),
-                diagnostics: plain(&String::from_utf8_lossy(&output.stderr)),
-            });
+            return Err(format!(
+                "Cargo did not build the Rust dependencies of `{}`: {}",
+                self.manifest.name, output.status
+            ));
         }
         Ok((profile.join("libin_package_deps.a"), output.stdout))
     }
@@ -815,15 +779,11 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
     ) -> Result<(), String> {
         self.check_manifest()?;
         let dir = self.location.root.join(BUILD_DIR);
-        // The hosted linker takes each member that an object still needs, so a
-        // symbol of two dependencies is as ambiguous as in a freestanding
+        // The hosted linker takes each member that an object still needs, so
+        // a symbol of two dependencies is as ambiguous as in a freestanding
         // image. Every declaration counts as a request here.
-        let declared = declarations
-            .iter()
-            .map(|declaration| declaration.name.clone())
-            .collect::<BTreeSet<_>>();
-        let (archive, messages, _) =
-            self.checked_library(lock, &dir, host_target()?, release, declarations, &declared)?;
+        let (archive, messages) =
+            self.checked_library(lock, &dir, host_target()?, release, declarations)?;
         let io = |err: std::io::Error| format!("link package `{}`: {err}", self.manifest.name);
         let flags = archive.with_file_name("native-static-libs");
         let libs =
@@ -992,7 +952,7 @@ mod tests {
                 "{HEAD}\n[dependencies.dep0]\npackage = \"adder\"\nversion = \"=0.1.0\"\npath = {path:?}\n"
             )
         );
-        assert_eq!(package.lib_source(&[]), "pub extern crate dep0;\n");
+        assert_eq!(package.library("host", &[]), "pub extern crate dep0;\n");
     }
 
     #[test]
@@ -1011,7 +971,7 @@ mod tests {
             )
         );
         assert_eq!(
-            package.lib_source(&[]),
+            package.library("host", &[]),
             "pub extern crate dep0;\npub extern crate dep1;\npub extern crate dep2;\n"
         );
     }
@@ -1020,112 +980,142 @@ mod tests {
     fn the_library_states_each_binding_with_the_spelling_rustc_names() {
         let (_folder, found) = package(ADDER);
         let package = found.unwrap();
-        let declaration = |name: &str, params: &[Typ], ret: Typ| ExternDeclaration {
+        let declaration = |name: &str, arguments: usize, void: bool| ExternDeclaration {
             name: name.to_owned(),
-            params: params.to_vec(),
-            ret,
+            arguments,
+            supported: true,
+            void,
         };
-        let add = declaration("fixture_add", &[Typ::Int, Typ::Int], Typ::Int);
-        let release = declaration("fixture_release", &[Typ::Int], Typ::Void);
+        let add = declaration("fixture_add", 2, false);
+        let release = declaration("fixture_release", 1, true);
         let mut unwinding = Stated::assumed(0, &add);
         unwinding.abi = "C-unwind";
-        let source = package.lib_source(&[unwinding.clone(), Stated::assumed(0, &release)]);
-        // Each spelling and each number of arguments has one statement.
+        let source = package.library("host", &[unwinding.clone(), Stated::assumed(0, &release)]);
+        // Each spelling, kind of result and number of arguments has one statement.
         for expected in [
-            "in_stated!(in_c0, \"C\", [] R);",
-            "in_stated!(in_u16, \"C-unwind\", [P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15] R);",
+            "in_stated!(in_cn0, \"C\", [] InNothing R);",
+            "in_stated!(in_u16, \"C-unwind\", [P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15] InNumber R);",
             "impl<T> InArgument for *const T {}",
             "const _: () = { in_u2(dep0::fixture_add); };",
-            "const _: () = { in_c1(dep0::fixture_release); };",
+            "const _: () = { in_cn1(dep0::fixture_release); };",
         ] {
             assert!(source.contains(expected), "{expected}");
         }
-        assert!(!package.lib_source(&[]).contains("InArgument"));
-        // A library remembers what it proved for a binding.
-        let line = "const _: () = { in_u2(dep0::fixture_add); };";
-        assert_eq!(Stated::remembered(line, 0, &add), Some(unwinding.clone()));
-        for other in [
-            "const _: () = { in_u1(dep0::fixture_add); };",
-            "const _: () = { in_u2(dep0::fixture_release); };",
-            "const _: () = { in_x2(dep0::fixture_add); };",
-        ] {
-            assert_eq!(Stated::remembered(other, 0, &add), None, "{other}");
-        }
-        // rustc names each signature it could not coerce, and the next
-        // statement takes the convention it names.
-        let diagnostics = "found fn item `extern \"C-unwind\" fn(u64, u64) -> _ {fixture_add}`\n\
-                          found fn item `unsafe extern \"C\" fn(*const Request, *mut Report) -> u32 {fixture_add}`\n\
-                          found fn item `extern \"C\" fn(u32) -> u32 {fixture_add}`\n\
-                          found fn item `extern \"Rust\" fn(i64) -> i64 {fixture_add}`\n\
-                          found fn item `extern \"C-unwind\" fn(f64) -> u32 {fixture_add}`\n";
+        assert!(!package.library("host", &[]).contains("InArgument"));
         assert_eq!(
-            reported_all(diagnostics),
-            [
-                ("C-unwind", "u64, u64", "_", "fixture_add"),
-                ("C", "*const Request, *mut Report", "u32", "fixture_add"),
-                ("C", "u32", "u32", "fixture_add"),
-                ("Rust", "i64", "i64", "fixture_add"),
-                ("C-unwind", "f64", "u32", "fixture_add"),
-            ]
+            Stated::assumed(0, &add).text(),
+            "const _: () = { in_c2(dep0::fixture_add); };"
         );
-        let reported = reported_all(diagnostics);
-        for (found, expected) in [
-            (&reported[0], Some(unwinding.clone())),
-            (&reported[1], Some(Stated::assumed(0, &add))),
-            // A narrower argument, another convention and another type do not match.
-            (&reported[2], None),
-            (&reported[3], None),
-            (&reported[4], None),
+        assert_eq!(
+            Stated {
+                dependency: 0,
+                abi: "C-unwind",
+                declaration: &release
+            }
+            .text(),
+            "const _: () = { in_un1(dep0::fixture_release); };"
+        );
+        // The library states a binding only with the number of arguments it declares.
+        let wide = declaration("fixture_wide", 17, false);
+        assert_eq!(wide.stated(), None);
+        assert_eq!(add.stated(), Some(2));
+    }
+
+    #[test]
+    fn an_export_fits_only_the_arguments_and_the_result_that_are_declared() {
+        let declaration = |name: &str, arguments: usize, void: bool| ExternDeclaration {
+            name: name.to_owned(),
+            arguments,
+            supported: true,
+            void,
+        };
+        let two = declaration("fixture_add", 2, false);
+        let whole = Stated::assumed(0, &two);
+        let bare = declaration("fixture_release", 1, true);
+        let nothing = Stated::assumed(0, &bare);
+        for (found, fits) in [
+            // A panic may cross, and an Int may reach a pointer or another
+            // whole number.
+            (("C-unwind", "u64, u64", "u64", "fixture_add"), true),
+            (
+                ("C", "*const Request, *mut Report", "u32", "fixture_add"),
+                true,
+            ),
+            (("C", "i64, i64", "_", "fixture_add"), true),
+            // Another number of arguments.
+            (("C", "i64", "i64", "fixture_add"), false),
+            // A narrower argument and another type.
+            (("C", "u32, i64", "i64", "fixture_add"), false),
+            (("C", "f64, i64", "i64", "fixture_add"), false),
+            // No result is not a whole number.
+            (("C", "i64, i64", "()", "fixture_add"), false),
         ] {
             assert_eq!(
-                Stated::assumed(0, &add).learned(*found),
-                expected,
-                "{found:?}"
+                whole.fits(found),
+                fits,
+                "{found:?} for two Int arguments and an Int result"
             );
         }
-        // A binding of more arguments than any statement names is not stated.
-        let wide = declaration("fixture_wide", &vec![Typ::Int; 17], Typ::Int);
-        assert!(!Stated::states(&wide));
-        assert!(Stated::states(&add));
+        for (found, fits) in [
+            (("C", "i64", "()", "fixture_release"), true),
+            // A whole number is not no result.
+            (("C", "i64", "u32", "fixture_release"), false),
+            (("C", "i64", "i64", "fixture_release"), false),
+            (("C", "i64, i64", "()", "fixture_release"), false),
+        ] {
+            assert_eq!(
+                nothing.fits(found),
+                fits,
+                "{found:?} for one Int argument and no result"
+            );
+        }
     }
 
     #[test]
     fn a_diagnostic_names_the_statement_rustc_refused() {
-        let library = "pub extern crate dep0;\nconst _: A;\nconst _: B;\nfn in_probe_0_0() {}\n";
-        let diagnostics = " --> lib.rs:3:5\n --> lib.rs:12:1\n --> lib.rs:1:1\n";
+        let library = "pub extern crate dep0;\nconst _: () = { in_c1(dep0::a); };\nconst _: () = { in_c1(dep0::b); };\nconst _: () = { in_c1(dep0::c); };\n";
+        let diagnostics = "error[E0425]: cannot find value\n --> lib.rs:2:22\n\nerror[E0308]: mismatched types\n --> lib.rs:3:22\n  = note: expected fn pointer `unsafe extern \"C\" fn(_) -> _`\n            found fn item `extern \"C-unwind\" fn(u64) -> u64 {b}`\n\nwarning: unused\n --> lib.rs:4:1\n";
+        let refused = super::boot::refused_blocks(diagnostics, library, "const _:");
+        // The third statement compiled, and the second names another convention.
+        let mut refused_lines: Vec<(usize, &str)> = refused.into_iter().collect();
+        refused_lines.sort();
         assert_eq!(
-            super::boot::refused(diagnostics, library, "const _:"),
-            [1].into_iter().collect::<std::collections::HashSet<_>>()
+            refused_lines
+                .iter()
+                .map(|(position, _)| *position)
+                .collect::<Vec<_>>(),
+            [0, 1]
         );
-        assert!(super::boot::refused(diagnostics, library, "fn in_probe_").is_empty());
+        assert!(
+            refused_lines[0].1.contains("E0425") && !refused_lines[0].1.contains("found fn item")
+        );
+        assert!(reported_all(refused_lines[1].1).contains(&("C-unwind", "u64", "u64", "b")));
+        // Cargo colors a diagnostic when a terminal or a host asks for it.
+        let colored = "error\x1b[1m[E0308]\x1b[0m: mismatched types\n \x1b[2m--> \x1b[0m\x1b[32mlib.rs\x1b[0m\x1b[2m:\x1b[0m\x1b[32m3\x1b[0m\x1b[2m:\x1b[0m\x1b[32m22\x1b[0m\n\
+                     \x1b[1m\x1b[35m= note\x1b[0m\x1b[1m: expected fn pointer `unsafe extern \"C\" fn(_) -> _`\x1b[0m\n\
+                     \x1b[1m          found \x1b[0m\x1b[1mfn item\x1b[0m `extern \"C-unwind\" fn(u64) -> u64 {b}`\n";
+        let plain = plain(colored);
+        assert_eq!(plain.lines().nth(1), Some(" --> lib.rs:3:22"));
+        let refused = super::boot::refused_blocks(&plain, library, "const _:");
+        assert_eq!(refused.keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(reported_all(refused[&1].as_str()).contains(&("C-unwind", "u64", "u64", "b")));
     }
 
     #[test]
-    fn two_dependencies_that_export_one_symbol_are_two_providers() {
-        let (_folder, found) = package(&format!("{ADDER}{INUIT}"));
-        let package = found.unwrap();
-        let units = "deps.a[adder-cb415742e4180ea1.adder.df1b8d25a011a0e0-cgu.0.rcgu.o]: rust_add T 0 5\n\
-                      deps.a[adder-cb415742e4180ea1.adder.df1b8d25a011a0e0-cgu.1.rcgu.o]: shared W 0 5\n\
-                      deps.a[adder-cb415742e4180ea1.adder.df1b8d25a011a0e0.rcgu.o]: shared W 0 5\n\
-                      deps.a[inuit_abi-563a149f51e49905.inuit_abi.71de2edf2a0e2d2d-cgu.0.rcgu.o]: shared T 0 5\n\
-                      deps.a[in_package_deps-2ee5b2dce49a469c.in_package_deps.aaaa-cgu.0.rcgu.o]: in_bytes_adder_sum T 0 5\n\
-                      deps.a[compiler_builtins-ef64629c0e22717c.compiler_builtins.a9d37eaac892a4b3-cgu.283.rcgu.o]: memcpy W 0 2f\n\
-                      deps.a[adjust.o]: adjust T 0 5\n";
-        let definitions = package.definitions(units);
-        // Units of one crate are one provider; a hyphen in the name of a
-        // dependency becomes an underscore in the name rustc gives its crate.
-        let shared = definitions["shared"]
-            .iter()
-            .map(|provider| package.label(provider))
-            .collect::<Vec<_>>();
-        assert_eq!(shared, ["dependency `adder`", "dependency `inuit-abi`"]);
-        // The runtime, the generated crate and other objects have no item a
-        // binding could name.
-        for name in ["memcpy", "in_bytes_adder_sum", "adjust"] {
-            assert_eq!(definitions[name].len(), 1);
-            assert_eq!(definitions[name].first().unwrap().dependency, None);
-        }
-        assert_eq!(definitions.get("missing"), None);
+    fn the_symbol_table_names_what_an_archive_defines() {
+        let listed = "rust_add T 0 5\nshared W 0 5\nin_bytes_adder_sum T 0 5\nvector T 0 2f\n";
+        assert_eq!(
+            super::boot::symbols_of(listed),
+            [
+                "rust_add".to_owned(),
+                "shared".to_owned(),
+                "in_bytes_adder_sum".to_owned(),
+                "vector".to_owned(),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+        );
+        assert!(super::boot::symbols_of("").is_empty());
     }
 
     #[test]
