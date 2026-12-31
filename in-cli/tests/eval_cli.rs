@@ -37,6 +37,78 @@ fn check_refused(file: &str, source: &str) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_integer_bindings_on_every_front() {
+    use inauguration::{
+        language_support::LANGUAGE_SUPPORT, parser_registry::parser_id_from_extension,
+    };
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/polyglot-bindings");
+    let mut cases = Vec::new();
+    for pattern in ["unary", "bound", "derived"] {
+        let sources: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(root.join(format!("{pattern}.json"))).unwrap())
+                .unwrap();
+        for front in LANGUAGE_SUPPORT.iter().filter(|f| f.parser_id.is_some()) {
+            let ext = parser_id_from_extension(front.extensions[0])
+                .unwrap()
+                .default_extension();
+            cases.push((format!("{pattern}.{ext}"), sources[ext].clone()));
+        }
+    }
+    check_integer_answers(
+        &cases
+            .iter()
+            .map(|(file, src)| (file.as_str(), src.as_str(), 42))
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_unproved_bindings_stay_refused() {
+    check_refused(
+        "overflow.cr",
+        "def answer() : Int32\n  x = 2147483647\n  y = x + 1\n  return y\nend",
+    );
+    check_refused("overflow.fs", "let answer () = let x = 2147483647 in x + 1");
+    check_refused(
+        "overflow.ml",
+        "let answer () = let x = 4611686018427387903 in x + 1",
+    );
+    check_refused(
+        "rounded.r",
+        "answer <- function() { x <- 2000000000; y <- x * x; return(y + 1) }",
+    );
+    check_refused(
+        "missing.clj",
+        "(defn seed [] 37)\n(defn answer [] (let [x (missing)] (+ x 5)))",
+    );
+    check_refused(
+        "effect.d",
+        "int answer() { int x = 17; effect(); int y = x + 4; return y * 2; }",
+    );
+    check_refused(
+        "postfix.php",
+        "<?php function answer(): int { $x = 17; $y = $x++; return $y; }",
+    );
+    let programs: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../fixtures/polyglot-bindings/unary.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cobol = programs["cob"].as_str().unwrap();
+    check_diagnostic(
+        "decimal.cob",
+        &cobol.replace("s9(9) comp-5", "9(3)v99"),
+        "COBOL storage",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_go_octal_index_binding() {
     check_integer_answers(&[(
         "octal-index.go",
@@ -935,13 +1007,18 @@ fn polyglot_holyc_bitwise_initializers() {
 #[cfg(feature = "parse-extended")]
 fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
     let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    let entry = if file.ends_with(".blood") || file.ends_with(".icore") {
+        "main"
+    } else {
+        "answer"
+    };
     std::fs::write(&path, source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_in"))
         .args(["compile", "--path"])
         .arg(&path)
         .args([
             "--entry",
-            "answer",
+            entry,
             "--target",
             "jit",
             "--out",

@@ -1,6 +1,7 @@
 use super::extract::{
     AstShape, ast_expr, extract_fn_nodes, infer_expr_type, node_txt, normalize_entry,
 };
+use super::integer_functions::checked_integer_functions;
 use crate::core_ir::{Decl, Expr, Stmt, Typ};
 use tree_sitter::Node;
 
@@ -35,6 +36,11 @@ const HASKELL_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_haskell(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    if !root.has_error()
+        && let Some(decls) = integer_program(src, root)
+    {
+        return Ok(decls);
+    }
     let decls = extract_fn_nodes(src, root, &["function"], |src, n| {
         let name_n = n.child_by_field_name("name")?;
         let name = normalize_entry(node_txt(src, name_n).trim());
@@ -90,6 +96,108 @@ pub(super) fn extract_haskell(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, S
         });
     }
     Ok(fallback)
+}
+
+fn integer_program(src: &[u8], root: Node<'_>) -> Option<Vec<Decl>> {
+    let functions = root.child_by_field_name("declarations")?;
+    if root
+        .named_children(&mut root.walk())
+        .any(|n| !matches!(n.kind(), "header" | "declarations"))
+    {
+        return None;
+    }
+    let mut decls = Vec::new();
+    for f in functions.named_children(&mut functions.walk()) {
+        let patterns = f.child_by_field_name("patterns")?;
+        if f.kind() != "function" || patterns.named_child_count() != 1 {
+            return None;
+        }
+        let (name, mut result) = equation(src, f, 3)?;
+        let mut locals = Vec::new();
+        let param = patterns.named_child(0)?;
+        let params = match param.kind() {
+            "unit" => vec![],
+            "variable" => {
+                locals.push(node_txt(src, param));
+                vec![(locals[0].into(), Typ::Int)]
+            }
+            _ => return None,
+        };
+        let mut body = Vec::new();
+        while result.kind() == "let_in" {
+            let binds = result.child_by_field_name("binds")?;
+            let bind = binds.child_by_field_name("decl")?;
+            if binds.named_child_count() != 1 || bind.kind() != "bind" {
+                return None;
+            }
+            let (id, rhs) = equation(src, bind, 2)?;
+            // Haskell lets scope over their own RHS, including in callee position.
+            locals.push(id);
+            let value = integer_expr(src, rhs, &locals)?;
+            body.push(Stmt::Let(id.into(), Some(Typ::Int), value));
+            result = result.child_by_field_name("expression")?;
+        }
+        body.push(Stmt::Return(Some(integer_expr(src, result, &locals)?)));
+        decls.push(Decl::Function {
+            name: name.into(),
+            params,
+            ret: Typ::Int,
+            body,
+            type_params: vec![],
+        });
+    }
+    checked_integer_functions(decls)
+}
+
+fn equation<'a>(src: &'a [u8], n: Node<'a>, fields: usize) -> Option<(&'a str, Node<'a>)> {
+    let name = n.child_by_field_name("name")?;
+    let rhs = n.child_by_field_name("match")?;
+    if n.named_child_count() != fields || name.kind() != "variable" || rhs.named_child_count() != 1
+    {
+        return None;
+    }
+    Some((node_txt(src, name), rhs.child_by_field_name("expression")?))
+}
+
+fn integer_expr(src: &[u8], n: Node<'_>, locals: &[&str]) -> Option<Expr> {
+    let expr = |child| integer_expr(src, child, locals);
+    Some(match n.kind() {
+        "literal" if n.named_child(0)?.kind() == "integer" => {
+            Expr::IntLit(node_txt(src, n).parse().ok()?)
+        }
+        "variable" => Expr::Ident(node_txt(src, n).into()),
+        "parens" => expr(n.child_by_field_name("expression")?)?,
+        "apply" => {
+            let f = n.child_by_field_name("function")?;
+            let name = node_txt(src, f);
+            if f.kind() != "variable" || locals.contains(&name) {
+                return None;
+            }
+            let arg = n.child_by_field_name("argument")?;
+            Expr::Call {
+                callee: Box::new(Expr::Ident(name.into())),
+                args: if arg.kind() == "unit" {
+                    vec![]
+                } else {
+                    vec![expr(arg)?]
+                },
+            }
+        }
+        "infix" => {
+            let lhs = n.child_by_field_name("left_operand")?;
+            let rhs = n.child_by_field_name("right_operand")?;
+            // Tree-sitter does not resolve Haskell operator fixities.
+            if lhs.kind() == "infix" || rhs.kind() == "infix" {
+                return None;
+            }
+            Expr::Binary {
+                op: node_txt(src, n.child_by_field_name("operator")?).into(),
+                lhs: Box::new(expr(lhs)?),
+                rhs: Box::new(expr(rhs)?),
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn haskell_params(src: &[u8], func: Node<'_>) -> Vec<(String, Typ)> {

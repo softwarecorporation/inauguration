@@ -28,8 +28,8 @@ const CRYSTAL_AST: AstShape = AstShape {
     try_kinds: &[],
     catch_kinds: &[],
     match_kinds: &[],
-    first_assignment_is_let: false,
-    strict_args: false,
+    first_assignment_is_let: true,
+    strict_args: true,
     binary_precedence: Some(|op| match op {
         "<" | "<=" | ">" | ">=" => Some(1),
         "==" | "!=" => Some(2),
@@ -102,6 +102,16 @@ fn crystal_method_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
                 .map(|e| Stmt::Return(Some(e)))
                 .unwrap_or_else(unsupported_body_stmt),
         ]
+    } else if let Some(block) = n.child_by_field_name("body")
+        && block.named_children(&mut block.walk()).any(|stmt| {
+            stmt.kind() == "assignment"
+                && (n.has_error()
+                    || stmt.child_count() != 3
+                    || stmt.child(0).is_none_or(|lhs| lhs.kind() != "identifier"))
+        })
+    {
+        // The first identifier of a field write is not a local declaration.
+        vec![unsupported_body_stmt()]
     } else {
         ast_body(src, n, CRYSTAL_AST)
     };
@@ -124,7 +134,15 @@ fn crystal_params<'a>(src: &[u8], n: Node<'a>) -> Vec<(String, Typ)> {
             .or_else(|| first_named(p, "identifier"));
         if let Some(name_n) = name_n {
             let pname = normalize_entry(node_txt(src, name_n).trim());
-            params.push((pname, Typ::Named("dynamic".into())));
+            let typ = match node_txt(src, p).split_once(':') {
+                Some((name, ty))
+                    if name.trim() == pname && matches!(ty.trim(), "Int" | "Int32" | "Int64") =>
+                {
+                    Typ::Int
+                }
+                _ => Typ::Named("dynamic".into()),
+            };
+            params.push((pname, typ));
         }
     }
     params

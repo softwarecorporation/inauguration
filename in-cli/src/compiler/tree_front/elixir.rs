@@ -1,8 +1,8 @@
 use super::extract::{
-    AstShape, ast_body, collect_kinds, decl_fn, first_named, infer_expr_type, named_descendant,
-    node_txt, normalize_entry,
+    AstShape, ast_body, collect_kinds, decl_fn, first_named, infer_expr_type, integer_arithmetic,
+    named_descendant, node_txt, normalize_entry,
 };
-use crate::core_ir::{Decl, Stmt, Typ, Visibility};
+use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
 const ELIXIRAST: AstShape = AstShape {
@@ -219,6 +219,15 @@ fn elixir_function_decl<'a>(src: &[u8], c: Node<'a>) -> Option<Decl> {
         return None;
     }
     let name_n = kids.get(1).copied()?;
+    if !c.has_error()
+        && node_txt(src, head) != "defmacro"
+        && name_n.named_child_count() == 1
+        && let Some(signature) = first_named(name_n, "call")
+        && let Some(block) = first_named(c, "do_block")
+        && let Some(decl) = elixir_integer_function(src, signature, block)
+    {
+        return Some(decl);
+    }
     let name_text = node_txt(src, name_n).trim();
     let name = normalize_entry(
         name_text
@@ -265,6 +274,87 @@ fn elixir_function_decl<'a>(src: &[u8], c: Node<'a>) -> Option<Decl> {
         body,
         type_params: vec![],
     })
+}
+
+fn elixir_integer_function(src: &[u8], signature: Node<'_>, block: Node<'_>) -> Option<Decl> {
+    let name = normalize_entry(node_txt(src, first_named(signature, "identifier")?));
+    let args = first_named(signature, "arguments")?;
+    let mut params = Vec::new();
+    let mut cursor = args.walk();
+    for arg in args.named_children(&mut cursor) {
+        if arg.kind() != "identifier" || node_txt(src, arg) == "_" {
+            return None;
+        }
+        params.push((node_txt(src, arg).to_string(), Typ::Int));
+    }
+
+    let mut cursor = block.walk();
+    let expressions: Vec<_> = block
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .collect();
+    let (tail, bindings) = expressions.split_last()?;
+    let mut body = Vec::new();
+    for binding in bindings {
+        if binding.kind() != "binary_operator"
+            || node_txt(src, binding.child_by_field_name("operator")?) != "="
+        {
+            return None;
+        }
+        let lhs = binding.child_by_field_name("left")?;
+        if lhs.kind() != "identifier" || node_txt(src, lhs) == "_" {
+            return None;
+        }
+        let init = elixir_integer_expr(src, binding.child_by_field_name("right")?)?;
+        body.push(Stmt::Let(
+            node_txt(src, lhs).to_string(),
+            Some(Typ::Int),
+            init,
+        ));
+    }
+    body.push(Stmt::Return(Some(elixir_integer_expr(src, *tail)?)));
+    Some(Decl::Function {
+        name,
+        params,
+        ret: Typ::Int,
+        body,
+        type_params: vec![],
+    })
+}
+
+fn elixir_integer_expr(src: &[u8], node: Node<'_>) -> Option<Expr> {
+    match node.kind() {
+        "integer" => integer_arithmetic(node_txt(src, node)),
+        "identifier" => Some(Expr::Ident(node_txt(src, node).to_string())),
+        "binary_operator" => {
+            let op = node_txt(src, node.child_by_field_name("operator")?);
+            if !matches!(op, "+" | "-" | "*") {
+                return None;
+            }
+            Some(Expr::Binary {
+                op: op.to_string(),
+                lhs: Box::new(elixir_integer_expr(src, node.child_by_field_name("left")?)?),
+                rhs: Box::new(elixir_integer_expr(
+                    src,
+                    node.child_by_field_name("right")?,
+                )?),
+            })
+        }
+        "call" if node.named_child_count() == 2 => {
+            let target = first_named(node, "identifier")?;
+            let args = first_named(node, "arguments")?;
+            let mut cursor = args.walk();
+            let args = args
+                .named_children(&mut cursor)
+                .map(|arg| elixir_integer_expr(src, arg))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Expr::Call {
+                callee: Box::new(Expr::Ident(node_txt(src, target).to_string())),
+                args,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn infer_elixir_ret(body: &[Stmt]) -> Typ {

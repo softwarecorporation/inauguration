@@ -209,7 +209,18 @@ pub fn parse_polyglot_file(id: ParserId, path: &Path) -> Result<UnifiedModule, S
             if try_lang_for(id).is_none() {
                 return parse_textual_polyglot_module(id, &src);
             }
-            dispatch(id, path, &src)
+            let mut module = dispatch(id, path, &src)?;
+            if matches!(
+                id,
+                ParserId::FSharp
+                    | ParserId::OCaml
+                    | ParserId::R
+                    | ParserId::Crystal
+                    | ParserId::Perl
+            ) {
+                module.decls = super::integer_functions::check_bindings(id, module.decls)?;
+            }
+            Ok(module)
         }
     }
 }
@@ -775,17 +786,108 @@ pub(super) fn integer_return(src: &[u8], value: Node<'_>) -> Option<Stmt> {
     ))?)))
 }
 
+fn clojure_tokens(text: &str) -> String {
+    text.replace('(', " ( ")
+        .replace(')', " ) ")
+        .replace('[', " [ ")
+        .replace(']', " ] ")
+}
+
+// Multi-function forms must preserve calls, not fold the caller in isolation.
+fn clojure_functions(text: &str) -> Option<Vec<Decl>> {
+    type Tokens<'a> = std::iter::Peekable<std::str::SplitWhitespace<'a>>;
+    fn symbol(s: &str) -> Option<String> {
+        (s.bytes().all(|b| b.is_ascii_alphabetic())
+            && !matches!(s, "nil" | "true" | "false" | "let" | "if" | "defn"))
+        .then(|| s.into())
+    }
+    fn value(tokens: &mut Tokens<'_>, depth: u8) -> Option<Expr> {
+        let depth = depth.checked_sub(1)?;
+        let t = tokens.next()?;
+        if t != "(" {
+            return if let Some(name) = symbol(t) {
+                Some(Expr::Ident(name))
+            } else {
+                let digits = t.trim_start_matches(['+', '-']);
+                if digits.len() > 1 && digits.starts_with('0') {
+                    return None;
+                }
+                Some(Expr::IntLit(t.parse().ok()?))
+            };
+        }
+        let op = tokens.next()?;
+        let result = if matches!(op, "+" | "-" | "*") {
+            Expr::Binary {
+                op: op.into(),
+                lhs: Box::new(value(tokens, depth)?),
+                rhs: Box::new(value(tokens, depth)?),
+            }
+        } else {
+            let args = if tokens.peek() == Some(&")") {
+                vec![]
+            } else {
+                vec![value(tokens, depth)?]
+            };
+            Expr::Call {
+                callee: Box::new(Expr::Ident(symbol(op)?)),
+                args,
+            }
+        };
+        tokens.next_if_eq(&")")?;
+        Some(result)
+    }
+    let spaced = clojure_tokens(text);
+    let mut tokens = spaced.split_whitespace().peekable();
+    let mut decls = Vec::new();
+    while tokens.peek().is_some() {
+        tokens.next_if_eq(&"(")?;
+        tokens.next_if_eq(&"defn")?;
+        let name = symbol(tokens.next()?)?;
+        tokens.next_if_eq(&"[")?;
+        let mut params = vec![];
+        if tokens.peek() != Some(&"]") {
+            params.push((symbol(tokens.next()?)?, Typ::Int));
+        }
+        tokens.next_if_eq(&"]")?;
+        let mut body = vec![];
+        let mut lookahead = tokens.clone();
+        let has_let = lookahead.next() == Some("(") && lookahead.next() == Some("let");
+        if has_let {
+            tokens = lookahead;
+            tokens.next_if_eq(&"[")?;
+            while tokens.next_if_eq(&"]").is_none() {
+                body.push(Stmt::Let(
+                    symbol(tokens.next()?)?,
+                    Some(Typ::Int),
+                    value(&mut tokens, 64)?,
+                ));
+            }
+        }
+        body.push(Stmt::Return(Some(value(&mut tokens, 64)?)));
+        if has_let {
+            tokens.next_if_eq(&")")?;
+        }
+        tokens.next_if_eq(&")")?;
+        decls.push(Decl::Function {
+            name,
+            params,
+            body,
+            ret: Typ::Int,
+            type_params: vec![],
+        });
+    }
+    super::integer_functions::checked_integer_functions(decls)
+}
+
 fn clojure_integer(text: &str) -> Option<Expr> {
     fn read<'a>(
         tokens: &mut std::iter::Peekable<std::str::SplitWhitespace<'a>>,
-        local: Option<(&'a str, i64)>,
+        local: &mut Vec<(&'a str, i64)>,
     ) -> Option<i64> {
         let token = tokens.next()?;
         if token != "(" {
-            if let Some((name, n)) = local
-                && name == token
-            {
-                return Some(n);
+            if let Some((_, n)) = local.iter().rev().find(|(name, _)| *name == token) {
+                return Some(*n);
             }
             let digits = token.trim_start_matches(['+', '-']);
             if digits.len() > 1 && digits.starts_with('0') {
@@ -797,15 +899,20 @@ fn clojure_integer(text: &str) -> Option<Expr> {
         let result = match op {
             "let" => {
                 tokens.next_if_eq(&"[")?;
-                let name = tokens.next()?;
-                if !name.bytes().all(|b| b.is_ascii_alphabetic())
-                    || matches!(name, "nil" | "true" | "false")
-                {
-                    return None;
+                let start = local.len();
+                while tokens.next_if_eq(&"]").is_none() {
+                    let name = tokens.next()?;
+                    if !name.bytes().all(|b| b.is_ascii_alphabetic())
+                        || matches!(name, "nil" | "true" | "false")
+                    {
+                        return None;
+                    }
+                    let n = read(tokens, local)?;
+                    local.push((name, n));
                 }
-                let n = read(tokens, local)?;
-                tokens.next_if_eq(&"]")?;
-                read(tokens, Some((name, n)))?
+                let value = read(tokens, local)?;
+                local.truncate(start);
+                value
             }
             "if" => {
                 tokens.next_if_eq(&"(")?;
@@ -845,13 +952,9 @@ fn clojure_integer(text: &str) -> Option<Expr> {
         tokens.next_if_eq(&")")?;
         Some(result)
     }
-    let spaced = text
-        .replace('(', " ( ")
-        .replace(')', " ) ")
-        .replace('[', " [ ")
-        .replace(']', " ] ");
+    let spaced = clojure_tokens(text);
     let mut tokens = spaced.split_whitespace().peekable();
-    let n = read(&mut tokens, None)?;
+    let n = read(&mut tokens, &mut Vec::new())?;
     tokens.next().is_none().then_some(Expr::IntLit(n))
 }
 
@@ -927,6 +1030,33 @@ fn slice_lines(lines: &[&str], start: usize, end: usize) -> String {
 }
 
 pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedModule, String> {
+    if id == ParserId::Cobol
+        && src
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("DATA DIVISION."))
+    {
+        return super::cobol::programs(src)
+            .map(UnifiedModule::new)
+            .ok_or_else(|| {
+                "unsupported COBOL storage layout, statement or subprogram call".into()
+            });
+    }
+    if id == ParserId::Clojure
+        && src.matches("(defn ").count() > 1
+        && src
+            .split(']')
+            .skip(1)
+            .any(|body| body.trim_start().starts_with('('))
+    {
+        return clojure_functions(src)
+            .map(UnifiedModule::new)
+            .ok_or_else(|| "unsupported Clojure function, binding or integer call".into());
+    }
+    if matches!(id, ParserId::VbNet | ParserId::Fortran)
+        && let Some(decls) = super::integer_functions::line_functions(id, src)
+    {
+        return Ok(UnifiedModule::new(decls));
+    }
     let lines: Vec<&str> = src.lines().collect();
     let mut headers: Vec<(String, usize)> = Vec::new();
 
@@ -1047,7 +1177,10 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
     let mut decls = Vec::new();
     for (idx, (name, start)) in headers.iter().enumerate() {
         let end = headers.get(idx + 1).map(|(_, n)| *n).unwrap_or(lines.len());
-        if let Some(value) = textual_integer_return(id, &lines[*start..end].join("\n")) {
+        let source = lines[*start..end].join("\n");
+        if let Some(function) = super::integer_functions::lower(id, name, &source, &decls) {
+            decls.push(function);
+        } else if let Some(value) = textual_integer_return(id, &source) {
             decls.push(Decl::Function {
                 name: name.clone(),
                 params: vec![],
@@ -1821,6 +1954,12 @@ fn ast_decl_type(
     // the element type of a composite literal, not the local's type.
     if shape.type_kinds.is_empty() || decl.kind() == "short_var_declaration" {
         return None;
+    }
+    // In Scala an identifier inside the initializer is never a type annotation.
+    if matches!(decl.kind(), "val_definition" | "var_definition") {
+        return decl
+            .child_by_field_name("type")
+            .map(|ty| Typ::Named(node_txt(src, ty).into()));
     }
     // Java local annotations reach equality checks without the signature
     // normalization applied to parameters and return types.

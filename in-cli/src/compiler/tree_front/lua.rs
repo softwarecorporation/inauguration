@@ -87,6 +87,9 @@ pub(super) fn lua_closed_integer_initializer(src: &[u8], node: Node<'_>) -> Opti
 }
 
 pub(super) fn extract_lua(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    if let Some(decls) = integer_calls(src, root) {
+        return Ok(decls);
+    }
     let mut decls = Vec::new();
 
     let mut func_nodes = Vec::new();
@@ -116,6 +119,103 @@ pub(super) fn extract_lua(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, Strin
     }
 
     Ok(decls)
+}
+
+// Prove the entire chunk before specializing Lua's otherwise dynamic signatures.
+fn integer_calls(src: &[u8], root: Node<'_>) -> Option<Vec<Decl>> {
+    fn only(node: Node<'_>) -> Option<Node<'_>> {
+        (node.named_child_count() == 1).then(|| node.named_child(0))?
+    }
+    fn atom(node: Node<'_>) -> bool {
+        matches!(node.kind(), "identifier" | "number")
+    }
+    if root.has_error() {
+        return None;
+    }
+    let mut decls = Vec::new();
+    let mut called_or_dependent = false;
+    for f in root.named_children(&mut root.walk()) {
+        if f.kind() != "function_declaration" || f.child(0)?.kind() != "function" {
+            return None;
+        }
+        let id = f.child_by_field_name("name")?;
+        let name = node_txt(src, id);
+        if id.kind() != "identifier" || name == "_ENV" || normalize_entry(name) != name {
+            return None;
+        }
+        let mut params = Vec::new();
+        let mut locals = Vec::new();
+        let parameters = f.child_by_field_name("parameters")?;
+        for param in parameters.named_children(&mut parameters.walk()) {
+            let key = node_txt(src, param);
+            if param.kind() != "identifier" || key == "_ENV" || !params.is_empty() {
+                return None;
+            }
+            locals.push(key);
+            params.push((key.into(), Typ::Int));
+        }
+        let mut body = Vec::new();
+        let block = f.child_by_field_name("body")?;
+        for stmt in block.named_children(&mut block.walk()) {
+            let (binding, values) = match stmt.kind() {
+                "return_statement" => (None, only(stmt)?),
+                "variable_declaration" if stmt.child(0)?.kind() == "local" => {
+                    let assignment = only(stmt)?;
+                    let id = only(first_named(assignment, "variable_list")?)?;
+                    if id.kind() != "identifier" || node_txt(src, id) == "_ENV" {
+                        return None;
+                    }
+                    (
+                        Some(node_txt(src, id)),
+                        first_named(assignment, "expression_list")?,
+                    )
+                }
+                _ => return None,
+            };
+            let expr = only(values)?;
+            match expr.kind() {
+                "function_call" => {
+                    let target = expr.child_by_field_name("name")?;
+                    let args = expr.child_by_field_name("arguments")?;
+                    if target.kind() != "identifier"
+                        || locals.contains(&node_txt(src, target))
+                        || (args.named_child_count() != 0 && !atom(only(args)?))
+                    {
+                        return None;
+                    }
+                    called_or_dependent = true;
+                }
+                "binary_expression" => {
+                    called_or_dependent |= binding.is_some() && !locals.is_empty();
+                    if !atom(expr.child_by_field_name("left")?)
+                        || !atom(expr.child_by_field_name("right")?)
+                    {
+                        return None;
+                    }
+                }
+                _ if atom(expr) => (),
+                _ => return None,
+            }
+            let value = super::extract::ast_expr(src, expr, LUAAST)?;
+            body.push(if let Some(key) = binding {
+                locals.push(key);
+                Stmt::Let(key.into(), Some(Typ::Int), value)
+            } else {
+                Stmt::Return(Some(value))
+            });
+        }
+        decls.push(Decl::Function {
+            name: name.into(),
+            params,
+            ret: Typ::Int,
+            body,
+            type_params: vec![],
+        });
+    }
+    if !called_or_dependent {
+        return None;
+    }
+    super::integer_functions::checked_integer_functions(decls)
 }
 
 fn lua_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
@@ -459,6 +559,37 @@ mod decoder_ast_tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn integer_calls_require_complete_unshadowed_calls_and_no_other_effects() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_lua::LANGUAGE.into())
+            .unwrap();
+        for (helper, body, accepted) in [
+            ("f(n) return n + 5", "return f(37)", true),
+            ("f() return 37", "local x = f() return x + 5", true),
+            ("f() return 37", "local f = 1 return f()", false),
+            ("f() return 37", "return f(), effect()", false),
+            (
+                "f() return 37",
+                "local x = f(), effect() return x + 5",
+                false,
+            ),
+            ("f() effect() return 37", "return f()", false),
+            ("f(n) return n + 5", "return f(37, effect())", false),
+            ("f(n) return n + 5", "return f(37.0)", false),
+        ] {
+            let source = format!("function {helper} end function main() {body} end");
+            let tree = parser.parse(&source, None).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            assert_eq!(
+                integer_calls(source.as_bytes(), tree.root_node()).is_some(),
+                accepted,
+                "{source}"
+            );
+        }
     }
 
     #[test]

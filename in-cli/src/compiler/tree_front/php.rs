@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, ast_body, ast_expr, collect_kinds, first_named, named_descendant, node_txt,
-    normalize_entry, simple_bounded_expr,
+    AstShape, ast_body, ast_expr, ast_stmt, collect_kinds, first_named, named_descendant, node_txt,
+    normalize_entry, refused_stmt, simple_bounded_expr,
 };
 use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
 use tree_sitter::Node;
@@ -189,7 +189,7 @@ fn php_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
     };
     let body = m
         .child_by_field_name("body")
-        .map(|b| php_body(src, b))
+        .map(|b| php_body(src, b, &params))
         .unwrap_or_default();
     Some(Decl::Function {
         name,
@@ -221,7 +221,7 @@ fn php_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
             {
                 return stmts;
             }
-            php_body(src, b)
+            php_body(src, b, &params)
         })
         .unwrap_or_default();
     Some(Decl::Function {
@@ -251,7 +251,76 @@ fn php_params<'a>(src: &[u8], plist: Node<'a>) -> Vec<(String, Typ)> {
     out
 }
 
-fn php_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+// The shared expression fallback unwraps unknown nodes. Do not turn e.g.
+// an update, a dynamic call or an unpacked argument into a scalar binding.
+fn scalar_value(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    let mut children = node.named_children(&mut cursor).filter(|n| !n.is_extra());
+    match node.kind() {
+        "integer" | "variable_name" => true,
+        "binary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.kind(), "+" | "-" | "*"))
+                && children.all(scalar_value)
+        }
+        "argument" | "parenthesized_expression" | "return_statement" => {
+            node.named_child_count() == 1 && children.next().is_some_and(scalar_value)
+        }
+        "function_call_expression" => {
+            node.child_by_field_name("function")
+                .is_some_and(|n| n.kind() == "name")
+                && node.child_by_field_name("arguments").is_some_and(|args| {
+                    args.named_children(&mut args.walk())
+                        .filter(|n| !n.is_extra())
+                        .all(|n| n.kind() == "argument" && scalar_value(n))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn php_body(src: &[u8], body: Node<'_>, params: &[(String, Typ)]) -> Vec<Stmt> {
+    // A value-returning straight-line body can introduce locals by assignment.
+    // Parameters and subsequent writes already have a slot.
+    if first_named(body, "return_statement").is_some_and(|r| r.named_child_count() != 0)
+        && body
+            .named_children(&mut body.walk())
+            .any(|s| first_named(s, "assignment_expression").is_some())
+    {
+        let mut locals = params.iter().map(|(name, _)| name.clone()).collect();
+        let shape = AstShape {
+            first_assignment_is_let: true,
+            strict_args: true,
+            ..PHPAST
+        };
+        let mut out = vec![];
+        for stmt in body
+            .named_children(&mut body.walk())
+            .filter(|s| !s.is_extra())
+        {
+            let valid = match stmt.kind() {
+                "expression_statement" => stmt.named_child(0).is_some_and(|expr| {
+                    if expr.kind() == "assignment_expression" {
+                        expr.child_by_field_name("left")
+                            .is_some_and(|n| n.kind() == "variable_name")
+                            && expr.child_by_field_name("right").is_some_and(scalar_value)
+                    } else {
+                        scalar_value(expr)
+                    }
+                }),
+                "return_statement" => scalar_value(stmt),
+                _ => false,
+            };
+            if !valid || stmt.has_error() {
+                return vec![refused_stmt(stmt.kind())];
+            }
+            out.push(
+                ast_stmt(src, stmt, shape, &mut locals)
+                    .unwrap_or_else(|| refused_stmt(stmt.kind())),
+            );
+        }
+        return out;
+    }
     let stmts = ast_body(src, body, PHPAST);
     if !stmts.is_empty() {
         return stmts;

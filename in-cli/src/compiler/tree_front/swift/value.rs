@@ -70,6 +70,19 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
         if n.kind() == "function_declaration" {
             let alias = export(src, n)?;
             active |= alias.is_some();
+            // Ordinary integer functions with initialized locals need the same
+            // ordered bindings and argument-label checks as exported functions.
+            // Leave mutable updates to the existing update lowering.
+            if first_named(n, "user_type")
+                .is_some_and(|t| matches!(node_txt(src, t), "Int" | "Int64"))
+                && let Some(block) = n
+                    .child_by_field_name("body")
+                    .and_then(|b| first_named(b, "statements"))
+                && first_named(block, "property_declaration").is_some()
+                && first_named(block, "assignment").is_none()
+            {
+                active = true;
+            }
             functions.push((None, n, alias));
         } else if field(src, n, "declaration_kind") == Some("struct") {
             let Some(name) = field(src, n, "name") else {
@@ -244,16 +257,29 @@ impl Module<'_> {
                         value,
                     }
                 }
-                "property_declaration"
-                    if children(stmt).filter(|c| c.kind() == "pattern").count() == 1 =>
-                {
-                    let name = field(src, stmt, "name")?;
+                "property_declaration" => {
+                    let pattern = stmt.child_by_field_name("name")?;
+                    let name = field(src, pattern, "bound_identifier")?;
+                    let annotation = first_named(stmt, "type_annotation");
+                    if children(stmt).count() != 3 + usize::from(annotation.is_some())
+                        || node_txt(src, pattern) != name
+                        || locals.contains_key(name)
+                    {
+                        return None;
+                    }
                     let value = expr(stmt.child_by_field_name("value")?)?;
                     let ty = match &value {
                         Expr::StructInit { name, .. } => Typ::Named(name.clone()),
                         Expr::Ident(id) => locals.get(id)?.0.clone(),
                         _ => Typ::Int,
                     };
+                    if let Some(annotation) = annotation {
+                        match (&ty, field(src, annotation, "name")?) {
+                            (Typ::Int, "Int" | "Int64") => {}
+                            (Typ::Named(expected), actual) if expected == actual => {}
+                            _ => return None,
+                        }
+                    }
                     let mutable =
                         node_txt(src, first_named(stmt, "value_binding_pattern")?) == "var";
                     locals.insert(name.into(), (ty.clone(), mutable));
@@ -321,10 +347,11 @@ impl Module<'_> {
                 let callee = n.named_child(0)?;
                 let mut labels = vec![];
                 let mut args = vec![];
-                for arg in children(first_named(
-                    first_named(n, "call_suffix")?,
-                    "value_arguments",
-                )?) {
+                let suffix = first_named(n, "call_suffix")?;
+                if children(suffix).count() != 1 {
+                    return None;
+                }
+                for arg in children(first_named(suffix, "value_arguments")?) {
                     labels.push(field(src, arg, "name").unwrap_or("_"));
                     args.push(lower(arg.child_by_field_name("value")?)?);
                 }
