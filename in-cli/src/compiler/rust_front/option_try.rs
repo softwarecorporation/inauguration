@@ -823,7 +823,7 @@ impl Lowering<'_> {
                     propagated: None,
                 }
                 .statements(&mut body, &mut locals.clone());
-                Expr::Call {
+                let call = Expr::Call {
                     callee: Box::new(Expr::Closure {
                         params,
                         ret: option.clone(),
@@ -831,6 +831,13 @@ impl Lowering<'_> {
                         captures: vec![],
                     }),
                     args,
+                };
+                // The generic pass joins the branches before resolving calls
+                // through closures. Keep the callback's checked return type.
+                let fallback = "#option-callback-result";
+                Expr::Block {
+                    body: vec![Stmt::Let(fallback.into(), Some(option.clone()), call)],
+                    result: Some(Box::new(Expr::Ident(fallback.into()))),
                 }
             }
             _ => return None,
