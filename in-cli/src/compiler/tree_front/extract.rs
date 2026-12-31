@@ -1287,6 +1287,13 @@ fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
         .unwrap_or(decl);
     let name_node = var
         .child_by_field_name("name")
+        .or_else(|| {
+            // Kotlin nests the binding in variable_declaration; a direct
+            // identifier in `val c = b` is the initializer, not the name.
+            first_named(var, "variable_declaration")
+                .filter(|_| var.kind() == "property_declaration")
+                .and_then(|binding| first_named(binding, "identifier"))
+        })
         .or_else(|| first_named(var, "identifier"))
         .or_else(|| named_descendant(var, "identifier"))?;
     let value = var
