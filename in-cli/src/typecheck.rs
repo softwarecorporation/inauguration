@@ -2816,15 +2816,43 @@ impl TypeChecker {
                 // String and &str have the same storage, but a literal pattern
                 // accepts only the latter. Check before erasing references.
                 let text = rust_references::shared_str();
-                // A program's own as_str method keeps its meaning. The call
-                // then stands as the scrutinee and resolves as that method.
-                let own_as_str = competing_text_method(&Typ::String, "as_str")
-                    || facts.functions.iter().any(|(target, (params, _))| {
+                // A program's own as_str method keeps its meaning, but only
+                // for a receiver whose own type provides it. The call then
+                // stands as the scrutinee and resolves as that method.
+                let own_as_str = |receiver: &Expr| {
+                    let Some(actual) = self.expr_type(receiver, facts, env) else {
+                        return false;
+                    };
+                    let referent = match &actual {
+                        Typ::Named(name) if let Some(view) = rust_references::decode(name) => {
+                            view.referent.clone()
+                        }
+                        other => other.clone(),
+                    };
+                    let is_string = |typ: &Typ| {
+                        typ.canonical() == Typ::String
+                            || matches!(typ, Typ::Named(name) if crate::core_ir::source_types::uses_string_storage(name))
+                    };
+                    let owner_of = |typ: &Typ| {
+                        rust_references::receiver_identity(typ)
+                            .and_then(|key| rust_references::receiver_nominal_identity(&key))
+                            .map(str::to_owned)
+                    };
+                    let owner = owner_of(&referent);
+                    facts.functions.iter().any(|(target, (params, _))| {
                         target
                             .rsplit_once("::")
                             .is_some_and(|(_, name)| name == "as_str")
-                            && matches!(params.first(), Some((arg, _)) if arg == "self")
-                    });
+                            && matches!(params.first(), Some((arg, typ)) if arg == "self")
+                            && (is_string(&referent) && is_string(typ)
+                                || typ.canonical() == referent.canonical()
+                                || owner
+                                    .as_deref()
+                                    .is_some_and(|owner| owner_of(typ).as_deref() == Some(owner))
+                                || rust_trait_methods::receiver_rank(&actual, typ).is_some())
+                    })
+                };
+                let own_as_str = matches!(args.as_slice(), [receiver] if own_as_str(receiver));
                 if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text)
                     || own_as_str
                 {

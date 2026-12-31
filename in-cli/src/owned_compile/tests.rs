@@ -401,6 +401,19 @@ fn a_binding_returned_through_a_nested_match_keeps_its_borrow() {
 }
 
 #[test]
+fn an_unrelated_as_str_method_does_not_disable_the_text_check() {
+    check_rust_refusals(&[r#"struct Row{name:String}
+           impl Row{fn as_str(&self)->&str{&self.name}}
+           fn main()->i64{let s=String::from("ab");match s{"ab"=>42,_=>0}}"#]);
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Row{name:String}
+           impl Row{fn as_str(&self)->&str{&self.name}}
+           fn main()->i64{let s=String::from("ab");match s.as_str(){"ab"=>42,_=>0}}"#,
+    )]);
+}
+
+#[test]
 fn an_earlier_guard_cannot_replace_the_matched_text() {
     check_rust_refusals(&[
         r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,
