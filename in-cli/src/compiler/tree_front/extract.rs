@@ -1451,6 +1451,13 @@ pub(super) fn ast_stmt(
         return ast_expr_statement(src, stmt, shape, locals);
     }
     if kind_in(stmt, shape.local_decl_kinds) {
+        #[cfg(feature = "parse-extended")]
+        if stmt.kind() == "property_declaration"
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+            && let Some(local) = super::kotlin::narrow_local(src, stmt)
+        {
+            return Some(local);
+        }
         return Some(
             ast_local_decl(src, stmt, shape)
                 .or_else(|| ast_assignment(src, stmt, shape, locals))
