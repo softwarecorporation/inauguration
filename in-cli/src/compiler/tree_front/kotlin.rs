@@ -111,12 +111,66 @@ fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
 }
 
 pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
+    use crate::core_ir::Expr;
+
+    fn operation(lhs: Expr, op: &str, rhs: Expr) -> Option<Expr> {
+        match op {
+            "+" | "-" | "*" => (),
+            "/" | "%" if matches!(rhs, Expr::IntLit(n) if n != 0) => (),
+            _ => return None,
+        }
+        // Overflow belongs to each Int operation, before a parent division.
+        crate::core_ir::integer_cast_expr(
+            Expr::Binary {
+                op: op.into(),
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            "int-cast-i32",
+        )
+    }
+
+    fn operand(src: &[u8], stmt: Node<'_>, node: Node<'_>) -> Option<Expr> {
+        match node.kind() {
+            // Read the original token: generic lowering strips Long suffixes.
+            "number_literal" => Some(Expr::IntLit(
+                node_txt(src, node).parse::<i32>().ok()?.into(),
+            )),
+            "identifier" => {
+                let name = node_txt(src, node);
+                int_local(src, stmt, name)?;
+                Some(Expr::Ident(name.into()))
+            }
+            "parenthesized_expression" if node.named_child_count() == 1 => {
+                operand(src, stmt, node.named_child(0)?)
+            }
+            "binary_expression" => operation(
+                operand(src, stmt, node.child_by_field_name("left")?)?,
+                node.child_by_field_name("operator")?.kind(),
+                operand(src, stmt, node.child_by_field_name("right")?)?,
+            ),
+            _ => None,
+        }
+    }
+
     let target = stmt.child_by_field_name("left")?;
-    if target.kind() != "identifier" {
+    let name = node_txt(src, target);
+    if stmt.has_error()
+        || target.kind() != "identifier"
+        || int_local(src, stmt, name)?.child(0)?.kind() != "var"
+    {
         return None;
     }
+    let value = operation(
+        Expr::Ident(name.into()),
+        op.kind().strip_suffix('=')?,
+        operand(src, stmt, stmt.child_by_field_name("right")?)?,
+    )?;
+    Some(Stmt::Assign(name.into(), value))
+}
+
+fn int_local<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
     // Resolve the nearest local before Core erases Kotlin's storage width.
-    let name = node_txt(src, target);
     let mut node = stmt;
     loop {
         let block = node.parent()?;
@@ -132,9 +186,6 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
             if node_txt(src, first_named(var, "identifier")?) != name {
                 continue;
             }
-            if prev.child(0)?.kind() != "var" {
-                return None;
-            }
             match first_named(var, "user_type") {
                 Some(ty) if node_txt(src, ty) == "Int" => (),
                 None if var.named_child_count() == 1 => {
@@ -144,19 +195,7 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
                 }
                 _ => return None,
             }
-            let value = crate::core_ir::Expr::Binary {
-                op: op.kind().strip_suffix('=')?.into(),
-                lhs: Box::new(crate::core_ir::Expr::Ident(name.into())),
-                rhs: Box::new(super::extract::ast_expr(
-                    src,
-                    stmt.child_by_field_name("right")?,
-                    KOTLIN_AST,
-                )?),
-            };
-            return Some(Stmt::Assign(
-                name.into(),
-                crate::core_ir::integer_cast_expr(value, "int-cast-i32")?,
-            ));
+            return Some(prev);
         }
         node = block.parent()?;
         if !matches!(node.kind(), "if_expression" | "while_statement") {
