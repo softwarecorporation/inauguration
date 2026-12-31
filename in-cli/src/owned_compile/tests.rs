@@ -20127,14 +20127,7 @@ fn host_link(crates: &[(&str, &str, &str)], program: &str, name: &str) -> Result
         if !report.success {
             return Err(report.error.or(report.reason).unwrap_or_default());
         }
-        package.link(
-            &request,
-            &lock,
-            &folder.join("demo"),
-            false,
-            &report.wide_externs,
-            &report.extern_declarations,
-        )?;
+        package.link(&request, &lock, &folder.join("demo"), false, &report)?;
     }
     Ok(folder)
 }
@@ -20291,10 +20284,11 @@ fn hosted_link_refuses_a_symbol_that_two_libraries_of_one_name_export() {
 }
 
 #[test]
-fn hosted_link_calls_the_raw_symbol_again_once_no_bridge_is_left() {
+fn hosted_link_leaves_a_symbol_defined_only_in_a_module_unchecked() {
     // The first build calls a bridge to an export the crate states at its
-    // root. The crate then keeps the symbol in a module only. The next build
-    // must call the raw symbol again, and the program must still run.
+    // root. The crate then keeps the symbol in a module only, where rustc
+    // cannot name it. The next build calls the raw symbol. That binding is
+    // not checked, which is an explicit exception.
     let folder = temp_path("hosted-link-no-bridge-left");
     let _ = fs::remove_dir_all(&folder);
     let sources = folder.join("first/src");
@@ -20323,14 +20317,7 @@ fn hosted_link_calls_the_raw_symbol_again_once_no_bridge_is_left() {
         let report = compile_owned(&request);
         assert!(report.success, "{report:?}");
         package
-            .link(
-                &request,
-                &lock,
-                &folder.join("demo"),
-                false,
-                &report.wide_externs,
-                &report.extern_declarations,
-            )
+            .link(&request, &lock, &folder.join("demo"), false, &report)
             .unwrap();
         report
     };
@@ -20352,6 +20339,176 @@ fn hosted_link_calls_the_raw_symbol_again_once_no_bridge_is_left() {
     .unwrap();
     link(&request);
     assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    // No bridge leads to a symbol that no dependency states at its root.
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(!library.contains("in_bridge"), "{library}");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn hosted_link_keeps_a_bridge_apart_from_a_name_of_the_program() {
+    // The program defines a function with the name that the bridge to `total`
+    // would otherwise take. A call to `total` must still reach the crate.
+    let export = "#[no_mangle]\npub extern \"C\" fn total(x: i64) -> i64 { x + 41 }\n";
+    let program = "extern c fn total(x: Int) -> Int;\nfn in_bridge0_total(x: Int) -> Int { return 7; }\nfn main() -> Int { return total(1); }\n";
+    let folder = host_link(&[("first", export, "")], program, "hosted-link-bridge-name").unwrap();
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(!library.contains("fn in_bridge0_total("), "{library}");
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_names_the_convention_of_an_export_that_returns_nothing() {
+    // rustc reports a function that returns nothing without a result.
+    let export = "#[no_mangle]\npub extern \"C-unwind\" fn answer(x: i64) {}\n";
+    let program =
+        "extern c fn answer(x: Int) -> Void;\nfn main() -> Int { answer(1); return 42; }\n";
+    let folder = host_link(
+        &[("first", export, "")],
+        program,
+        "hosted-link-nothing-unwinding",
+    )
+    .unwrap();
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(
+        library.contains("extern \"C-unwind\" fn in_bridge0_answer(p0: i64) {"),
+        "{library}"
+    );
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_an_export_that_returns_nothing_across_a_panic() {
+    // The export returns nothing with a panic allowed across it. rustc
+    // reports it without a result, which must still be seen as a mismatch.
+    let export = "#[no_mangle]\npub extern \"C-unwind\" fn answer(x: i64) {}\n";
+    let program = "extern c fn answer(x: Int) -> Int;\nfn main() -> Int { return answer(1); }\n";
+    let error = host_link(
+        &[("first", export, "")],
+        program,
+        "hosted-link-nothing-for-int",
+    )
+    .expect_err("a function that returns nothing does not match a binding with a result");
+    assert!(
+        error.contains("export `answer` of dependency `first` does not match its binding"),
+        "{error}"
+    );
+}
+
+/// A package with a local crate that depends on two versions of one package.
+fn two_versions(name: &str) -> (PathBuf, crate::package_rust::RustPackage) {
+    let folder = temp_path(name);
+    let _ = fs::remove_dir_all(&folder);
+    for (dir, version, result) in [("old", "0.1.0", 1), ("new", "0.2.0", 2)] {
+        fs::create_dir_all(folder.join(dir).join("src")).unwrap();
+        fs::write(
+            folder.join(dir).join("Cargo.toml"),
+            format!("[package]\nname = \"shared\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            folder.join(dir).join("src/lib.rs"),
+            format!("#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 {{ x + {result} }}\n"),
+        )
+        .unwrap();
+    }
+    for dir in ["first", "second"] {
+        let version = if dir == "first" { "old" } else { "new" };
+        fs::create_dir_all(folder.join(dir).join("src")).unwrap();
+        fs::write(
+            folder.join(dir).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies.shared]\npath = \"../{version}\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(folder.join(dir).join("src/lib.rs"), "pub fn anchor() {}\n").unwrap();
+    }
+    let source = folder.join("main.in");
+    fs::write(
+        &source,
+        "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: sample\nversion: 0.1.0\ndependencies:\n  first:\n    kind: rust\n    version: 0.1.0\n    source: path:./first\n  second:\n    kind: rust\n    version: 0.1.0\n    source: path:./second\n",
+    )
+    .unwrap();
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source).unwrap();
+    let package = package.unwrap();
+    (folder, package)
+}
+
+#[test]
+fn hosted_link_refuses_a_symbol_that_two_versions_of_one_package_define() {
+    // Neither direct dependency states `shared` at its root. Cargo compiled
+    // two versions of the package that define it, and the linker would
+    // choose between them.
+    let (folder, package) = two_versions("hosted-link-two-versions");
+    let mut request = default_request(
+        folder.join("main.in"),
+        CompileTarget::Native,
+        Some("main"),
+        None,
+    );
+    let lock = package.prepare(&mut request).unwrap();
+    let report = compile_owned(&request);
+    assert!(report.success, "{report:?}");
+    let error = package
+        .link(&request, &lock, &folder.join("demo"), false, &report)
+        .expect_err("a binding cannot choose between two versions of one package");
+    assert!(
+        error.contains("`shared` is defined by")
+            && error.contains("shared@0.1.0")
+            && error.contains("shared@0.2.0"),
+        "{error}"
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_a_declaration_that_mismatches_a_packed_wrapper() {
+    // The package generates `in_bytes_adder_answer` with two parameters.
+    let folder = temp_path("hosted-link-wrapper-arity");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("adder/src")).unwrap();
+    fs::write(
+        folder.join("adder/Cargo.toml"),
+        "[package]\nname = \"adder\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("adder/src/lib.rs"),
+        "pub fn answer(bytes: &[u8]) -> u32 { if bytes == [0xF7] { 14 } else { 42 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: sample\nversion: 0.1.0\ndependencies:\n  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n    build:\n      bytes-u32: answer\n",
+    )
+    .unwrap();
+    let source = folder.join("main.in");
+    fs::write(
+        &source,
+        "extern c fn in_bytes_adder_answer(word: Int) -> Int;\nfn main() -> Int { return in_bytes_adder_answer(1); }\n",
+    )
+    .unwrap();
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source).unwrap();
+    let package = package.unwrap();
+    let mut request = default_request(source, CompileTarget::Native, Some("main"), None);
+    let lock = package.prepare(&mut request).unwrap();
+    let report = compile_owned(&request);
+    assert!(report.success, "{report:?}");
+    let error = package
+        .link(&request, &lock, &folder.join("demo"), false, &report)
+        .expect_err("a wrapper of the package is called with the parameters it has");
+    assert!(
+        error.contains("binding `in_bytes_adder_answer` does not match the wrapper"),
+        "{error}"
+    );
     fs::remove_dir_all(folder).unwrap();
 }
 
