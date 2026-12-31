@@ -163,7 +163,9 @@ impl State<'_> {
                 // match may be unknown when another arm returns early.
                 let shared = shared_text_view(expr_type(scrutinee, facts, &self.types).as_ref());
                 let temporary = borrowed_from_temporary(scrutinee, self, facts)
-                    || loans.iter().any(|loan| loan.source.starts_with("__"));
+                    || loans
+                        .iter()
+                        .any(|loan| loan.source.starts_with("#array-repeat-"));
                 for arm in arms {
                     self.transfer(dest, typ, &arm.value, inferred, facts);
                     // A binding that an arm returns lends its loan to the
@@ -930,7 +932,7 @@ fn borrowed_from_temporary(scrutinee: &Expr, state: &State, facts: &ModuleFacts<
     }
     match borrowed_place(expr) {
         None => true,
-        Some((root, _)) => root.starts_with("__"),
+        Some((root, _)) => root.starts_with("#array-repeat-"),
     }
 }
 

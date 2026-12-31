@@ -414,6 +414,17 @@ fn an_unrelated_as_str_method_does_not_disable_the_text_check() {
 }
 
 #[test]
+fn a_local_with_a_double_underscore_name_is_not_a_temporary() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main() -> i64 { let __s = String::from("ab"); let v = match __s.as_str() { "" => return 0, t => t }; v.len() as i64 + 40 }"#,
+    )]);
+    // Differs only in that the owner is a value no name can keep alive.
+    check_rust_refusals(&[r#"fn make() -> String { String::from("ab") }
+        fn main() -> i64 { let v = match make().as_str() { "" => return 0, t => t }; v.len() as i64 + 40 }"#]);
+}
+
+#[test]
 fn an_earlier_guard_cannot_replace_the_matched_text() {
     check_rust_refusals(&[
         r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,
