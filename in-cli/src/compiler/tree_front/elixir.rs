@@ -339,12 +339,18 @@ fn elixir_integer_expr(src: &[u8], node: Node<'_>) -> Option<Expr> {
             if !matches!(op, "+" | "-") {
                 return None;
             }
+            let operand = node.child_by_field_name("operand")?;
+            if operand.kind() == "integer" {
+                // The magnitude of i64::MIN does not fit in a positive i64.
+                let digits = node_txt(src, operand);
+                return format!("{op}{digits}")
+                    .parse::<i64>()
+                    .ok()
+                    .map(Expr::IntLit);
+            }
             Some(Expr::Unary {
                 op: op.into(),
-                expr: Box::new(elixir_integer_expr(
-                    src,
-                    node.child_by_field_name("operand")?,
-                )?),
+                expr: Box::new(elixir_integer_expr(src, operand)?),
             })
         }
         "binary_operator" => {

@@ -29,7 +29,7 @@ const PHPAST: AstShape = AstShape {
     catch_kinds: &[],
     match_kinds: &[],
     first_assignment_is_let: false,
-    strict_args: false,
+    strict_args: true,
     binary_precedence: None,
     string_decoder: None,
     number_decoder: Some(php_integer),
@@ -314,7 +314,6 @@ fn php_body(src: &[u8], body: Node<'_>, params: &[(String, Typ)]) -> Vec<Stmt> {
         let mut locals = params.iter().map(|(name, _)| name.clone()).collect();
         let shape = AstShape {
             first_assignment_is_let: true,
-            strict_args: true,
             ..PHPAST
         };
         let mut out = vec![];
