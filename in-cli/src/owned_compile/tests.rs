@@ -352,6 +352,24 @@ fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
 }
 
 #[test]
+fn rust_invalid_standard_impls_fail_without_a_copy_use() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone)] enum Flag{On} impl Copy for Flag{} fn main()->i64{let _=Flag::On;42}",
+        ),
+        (
+            false,
+            "#[derive(Clone)] enum Flag{On} unsafe impl Copy for Flag{} fn main(){let _=Flag::On;}",
+        ),
+        (
+            false,
+            "enum Flag{On} impl Clone for Flag{unsafe fn clone(&self)->Self{Flag::On}} fn main(){let _=Flag::On;}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_enum_copy_refuses_unsafe_impl() {
     check_rust_execution_cases(&[(
         false,
