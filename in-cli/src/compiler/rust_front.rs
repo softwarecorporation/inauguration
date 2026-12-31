@@ -145,12 +145,10 @@ fn lower_source_unit(
     } else {
         type_aliases::Catalog::module_source(&file)
     };
-    let mut obligations = derive_macros::CopyObligations::default();
-    let failures =
-        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root, obligations)?;
+    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root)?;
     retain_alias_declaration_failures(&mut artifact, failures);
     integer_parse::retain_helpers(&mut artifact.semantic)?;
     collections::retain_helpers(&mut artifact.semantic);
@@ -256,15 +254,11 @@ fn lower_file_items_at(
     file: &syn::File,
     base_dir: &Path,
     owns_crate_root: bool,
-    mut obligations: derive_macros::CopyObligations,
 ) -> Result<CompileArtifact, String> {
     let LoweredRustArtifact {
         mut artifact,
         access,
-    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0, &mut obligations)?;
-    if owns_crate_root {
-        obligations.check(file)?;
-    }
+    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0)?;
     let module = &mut artifact.semantic;
     // A standard library function the engine owns is called through its
     // wrapper, never lowered from the library's source, when a call names it
@@ -1084,7 +1078,6 @@ fn lower_file_items_at_visited(
     base_dir: &Path,
     visited: &mut HashSet<PathBuf>,
     depth: u32,
-    obligations: &mut derive_macros::CopyObligations,
 ) -> Result<LoweredRustArtifact, String> {
     if depth > 8 {
         return Err("rust front: module nest limit".into());
@@ -1231,7 +1224,6 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Impl(i) => {
-                derive_macros::validate_copy_clone_impl(i, file, obligations)?;
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
                     option_try::lower_method(file, i, &mut method);
@@ -1391,13 +1383,8 @@ fn lower_file_items_at_visited(
                         };
                         let _aliases = type_aliases::current()
                             .map(|frame| frame.module(&m.ident.to_string()).enter());
-                        let inner = lower_file_items_at_visited(
-                            &inner_file,
-                            base_dir,
-                            visited,
-                            depth + 1,
-                            obligations,
-                        )?;
+                        let inner =
+                            lower_file_items_at_visited(&inner_file, base_dir, visited, depth + 1)?;
                         access.merge_prefixed(&m.ident.to_string(), inner.access);
                         let inner = unary_methods::prefix(
                             inner.artifact,
@@ -1499,18 +1486,11 @@ fn load_external_module(
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
     let catalog = type_aliases::Catalog::module_source_with_presence(&file, presence);
-    let mut obligations = derive_macros::CopyObligations::default();
-    let failures =
-        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact = lower_file_items_at_visited(
-        &file,
-        path.parent().unwrap_or(base_dir),
-        visited,
-        depth,
-        &mut obligations,
-    )?;
+    let mut artifact =
+        lower_file_items_at_visited(&file, path.parent().unwrap_or(base_dir), visited, depth)?;
     retain_alias_declaration_failures(&mut artifact.artifact, failures);
     let mut access = function_access::FunctionAccessFacts::default();
     access.merge_prefixed(name, artifact.access);
@@ -3860,7 +3840,7 @@ fn lower_remaining_macro(mac: &syn::Macro, local_types: &HashMap<String, String>
         let parsed = parser.parse2(mac.tokens.clone());
         if let Ok((value, pattern, None)) = &parsed
             && mac.path.is_ident("matches")
-            && type_aliases::current().is_some_and(|frame| frame.standard_macro("matches"))
+            && type_aliases::current().is_some_and(|frame| frame.unshadowed_prelude_name("matches"))
             && let Some(arms) = enums::text_predicate(pattern, local_types)
         {
             return Expr::MatchValue {
@@ -5073,7 +5053,7 @@ fn lower_block_inner_with_types_go(
                         continue;
                     }
                     if presence == type_aliases::Presence::Active
-                        && type_aliases::current().is_some_and(|frame| frame.standard_macro("assert"))
+                        && type_aliases::current().is_some_and(|frame| frame.standard_assert())
                         && let Ok(args) = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
                             .parse2(m.mac.tokens.clone())
                         && args.len() == 1
@@ -5813,7 +5793,7 @@ fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
 }
 
 fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Option<Expr> {
-    if !type_aliases::current().is_some_and(|frame| frame.standard_macro("format")) {
+    if !type_aliases::current().is_some_and(|frame| frame.unshadowed_prelude_name("format")) {
         return Some(Expr::Ident(
             crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
                 "Rust format! requires an unshadowed standard macro",
