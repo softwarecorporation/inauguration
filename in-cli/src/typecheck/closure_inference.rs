@@ -43,7 +43,13 @@ pub(super) fn infer_borrowed_options(body: &mut [Stmt], facts: &Facts) {
             for (arg, (_, expected)) in args.iter().zip(inputs) {
                 if let Expr::Unary { op, expr } = arg
                     && op == rust_references::MUTABLE_VALUE
-                    && let Expr::Ident(local) = expr.as_ref()
+                    // An untyped `None` still needs its borrow place marker.
+                    && let Expr::Ident(local) = (match expr.as_ref() {
+                        Expr::Call { callee, args }
+                            if matches!(callee.as_ref(), Expr::Ident(id) if id == crate::core_ir::BORROW)
+                                && args.len() == 1 => &args[0],
+                        place => place,
+                    })
                     && let Some((_, hint)) = locals.get_mut(local)
                     && let Typ::Named(name) = expected
                     && let Some(reference) = rust_references::decode(name)
