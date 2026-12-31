@@ -3930,6 +3930,24 @@ impl TypeChecker {
                 **callee = Expr::Ident(method.into());
             } else if method == "push"
                 && args.len() == 2
+                && let Typ::Vector(item) = &receiver
+                && let Typ::Named(record) = item.as_ref()
+                && (facts.structs.contains_key(record)
+                    || crate::core_ir::tuples::fields(record).is_some())
+                && self.expr_type(&args[1], facts, env).as_ref() == Some(item.as_ref())
+            {
+                **callee = if name.ends_with(crate::core_ir::METHOD_MUTABLE_PLACE) {
+                    Expr::Ident("vector-push".into())
+                } else {
+                    Expr::Ident(
+                        crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                            "record push requires a mutable vector".into(),
+                        )
+                        .symbol(),
+                    )
+                };
+            } else if method == "push"
+                && args.len() == 2
                 && matches!(&receiver, Typ::Vector(item) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool)
                     && self.expr_type(&args[1], facts, env).is_some_and(|actual| is_compatible(item, &actual)))
             {

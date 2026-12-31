@@ -56,6 +56,13 @@ pub(crate) fn scalar_fields(
     fields(structs, name, FieldLayout::Scalar)
 }
 
+pub(crate) fn vector_record_fields(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    name: &str,
+) -> Result<Vec<(String, Typ)>, String> {
+    fields(structs, name, FieldLayout::VectorRecord)
+}
+
 /// The x86 owned ABI stores vectors as one pointer to an owned array.
 pub(crate) fn x86_fields(
     structs: &HashMap<String, Vec<(String, Typ)>>,
@@ -76,6 +83,7 @@ pub(crate) fn arm_fields(
 #[derive(Clone, Copy)]
 enum FieldLayout {
     Scalar,
+    VectorRecord,
     Tagged,
     Arm,
     X86,
@@ -100,8 +108,11 @@ fn fields(
         let fields = structs
             .get(name)
             .ok_or_else(|| format!("unknown scalar-field layout `{name}`"))?;
-        if matches!(layout, FieldLayout::Tagged) {
-            if !is_tagged_record(fields) || fields.len() > 4096 - out.len() {
+        if matches!(layout, FieldLayout::Tagged | FieldLayout::VectorRecord) {
+            if (matches!(layout, FieldLayout::Tagged) && !is_tagged_record(fields))
+                || fields.is_empty()
+                || fields.len() > 4096 - out.len()
+            {
                 return Err(format!("unsupported tagged record layout `{name}`"));
             }
             let mut names = std::collections::HashSet::with_capacity(fields.len());
@@ -119,7 +130,9 @@ fn fields(
         }
         visiting.push(name.into());
         for (field, typ) in fields {
-            if matches!(layout, FieldLayout::Tagged) && out.len() >= 4096 {
+            if matches!(layout, FieldLayout::Tagged | FieldLayout::VectorRecord)
+                && out.len() >= 4096
+            {
                 return Err(format!("oversized tagged record layout `{name}`"));
             }
             let field = if prefix.is_empty() {

@@ -2187,6 +2187,62 @@ fn rust_aggregate_vector_option_fields() {
 }
 
 #[test]
+fn rust_aggregate_vector_replaces_one_record() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row{x:i64,y:i64} fn main()->i64 {let mut v=vec![Row{x:2,y:7},Row{x:9,y:1}];
+         v[0]=Row{x:19,y:4};v[1].y=23;v[0].x+v[1].y}",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_refuses_invalid_writes() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64 {let v=vec![Row{x:9}];v[0].x=42;v[0].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} fn main()->i64 {let v=vec![Row{x:9}];v.push(Row{x:42});v[1].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64,y:i64} fn main()->i64 {let mut v:Vec<Row>=Vec::new();v.push(Row{x:42});v[0].x}",
+        ),
+        (
+            false,
+            "struct Row{x:i64} struct Other{x:i64} fn main()->i64 {let mut v:Vec<Row>=Vec::new();v.push(Other{x:42});v[0].x}",
+        ),
+    ]);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn rust_aggregate_vector_checks_length_before_field_access() {
+    for init in ["vec![]", "vec![Row{x:17}]"] {
+        let path = temp_path("record-bound.rs");
+        let out = temp_path("record-bound-native");
+        let source =
+            format!("struct Row{{x:i64}} fn main()->i64 {{let v:Vec<Row>={init};v[v.len()].x+42}}");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert!(report.success, "{report:?}");
+        assert_eq!(
+            std::process::Command::new(&out).status().unwrap().code(),
+            Some(1)
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_file(out).unwrap();
+    }
+}
+
+#[test]
 fn rust_option_vector_propagation_preserves_the_element_type() {
     check_rust_execution_cases(&[
         (

@@ -1820,7 +1820,7 @@ fn check_stmt(
             match expr_type(base, facts, env).map(|typ| typ.canonical()) {
                 Some(Typ::Array(item) | Typ::Vector(item)) => {
                     if let Some(value_typ) = expr_type(value, facts, env)
-                        && *item != value_typ
+                        && item.canonical() != value_typ
                     {
                         return Err((
                             "type-mismatch".to_string(),
@@ -2655,7 +2655,11 @@ fn check_expr_with_array_borrow(
                                 "vector push requires vector storage".into(),
                             ));
                         };
-                        if !matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool)
+                        let record_push = name == "vector-push"
+                            && crate::core_ir::rust_arrays::record_slot(&item)
+                                .is_some_and(|record| facts.structs.contains_key(record));
+                        if !(record_push
+                            || matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
                             || !expr_type(&args[1], facts, env).is_some_and(|actual| {
                                 if name == "vector-extend" {
                                     Typ::Vector(item.clone())

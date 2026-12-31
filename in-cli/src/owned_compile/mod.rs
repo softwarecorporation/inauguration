@@ -727,6 +727,14 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.error = Some(error);
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
+    if is_rust_source
+        && jit::ExecutionAbiTarget::for_request(request) == jit::ExecutionAbiTarget::X86_64
+    {
+        crate::core_ir::tuples::project_declarations(
+            &mut module.decls,
+            crate::core_bindings::mark_record_vectors,
+        );
+    }
     if request.target != CompileTarget::Jit {
         let context = format!(
             "{frontend_hash}:{:?}:{:?}:{:?}",
