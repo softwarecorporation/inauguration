@@ -150,6 +150,41 @@ fn int_literal(raw: &str, negative: bool) -> Option<i32> {
     i32::try_from(if negative { -value } else { value }).ok()
 }
 
+// Kotlin permits a fitting integer literal in a Byte or Short declaration.
+// Keep the promoted Int only when no subsequent store can change its width.
+pub(super) fn narrow_local(src: &[u8], decl: Node<'_>) -> Option<Stmt> {
+    let var = first_named(decl, "variable_declaration")?;
+    let ty = node_txt(src, first_named(var, "user_type")?);
+    if !matches!(ty, "Byte" | "Short") || decl.named_child_count() != 2 {
+        return None;
+    }
+    let init = decl.named_child(1)?;
+    let (literal, negative) = match init.kind() {
+        "number_literal" => (init, false),
+        "unary_expression" => {
+            let op = init.child_by_field_name("operator")?.kind();
+            if !matches!(op, "+" | "-") {
+                return None;
+            }
+            (first_named(init, "number_literal")?, op == "-")
+        }
+        _ => return None,
+    };
+    let n = int_literal(node_txt(src, literal), negative)?;
+    if (ty == "Byte" && i8::try_from(n).is_err())
+        || i16::try_from(n).is_err()
+        || writes_local(src, decl.parent()?, &|written| written == decl)
+    {
+        return None;
+    }
+    let name = node_txt(src, first_named(var, "identifier")?);
+    Some(Stmt::Let(
+        name.into(),
+        Some(Typ::Int),
+        crate::core_ir::Expr::IntLit(n.into()),
+    ))
+}
+
 pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
     use crate::core_ir::Expr;
 
@@ -183,7 +218,7 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
         )
     }
 
-    fn operand(src: &[u8], stmt: Node<'_>, node: Node<'_>) -> Option<Expr> {
+    fn operand(src: &[u8], stmt: Option<Node<'_>>, node: Node<'_>) -> Option<Expr> {
         match node.kind() {
             "number_literal" => Some(Expr::IntLit(
                 int_literal(node_txt(src, node), false)?.into(),
@@ -201,12 +236,27 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
             }
             "identifier" => {
                 let name = node_txt(src, node);
-                let decl = int_local(src, stmt, name)?;
-                // A mutable local's initializer says nothing about its current value.
-                if decl.child(0)?.kind() == "val"
-                    && let Some(literal) = first_named(decl, "number_literal")
+                let decl = local_decl(src, stmt?, name)?;
+                let var = first_named(decl, "variable_declaration")?;
+                let ty = first_named(var, "user_type").map(|ty| node_txt(src, ty));
+                // Only fold self-contained initializers. A write in a nested
+                // branch or on a later loop iteration invalidates a var proof.
+                let init = super::extract::last_named(decl)?;
+                let constant = operand(src, None, init);
+                match (ty, &constant) {
+                    (Some("Byte" | "Short"), _) => {
+                        narrow_local(src, decl)?;
+                        return constant;
+                    }
+                    (None, Some(_)) if var.named_child_count() == 1 => (),
+                    (Some("Int"), _) => (),
+                    _ => return None,
+                }
+                if let Some(value) = constant
+                    && (decl.child(0)?.kind() == "val"
+                        || !writes_local(src, decl.parent()?, &|written| written == decl))
                 {
-                    return operand(src, decl, literal);
+                    return Some(value);
                 }
                 Some(Expr::Ident(name.into()))
             }
@@ -233,7 +283,7 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
     let value = operation(
         Expr::Ident(name.into()),
         op.kind().strip_suffix('=')?,
-        operand(src, stmt, stmt.child_by_field_name("right")?)?,
+        operand(src, Some(stmt), stmt.child_by_field_name("right")?)?,
     )?;
     Some(Stmt::Assign(name.into(), value))
 }
