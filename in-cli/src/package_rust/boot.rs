@@ -486,7 +486,7 @@ pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
     for line in listed.lines() {
         // `archive[member]: name type value size`
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some([name, kind, _, _, member @ ..]) = fields.as_slice() else {
+        let [name, kind, _, _, member @ ..] = fields.as_slice() else {
             continue;
         };
         if !matches!(*kind, "T" | "W") {
