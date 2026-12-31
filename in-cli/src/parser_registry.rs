@@ -480,6 +480,24 @@ impl fmt::Display for ParserRegistryError {
 
 impl std::error::Error for ParserRegistryError {}
 
+pub(crate) fn parse_artifact_with_imports(
+    resolved: ResolvedBuildParser,
+    path: &Path,
+    options: in_lang_parse::module::ImportOptions,
+) -> Result<Option<crate::boundary_ir::CompileArtifact>, ParserRegistryError> {
+    if matches!(resolved, ResolvedBuildParser::CoreIr(ParserId::In)) {
+        return in_lang_parse::module::parse_in_file_with_imports(
+            path,
+            !options.keep_int_tables,
+            options,
+        )
+        .map(crate::boundary_ir::CompileArtifact::from_semantic)
+        .map(Some)
+        .map_err(ParserRegistryError::Msg);
+    }
+    parse_artifact_with_resolved(resolved, path)
+}
+
 /// Preserve frontend-owned metadata for compilation/optimization consumers.
 /// Semantic-only callers retain `parse_with_resolved` and its existing behavior.
 pub fn parse_artifact_with_resolved(

@@ -3641,6 +3641,55 @@ fn native_executable_emits_arm32_linux_elf_file() {
 }
 
 #[test]
+fn native_c_header_long_follows_the_target_abi() {
+    let source = temp_path("header-long.in");
+    let header = source.with_extension("h");
+    let name = header.file_name().unwrap().to_str().unwrap();
+    let out = source.with_extension("o");
+    let mut request = default_request(
+        source.clone(),
+        CompileTarget::Native,
+        None,
+        Some(out.clone()),
+    );
+    request.linkage = NativeLinkage::StaticLib;
+    request.profile = EmitProfile::Lean;
+    for (prototype, call) in [
+        ("long negative(void);", "negative()"),
+        ("unsigned long negative(void);", "negative()"),
+        ("size_t negative(long x);", "negative(1)"),
+        ("size_t negative(unsigned long);", "negative(1)"),
+        ("long *negative(unsigned long *p);", "negative(0)"),
+    ] {
+        fs::write(&header, prototype).unwrap();
+        fs::write(
+            &source,
+            format!("import \"./{name}\";\nfn answer() -> Int {{ return {call}; }}\n"),
+        )
+        .unwrap();
+        for target in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            request.target_triple = Some(target.into());
+            let report = compile_owned(&request);
+            if target.contains("windows") && !prototype.contains('*') {
+                assert!(!report.success, "{prototype}: {report:?}");
+                let error = report.error.unwrap();
+                assert!(
+                    error.contains("negative")
+                        && error.contains("long")
+                        && error.contains("32-bit"),
+                    "{error}"
+                );
+            } else {
+                assert!(report.success, "{prototype}: {report:?}");
+                fs::remove_file(&out).unwrap();
+            }
+        }
+    }
+    fs::remove_file(source).unwrap();
+    fs::remove_file(header).unwrap();
+}
+
+#[test]
 fn native_executable_emits_windows_pe_exe_file() {
     let source_path = temp_path("windows-executable.in");
     let out_path = temp_path("windows-executable.exe");

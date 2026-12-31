@@ -9,7 +9,7 @@ const MAX_DEPTH: usize = 16;
 #[derive(Debug, Clone)]
 pub struct ModuleResolver {
     search_paths: Vec<PathBuf>,
-    pub(crate) keep_int_tables: bool,
+    pub(crate) import_options: in_lang_parse::module::ImportOptions,
 }
 
 impl Default for ModuleResolver {
@@ -22,7 +22,7 @@ impl ModuleResolver {
     pub fn new() -> Self {
         Self {
             search_paths: vec![PathBuf::from(".")],
-            keep_int_tables: false,
+            import_options: Default::default(),
         }
     }
 
@@ -68,7 +68,7 @@ impl ModuleResolver {
         let imported = match in_lang_parse::module::parse_in_file_with_imports(
             &path,
             false,
-            self.keep_int_tables,
+            self.import_options,
         ) {
             Ok(m) => m,
             Err(e) => {

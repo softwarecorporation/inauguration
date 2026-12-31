@@ -67,6 +67,7 @@ pub fn stage_sources(dir: &Path, manifest: &ForeignStageManifest) -> Result<Stag
         dir,
         manifest,
         crate::integer_semantics::IntegerSemantics::Word64,
+        false,
     )
 }
 
@@ -74,7 +75,12 @@ pub(crate) fn stage_sources_with_semantics(
     dir: &Path,
     manifest: &ForeignStageManifest,
     semantics: crate::integer_semantics::IntegerSemantics,
+    windows: bool,
 ) -> Result<StagedModule, String> {
+    let options = crate::in_lang_parse::module::ImportOptions {
+        windows,
+        keep_int_tables: false,
+    };
     let mut merged = UnifiedModule::new(Vec::new());
     merged.identity.package = Some(manifest.project.name.clone());
     let mut staged_files = Vec::new();
@@ -97,7 +103,7 @@ pub(crate) fn stage_sources_with_semantics(
             None => ParserCli::Auto,
         };
         let resolved = parser_registry::resolve_parser_id(&path, parser);
-        let mut artifact = parser_registry::parse_artifact_with_resolved(resolved, &path)
+        let mut artifact = parser_registry::parse_artifact_with_imports(resolved, &path, options)
             .map_err(|err| format!("foreign stage: {}: {err}", path.display()))?
             .ok_or_else(|| format!("foreign stage: {} did not produce Core IR", path.display()))?;
         if let parser_registry::ResolvedBuildParser::CoreIr(id) = resolved

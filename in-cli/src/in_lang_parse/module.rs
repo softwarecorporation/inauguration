@@ -603,7 +603,13 @@ impl ImportTraversal {
     }
 }
 
-fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImportOptions {
+    pub keep_int_tables: bool,
+    pub windows: bool,
+}
+
+fn parse_in_files(files: &[InFile], windows: bool) -> Result<Vec<ParsedInModule>, String> {
     let parse = |chunk: &[InFile]| {
         chunk
             .iter()
@@ -614,7 +620,7 @@ fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
                     surface,
                 } => parse_in_module_from_items(items, surface, Some(path), None),
                 InFile::Header { path, source } => {
-                    let module = crate::compiler::tree_front::parse_c_header(source)
+                    let module = crate::compiler::tree_front::parse_c_header(source, windows)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
                     Ok(ParsedInModule {
                         module,
@@ -651,12 +657,12 @@ fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
 pub(crate) fn parse_in_file_with_imports(
     path: &Path,
     require_main: bool,
-    keep_int_tables: bool,
+    options: ImportOptions,
 ) -> Result<UnifiedModule, String> {
     let mut inputs = ImportTraversal::default();
     // Earlier imports' declaration errors precede a later missing file.
     let collected = inputs.visit(path);
-    let mut files = parse_in_files(&inputs.files)?;
+    let mut files = parse_in_files(&inputs.files, options.windows)?;
     collected?;
     // An initially empty visited set always includes the root file last.
     let root = files
@@ -701,16 +707,16 @@ pub(crate) fn parse_in_file_with_imports(
         empty_brace_fns,
         package_decls,
     };
-    finalize_in_module(parsed, require_main, keep_int_tables)
+    finalize_in_module(parsed, require_main, options.keep_int_tables)
 }
 
 /// Read a `.in` file and parse to core IR.
 pub fn parse_in_file(path: &Path) -> Result<UnifiedModule, String> {
-    parse_in_file_with_imports(path, true, false)
+    parse_in_file_with_imports(path, true, ImportOptions::default())
 }
 
 pub fn parse_in_library_file(path: &Path) -> Result<UnifiedModule, String> {
-    parse_in_file_with_imports(path, false, false)
+    parse_in_file_with_imports(path, false, ImportOptions::default())
 }
 
 #[cfg(test)]

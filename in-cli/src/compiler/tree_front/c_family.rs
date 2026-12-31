@@ -11,7 +11,10 @@ pub(super) use objc::extract_objc;
 
 // A header supplies external signatures, never definitions or storage. Structs
 // stay opaque: only their addresses cross the word-based native boundary.
-pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModule, String> {
+pub(crate) fn parse_c_header(
+    source: &str,
+    windows: bool,
+) -> Result<crate::core_ir::UnifiedModule, String> {
     // A macro defined inside an opaque struct still affects later prototypes.
     fn has_nested_directive(node: Node<'_>) -> bool {
         node.named_children(&mut node.walk())
@@ -113,32 +116,38 @@ pub(crate) fn parse_c_header(source: &str) -> Result<crate::core_ir::UnifiedModu
             validate_c_definition_parameters(src, node)?;
             // The general C front also approximates narrow scalars as Int.
             // Do not promise that ABI for calls to separately compiled code.
-            let word = |n: Node<'_>| {
-                n.child_by_field_name("type").is_some_and(|t| {
-                    let text = c_type_specifier_text(src, t);
-                    matches!(
-                        text.split_whitespace().collect::<Vec<_>>().as_slice(),
-                        ["long" | "size_t" | "ssize_t" | "void"] | ["unsigned", "long"]
-                    )
-                })
+            let unsupported = || format!("unsupported C header ABI for `{name}`");
+            let validate_word = |n: Node<'_>| {
+                let ty = n.child_by_field_name("type").ok_or_else(unsupported)?;
+                let text = c_type_specifier_text(src, ty);
+                match text.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    ["long"] | ["unsigned", "long"] if windows => Err(format!(
+                        "{}: `{text}` is 32-bit on Windows, not a 64-bit Int",
+                        unsupported()
+                    )),
+                    ["long" | "size_t" | "ssize_t" | "void"] | ["unsigned", "long"] => Ok(()),
+                    _ => Err(unsupported()),
+                }
             };
-            if (prefix.is_empty() && !word(node))
-                || arguments.any(|arg| {
-                    let Some(decl) = arg.child_by_field_name("declarator") else {
-                        return !word(arg);
-                    };
-                    if decl.kind() == "identifier" {
-                        return !word(arg);
+            if prefix.is_empty() {
+                validate_word(node)?;
+            }
+            for arg in arguments {
+                match arg.child_by_field_name("declarator") {
+                    None => validate_word(arg)?,
+                    Some(decl) if decl.kind() == "identifier" => validate_word(arg)?,
+                    Some(decl)
+                        if c_declarator_spine(decl).iter().any(|part| {
+                            !matches!(
+                                part.kind(),
+                                "pointer_declarator" | "abstract_pointer_declarator" | "identifier"
+                            )
+                        }) =>
+                    {
+                        return Err(unsupported());
                     }
-                    c_declarator_spine(decl).iter().any(|part| {
-                        !matches!(
-                            part.kind(),
-                            "pointer_declarator" | "abstract_pointer_declarator" | "identifier"
-                        )
-                    })
-                })
-            {
-                return Err(format!("unsupported C header ABI for `{name}`"));
+                    Some(_) => {}
+                }
             }
             decls.push(decl_fn(
                 name.into(),
@@ -175,7 +184,7 @@ fn c_header_rejects_non_prototypes_and_unsupported_abis() {
         "long draw(void); long draw(long x);",
         "long draw(void); long broken(;",
     ] {
-        assert!(parse_c_header(source).is_err(), "accepted {source}");
+        assert!(parse_c_header(source, false).is_err(), "accepted {source}");
     }
 }
 
@@ -187,7 +196,7 @@ fn c_header_accepts_word_spacing_and_plain_pointer_chains() {
         "#pragma once\n#include <stddef.h>\ntypedef struct { /* #define */ long n; } S;\nlong draw(S *);",
         "long draw(void **data, const struct Surface **);",
     ] {
-        parse_c_header(source).unwrap_or_else(|err| panic!("{source}: {err}"));
+        parse_c_header(source, false).unwrap_or_else(|err| panic!("{source}: {err}"));
     }
 }
 
@@ -1591,7 +1600,7 @@ mod definition_parameter_tests {
 
     #[test]
     fn c_header_ignores_void_comments_in_word_returns() {
-        let module = parse_c_header("unsigned /* void */ long measure(void);").unwrap();
+        let module = parse_c_header("unsigned /* void */ long measure(void);", false).unwrap();
         let Decl::Function { params, ret, .. } = &module.decls[0] else {
             panic!("measure")
         };
@@ -1604,7 +1613,7 @@ mod definition_parameter_tests {
         let signature = "unsigned /* void */ long measure(unsigned /* void */ long x)";
         let definition = format!("{signature} {{ return x; }}");
         for decls in [
-            parse_c_header(&format!("{signature};")).map(|m| m.decls),
+            parse_c_header(&format!("{signature};"), false).map(|m| m.decls),
             parse(&definition, false),
             parse(&definition, true),
         ] {

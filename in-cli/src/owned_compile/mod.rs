@@ -249,20 +249,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         && request.linkage == NativeLinkage::StaticLib
         && request.target_triple.as_deref()
             == Some(crate::native_emit::x86_64_lower::X86_64_TRIPLE);
-    let parse_source = |resolved, path: &Path| {
-        if guest_tables
-            && matches!(
-                resolved,
-                parser_registry::ResolvedBuildParser::CoreIr(parser_registry::ParserId::In)
-            )
-        {
-            in_lang_parse::module::parse_in_file_with_imports(path, false, true)
-                .map(crate::boundary_ir::CompileArtifact::from_semantic)
-                .map(Some)
-                .map_err(parser_registry::ParserRegistryError::Msg)
-        } else {
-            parser_registry::parse_artifact_with_resolved(resolved, path)
-        }
+    let import_options = in_lang_parse::module::ImportOptions {
+        keep_int_tables: guest_tables,
+        windows: request.target == CompileTarget::Native
+            && request
+                .target_triple
+                .as_deref()
+                .is_some_and(|target| target.split('-').any(|part| part == "windows")),
     };
     let mut unary_methods = crate::boundary_ir::UnaryMethodBindings::new();
     let mut pkg_entry = None;
@@ -278,7 +271,12 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             } else {
                 crate::target::integer_semantics(request.target_triple.as_deref())
             };
-            crate::foreign_stage::stage_sources_with_semantics(dir, &manifest, semantics)
+            crate::foreign_stage::stage_sources_with_semantics(
+                dir,
+                &manifest,
+                semantics,
+                import_options.windows,
+            )
         });
         match staged {
             Ok(staged) => {
@@ -336,7 +334,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             .map(Some)
             .map_err(parser_registry::ParserRegistryError::Msg)
     } else {
-        parse_source(resolved, primary_path)
+        parser_registry::parse_artifact_with_imports(resolved, primary_path, import_options)
     };
     let mut module = match primary_artifact {
         Ok(Some(artifact)) => {
@@ -362,7 +360,11 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                         .as_deref()
                         .is_some_and(|t| t.ends_with("-none")))
             {
-                match in_lang_parse::parse_in_library_file(&request.path) {
+                match in_lang_parse::module::parse_in_file_with_imports(
+                    &request.path,
+                    false,
+                    import_options,
+                ) {
                     Ok(module) => module,
                     Err(lib_err) => {
                         let reason = lib_err;
@@ -386,7 +388,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     if primary_path.extension().is_some_and(|e| e == "in") {
         let source_dir = primary_path.parent().map(PathBuf::from).unwrap_or_default();
         let mut import_resolver = crate::module_resolver::ModuleResolver::new();
-        import_resolver.keep_int_tables = guest_tables;
+        import_resolver.import_options = import_options;
         import_resolver.add_search_path(source_dir.clone());
         import_resolver.add_search_path(PathBuf::from("."));
 
@@ -568,7 +570,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     .map(Some)
                     .map_err(parser_registry::ParserRegistryError::Msg)
             } else {
-                parse_source(resolved, path)
+                parser_registry::parse_artifact_with_imports(resolved, path, import_options)
             };
             if let Some(extra) = match artifact {
                 Ok(artifact) => artifact,
