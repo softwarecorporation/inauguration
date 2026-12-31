@@ -2616,6 +2616,61 @@ fn rangeindex_refuses_dangling_view() {
 }
 
 #[test]
+fn rangeindex_prefix_copy_each_byte() {
+    let bytes = [11u8, 22, 33, 44];
+    for n in [0, 1, 2, 4] {
+        let mut expected = [5u8, 6, 7, 8];
+        expected[..n].copy_from_slice(&bytes[..n]);
+        for (i, byte) in expected.into_iter().enumerate() {
+            let source = format!(
+                "fn take(bytes: &[u8], n: usize) -> i64 {{
+                     let mut buf = [5u8, 6, 7, 8];
+                     buf[..n].copy_from_slice(&bytes[..n]);
+                     if buf[{i}] == {byte} {{ 42 }} else {{ 0 }}
+                 }}
+                 fn main() -> i64 {{ take(&[11u8, 22, 33, 44], {n}) }}"
+            );
+            check_rust_execution_cases(&[(true, &source)]);
+        }
+    }
+}
+
+#[test]
+fn rangeindex_prefix_copy_refuses_mismatched_bounds_and_overlap() {
+    check_rust_execution_cases(&[
+        // Rust panics for unequal lengths. This subset only lowers matching bounds.
+        (
+            false,
+            "fn take(bytes: &[u8], n: usize, m: usize) -> i64 {
+                 let mut buf = [5u8; 4];
+                 buf[..n].copy_from_slice(&bytes[..m]);
+                 buf[0] as i64
+             }
+             fn main() -> i64 { take(&[11u8, 22], 2, 1) }",
+        ),
+        (
+            false,
+            "fn take(n: usize) -> i64 {
+                 let mut buf = [5u8; 4];
+                 buf[..n].copy_from_slice(&buf[..n]);
+                 buf[0] as i64
+             }
+             fn main() -> i64 { take(2) }",
+        ),
+        (
+            false,
+            "fn take(n: usize) -> i64 {
+                 let mut buf = [5u8; 4];
+                 let bytes = &buf[..];
+                 buf[..n].copy_from_slice(&bytes[..n]);
+                 buf[0] as i64
+             }
+             fn main() -> i64 { take(2) }",
+        ),
+    ]);
+}
+
+#[test]
 fn rangeindex_prefix_copy() {
     check_rust_execution_cases(&[
         (
@@ -6148,7 +6203,6 @@ fn check_borrowed_slices(sources: &[&str]) {
 ))]
 #[test]
 fn rust_slice_bounds_trap_before_access() {
-    use std::os::unix::process::ExitStatusExt;
     for expression in [
         "assert!(a[0]==2);42",
         "a[2..1].len() as i64",
@@ -6161,26 +6215,53 @@ fn rust_slice_bounds_trap_before_access() {
         "let mut n=0;for x in a[3..].iter(){n+=*x;}n",
         "a[3..].to_vec().len() as i64",
     ] {
-        let path = temp_path("slice-bound.rs");
-        let out = temp_path("slice-bound-native");
-        fs::write(&path, format!("fn main()->i64{{let a=[1,2];{expression}}}")).unwrap();
-        let report = compile_owned(&default_request(
-            path.clone(),
-            CompileTarget::Native,
-            Some("main"),
-            Some(out.clone()),
-        ));
-        assert!(report.success, "{expression}: {report:?}");
-        let status = std::process::Command::new(&out).status().unwrap();
-        let trap = if cfg!(target_arch = "x86_64") {
-            libc::SIGILL
-        } else {
-            libc::SIGTRAP
-        };
-        assert_eq!(status.signal(), Some(trap), "{expression}");
-        fs::remove_file(out).unwrap();
-        fs::remove_file(path).unwrap();
+        check_rust_slice_trap(&format!("fn main()->i64{{let a=[1,2];{expression}}}"));
     }
+}
+
+#[cfg(any(
+    all(unix, target_arch = "aarch64"),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+#[test]
+fn rangeindex_prefix_copy_traps_out_of_bounds() {
+    for (capacity, bytes, n) in [(2, 3, 3), (3, 2, 3), (3, 3, usize::MAX)] {
+        check_rust_slice_trap(&format!(
+            "fn take(bytes: &[u8], n: usize) -> i64 {{
+                 let mut buf = [5u8; {capacity}];
+                 buf[..n].copy_from_slice(&bytes[..n]);
+                 buf[0] as i64
+             }}
+             fn main() -> i64 {{ take(&[11u8; {bytes}], {n}usize) }}"
+        ));
+    }
+}
+
+#[cfg(any(
+    all(unix, target_arch = "aarch64"),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+fn check_rust_slice_trap(source: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    let path = temp_path("slice-bound.rs");
+    let out = temp_path("slice-bound-native");
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    ));
+    assert!(report.success, "{source}: {report:?}");
+    let status = std::process::Command::new(&out).status().unwrap();
+    let trap = if cfg!(target_arch = "x86_64") {
+        libc::SIGILL
+    } else {
+        libc::SIGTRAP
+    };
+    assert_eq!(status.signal(), Some(trap), "{source}");
+    fs::remove_file(out).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
