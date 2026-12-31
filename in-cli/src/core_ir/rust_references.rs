@@ -103,6 +103,10 @@ pub(crate) fn shared_view(value: &Typ) -> bool {
     matches!(value, Typ::Named(name) if decode(name).is_some_and(|view| !view.mutable))
 }
 
+pub(crate) fn shared_text(value: &Typ) -> bool {
+    shared_view(value) && super::string_view(value)
+}
+
 // Equality borrows both places. A dereference here reads the text carrier,
 // without moving a String out of its owner or loading through its first word.
 #[derive(Clone, Copy, PartialEq, Eq)]

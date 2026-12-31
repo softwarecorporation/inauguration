@@ -4881,6 +4881,33 @@ fn rust_format_reads_only_standard_path_display_views() {
 }
 
 #[test]
+fn rust_format_path_requires_proven_borrowed_text() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn main()->i64{let s=String::from("λ//a");let p=Path::new(&s);
+                   if format!("{}",p.display())=="λ//a" && s=="λ//a" {42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"use std::path::Path;
+               fn main()->i64{let s=String::from("b");let p=Path::new(s.as_str());
+                   if format!("{}",p.display())=="b" && s=="b" {42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=String::from("x");let p=std::path::Path::new(s);42}"#,
+        ),
+        (
+            false,
+            r#"struct Label{n:usize} impl Label{fn as_str(&self)->usize{self.n}}
+               fn main()->i64{let s=Label{n:1};let p=std::path::Path::new(s.as_str());42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_preserves_borrowed_path_closure_results() {
     check_rust_execution_cases(&[
         (

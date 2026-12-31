@@ -2155,12 +2155,13 @@ fn check_expr_with_array_borrow(
         Expr::Unary { op, expr } => {
             check_expr_in_loop(fn_name, expr, facts, env, call_edges, loop_depth)?;
             if op == crate::core_ir::rust_references::PATH_VIEW
-                && expr_type(expr, facts, env)
-                    != Some(crate::core_ir::rust_references::shared_str())
+                && !expr_type(expr, facts, env)
+                    .as_ref()
+                    .is_some_and(crate::core_ir::rust_references::shared_text)
             {
                 return Err((
                     "type-mismatch".into(),
-                    "Path::new requires a proven &str".into(),
+                    "Path::new requires a proven &str or &String".into(),
                 ));
             }
             if crate::core_ir::rust_references::iteration_reference(op).is_some()
