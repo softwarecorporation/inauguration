@@ -114,6 +114,9 @@ macro_rules! cfg_visitors {
         }
     };
     (@conditional prepare, $this:ident, $method:ident, $node:ident) => { () };
+    (@conditional collect, $this:ident, $method:ident, $node:ident) => {
+        visit::$method($this, $node)
+    };
     (@conditional validate, $this:ident, $method:ident, $node:ident) => {
         visit::$method(&mut ConditionalImpls {
             frame: $this.frame.clone(),
@@ -268,11 +271,7 @@ struct ConditionalImpls<'a, 'ast> {
     obligations: &'a mut derive_macros::CopyObligations<'ast>,
 }
 impl<'ast> Visit<'ast> for ConditionalImpls<'_, 'ast> {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if item_presence(item) != Presence::Inactive {
-            visit::visit_item(self, item);
-        }
-    }
+    cfg_visitors!(collect);
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let frame = self.frame.module(&module.ident.to_string());
         let outer = std::mem::replace(&mut self.frame, frame);
