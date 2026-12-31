@@ -4590,6 +4590,18 @@ fn rust_match_block_imported_result_discards_only_checked_errors() {
                }"#,
         ),
         (
+            true,
+            r#"enum Error { Message(String) }
+               fn read(fail: bool) -> Result<i64, Error> {
+                   if fail { return Err(Error::Message("bad".to_string())); }
+                   Ok(19)
+               }
+               fn main() -> i64 {
+                   let a = match read(true) { Ok(_) => 0, Err(_) => 23 };
+                   match read(false) { Ok(n) => a + n, Err(_) => 0 }
+               }"#,
+        ),
+        (
             false,
             r#"enum Error { Missing }
                fn read(fail: bool) -> Result<std::path::PathBuf, Error> {
@@ -4608,6 +4620,16 @@ fn rust_match_block_imported_result_discards_only_checked_errors() {
                }"#,
         ),
     ]);
+}
+
+#[test]
+fn rust_wildcard_catch_refuses_untagged_record_throws() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"struct Error { code: i64 }
+           fn read() -> Result<i64, Error> { Err(Error { code: 7 }) }
+           fn main() -> i64 { match read() { Ok(_) => 0, Err(_) => 42 } }"#,
+    )]);
 }
 
 #[test]

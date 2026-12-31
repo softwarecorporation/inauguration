@@ -364,8 +364,32 @@ pub(crate) fn lower_stmt(
         ),
         Stmt::Throw(expr) => {
             emit_error_slot_adr(emitter, fn_name)?;
-            lower_expr::lower_expr_into(emitter, ctx, expr, 0, functions, pending_calls, fn_name)?;
-            emit_error_type(emitter, ctx, expr, functions)?;
+            if let Expr::Ident(local) = expr
+                && let Some(LocalSlot::Struct { typ, fields }) = ctx.locals.get(local)
+                && let Some(offsets) = crate::native_emit::struct_layout::tagged_error_offsets(
+                    ctx.structs,
+                    typ,
+                    fields,
+                )
+            {
+                lower_owned_word_storage(emitter, ctx, offsets.len(), pending_calls, fn_name)?;
+                for (index, offset) in offsets.into_iter().enumerate() {
+                    emitter.emit_u32(aarch64::ldr64(3, aarch64::REG_SP, offset));
+                    emitter.emit_u32(aarch64::str64(3, 0, index as u32 * 8));
+                }
+                emitter.emit_insns(&aarch64::load_i64(9, crate::core_effects::RECORD_ERROR_TAG));
+            } else {
+                lower_expr::lower_expr_into(
+                    emitter,
+                    ctx,
+                    expr,
+                    0,
+                    functions,
+                    pending_calls,
+                    fn_name,
+                )?;
+                emit_error_type(emitter, ctx, expr, functions)?;
+            }
             emitter.emit_u32(aarch64::str64(9, 27, 16));
             // Store error value to global location via X27
             emitter.emit_u32(aarch64::str64(0, 27, 8));

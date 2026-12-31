@@ -2145,9 +2145,27 @@ fn lower_stmt(
             scrutinee, arms, ..
         } => lower_match(emitter, ctx, scrutinee, arms, pending_calls),
         Stmt::Throw(expr) => {
-            lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
+            if !x86_64::is_32bit()
+                && let Expr::Ident(local) = expr
+                && let Some(StackSlot::Struct { fields }) = ctx.locals.get(local)
+                && let Some(Typ::Named(name)) = ctx.scalar_types.get(local)
+                && let Some(offsets) = crate::native_emit::struct_layout::tagged_error_offsets(
+                    ctx.structs,
+                    name,
+                    fields,
+                )
+            {
+                lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
+                emitter.emit_insns(&x86_64::add_rmi8(RAX, 16));
+                emitter.emit_insns(&x86_64::load_i64(
+                    RCX,
+                    crate::core_effects::RECORD_ERROR_TAG,
+                ));
+            } else {
+                lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
+                emit_error_type(emitter, ctx, expr)?;
+            }
             store_error_global(emitter, ctx, "__inrt_err_val")?;
-            emit_error_type(emitter, ctx, expr)?;
             emitter.emit_insns(&x86_64::mov_m_r(
                 15,
                 error_slot_offset(ctx, "__inrt_err_type")?,

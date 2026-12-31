@@ -33,6 +33,23 @@ fn is_tagged_record(fields: &[(String, Typ)]) -> bool {
     matches!(fields.first(), Some((field, Typ::Int)) if field == "__discriminant")
 }
 
+/// The error carrier holds one word. Only a complete, flat tagged local
+/// can be copied out of the throwing frame as an opaque owned payload.
+pub(crate) fn tagged_error_offsets(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    name: &str,
+    slots: &HashMap<String, u32>,
+) -> Option<Vec<u32>> {
+    let fields = flat_record_fields(structs, name).ok()?;
+    if !is_tagged_record(&fields) || fields.len() != slots.len() {
+        return None;
+    }
+    fields
+        .iter()
+        .map(|(field, _)| slots.get(field).copied())
+        .collect()
+}
+
 /// Local fixed-array record payloads: flat scalar records plus proven finite
 /// tagged records whose nested tagged children terminate in scalar leaves.
 pub(crate) fn local_record_array_fields(

@@ -278,6 +278,9 @@ pub(crate) fn error_bindings(body: &[Stmt]) -> std::collections::BTreeSet<String
     found
 }
 
+/// A pointer to an owned tagged record, distinct from all scalar catch tags.
+pub(crate) const RECORD_ERROR_TAG: i64 = 5;
+
 /// Tags in the native error carrier at +16; +0 is the flag and +8 the value.
 pub(crate) fn error_type_tag(typ: &crate::core_ir::Typ) -> Option<i64> {
     use crate::core_ir::Typ;
