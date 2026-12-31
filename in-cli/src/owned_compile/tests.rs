@@ -558,6 +558,37 @@ fn rust_invalid_standard_impls_fail_without_a_copy_use() {
 }
 
 #[test]
+fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        static mut TRACE: i64 = 0;
+        fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
+        fn main() -> i64 {
+            Pair { second: record(4), first: record(2) };
+            unsafe { TRACE }
+        }
+    "#,
+    )]);
+}
+
+#[test]
+fn rust_discarded_initializer_keeps_named_aggregate_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        fn main() -> i64 {
+            let kept = Pair { second: 2, first: 4 };
+            Pair { first: 7, second: 9 };
+            kept.first * 10 + kept.second
+        }
+    "#,
+    )]);
+}
+
+#[test]
 fn rust_enum_copy_refuses_unsafe_impl() {
     check_rust_refusal(
         r#"#[derive(Clone)] enum Flag { On }
