@@ -804,6 +804,7 @@ fn polyglot_kotlin_compound_divisors() {
         ("val y: Byte = (2)", "/=", 4),
         ("val y: Short = (2)", "/=", 4),
         ("var y: Int = 2; if (false) { y = 0 }", "/=", 4),
+        ("var y: Int = 2; if ((false)) { y = 0 }", "/=", 4),
         ("val y: Int = -2", "/=", -4),
         ("val y = -2", "/=", -4),
         ("val y: Int = (1 + 1)", "/=", 4),
