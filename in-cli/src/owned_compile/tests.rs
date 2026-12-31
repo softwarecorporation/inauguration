@@ -470,14 +470,26 @@ fn probe_match_shapes() {
             .find(|decl| matches!(decl, crate::core_ir::Decl::Function { name, .. } if name == "main"))
             .unwrap();
         let text = format!("{main:?}");
+        // Opaque generated names are long hex runs; collapse them.
         let mut short = String::new();
-        for word in text.split("in-rust-") {
-            if short.len() > 90 {
+        let mut run = 0;
+        for c in text.chars() {
+            if c.is_ascii_hexdigit() {
+                run += 1;
+                if run == 12 {
+                    short.push_str("<hex>");
+                }
+                if run >= 12 {
+                    continue;
+                }
+            } else {
+                run = 0;
+            }
+            short.push(c);
+            if short.len() > 6000 {
                 short.push_str(" ...");
                 break;
             }
-            short.push_str(word);
-            short.push_str("in-rust-");
         }
         panic!("SHAPE {short}");
     }
