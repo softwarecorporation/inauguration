@@ -4087,6 +4087,49 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
 }
 
 #[test]
+fn rust_format_captures_sibling_function_results() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod parser {
+                   pub mod util { pub(crate) fn clean(s: &str) -> &str { s.trim() } }
+                   pub mod surface {
+                       use super::util::*;
+                       pub fn label(rest: &str) -> String {
+                           let name = clean(rest).trim_end_matches(';').trim();
+                           format!("<{name}>")
+                       }
+                   }
+                   pub mod explicit {
+                       use super::util::clean as strip;
+                       pub fn label(s: &str) -> String { format!("[{}]", strip(s)) }
+                   }
+               }
+               fn main() -> i64 {
+                   if parser::surface::label(" x ;; ") == "<x>"
+                       && parser::explicit::label(" y ") == "[y]" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"mod util { pub fn value() -> i64 { 1 } }
+               mod consumer {
+                   use super::util::*;
+                   pub fn run(value: fn() -> i64) -> i64 { value() }
+               }
+               fn answer() -> i64 { 42 }
+               fn main() -> i64 { consumer::run(answer) }"#,
+        ),
+        (
+            false,
+            r#"mod util { fn hidden() -> i64 { 42 } }
+               mod consumer { use super::util::*; pub fn run() -> i64 { hidden() } }
+               fn main() -> i64 { consumer::run() }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_captures_trimmed_suffix_views() {
     check_rust_execution_cases(&[
         (

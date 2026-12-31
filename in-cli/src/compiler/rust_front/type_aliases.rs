@@ -260,6 +260,7 @@ enum Binding {
     External,
     Nominal(syn::Generics),
     Generic,
+    Function,
     Value,
     Constant(Rc<(syn::Type, syn::Expr)>),
     Conditional,
@@ -429,7 +430,7 @@ impl Scope {
                     item.ident.to_string(),
                     Binding::Nominal(item.generics.clone()),
                 )),
-                syn::Item::Fn(item) => Some((item.sig.ident.to_string(), Binding::Value)),
+                syn::Item::Fn(item) => Some((item.sig.ident.to_string(), Binding::Function)),
                 syn::Item::Const(item) => Some((
                     item.ident.to_string(),
                     Binding::Constant(Rc::new(((*item.ty).clone(), (*item.expr).clone()))),
@@ -506,7 +507,10 @@ impl Scope {
                     syn::Item::Static(item) => &item.vis,
                     _ => continue,
                 };
-                let value_only = matches!(&binding, Binding::Value | Binding::Constant(..));
+                let value_only = matches!(
+                    &binding,
+                    Binding::Function | Binding::Value | Binding::Constant(..)
+                );
                 let binding = if presence == Presence::Conditional {
                     if value_only {
                         Binding::Visible(Box::new(Binding::Conditional), visibility.clone())
@@ -1840,7 +1844,11 @@ fn resolve_parts(
         };
         let carries_visibility = matches!(
             &binding,
-            Binding::Alias(..) | Binding::Nominal(..) | Binding::Value | Binding::Constant(..)
+            Binding::Alias(..)
+                | Binding::Nominal(..)
+                | Binding::Function
+                | Binding::Value
+                | Binding::Constant(..)
         ) || (parts.len() == 1
             && matches!(&binding, Binding::Import(..) | Binding::Module(..)));
         let key = (frame.module.clone(), depth, first.clone());
@@ -1857,7 +1865,7 @@ fn resolve_parts(
                 "source type binding depends on unresolved cfg predicates",
             )),
             Binding::UnknownImport => Err(unsupported("import namespace is not proven by source")),
-            Binding::Value => Ok(Resolved::Value),
+            Binding::Function | Binding::Value => Ok(Resolved::Value),
             Binding::Constant(syntax) if parts.len() == 1 && !generic => {
                 Ok(Resolved::Constant(SourceConstant {
                     syntax,
@@ -2567,6 +2575,70 @@ pub(super) fn source_module_path(path: &syn::Path) -> Result<Option<Vec<String>>
         Resolved::Module(module) => Ok(Some(module)),
         _ => Ok(None),
     }
+}
+
+/// Sibling declarations are not in this module's lowered declarations when
+/// aliases are applied. Keep the crate anchor until both modules are linked.
+pub(super) fn sibling_function(name: &str) -> Option<String> {
+    let frame = current()?;
+    let scope = frame.catalog.modules.get(&frame.module)?;
+    if !frame.catalog.owns_crate_root
+        || scope.values.contains_key(name)
+        || scope.bindings.contains_key(name)
+        || scope.unexpanded_items
+        || frame.locals.iter().any(|local| {
+            local.glob
+                || local.imports.contains_key(name)
+                || local.values.contains_key(name)
+                || local.bindings.contains_key(name)
+                || local.unexpanded_items
+        })
+    {
+        return None;
+    }
+    let (prefix, member) = match scope.imports.get(name).map(Vec::as_slice) {
+        Some([Binding::Visible(binding, _)]) => {
+            let Binding::Import(path, false) = binding.as_ref() else {
+                return None;
+            };
+            let (member, prefix) = path.split_last()?;
+            (prefix, member.as_str())
+        }
+        None => {
+            let [(path, false, Presence::Active, _)] = scope.glob_sources.as_slice() else {
+                return None;
+            };
+            (path.as_slice(), name)
+        }
+        _ => return None,
+    };
+    let [root, sibling] = prefix else {
+        return None;
+    };
+    if root != "super" {
+        return None;
+    }
+    let (_, parent) = frame.module.split_last()?;
+    let Binding::Visible(binding, _) = frame.catalog.modules.get(parent)?.bindings.get(sibling)?
+    else {
+        return None;
+    };
+    let Binding::Module(module) = binding.as_ref() else {
+        return None;
+    };
+    let source = frame.catalog.modules.get(module)?;
+    let Binding::Visible(binding, visibility) = source.values.get(member)? else {
+        return None;
+    };
+    if source.conditional
+        || !matches!(binding.as_ref(), Binding::Function)
+        || !visibility_extent(visibility, module)
+            .ok()?
+            .permits(&frame.module)
+    {
+        return None;
+    }
+    Some(format!("crate::{}::{member}", module.join("::")))
 }
 
 pub(super) fn imported_module(name: &syn::Ident) -> Option<String> {

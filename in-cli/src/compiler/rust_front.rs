@@ -5951,6 +5951,12 @@ fn lower_expr_with_types_inner(
                 } else if let Some(value) = enums::path_value(&scoped_path, call_target) {
                     return value;
                 } else if call_target
+                    && scoped_path.get_ident().is_some()
+                    && !local_types.contains_key(&format!("{LENGTH_LOCAL}{path}"))
+                    && let Some(target) = type_aliases::sibling_function(&path)
+                {
+                    target
+                } else if call_target
                     && scoped_path.leading_colon.is_none()
                     && scoped_path.segments.len() == 2
                     && matches!(scoped_path.segments[0].arguments, syn::PathArguments::None)
