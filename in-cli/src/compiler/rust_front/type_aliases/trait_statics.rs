@@ -120,6 +120,14 @@ impl Index {
             if presence == Presence::Inactive {
                 continue;
             }
+            // The catalog indexes module items itself. Walk their contents
+            // without counting an indexed trait or impl as a local declaration.
+            match item {
+                syn::Item::Mod(_) => {}
+                syn::Item::Trait(item) => syn::visit::visit_item_trait(&mut nested, item),
+                syn::Item::Impl(item) => syn::visit::visit_item_impl(&mut nested, item),
+                _ => nested.visit_item(item),
+            }
             match item {
                 syn::Item::Mod(item) if item.content.is_none() => self.incomplete = true,
                 syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
@@ -174,14 +182,13 @@ impl Index {
                 syn::Item::Impl(item) => {
                     let index = self.implementations.len();
                     for member in &item.items {
-                        if let syn::ImplItem::Fn(method) = member {
-                            if attrs_presence(&method.attrs) != Presence::Inactive {
-                                self.members
-                                    .entry(method.sig.ident.to_string())
-                                    .or_default()
-                                    .push(index);
-                            }
-                            nested.visit_block(&method.block);
+                        if let syn::ImplItem::Fn(method) = member
+                            && attrs_presence(&method.attrs) != Presence::Inactive
+                        {
+                            self.members
+                                .entry(method.sig.ident.to_string())
+                                .or_default()
+                                .push(index);
                         }
                     }
                     self.implementations.push(Implementation {
@@ -193,15 +200,6 @@ impl Index {
                             presence
                         },
                     });
-                }
-                syn::Item::Fn(item) => {
-                    nested.visit_block(&item.block);
-                }
-                syn::Item::Const(item) => {
-                    nested.visit_expr(&item.expr);
-                }
-                syn::Item::Static(item) => {
-                    nested.visit_expr(&item.expr);
                 }
                 _ => {}
             }

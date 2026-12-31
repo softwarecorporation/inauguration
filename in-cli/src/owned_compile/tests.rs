@@ -1702,6 +1702,22 @@ fn rust_collect_copied_prefix_requires_standard_iter() {
         format!("fn main() -> i64 {{ {tail} let items = vec![19i64, 42i64]; {prefix} }}"),
         format!("fn main() -> i64 {{ {shadow} vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
         format!("{shadow} fn main() -> i64 {{ vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {numeric} 7 }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {{ {numeric} 7 }} }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ let f = || {{ {numeric} 7 }}; f() }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ const N: i64 = {{ {numeric} 7 }}; }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
     ] {
         let path = temp_path("prefix.rs");
         let out = temp_path("prefix-native");
