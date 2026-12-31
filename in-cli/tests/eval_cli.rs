@@ -54,6 +54,20 @@ fn polyglot_php_incomplete_expressions() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_elixir_signed_minimum() {
+    check_integer_answers(&[(
+        "minimum.ex",
+        "defmodule S do; def answer() do; -9223372036854775808; end; end",
+        i64::MIN,
+    )]);
+    check_refused(
+        "below-minimum.ex",
+        "defmodule S do; def answer() do; -9223372036854775809; end; end",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_integer_proof_branches_calls_and_signs() {
     check_diagnostic(
         "branch.php",
