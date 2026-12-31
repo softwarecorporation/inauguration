@@ -408,8 +408,9 @@ pub(crate) fn archive_symbols(file: &mut std::fs::File, macho: bool) -> Option<B
                 names
             });
         }
-        // A member ends on an even byte.
-        file.seek(SeekFrom::Current((data + data % 2) as i64))
+        // A member ends on an even byte. Its size counts a name that follows
+        // its header, so the padding is the size's own.
+        file.seek(SeekFrom::Current((data + size % 2) as i64))
             .ok()?;
     }
 }
@@ -1834,6 +1835,22 @@ mod tests {
         // A table that ends before the name does.
         let end = 3u32.to_ne_bytes();
         assert_eq!(read_archive(&bsd(&[0u8; 8], &end), false), None);
+    }
+
+    #[test]
+    fn a_member_with_an_odd_long_name_is_followed_by_its_index() {
+        // A name of thirteen bytes and a payload of one byte make a member of
+        // fourteen bytes, which needs no second byte of padding.
+        let mut named = b"!<arch>\n".to_vec();
+        named.extend(archive_member("#1/13", &[b'n'; 14]));
+        let mut index = 1u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 4]);
+        index.extend_from_slice(b"shared\0");
+        named.extend(archive_member("/", &index));
+        assert_eq!(
+            read_archive(&named, false),
+            Some(BTreeSet::from(["shared".to_owned()]))
+        );
     }
 
     #[test]
