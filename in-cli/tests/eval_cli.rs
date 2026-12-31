@@ -98,6 +98,36 @@ fn polyglot_kotlin_call_identity() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_class_separators() {
+    // Kotlin 2.1.21 rejects all three missing class braces and prints 2
+    // for compact and multiline classes with a real closing brace.
+    for field in ["2 // }", "2 /* } */", "\"}\""] {
+        let source = format!("class Box {{ var value = {field}\nfun answer(): Int {{ return 41 }}");
+        let (ok, report) = polyglot_report("missing-brace.kt", &source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Kotlin syntax"),
+            "{report}"
+        );
+    }
+    for body in [
+        " var value = 2 ",
+        " var value = 2 /* } */ ",
+        "\n    var value = 2 // }\n",
+    ] {
+        let source =
+            format!("class Box {{{body}}}\nfun answer(): Int {{ val b = Box(); return b.value }}");
+        let (ok, report) = polyglot_report("real-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_class_scope() {
     // Kotlin 2.1.21 resolves read's parameter to the outer Box and prints 2.
     let source = "class Box { var value: Int = 2 }

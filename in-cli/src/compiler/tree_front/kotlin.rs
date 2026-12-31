@@ -39,43 +39,48 @@ const KOTLIN_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
-    // kotlin-ng requires a separator after the last class member. Without it
-    // recovery can swallow the rest of the file. Probe for class boundaries,
-    // then insert separators only there, never in literals or comments.
-    if root.has_error() && src.windows(5).any(|s| s == b"class") {
-        let mut probe = Vec::with_capacity(src.len());
-        let mut braces = Vec::new();
-        for (at, &byte) in src.iter().enumerate() {
-            if byte == b'}' {
-                probe.push(b'\n');
-                braces.push((probe.len(), at));
-            }
-            probe.push(byte);
+    if !root.has_error() {
+        return scoped_declarations(src, root);
+    }
+    // kotlin-ng may stop at the first compact class. Each pass must expose
+    // a real closing token, never a missing token or text inside a comment.
+    let mut fixed = separate_members(src, root)?;
+    loop {
+        let tree = parse_kotlin(&fixed)?;
+        if !tree.root_node().has_error() {
+            return scoped_declarations(&fixed, tree.root_node());
         }
-        let tree = parse_kotlin(&probe)?;
-        let mut fixed = Vec::with_capacity(src.len());
-        let mut start = 0;
-        for (offset, at) in braces {
-            if let Some(token) = tree
-                .root_node()
-                .descendant_for_byte_range(offset, offset + 1)
-                && token.kind() == "}"
-                && token.parent().is_some_and(|n| n.kind() == "class_body")
-            {
-                fixed.extend_from_slice(&src[start..at]);
-                fixed.push(b'\n');
-                start = at;
-            }
-        }
-        if start != 0 {
-            fixed.extend_from_slice(&src[start..]);
-            let tree = parse_kotlin(&fixed)?;
-            if !tree.root_node().has_error() {
-                return scoped_declarations(&fixed, tree.root_node());
-            }
+        fixed = separate_members(&fixed, tree.root_node())?;
+    }
+}
+
+fn separate_members(src: &[u8], root: Node<'_>) -> Result<Vec<u8>, String> {
+    let mut fixed = Vec::new();
+    let mut start = 0;
+    for (at, &byte) in src.iter().enumerate() {
+        if byte == b'}'
+            && at > 0
+            && src[at - 1] != b'\n'
+            && let Some(token) = root.descendant_for_byte_range(at, at + 1)
+            && token.kind() == "}"
+            && !token.is_missing()
+            && let Some(parent) = token.parent()
+            && (parent.kind() == "class_body"
+                || (parent.is_error()
+                    && parent
+                        .children(&mut parent.walk())
+                        .any(|n| n.kind() == "class")))
+        {
+            fixed.extend_from_slice(&src[start..at]);
+            fixed.push(b'\n');
+            start = at;
         }
     }
-    scoped_declarations(src, root)
+    if start == 0 {
+        return Err("invalid Kotlin syntax".into());
+    }
+    fixed.extend_from_slice(&src[start..]);
+    Ok(fixed)
 }
 
 fn scoped_declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
@@ -107,6 +112,9 @@ fn scoped_declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> 
     }
     renamed.extend_from_slice(&src[start..]);
     let tree = parse_kotlin(&renamed)?;
+    if tree.root_node().has_error() {
+        return Err("invalid scoped Kotlin syntax".into());
+    }
     declarations(&renamed, tree.root_node())
 }
 
