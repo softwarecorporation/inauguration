@@ -341,6 +341,21 @@ fn polyglot_go_refused_composite_argument() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_go_composite_element_types() {
+    // Unsigned underflow followed by division gives i64::MAX on 64-bit Go.
+    for ty in ["uint64", "uint"] {
+        check_diagnostic(
+            "unsigned-element.go",
+            &format!(
+                "package main\nfunc answer() {ty} {{ a := []{ty}{{0}}; return (a[0] - 1) / 2 }}\n"
+            ),
+            "unsigned Go collection element arithmetic",
+        );
+    }
+    check_integer_answers(&[(
+        "direct-uint64.go",
+        "package main\nfunc answer() uint64 { a := []uint64{42}; return a[0] }\n",
+        42,
+    )]);
     // Go gives 0, not 256. Until the read carries uint8 through arithmetic,
     // refuse instead of performing the addition at machine width.
     check_diagnostic(
@@ -1468,6 +1483,12 @@ func answer() -> Int {
 #[test]
 fn polyglot_kotlin_abstract_receiver() {
     let (ok, report) = polyglot_report(
+        "unused.kt",
+        "abstract class Counter { var total: Int = 7 }\nfun answer(): Int { return 42 }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 42);
+    let (ok, report) = polyglot_report(
         "abstract.kt",
         "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
     );
@@ -1595,6 +1616,27 @@ fn c_family_ascii_character_literals_preserve_values() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_kotlin_compound_width() {
+    for rhs in ["1L", "2147483648", "(1 + 2L)", "y"] {
+        let local = if rhs == "y" { "val y = 1L;" } else { "" };
+        let (ok, report) = polyglot_report(
+            "wide-operand.kt",
+            &format!("fun answer(): Int {{ var x: Int = 0; {local} x += {rhs}; return x }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{rhs}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin compound assignment"),
+            "{rhs}: {report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "intermediate.kt",
+        "fun answer(): Int { var x: Int = 1; val y: Int = 2147483647; x += (y + 1) / 2; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], -1073741823);
     for decl in ["var x: Int", "var x"] {
         let (ok, report) = polyglot_report(
             "wrap.kt",
