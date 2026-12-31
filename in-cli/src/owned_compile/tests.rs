@@ -390,6 +390,17 @@ fn a_nested_match_does_not_release_the_enclosing_match() {
 }
 
 #[test]
+fn a_binding_returned_through_a_nested_match_keeps_its_borrow() {
+    check_rust_refusals(&[
+        r#"fn main() -> i64 { let s = String::from("ab"); let v = match s.as_str() { "" => "", t => match t { "ab" => t, _ => "x" } }; let moved = s; v.len() as i64 + 40 }"#,
+    ]);
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main() -> i64 { let s = String::from("ab"); let v = match s.as_str() { "" => "", t => match t { "ab" => t, _ => "x" } }; let n = v.len() as i64; let moved = s; n + 40 }"#,
+    )]);
+}
+
+#[test]
 fn an_earlier_guard_cannot_replace_the_matched_text() {
     check_rust_refusals(&[
         r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,

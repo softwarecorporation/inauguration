@@ -689,22 +689,17 @@ fn expression(
                         memo,
                     )?
                 {
-                    // An arm whose result is its own binding hands that
-                    // binding's borrow to the match result. The binding stays
-                    // in scope until the result has been stored.
-                    let mut result = &arm.value;
-                    while let Expr::Block {
-                        result: Some(inner),
-                        ..
-                    } = result
-                    {
-                        result = inner.as_ref();
-                    }
-                    if let Expr::Ident(binding) = result
-                        && binding.as_str() == arm.pattern
-                        && let Some(typ) = branch.types.get(binding)
-                    {
-                        results.push((binding.clone(), typ.clone()));
+                    // A binding that an arm's result can evaluate to lends its
+                    // borrow to the match result, so it stays in scope until
+                    // the result has been stored.
+                    let mut names = Vec::new();
+                    result_bindings(&arm.value, &mut names);
+                    for name in names {
+                        if branch.flow.loans.iter().any(|loan| loan.holder == name)
+                            && let Some(typ) = branch.types.get(name)
+                        {
+                            results.push((name.to_owned(), typ.clone()));
+                        }
                     }
                     normal.push(branch);
                 }
@@ -936,6 +931,32 @@ fn borrowed_from_temporary(scrutinee: &Expr, state: &State, facts: &ModuleFacts<
     match borrowed_place(expr) {
         None => true,
         Some((root, _)) => root.starts_with("__"),
+    }
+}
+
+/// The variables an expression can evaluate to: a block's result, either
+/// branch of a conditional, any arm of a match, or the expression itself.
+fn result_bindings<'a>(expr: &'a Expr, names: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Ident(name) => names.push(name),
+        Expr::Block {
+            result: Some(inner),
+            ..
+        } => result_bindings(inner, names),
+        Expr::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            result_bindings(then_expr, names);
+            result_bindings(else_expr, names);
+        }
+        Expr::MatchValue { arms, .. } => {
+            for arm in arms {
+                result_bindings(&arm.value, names);
+            }
+        }
+        _ => {}
     }
 }
 
