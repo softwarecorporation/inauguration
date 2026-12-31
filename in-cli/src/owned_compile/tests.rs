@@ -21683,6 +21683,20 @@ fn sci_package_ignores_a_dead_reference_to_a_name_the_program_does_not_declare()
     );
 }
 
+#[test]
+fn sci_package_refuses_a_rust_reference_to_data_declared_as_a_function() {
+    // A function of the crate reads a cell of data, and the program declares
+    // that name as a function. A stub would answer as code where data is read.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"host-value\"]\n    static host_value: i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { x + host_value }\n}\n";
+    let program = "extern c fn host-value() -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let error = compile_guest("sci-guest-data", &[("guest", guest)], program)
+        .expect_err("a cell of data is no function to import");
+    assert!(
+        error.contains("refers to `host-value` with a relocation that is no call"),
+        "{error}"
+    );
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table

@@ -302,7 +302,17 @@ impl RustPackage {
                         return Err(strict);
                     }
                     let report = strict;
-                    for (name, _kinds) in live {
+                    for (name, kinds) in live {
+                        // Only a call can become an import of a function. A
+                        // reference to a cell of data has another relocation,
+                        // and a stub would answer as code where data is read.
+                        if !kinds.iter().all(|kind| kind == "R_X86_64_PLT32") {
+                            return Err(format!(
+                                "Rust code of `{}` refers to `{name}` with a relocation that is no call ({}); only a call to a function that the program declares can be imported",
+                                self.manifest.name,
+                                kinds.iter().cloned().collect::<Vec<_>>().join(", ")
+                            ));
+                        }
                         // The program must declare the function, and that
                         // declaration states its parameters and result.
                         let Some(declaration) = declarations
