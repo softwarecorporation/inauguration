@@ -681,8 +681,9 @@ fn expression(
                 {
                     state.flow.merge(&branch.flow, &state.types);
                 }
-                if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
-                    && expression(
+                if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false) && {
+                    release_scrutinee(held.as_deref(), &mut branch);
+                    expression(
                         &arm.value,
                         &mut branch,
                         context,
@@ -690,7 +691,7 @@ fn expression(
                         loop_control.as_deref_mut(),
                         memo,
                     )?
-                {
+                } {
                     // A binding that an arm's result can evaluate to lends its
                     // borrow to the match result, so it stays in scope until
                     // the result has been stored.
@@ -725,17 +726,9 @@ fn expression(
                 normal.push(state.clone());
             }
             let joined = join(state, &normal);
-            if let Some(holder) = &held {
-                if scrutinee_replaced(holder, state) {
-                    return Err(format!(
-                        "a match arm replaced the text it matched on in `{owner}`"
-                    ));
-                }
-                // Release only the loan this match introduced.
-                if holder.starts_with("#text-scrutinee-") {
-                    state.flow.loans.retain(|loan| loan.holder != *holder);
-                }
-            }
+            // No arm ran, or every arm released it already. Remove the loan
+            // this match introduced, and nothing else.
+            release_scrutinee(held.as_deref(), state);
             return Ok(joined);
         }
         _ => {
@@ -980,6 +973,15 @@ fn hold_scrutinee(scrutinee: &Expr, state: &mut State, facts: &ModuleFacts<'_>) 
     }
     // A variable that holds the view already carries its owner's loan.
     borrowed_place(scrutinee).map(|(root, _)| root.to_owned())
+}
+
+/// The patterns and guards have been checked against the matched text. The
+/// loan this match introduced has done its work: the loans of its bindings
+/// and of its result protect any later use.
+fn release_scrutinee(holder: Option<&str>, state: &mut State) {
+    if let Some(holder) = holder.filter(|holder| holder.starts_with("#text-scrutinee-")) {
+        state.flow.loans.retain(|loan| loan.holder != holder);
+    }
 }
 
 /// Whether the owner of the matched text was replaced since the match began.
@@ -1418,8 +1420,9 @@ fn statement(
                 {
                     state.flow.merge(&branch.flow, &state.types);
                 }
-                if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
-                    && statements(
+                if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false) && {
+                    release_scrutinee(held.as_deref(), &mut branch);
+                    statements(
                         &arm.body,
                         &mut branch,
                         context,
@@ -1427,7 +1430,7 @@ fn statement(
                         loop_control.as_deref_mut(),
                         memo,
                     )?
-                {
+                } {
                     normal.push(branch);
                 }
             }
@@ -1447,17 +1450,9 @@ fn statement(
                 normal.push(state.clone());
             }
             let joined = join(state, &normal);
-            if let Some(holder) = &held {
-                if scrutinee_replaced(holder, state) {
-                    return Err(format!(
-                        "a match arm replaced the text it matched on in `{owner}`"
-                    ));
-                }
-                // Release only the loan this match introduced.
-                if holder.starts_with("#text-scrutinee-") {
-                    state.flow.loans.retain(|loan| loan.holder != *holder);
-                }
-            }
+            // No arm ran, or every arm released it already. Remove the loan
+            // this match introduced, and nothing else.
+            release_scrutinee(held.as_deref(), state);
             Ok(joined)
         }
     }

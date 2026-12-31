@@ -460,6 +460,20 @@ fn a_local_with_a_double_underscore_name_is_not_a_temporary() {
 }
 
 #[test]
+fn an_owner_may_be_replaced_after_the_last_read_in_an_arm() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main() -> i64 { let mut s = String::from("ab"); let n = match s.as_str() { "" => 0, t => { let n = t.len() as i64; s = String::from("x"); n } }; n + 40 }"#,
+    )]);
+    check_rust_refusals(
+        &[
+            r#"fn main() -> i64 { let mut s = String::from("ab"); match s.as_str() { "" => 0, t => { s = String::from("x"); t.len() as i64 + 40 } } }"#,
+        ],
+        &["use of moved or uninitialized `t` in `main`"],
+    );
+}
+
+#[test]
 fn an_earlier_guard_cannot_replace_the_matched_text() {
     check_rust_refusals(
         &[
