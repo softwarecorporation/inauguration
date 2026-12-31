@@ -1885,6 +1885,82 @@ mod tests {
         );
     }
 
+    /// An archive of GNU `ar` whose index names real members: the offsets
+    /// of the index are the places of their headers. `wide` selects the
+    /// index of eight-byte numbers.
+    fn gnu_archive_with_members(wide: bool) -> Vec<u8> {
+        let members = [("first.o", "first"), ("second.o", "second")];
+        let mut names = Vec::new();
+        for (_, symbol) in members {
+            names.extend_from_slice(symbol.as_bytes());
+            names.push(0);
+        }
+        // The index counts its members, names the place of the header of
+        // each, and ends with the names. A member of an odd size, the index
+        // included, takes one byte of padding.
+        let width = if wide { 8 } else { 4 };
+        let index_size = width * (1 + members.len()) + names.len();
+        let first = 8 + 60 + index_size + index_size % 2;
+        // A member holds a header of sixty bytes and eight bytes of data.
+        let second = first + 68;
+        let mut index = Vec::new();
+        for number in [members.len(), first, second] {
+            let number = u64::try_from(number).unwrap();
+            if wide {
+                index.extend_from_slice(&number.to_be_bytes());
+            } else {
+                index.extend_from_slice(&u32::try_from(number).unwrap().to_be_bytes());
+            }
+        }
+        index.extend_from_slice(&names);
+        assert_eq!(index.len(), index_size);
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member(if wide { "/SYM64/" } else { "/" }, &index));
+        for ((name, _), at) in members.into_iter().zip([first, second]) {
+            assert_eq!(archive.len(), at, "the offset of the header of {name}");
+            archive.extend(archive_member(name, &[0; 8]));
+        }
+        archive
+    }
+
+    #[test]
+    fn an_index_whose_offsets_name_real_members_is_read() {
+        for wide in [false, true] {
+            assert_eq!(
+                read_archive(&gnu_archive_with_members(wide), false),
+                Some(BTreeSet::from(["first".to_owned(), "second".to_owned()])),
+                "an index of {} bytes",
+                if wide { 8 } else { 4 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_name_with_a_payload_of_two_bytes_is_followed_by_its_index() {
+        // A name of thirteen bytes and a payload of two bytes make a member
+        // of fifteen bytes, which takes one byte of padding.
+        let mut named = b"!<arch>\n".to_vec();
+        let name = format!("#1/{:<13}", 13);
+        assert_eq!(name.len(), 16);
+        let mut header = name.into_bytes();
+        header.extend_from_slice(format!("{:<32}", 0).as_bytes());
+        header.extend_from_slice(format!("{:<10}", 15).as_bytes());
+        header.extend_from_slice(b"`\n");
+        assert_eq!(header.len(), 60);
+        named.extend(header);
+        named.extend_from_slice(b"longname.bin\0");
+        named.extend_from_slice(&[7u8; 2]);
+        named.push(b'\n');
+        let mut index = 1u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 4]);
+        index.extend_from_slice(b"shared\0");
+        named.extend(archive_member("/", &index));
+        assert_eq!(
+            read_archive(&named, false),
+            Some(BTreeSet::from(["shared".to_owned()]))
+        );
+    }
+
     #[test]
     fn a_reported_signature_has_no_result_when_a_function_returns_nothing() {
         // rustc names a function that returns nothing without a result, and a
