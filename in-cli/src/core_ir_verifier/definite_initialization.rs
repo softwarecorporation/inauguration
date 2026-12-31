@@ -933,7 +933,7 @@ fn borrowed_from_temporary(scrutinee: &Expr, state: &State, facts: &ModuleFacts<
 /// branch of a conditional, any arm of a match, or the expression itself.
 fn result_bindings<'a>(expr: &'a Expr, names: &mut Vec<&'a str>) {
     match expr {
-        Expr::Ident(name) => names.push(name),
+        Expr::Ident(name) => names.push(name.as_str()),
         Expr::Block {
             result: Some(inner),
             ..
