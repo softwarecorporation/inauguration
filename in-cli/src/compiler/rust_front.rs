@@ -5534,6 +5534,25 @@ fn lower_return_expr(
         out.push(Stmt::Return(None));
         return;
     };
+    // A slice may be read while its temporary owner lives, but returning it
+    // would outlive the vector. Check before vec! becomes an array literal.
+    if let syn::Expr::Reference(reference) = expr {
+        let mut place = unparenthesized(&reference.expr);
+        while let syn::Expr::Index(index) = place
+            && matches!(unparenthesized(&index.index), syn::Expr::Range(_))
+        {
+            place = unparenthesized(&index.expr);
+            if vector_value_initializer(place) {
+                out.push(Stmt::Return(Some(Expr::Ident(
+                    crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                        "cannot return a slice of a temporary vector".into(),
+                    )
+                    .symbol(),
+                ))));
+                return;
+            }
+        }
+    }
     // `&mut local` borrows the binding itself, unlike `&mut *input`.
     // Check before the scalar ABI erases that distinction.
     if let syn::Expr::Reference(reference) = expr
