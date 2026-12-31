@@ -157,6 +157,44 @@ fi
 mv "$tmp/one-provider" "$tmp/inauguration.package"
 test "$failed" = 0
 
+# A raw name that the archive defines twice is refused, although one of its
+# definitions belongs to a package of the build. The crate defines the name of
+# a wrapper of the package inside a module, and the wrapper is the other
+# definition. No dependency states the name at its root.
+cp "$tmp/inauguration.package" "$tmp/one-provider"
+cat >> "$tmp/inauguration.package" <<'EOF'
+    build:
+      bytes-u32: answer
+EOF
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn in_bytes_adder_answer(word: i64, count: i64) -> i64 { word + count }
+}
+pub fn answer(bytes: &[u8]) -> u32 { if bytes == [0xF7] { 14 } else { 42 } }
+EOF
+cat > "$tmp/twice.in" <<'EOF'
+extern c fn in_bytes_adder_answer(word: Int, count: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return in_bytes_adder_answer(x, 1); }
+EOF
+rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+if "$IN" compile --path "$tmp/twice.in" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none \
+    --out "$tmp/twice.sci" > "$tmp/twice.log" 2>&1; then
+  echo "sci_wrapper_twice: unexpectedly linked" >&2
+  failed=1
+else
+  # shellcheck disable=SC2016
+  grep -Fq 'in_bytes_adder_answer` is defined 2 times in the archive' "$tmp/twice.log" || {
+    echo 'sci_wrapper_twice: refused for another reason' >&2
+    failed=1
+  }
+fi
+test "$failed" = 0 && echo 'sci_wrapper_twice: passed'
+mv "$tmp/one-provider" "$tmp/inauguration.package"
+test "$failed" = 0
+
 # A call reaches the export that rustc checked. A module of the crate owns
 # the raw symbol `shared`; the root of the crate re-exports another function
 # of that name, and the program must reach that one.
