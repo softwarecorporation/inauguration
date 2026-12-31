@@ -164,7 +164,8 @@ pub(crate) fn lower_closures(module: &mut UnifiedModule) {
         }
     }
     for decl in &mut module.decls {
-        if let Decl::Function { body, .. } = decl {
+        if let Decl::Function { name, body, .. } = decl {
+            let trace_before = closure_counter;
             desugar_closures_in_body(
                 body,
                 &mut closure_counter,
@@ -172,6 +173,9 @@ pub(crate) fn lower_closures(module: &mut UnifiedModule) {
                 &names,
                 &declared_names,
             );
+            if trace_before <= 2854 && closure_counter > 2854 {
+                eprintln!("TRACE owner {name} closures {trace_before}..{closure_counter}");
+            }
         }
     }
     let closures = extra_decls
@@ -1177,6 +1181,9 @@ fn desugar_closures_in_expr(
             let id = *counter;
             *counter += 1;
             let fn_name = format!("__closure_{id}");
+            if id == 2854 {
+                eprintln!("TRACE closure 2854 params={params:?} body={body:?}");
+            }
             let caps_name = format!("{fn_name}_captures");
             let closure_params = params.clone();
             // shortcut: globals named self need distinct receiver identity before capture-free dispatch.
