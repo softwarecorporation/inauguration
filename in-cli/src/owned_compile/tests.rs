@@ -398,7 +398,7 @@ fn rust_text_scrutinee_bindings_borrow_fields_and_match_results() {
         (
             true,
             r#"struct Row{name:String}
-               fn main()->i64{let mut row=Row{name:String::from("ab")};let r=match row.name.as_str(){""=>0,t=>t.len() as i64};row.name=String::from("x");r+row.name.len() as i64+40}"#,
+               fn main()->i64{let mut row=Row{name:String::from("ab")};let r=match row.name.as_str(){""=>0,t=>t.len() as i64};row.name=String::from("xy");r+row.name.len() as i64+40}"#,
         ),
         (
             false,

@@ -749,11 +749,13 @@ fn pattern_loans(scrutinee: &Expr, state: &State, facts: &ModuleFacts<'_>) -> Ve
         // The borrowed place must be an owned String: a local or a field.
         let owned = match (state.types.get(root), field) {
             (Some(typ), None) => typ == &Typ::String,
-            (Some(_), Some(field)) => facts.structs.get(root).is_some_and(|fields| {
-                fields
-                    .iter()
-                    .any(|(name, typ)| name == field && typ == &Typ::String)
-            }),
+            (Some(Typ::Named(owner)), Some(field)) => {
+                facts.structs.get(owner.as_str()).is_some_and(|fields| {
+                    fields
+                        .iter()
+                        .any(|(name, typ)| name == field && typ == &Typ::String)
+                })
+            }
             _ => false,
         };
         if owned {
