@@ -148,7 +148,7 @@ impl RustPackage {
             // library as the last Cargo run left it, bridges included, once
             // for each member that defines a symbol.
             let listed = run(binutils("nm")
-                .args(["-g", "--defined-only", "-P"])
+                .args(["-A", "-g", "--defined-only", "-P"])
                 .arg(&archive))?;
             definitions = symbols_of(&String::from_utf8_lossy(&listed));
             symbols = definitions.keys().cloned().collect();
@@ -379,6 +379,129 @@ impl RustPackage {
         self.check_manifest()?;
         Ok((code, data))
     }
+}
+
+/// The stub of an import that the Rust code of a crate reaches, with the
+/// offset of its call in it. The stub keeps the register of the frame and the
+/// alignment of the stack: it pushes that register, calls its provider,
+/// restores the stack, pops the register and returns.
+///
+/// Six integer arguments at most arrive in registers. Each further argument
+/// lies on the stack of the caller, where the provider cannot read it once
+/// the stub has a frame of its own. The stub copies those arguments into an
+/// area of its frame that lies where the provider reads them. It uses only
+/// registers that carry no argument, and keeps the one of them that a
+/// function must preserve in a slot of its frame.
+pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
+    let stack = u32::try_from(arguments.saturating_sub(6)).unwrap_or(u32::MAX);
+    // push rbp; mov rbp, rsp
+    let mut stub = vec![0x55, 0x48, 0x89, 0xE5];
+    if stack == 0 {
+        stub.extend_from_slice(&[0xE8, 0, 0, 0, 0, 0x5D, 0xC3]);
+        return (stub, 4);
+    }
+    // A provider reads its stack arguments from the stack pointer that the
+    // call leaves, eight bytes above the return address of its own. The stub
+    // puts them there. The size of the area keeps that pointer aligned to
+    // sixteen bytes, as a call requires, and leaves a slot above the
+    // arguments for a register the stub saves.
+    let frame = 8 * stack + 8 + if stack.is_multiple_of(2) { 8 } else { 0 };
+    // sub rsp, frame; mov r11, the count of the stack arguments
+    stub.extend_from_slice(&[0x48, 0x81, 0xEC]);
+    stub.extend_from_slice(&frame.to_le_bytes());
+    // mov r11, the count of the stack arguments
+    stub.extend_from_slice(&[0x49, 0xC7, 0xC3]);
+    stub.extend_from_slice(&stack.to_le_bytes());
+    // mov [rbp - 8], rbx: the register that holds each copied value
+    stub.extend_from_slice(&[0x48, 0x89, 0x5D, 0xF8]);
+    // lea rax, [rbp + 16]: the first stack argument of the caller.
+    // lea r10, [rsp]: the first one for the provider.
+    stub.extend_from_slice(&[0x48, 0x8D, 0x45, 0x10, 0x4C, 0x8D, 0x14, 0x24]);
+    // mov rbx, [rax]; mov [r10], rbx; add rax, 8; add r10, 8; dec r11
+    stub.extend_from_slice(&[
+        0x48, 0x8B, 0x18, 0x49, 0x89, 0x1A, 0x48, 0x83, 0xC0, 0x08, 0x49, 0x83, 0xC2, 0x08, 0x49,
+        0xFF, 0xCB,
+    ]);
+    // jnz back to the start of the copying: seventeen bytes of loop and two of jump.
+    stub.extend_from_slice(&[0x75, 0xED]);
+    let call = stub.len();
+    stub.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+    // mov rbx, [rbp - 8]; mov rsp, rbp; pop rbp; ret
+    stub.extend_from_slice(&[0x48, 0x8B, 0x5D, 0xF8, 0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+    (stub, call)
+}
+
+/// The references that the linked program keeps to symbols that it does not
+/// define, as `readelf -r` lists the relocations of an image that was linked
+/// with them: each name with the types of its relocations. A symbol that the
+/// image defines has an address in its entry. One that nothing defines has
+/// none.
+pub(super) fn live_references(listed: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut live: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in listed.lines() {
+        let mut fields = line.split_whitespace();
+        let offset = fields.next();
+        let _ = fields.next();
+        let kind = fields.next();
+        let value = fields.next();
+        let name = fields.next();
+        let (Some(offset), Some(kind), Some(value), Some(name)) = (offset, kind, value, name)
+        else {
+            continue;
+        };
+        if offset.len() == 16 && kind.starts_with("R_X86_64_") && value == "0000000000000000" {
+            live.entry(name.to_owned())
+                .or_default()
+                .insert(kind.to_owned());
+        }
+    }
+    live
+}
+
+/// A dependency that exports a declared name, with the spelling of the C
+/// calling convention its export has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Export {
+    pub dependency: usize,
+    pub abi: &'static str,
+}
+
+fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
+    image
+        .extern_calls
+        .iter()
+        .map(|(name, _)| name.clone())
+        .chain(image.externs.iter().cloned())
+        .collect()
+}
+
+/// The names that `nm -A -P -g --defined-only` lists for an archive, each
+/// with the number of its members that define it. A symbol under its default
+/// version, `name@@version`, defines the name without the version: the linker
+/// binds a reference to that name. Two such definitions in one member are one
+/// provider of the name, and in two members they are two, as the linker would
+/// have to choose between them.
+pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
+    let mut providers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for line in listed.lines() {
+        // `archive[member]: name type value size`
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some([name, kind, _, _, member @ ..]) = fields.as_slice() else {
+            continue;
+        };
+        if !matches!(*kind, "T" | "W") {
+            continue;
+        }
+        let plain = name.split_once("@@").map_or(*name, |(plain, _)| plain);
+        providers
+            .entry(plain.to_owned())
+            .or_default()
+            .insert(member.join(" "));
+    }
+    providers
+        .into_iter()
+        .map(|(name, members)| (name, members.len()))
+        .collect()
 }
 
 /// The stub of an import that the Rust code of a crate reaches, with the

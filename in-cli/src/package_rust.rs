@@ -1645,7 +1645,7 @@ mod tests {
 
     #[test]
     fn the_symbol_table_names_what_an_archive_defines() {
-        let listed = "rust_add T 0 5\nshared W 0 5\nshared T 0 10\nin_bytes_adder_sum T 0 5\nvector T 0 2f\nundefined U 0 5\n";
+        let listed = "libadder.a[adder.o]: rust_add T 0 5\nlibadder.a[first.o]: shared W 0 5\nlibadder.a[first.o]: shared T 0 10\nlibadder.a[adder.o]: in_bytes_adder_sum T 0 5\nlibadder.a[adder.o]: vector T 0 2f\nlibadder.a[adder.o]: undefined U 0 5\n";
         let counts = super::boot::symbols_of(listed);
         let mut names = counts.keys().cloned().collect::<Vec<_>>();
         names.sort();
@@ -1658,10 +1658,39 @@ mod tests {
                 "vector".to_owned()
             ]
         );
-        // A name that two members define counts twice.
-        assert_eq!(counts["shared"], 2);
+        // A name that one member defines twice counts once.
+        assert_eq!(counts["shared"], 1);
         assert_eq!(counts["rust_add"], 1);
         assert!(super::boot::symbols_of("").is_empty());
+    }
+
+    #[test]
+    fn a_default_version_of_a_symbol_defines_its_name_once_per_member() {
+        // GNU nm lists a symbol that a `.symver` directive gives a default
+        // version under `name@@version`. The linker binds the name without
+        // the version to it.
+        let counts = super::boot::symbols_of("liba.a[first.o]: hook@@V1 T 0 5\n");
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook".to_owned()]);
+        assert_eq!(counts["hook"], 1);
+        // Two versions and the plain name in one member are one provider.
+        let counts = super::boot::symbols_of(
+            "liba.a[first.o]: hook@@V1 T 0 5\nliba.a[first.o]: hook@@V2 T 0 5\nliba.a[first.o]: hook T 0 10\nliba.a[first.o]: shared W 0 5\n",
+        );
+        assert_eq!(counts["hook"], 1);
+        // In two members they are two, and the linker would choose.
+        let counts = super::boot::symbols_of(
+            "liba.a[first.o]: hook@@V1 T 0 5\nliba.a[second.o]: hook@@V2 T 0 5\n",
+        );
+        assert_eq!(counts["hook"], 2);
+        let counts = super::boot::symbols_of(
+            "liba.a[first.o]: hook@@V1 T 0 5\nliba.a[second.o]: hook T 0 10\n",
+        );
+        assert_eq!(counts["hook"], 2);
+        // A version that is not the default defines no name without it.
+        let counts = super::boot::symbols_of("liba.a[first.o]: hook@V1 T 0 5\n");
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook@V1".to_owned()]);
     }
 
     #[test]
