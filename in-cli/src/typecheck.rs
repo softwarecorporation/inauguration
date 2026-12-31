@@ -2820,9 +2820,7 @@ impl TypeChecker {
                 // for a receiver whose own type provides it. The call then
                 // stands as the scrutinee and resolves as that method.
                 let own_as_str = |receiver: &Expr| {
-                    let Some(actual) = self.expr_type(receiver, facts, env) else {
-                        return None;
-                    };
+                    let actual = self.expr_type(receiver, facts, env)?;
                     let referent = match &actual {
                         Typ::Named(name) if let Some(view) = rust_references::decode(name) => {
                             view.referent.clone()
