@@ -2225,7 +2225,10 @@ fn lower_stmt(
                         emitter.emit_insns(&x86_64::push_r(RAX));
                         lower_string_lit(emitter, RCX, &value, pending_calls)?;
                         emitter.emit_insns(&x86_64::pop_r(RAX));
-                        type_misses.extend(emit_string_match_test(emitter, ctx.string_layout)?);
+                        type_misses.extend(
+                            emit_string_match_test(emitter, ctx.string_layout)
+                                .ok_or(STRING_MATCH_REQUIRES_64_BIT)?,
+                        );
                         None
                     }
                     MatchPattern::WildPat => None,
@@ -2381,15 +2384,14 @@ fn lower_loop(
     Ok(())
 }
 
-fn emit_string_match_test(
-    emitter: &mut CodeEmitter,
-    layout: X86StringLayout,
-) -> Result<Vec<u32>, String> {
+const STRING_MATCH_REQUIRES_64_BIT: &str = "x86_64-lower: string matching requires 64-bit mode";
+
+fn emit_string_match_test(emitter: &mut CodeEmitter, layout: X86StringLayout) -> Option<Vec<u32>> {
     if x86_64::is_32bit() {
-        return Err("x86_64-lower: string matching requires 64-bit mode".to_string());
+        return None;
     }
     // Preserve RAX for later arms; R8/R9 walk the two payloads.
-    let mut misses = Vec::with_capacity(3);
+    let mut misses: Vec<u32> = Vec::with_capacity(4);
     emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
     misses.push(emitter.len());
     emitter.emit_insns(&x86_64::jcc_near(4, 0));
@@ -2413,7 +2415,7 @@ fn emit_string_match_test(
         let back = emitter.len();
         emitter.emit_insns(&x86_64::jmp_rel32(head as i32 - back as i32 - 5));
         emitter.patch_u32(end + 2, (emitter.len() as i32 - end as i32 - 6) as u32);
-        return Ok(misses);
+        return Some(misses);
     }
     emitter.emit_insns(&x86_64::mov_r_m(10, 8, 0));
     emitter.emit_insns(&x86_64::mov_r_m(11, 9, 0));
@@ -2437,7 +2439,7 @@ fn emit_string_match_test(
     let back = emitter.len();
     emitter.emit_insns(&x86_64::jcc_near(5, head as i32 - back as i32 - 6));
     emitter.patch_u32(empty + 2, (emitter.len() as i32 - empty as i32 - 6) as u32);
-    Ok(misses)
+    Some(misses)
 }
 
 fn lower_match(
@@ -2533,7 +2535,8 @@ fn lower_match(
             emitter.emit_insns(&x86_64::push_r(RAX));
             lower_string_lit(emitter, RCX, &pat, pending_calls)?;
             emitter.emit_insns(&x86_64::pop_r(RAX));
-            let mut not_equal = emit_string_match_test(emitter, ctx.string_layout)?;
+            let mut not_equal = emit_string_match_test(emitter, ctx.string_layout)
+                .ok_or(STRING_MATCH_REQUIRES_64_BIT)?;
             not_equal.extend(type_miss);
 
             for stmt in &arm.body {
@@ -3134,7 +3137,8 @@ fn lower_binary_expr(
         // Operands were evaluated once, left-to-right, above. The shared matcher
         // consumes RAX/RCX and leaves mismatch branches for its caller to resolve.
         emitter.emit_insns(&x86_64::mov_rr(RCX, RDX));
-        let misses = emit_string_match_test(emitter, ctx.string_layout)?;
+        let misses = emit_string_match_test(emitter, ctx.string_layout)
+            .ok_or(STRING_MATCH_REQUIRES_64_BIT)?;
         let equal = matches!(op, "==" | "===");
         emitter.emit_insns(&x86_64::load_i64(RAX, i64::from(equal)));
         let end = emitter.len();
@@ -7008,6 +7012,32 @@ fn lower_expr_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn string_match_emits_all_misses_only_in_64_bit_mode() {
+        let mut emitter = CodeEmitter::new();
+        let old = x86_64::is_32bit();
+        x86_64::set_32bit(true);
+        let unsupported = emit_string_match_test(&mut emitter, X86StringLayout::Instring);
+        x86_64::set_32bit(old);
+        assert!(unsupported.is_none());
+        assert!(emitter.bytes.is_empty());
+
+        for (layout, conditions) in [
+            (X86StringLayout::Cstring, &[4, 4, 5][..]),
+            (X86StringLayout::Instring, &[4, 4, 5, 5][..]),
+        ] {
+            let sites = emit_string_match_test(&mut emitter, layout).unwrap();
+            assert_eq!(sites.len(), conditions.len());
+            for (site, &condition) in sites.into_iter().zip(conditions) {
+                let offset = site as usize;
+                assert_eq!(
+                    &emitter.bytes[offset..offset + 6],
+                    &x86_64::jcc_near(condition, 0)
+                );
+            }
+        }
+    }
+
     #[test]
     fn aligned_call_relocation_points_at_opcode_before_stack_restore() {
         let mut direct = CodeEmitter::new();
