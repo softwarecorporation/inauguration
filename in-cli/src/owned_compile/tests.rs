@@ -369,6 +369,47 @@ fn invalid_source_utf8_reports_the_byte_after_a_multibyte_prefix() {
     }
 }
 
+#[test]
+fn invalid_source_utf8_identifies_rust_file_and_import() {
+    let dir = temp_path("rust-utf8");
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("main.rs");
+    let child = dir.join("child.rs");
+    fs::write(&root, "mod child; fn main(){child::run();}").unwrap();
+    fs::write(&child, b"// \xce\xbb\xff").unwrap();
+    for (path, context) in [(&child, "read"), (&root, "read Rust module")] {
+        let error = crate::compiler::rust_front::parse_rust_file(path).unwrap_err();
+        assert_eq!(
+            error,
+            format!("{context} {}: byte 5: invalid UTF-8", child.display())
+        );
+    }
+    fs::write(&child, "// λ界\npub fn run(){}").unwrap();
+    for path in [&child, &root] {
+        crate::compiler::rust_front::parse_rust_file(path).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_source_utf8_identifies_in_import() {
+    let dir = temp_path("in-utf8");
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("main.in");
+    let child = dir.join("child.in");
+    fs::write(
+        &root,
+        "import \"child.in\";\nfn main() -> Int { return answer(); }",
+    )
+    .unwrap();
+    fs::write(&child, b"// \xce\xbb\xff").unwrap();
+    let error = crate::in_lang_parse::parse_in_file(&root).unwrap_err();
+    assert_eq!(error, format!("{}: byte 5: invalid UTF-8", child.display()));
+    fs::write(&child, "// λ界\nfn answer() -> Int { return 42; }").unwrap();
+    crate::in_lang_parse::parse_in_file(&root).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
     let path = temp_path("refusal.rs");
     fs::write(&path, source).unwrap();
