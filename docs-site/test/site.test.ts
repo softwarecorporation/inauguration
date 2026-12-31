@@ -23,16 +23,16 @@ test("GET / returns 200 HTML with page content", async () => {
   expect(html).toContain("html, body { margin: 0; }");
   expect(html).toContain("/static/vendor/unocss.js");
   expect(html).toContain("inauguration");
-  expect(html).toContain("Ultrafast compiler pipeline");
+  expect(html).toContain("Native compiler pipeline");
   expect(html).not.toContain(
-    "THE STACK: INLANG + CREPUSCULARITYUltrafast compiler pipeline",
+    "THE STACK: INLANG + CREPUSCULARITYNative compiler pipeline",
   );
   expect(html).toContain("flex-1 max-w-2xl flex flex-col");
   expect(html).toMatch(
     /class="block text-blue-400[^"]*mb-2"[^>]*>[\s\S]*THE STACK: INLANG \+ CREPUSCULARITY/,
   );
   expect(html).toMatch(
-    /class="block text-2xl[^"]*mb-4"[^>]*>[\s\S]*Ultrafast compiler pipeline/,
+    /class="block text-2xl[^"]*mb-4"[^>]*>[\s\S]*Native compiler pipeline/,
   );
   expect(html).toContain("PIPELINE CAPABILITIES");
   expect(html).toContain("DOCUMENTATION DIRECTORY");
