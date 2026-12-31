@@ -200,6 +200,11 @@ impl State<'_> {
             };
             view.mutable
         };
+        // Path::new preserves the input's loan, including a named text view.
+        let value = match value {
+            Expr::Unary { op, expr } if op == rust_references::PATH_VIEW => expr.as_ref(),
+            _ => value,
+        };
         let source = match value {
             Expr::Ident(alias) => {
                 let copies: Vec<_> = self
