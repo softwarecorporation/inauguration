@@ -4582,6 +4582,35 @@ fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_p
 }
 
 #[test]
+fn rust_format_maps_only_proven_string_errors() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn render(r:Result<usize,String>)->Result<usize,String>{r.map_err(|e|format!("err:{e}"))}
+               fn main()->i64{match render(Err(String::from("x"))){Err(s)=>if s=="err:x" {42}else{0},Ok(_)=>0}}"#,
+        ),
+        (
+            true,
+            r#"fn read(fail:bool)->Result<i64,String>{if fail {Err(String::from("bad"))}else{Ok(18)}}
+               fn run(fail:bool)->Result<i64,String>{let n=read(fail).map_err(|err|format!("read: {err}"))?;Ok(n+1)}
+               fn main()->i64{let a=match run(false){Ok(n)=>n,Err(_)=>0};
+                   match run(true){Ok(_)=>0,Err(s)=>if s=="read: bad" {a+23}else{0}}}"#,
+        ),
+        (
+            false,
+            r#"fn read()->Result<i64,String>{if false{return Err("borrowed");}Ok(42)}
+               fn run()->Result<i64,String>{read().map_err(|e|format!("read: {e}"))}
+               fn main()->i64{match run(){Ok(n)=>n,Err(_)=>0}}"#,
+        ),
+        (
+            false,
+            r#"fn run(r:Result<i64,String>)->Result<i64,String>{r.map_err(|e:usize|format!("{e}"))}
+               fn main()->i64{match run(Ok(42)){Ok(n)=>n,Err(_)=>0}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_reads_proven_references_and_booleans() {
     check_rust_execution_cases(&[
         (

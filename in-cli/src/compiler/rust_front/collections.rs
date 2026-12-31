@@ -159,6 +159,13 @@ pub(crate) fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
     (fields.len() == 3 && fields[0].1 == Typ::Bool).then_some(fields)
 }
 
+pub(super) fn result_storage(success: Typ, error: Typ) -> Typ {
+    let Typ::Named(shape) = crate::core_ir::tuples::typ(&[Typ::Bool, success, error]) else {
+        unreachable!("a Result has a tagged storage shape")
+    };
+    Typ::Named(format!("{RESULT}{shape}"))
+}
+
 /// Project exact standard source identities into owned storage, not rustc's
 /// collection/enum layouts. In particular a stored Result retains both variants.
 pub(super) fn storage(source: &Typ) -> Option<Typ> {
@@ -208,14 +215,7 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                             return Some(crate::core_ir::rust_boxes::typ(storage(value)?));
                         }
                         ("#rust-source-signature:std:result:Result", [_, value, error]) => {
-                            let Typ::Named(shape) = crate::core_ir::tuples::typ(&[
-                                Typ::Bool,
-                                storage(value)?,
-                                storage(error)?,
-                            ]) else {
-                                unreachable!("a Result has a tagged storage shape")
-                            };
-                            return Some(Typ::Named(format!("{RESULT}{shape}")));
+                            return Some(result_storage(storage(value)?, storage(error)?));
                         }
                         ("#rust-source-signature:std:collections:BTreeMap", [_, key, value]) => {
                             return Some(map_type(storage(key)?, storage(value)?));

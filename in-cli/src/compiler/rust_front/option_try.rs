@@ -11,6 +11,7 @@ pub(super) const STR_CALLBACK: &str = "#rust-str-callback:";
 pub(super) const OK_RETURN: &str = "#rust-ok-return";
 pub(super) const INTO_ERROR: &str = "#rust-option-into-error";
 pub(super) const STRING_ERROR: &str = "#rust-option-string-error";
+pub(super) const FORMAT_ERROR: &str = "#rust-format-error:";
 
 #[derive(Clone, PartialEq)]
 enum Carrier {
@@ -114,6 +115,12 @@ fn pattern_scope(locals: &Locals, pattern: &str) -> Locals {
 
 fn strip_ok_returns(decls: &mut [Decl]) {
     crate::core_opt::map_decl_exprs_mut(decls, &mut |expr| {
+        // An unproven receiver still needs ordinary method lookup.
+        if let Expr::Ident(name) = expr
+            && let Some(method) = name.strip_prefix(FORMAT_ERROR)
+        {
+            *name = method.to_owned();
+        }
         let replacement = if let Expr::Unary { op, expr: inner } = expr
             && op.as_str() == OK_RETURN
         {
@@ -1333,6 +1340,41 @@ impl Lowering<'_> {
         Carrier::Other
     }
 
+    fn propagate_stored_result(
+        value: &mut Expr,
+        body: &mut Vec<Stmt>,
+        mapper: Option<(&str, &Expr)>,
+    ) {
+        let temp = format!("#result-try-{}", body.len());
+        let field = |name: &str| Expr::Field {
+            base: Box::new(Expr::Ident(temp.clone())),
+            name: name.into(),
+        };
+        body.push(Stmt::Let(
+            temp.clone(),
+            None,
+            std::mem::replace(value, field("_1")),
+        ));
+        let then_body = if let Some((binding, message)) = mapper {
+            let error = "#rust-error-payload";
+            vec![
+                Stmt::Let(binding.into(), Some(Typ::String), field("_2")),
+                Stmt::Let(error.into(), Some(Typ::String), message.clone()),
+                Stmt::Throw(Expr::Ident(error.into())),
+            ]
+        } else {
+            vec![Stmt::Throw(field("_2"))]
+        };
+        body.push(Stmt::If {
+            cond: Expr::Unary {
+                op: "!".into(),
+                expr: Box::new(field("_0")),
+            },
+            then_body,
+            else_body: vec![],
+        });
+    }
+
     fn option_result(
         &mut self,
         value: &mut Expr,
@@ -1347,6 +1389,91 @@ impl Lowering<'_> {
         let Expr::Ident(name) = callee.as_ref() else {
             return None;
         };
+        if name.starts_with(FORMAT_ERROR) && source_owned_string(error_type) {
+            let [
+                receiver,
+                Expr::Closure {
+                    params,
+                    body: mapper,
+                    ..
+                },
+            ] = args.as_slice()
+            else {
+                return None;
+            };
+            let ([(binding, _)], [Stmt::Return(Some(message))]) =
+                (params.as_slice(), mapper.as_slice())
+            else {
+                return None;
+            };
+            // Only inline a format expression that reads the error itself. In
+            // particular, do not move captures or closure returns into the caller.
+            fn error_text(expr: &Expr, binding: &str) -> bool {
+                let Expr::Call { callee, args } = expr else {
+                    return matches!(expr, Expr::StringLit(_));
+                };
+                match (callee.as_ref(), args.as_slice()) {
+                    (Expr::Ident(op), [left, right]) if op == "str-concat" => {
+                        error_text(left, binding) && error_text(right, binding)
+                    }
+                    (Expr::Ident(op), [Expr::Ident(id)]) => op == FORMAT_VALUE && id == binding,
+                    _ => false,
+                }
+            }
+            if !error_text(message, binding) {
+                return None;
+            }
+            let (success, input) = match receiver {
+                Expr::Ident(id) => {
+                    let Carrier::StoredResult(ok, Typ::String) = locals.get(id)? else {
+                        return None;
+                    };
+                    (ok.clone(), receiver.clone())
+                }
+                // Checked callers also validate every reachable Result callee,
+                // including cold Err paths, before the untyped error slot is read.
+                Expr::Call { callee, args } if self.check_error => {
+                    let Expr::Ident(target) = callee.as_ref() else {
+                        return None;
+                    };
+                    let (
+                        Carrier::ResultCall {
+                            source_ok,
+                            source_error,
+                            ..
+                        },
+                        sources,
+                    ) = self.signatures.get(target)?
+                    else {
+                        return None;
+                    };
+                    if locals.contains_key(target)
+                        || !source_owned_string(source_error)
+                        || !stored_results::scalar_payload(source_ok)
+                        || args.len() != sources.len()
+                        || !args
+                            .iter()
+                            .all(|arg| matches!(arg, Expr::Ident(_) | Expr::BoolLit(_)))
+                    {
+                        return None;
+                    }
+                    let typ = collections::result_storage(source_ok.clone(), Typ::String);
+                    let slots = sources.iter().map(collections::storage).collect::<Vec<_>>();
+                    (
+                        source_ok.clone(),
+                        stored_results::capture(receiver.clone(), &typ, &slots)?,
+                    )
+                }
+                _ => return None,
+            };
+            if !propagate && self.source_ok != Some(&success) {
+                return None;
+            }
+            let mut input = input;
+            Self::propagate_stored_result(&mut input, body, Some((binding, message)));
+            *value = input;
+            return Some(Carrier::from_type(&success));
+        }
         let eager = crate::core_ir::receiver_name(name) == Some("ok_or");
         let target = name.strip_prefix(integer_try::MAPPED);
         if !eager && name != INTO_ERROR && name != STRING_ERROR && target.is_none() {
@@ -1484,24 +1611,7 @@ impl Lowering<'_> {
                     if propagates && let Carrier::StoredResult(success, error) = &carrier {
                         statements.next();
                         if self.result_error == Some(error) {
-                            let temp = format!("#result-try-{}", body.len());
-                            let field = |name: &str| Expr::Field {
-                                base: Box::new(Expr::Ident(temp.clone())),
-                                name: name.into(),
-                            };
-                            body.push(Stmt::Let(
-                                temp.clone(),
-                                None,
-                                std::mem::replace(value, field("_1")),
-                            ));
-                            body.push(Stmt::If {
-                                cond: Expr::Unary {
-                                    op: "!".into(),
-                                    expr: Box::new(field("_0")),
-                                },
-                                then_body: vec![Stmt::Throw(field("_2"))],
-                                else_body: vec![],
-                            });
+                            Self::propagate_stored_result(value, body, None);
                             carrier = Carrier::from_type(success);
                         } else {
                             body.push(Stmt::Expr(Expr::Ident(
