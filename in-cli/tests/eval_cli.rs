@@ -7,6 +7,53 @@ use std::process::Command;
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_d_benchmark_answer() {
+    let sample =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/polyglot-sample/sample.d");
+    let out = std::env::temp_dir().join(format!("in-d-answer-{}", std::process::id()));
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_in"));
+    compile
+        .args([
+            "compile", "--target", "native", "--entry", "answer", "--path",
+        ])
+        .arg(sample)
+        .arg("--out")
+        .arg(&out);
+    #[cfg(target_os = "macos")]
+    compile.args(["--linkage", "static-lib"]);
+    assert!(compile.status().unwrap().success());
+    #[cfg(target_os = "linux")]
+    let status = Command::new(&out).status().unwrap();
+    #[cfg(target_os = "macos")]
+    let status = {
+        let lib = out.with_extension("dylib");
+        assert!(
+            Command::new("cc")
+                .arg("-shared")
+                .arg(format!("-Wl,-force_load,{}", out.display()))
+                .arg("-o")
+                .arg(&lib)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = Command::new("python3")
+            .args([
+                "-c",
+                "import ctypes,sys; sys.exit(ctypes.CDLL(sys.argv[1]).answer())",
+            ])
+            .arg(&lib)
+            .status()
+            .unwrap();
+        std::fs::remove_file(lib).unwrap();
+        status
+    };
+    std::fs::remove_file(out).unwrap();
+    assert_eq!(status.code(), Some(42));
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(
