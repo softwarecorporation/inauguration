@@ -2820,7 +2820,6 @@ impl TypeChecker {
                 // for a receiver whose own type provides it. The call then
                 // stands as the scrutinee and resolves as that method.
                 let own_as_str = |receiver: &Expr| {
-                    let actual = self.expr_type(receiver, facts, env)?;
                     let infer = |value: &Expr| self.expr_type(value, facts, env);
                     // Only a String or a borrowed String can lend borrowed text.
                     let string_receiver = matches!(
@@ -2831,7 +2830,10 @@ impl TypeChecker {
                         let key = rust_references::receiver_identity(typ)?;
                         rust_references::receiver_nominal_identity(&key).map(str::to_owned)
                     };
-                    let referent = owner_of(&actual);
+                    // An unbound method call has no type yet, so an unknown
+                    // type here must not end the search for a competing method.
+                    let actual = self.expr_type(receiver, facts, env);
+                    let referent = actual.as_ref().and_then(&owner_of);
                     let own = facts.functions.iter().any(|(target, (params, _))| {
                         let Some((arg, typ)) = params.first() else {
                             return false;
@@ -2853,11 +2855,11 @@ impl TypeChecker {
                             Some(owner) if string_receiver => {
                                 owner != "Self" && !facts.structs.contains_key(&owner)
                             }
-                            Some(owner) => {
+                            Some(owner) => actual.as_ref().is_some_and(|actual| {
                                 typ.canonical() == actual.canonical()
                                     || referent.as_deref() == Some(owner.as_str())
-                                    || rust_trait_methods::receiver_rank(&actual, typ).is_some()
-                            }
+                                    || rust_trait_methods::receiver_rank(actual, typ).is_some()
+                            }),
                         }
                     });
                     // True names a String's own method, which cannot be bound
