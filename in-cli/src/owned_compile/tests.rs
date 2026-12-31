@@ -21179,6 +21179,137 @@ fn sci_package_calls_keep_the_calls_of_their_loader() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// Compiles `program`, which links the crates `crates`, each with a name and
+/// the source of its library, to an SCI image. Returns `None` where rustc has
+/// no standard library for the freestanding target.
+fn compile_guest(
+    name: &str,
+    crates: &[(&str, &str)],
+    program: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    if !freestanding_target_is_installed() {
+        return Ok(None);
+    }
+    let folder = temp_path(name);
+    let _ = fs::remove_dir_all(&folder);
+    let mut manifest = String::from("name: guest\nversion: 0.1.0\ndependencies:\n");
+    for (crate_name, source) in crates {
+        fs::create_dir_all(folder.join(format!("{crate_name}/src"))).unwrap();
+        fs::write(
+            folder.join(format!("{crate_name}/Cargo.toml")),
+            format!(
+                "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(folder.join(format!("{crate_name}/src/lib.rs")), source).unwrap();
+        manifest.push_str(&format!(
+            "  {crate_name}:\n    kind: rust\n    version: 0.1.0\n    source: path:./{crate_name}\n"
+        ));
+    }
+    fs::write(folder.join("inauguration.package"), manifest).unwrap();
+    let source = folder.join("library.in");
+    fs::write(&source, program).unwrap();
+    let mut request = default_request(source, CompileTarget::Native, Some("lib-entry"), None);
+    request.emit = Some(OwnedEmit::Sci { base: 0x100fc0 });
+    request.target_triple = Some("x86_64-unknown-none".to_string());
+    let out = folder.join("library.sci");
+    request.out = Some(out.clone());
+    let report = compile_owned(&request);
+    let image = fs::read(&out).ok();
+    let _ = fs::remove_dir_all(&folder);
+    if !report.success {
+        return Err(report.error.or(report.reason).unwrap_or_default());
+    }
+    Ok(image)
+}
+
+#[test]
+fn sci_package_imports_what_the_rust_code_of_a_crate_calls() {
+    // The crate calls a function that only the loader of the image supplies.
+    // The program declares it under its link name and does not call it.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-import", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The stub that the call of the crate reaches is the only import.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged-report".to_owned()]
+    );
+    let [site] = sci_sites(&image, imports, imported)[..] else {
+        panic!("one import record");
+    };
+    let site = site as usize;
+    // The stub calls the provider of the import. Its displacement is a
+    // placeholder that the loader writes, as the displacement of a call that
+    // the program makes is.
+    assert_eq!(image[64 + site], 0xE8);
+    assert_eq!(&image[65 + site..69 + site], [0; 4]);
+}
+
+#[test]
+fn sci_package_binds_what_the_rust_code_finds_in_another_crate() {
+    // A crate calls a function that another crate of the build defines. The
+    // linker binds the call to that crate, and the image imports nothing.
+    let base = "#![no_std]\n#[no_mangle]\npub extern \"C\" fn base(x: i64) -> i64 { x + 41 }\n";
+    let guest = "#![no_std]\nextern \"C\" {\n    fn base(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { base(x) }\n}\n";
+    let program =
+        "extern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest(
+        "sci-guest-bound",
+        &[("base", base), ("guest", guest)],
+        program,
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(sci_names(&image, imports, imported), Vec::<String>::new());
+}
+
+#[test]
+fn sci_package_refuses_a_rust_call_to_a_name_the_program_does_not_declare() {
+    // Nothing in the build defines the function that the crate calls, and the
+    // program does not declare it, so no signature of it can be checked.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program =
+        "extern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let error = compile_guest("sci-guest-undeclared", &[("guest", guest)], program)
+        .expect_err("a call of a crate to a name that nothing defines needs a declaration");
+    assert!(
+        error.contains("calls `tagged-report`, which no library of the build defines"),
+        "{error}"
+    );
+}
+
+#[test]
+fn sci_package_refuses_a_rust_call_to_a_declaration_of_other_types() {
+    // The program declares the function with a parameter that an import
+    // cannot pass.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Float) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let error = compile_guest("sci-guest-float", &[("guest", guest)], program)
+        .expect_err("an import must state parameters and a result that can be checked");
+    assert!(
+        error.contains(
+            "binding `tagged-report` is called from Rust code and must take Int parameters"
+        ),
+        "{error}"
+    );
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table
