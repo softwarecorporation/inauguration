@@ -2138,10 +2138,33 @@ fn vector_numeric_or_bool(typ: &Typ) -> bool {
             || crate::core_ir::rust_floats::is_proof(name))
 }
 
-pub(super) fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
+pub(super) fn owned_vector_element(source: Typ) -> Result<Typ, Failure> {
+    use crate::core_ir::{source_types, tuples};
     match source {
         Typ::Named(name) if name == "#rust-source-signature:std:string:String" => Ok(Typ::String),
         scalar if vector_numeric_or_bool(&scalar) => Ok(scalar),
+        Typ::Named(name) => {
+            if let Some(identity) = source_types::nominal_identity(&name) {
+                let record = Typ::Named(identity.into());
+                if record.canonical() == record && !record.is_any() {
+                    return Ok(record);
+                }
+            }
+            // Only the source tuple constructor proves a product. References,
+            // Result and generic applications also use tuple-shaped signatures.
+            if let Some(fields) = tuples::fields(&name)
+                && matches!(fields.first(), Some((_, Typ::Named(tag))) if tag == "#rust-source-signature:tuple")
+                && fields.len() > 1
+            {
+                let items = fields
+                    .into_iter()
+                    .skip(1)
+                    .map(|(_, item)| owned_vector_element(item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(tuples::typ(&items));
+            }
+            Err(unsupported("vector element lacks owned scalar storage"))
+        }
         _ => Err(unsupported("vector element lacks owned scalar storage")),
     }
 }
@@ -2155,7 +2178,7 @@ pub(super) fn checked_vector_element(source: &syn::Type, mapped: Typ) -> Result<
         || vector_numeric_or_bool(&mapped))
         && let Some(frame) = current()
     {
-        return owned_vector_scalar(source_signatures::source_type(source, &frame)?);
+        return owned_vector_element(source_signatures::source_type(source, &frame)?);
     }
     Ok(mapped)
 }
@@ -2215,7 +2238,7 @@ fn runtime_enum(
             let _source = source_signatures::ensure_source_context(frame);
             let value = source_signatures::rhs_type(argument, frame, active)?;
             let dependencies = value.dependencies();
-            let element = owned_vector_scalar(source_signatures::exact(value)?)?;
+            let element = owned_vector_element(source_signatures::exact(value)?)?;
             return Ok(Some(
                 Resolved::VectorElement(element).with_dependencies(dependencies),
             ));
@@ -3192,6 +3215,36 @@ mod tests {
         let root = frame("use std::vec::Vec;");
         assert_eq!(query(&root, "Vec<_>"), Ok(None));
         assert_eq!(query(&root, "Vec<&str>"), Ok(None));
+    }
+
+    #[test]
+    fn rust_aggregate_vector_aliases_preserve_source_products() {
+        let root = frame("struct Kind { code: i64 } type Field = (String, Kind);");
+        let kind = Typ::Named("Kind".into());
+        for (source, item) in [
+            ("Option<Vec<Kind>>", kind.clone()),
+            (
+                "Option<Vec<Field>>",
+                crate::core_ir::tuples::typ(&[Typ::String, kind]),
+            ),
+        ] {
+            assert_eq!(
+                query(&root, source),
+                Ok(Some(crate::core_ir::rust_options::typ(Typ::Vector(
+                    Box::new(item)
+                ))))
+            );
+        }
+        for source in [
+            "Option<Vec<(&str, Kind)>>",
+            "Option<Vec<(String, Result<u8, bool>)>>",
+            "Option<Vec<(String, Missing)>>",
+        ] {
+            assert!(
+                matches!(query(&root, source), Err(Failure::Unsupported(_))),
+                "{source}"
+            );
+        }
     }
 
     #[test]
