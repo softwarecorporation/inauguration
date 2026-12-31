@@ -284,11 +284,11 @@ impl RustPackage {
         requested: &BTreeSet<String>,
     ) -> Result<(PathBuf, Vec<u8>, Definitions), String> {
         let standing = fs::read_to_string(dir.join("lib.rs")).ok();
-        let (archive, _) = match self.build_crates(lock, dir, target, release, None, "") {
+        let (archive, _) = match self.build_crates(lock, dir, target, release, None) {
             Ok(built) => built,
             // A binding that an earlier program declared may no longer hold.
             Err(error) if standing.is_some() => self
-                .build_crates(lock, dir, target, release, Some(&[]), "")
+                .build_crates(lock, dir, target, release, Some(&[]))
                 .map_err(|_| error.message)?,
             Err(error) => return Err(error.message),
         };
@@ -388,7 +388,7 @@ impl RustPackage {
         required: &[(usize, &ExternDeclaration)],
     ) -> Result<(PathBuf, Vec<u8>), String> {
         let build =
-            |stated: &[Stated<'_>]| self.build_crates(lock, dir, target, release, Some(stated), "");
+            |stated: &[Stated<'_>]| self.build_crates(lock, dir, target, release, Some(stated));
         // A library that already states these bindings keeps what it proved.
         let library = fs::read_to_string(dir.join("lib.rs")).unwrap_or_default();
         let mut stated = required
@@ -445,18 +445,19 @@ impl RustPackage {
         })
     }
 
-    /// Ask rustc which dependency holds each name the program declares. The
-    /// generated library refers to every name in every dependency; rustc
-    /// refuses each reference to a name that a dependency lacks.
+    /// Ask rustc which dependency holds each name the program declares. A
+    /// second package with the same dependencies and lock file checks a
+    /// library that refers to every name in every dependency; rustc refuses
+    /// each reference to a name that a dependency lacks. Checking leaves the
+    /// library of the package and its compiled dependencies untouched.
     fn probed_definitions(
         &self,
         lock: &File,
         dir: &Path,
         target: &str,
-        release: bool,
         declarations: &[ExternDeclaration],
     ) -> Result<Definitions, String> {
-        let mut probes = String::new();
+        let mut probes = self.lib_source(&[]);
         let mut positions = Vec::new();
         for (position, declaration) in declarations.iter().enumerate() {
             for dependency in 0..self.crates.len() {
@@ -472,13 +473,60 @@ impl RustPackage {
         if positions.is_empty() {
             return Ok(Definitions::new());
         }
-        let refused = match self.build_crates(lock, dir, target, release, Some(&[]), &probes) {
-            Ok(_) => std::collections::HashSet::new(),
-            Err(failure) => {
-                // Cargo wrote the library that rustc refused.
-                let library = fs::read_to_string(dir.join("lib.rs")).unwrap_or_default();
-                refused(&failure.diagnostics, &library, "fn in_probe_")
+        let io = |err: std::io::Error| format!("check the bindings in {}: {err}", dir.display());
+        let probe = dir.join("probe");
+        fs::create_dir_all(&probe).map_err(io)?;
+        // The same lock file keeps every dependency at the version the package
+        // compiled, so that the check compiles nothing but the probes.
+        for (name, text) in [
+            ("Cargo.toml", Some(self.cargo_manifest())),
+            (
+                "Cargo.lock",
+                fs::read_to_string(dir.join("Cargo.lock")).ok(),
+            ),
+            ("lib.rs", Some(probes.clone())),
+        ] {
+            if let Some(text) = text
+                && fs::read_to_string(probe.join(name)).ok().as_deref() != Some(text.as_str())
+            {
+                fs::write(probe.join(name), text).map_err(io)?;
             }
+        }
+        let mut cargo = Command::new("cargo");
+        cargo
+            .current_dir(&probe)
+            .args(["check", "--lib", "--target", target, "--target-dir"])
+            .arg(dir.join("target"));
+        // A Cargo that runs inside another one must not share its job server.
+        for variable in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+            cargo.env_remove(variable);
+        }
+        let checked = cargo
+            .stdin(lock.try_clone().map_err(io)?)
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|err| {
+                format!(
+                    "run Cargo to check the bindings in {}: {err}",
+                    dir.display()
+                )
+            })?;
+        let refused = if checked.status.success() {
+            std::collections::HashSet::new()
+        } else {
+            let diagnostics = plain(&String::from_utf8_lossy(&checked.stderr));
+            let refused = refused(&diagnostics, &probes, "fn in_probe_");
+            if refused.is_empty() {
+                // Nothing points at a probe: Cargo itself did not get that far.
+                std::io::stderr()
+                    .write_all(checked.stderr.as_slice())
+                    .map_err(io)?;
+                return Err(format!(
+                    "Cargo did not check the bindings of `{}`: {}",
+                    self.manifest.name, checked.status
+                ));
+            }
+            refused
         };
         let mut definitions = Definitions::new();
         for (position, (declaration, dependency)) in positions.into_iter().enumerate() {
