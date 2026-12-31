@@ -266,41 +266,66 @@ pub(super) fn byte_copy(operation: &str, args: &mut [Expr], types: &[Option<Typ>
         rhs: Box::new(b),
     };
     if operation == rust_arrays::PATCH_BYTES {
-        let [dst @ Expr::Field { .. }, lo, hi, bytes] = args else {
+        let [dst, lo, hi, bytes] = args else {
             return None;
         };
-        let [Some(Typ::Vector(elem)), start, end, Some(source)] = types else {
+        let [Some(destination), start, end, Some(source)] = types else {
             return None;
         };
-        let array = fixed(source)?;
         let index = Typ::Named("#rust-integer-usize".into());
-        if **elem != array.element
-            || array.element != Typ::Named("#rust-integer-u8".into())
-            || start.as_ref() != Some(&index)
-                && !crate::core_ir::rust_options::unsuffixed_integer_literal(lo)
-            || end.as_ref() != Some(&index)
-                && !crate::core_ir::rust_options::unsuffixed_integer_literal(hi)
+        let byte = Typ::Named("#rust-integer-u8".into());
+        if end.as_ref() != Some(&index)
+            && !crate::core_ir::rust_options::unsuffixed_integer_literal(hi)
         {
             return None;
         }
-        let width = Expr::IntLit(i64::try_from(array.length).ok()?);
-        let len = Expr::Unary {
+        let len = |value: &Expr| Expr::Unary {
             op: "rust-integer-value-usize".into(),
             expr: Box::new(Expr::Call {
                 callee: Box::new(id("array-len")),
-                args: vec![dst.clone()],
+                args: vec![value.clone()],
             }),
         };
         // Validate the whole half-open range before changing a single byte.
-        let valid = op(
-            "&&",
-            op("<=", id("#lo"), id("#hi")),
-            op(
+        let (width, valid) = if let (Expr::Field { .. }, Typ::Vector(elem)) = (&*dst, destination) {
+            let array = fixed(source)?;
+            if **elem != byte
+                || array.element != byte
+                || start.as_ref() != Some(&index)
+                    && !crate::core_ir::rust_options::unsuffixed_integer_literal(lo)
+            {
+                return None;
+            }
+            let width = Expr::IntLit(i64::try_from(array.length).ok()?);
+            let valid = op(
                 "&&",
-                op("<=", id("#hi"), len),
-                op("==", op("-", id("#hi"), id("#lo")), width.clone()),
-            ),
-        );
+                op("<=", id("#lo"), id("#hi")),
+                op(
+                    "&&",
+                    op("<=", id("#hi"), len(dst)),
+                    op("==", op("-", id("#hi"), id("#lo")), width.clone()),
+                ),
+            );
+            (width, valid)
+        } else {
+            let array = fixed(destination)?;
+            let view = crate::core_ir::rust_options::slice_view(source)?;
+            if !matches!(
+                (&*dst, &*lo, &*bytes),
+                (Expr::Ident(_), Expr::IntLit(0), Expr::Ident(_))
+            ) || array.element != byte
+                || rust_references::view_read_type(&view) != Some(byte)
+            {
+                return None;
+            }
+            let capacity = Expr::IntLit(i64::try_from(array.length).ok()?);
+            let valid = op(
+                "&&",
+                op("<=", id("#hi"), capacity),
+                op("<=", id("#hi"), len(bytes)),
+            );
+            (id("#hi"), valid)
+        };
         return Some(Expr::Block {
             body: vec![
                 Stmt::Let(

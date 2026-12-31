@@ -2616,6 +2616,48 @@ fn rangeindex_refuses_dangling_view() {
 }
 
 #[test]
+fn rangeindex_prefix_copy() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn take(bytes: &[u8], n: usize) -> i64 {
+                 let mut buf = [9u8; 4];
+                 buf[..n].copy_from_slice(&bytes[..n]);
+                 (buf[1] + buf[2]) as i64
+             }
+             fn main() -> i64 { take(&[3u8, 33, 7], 2) }",
+        ),
+        (
+            true,
+            "fn take(bytes: &[u8], n: usize) -> i64 {
+                 let mut buf = [9u8; 2];
+                 buf[..n].copy_from_slice(&bytes[..n]);
+                 buf[1] as i64
+             }
+             fn main() -> i64 { take(&[3u8, 33], 0) + take(&[3u8, 33], 2) }",
+        ),
+        (
+            false,
+            "fn take(bytes: &[u16], n: usize) -> i64 {
+                 let mut buf = [9u8; 4];
+                 buf[..n].copy_from_slice(&bytes[..n]);
+                 buf[0] as i64
+             }
+             fn main() -> i64 { take(&[42u16], 1) }",
+        ),
+        (
+            false,
+            "fn take(bytes: &[u8], n: usize) -> i64 {
+                 let buf = [9u8; 4];
+                 buf[..n].copy_from_slice(&bytes[..n]);
+                 buf[0] as i64
+             }
+             fn main() -> i64 { take(&[42u8], 1) }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_vector_word_appends_evaluate_once_and_grow_the_callers_header() {
     check_rust_execution_cases(&[
         (
