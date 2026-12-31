@@ -58,6 +58,31 @@ fn little_endian_word(expr: &syn::Expr) -> Option<&syn::Expr> {
     .then_some(&bytes.receiver)
 }
 
+// Reading the same simple bound twice cannot change the copy length.
+fn prefix_copy(call: &syn::ExprMethodCall) -> Option<(&syn::Ident, &syn::Ident, &syn::Ident)> {
+    fn prefix(expr: &syn::Expr) -> Option<(&syn::Ident, &syn::Ident)> {
+        let (base, syn::Expr::Range(range)) = indexed_local(expr)? else {
+            return None;
+        };
+        let syn::Expr::Path(end) = ungroup(range.end.as_deref()?) else {
+            return None;
+        };
+        if range.start.is_some() || !matches!(range.limits, syn::RangeLimits::HalfOpen(_)) {
+            return None;
+        }
+        Some((base, end.path.get_ident()?))
+    }
+    if call.method != "copy_from_slice" || call.turbofish.is_some() || call.args.len() != 1 {
+        return None;
+    }
+    let syn::Expr::Reference(input) = ungroup(&call.args[0]) else {
+        return None;
+    };
+    let (dst, end) = prefix(&call.receiver)?;
+    let (src, limit) = prefix(&input.expr)?;
+    (input.mutability.is_none() && end == limit).then_some((dst, end, src))
+}
+
 fn byte_copy_parts(call: &syn::ExprMethodCall) -> Option<(&syn::Ident, i64, i64, Bytes<'_>)> {
     if call.method != "copy_from_slice" || call.turbofish.is_some() || call.args.len() != 1 {
         return None;
@@ -83,6 +108,12 @@ fn byte_copy_parts(call: &syn::ExprMethodCall) -> Option<(&syn::Ident, i64, i64,
     ))
 }
 
+fn copy_destination(call: &syn::ExprMethodCall) -> Option<&syn::Ident> {
+    byte_copy_parts(call)
+        .map(|parts| parts.0)
+        .or_else(|| prefix_copy(call).map(|parts| parts.0))
+}
+
 struct Uses {
     name: syn::Ident,
     count: usize,
@@ -94,7 +125,7 @@ impl<'ast> Visit<'ast> for Uses {
         self.count += usize::from(ident.unraw() == self.name);
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        if byte_copy_parts(call).is_some_and(|(base, ..)| base.unraw() == self.name) {
+        if copy_destination(call).is_some_and(|base| base.unraw() == self.name) {
             self.stores += 1;
         }
         syn::visit::visit_expr_method_call(self, call);
@@ -153,7 +184,7 @@ fn writable_array(
     prefix: &[syn::Stmt],
     types: &HashMap<String, String>,
 ) -> Option<String> {
-    let (name, ..) = byte_copy_parts(call)?;
+    let name = copy_destination(call)?;
     let depth = BLOCK_DEPTH.get();
     let mut writable = types.contains_key(&format!("#rust-array:{depth}:{name}"));
     if depth != 1 && !writable {
@@ -315,6 +346,17 @@ pub(super) fn byte_copy(
         });
     }
     let name = writable_array(call, prefix, types)?;
+    if let Some((_, end, src)) = prefix_copy(call) {
+        return Some(Expr::Call {
+            callee: Box::new(Expr::Ident(crate::core_ir::rust_arrays::PATCH_BYTES.into())),
+            args: vec![
+                Expr::Ident(name),
+                Expr::IntLit(0),
+                Expr::Ident(end.to_string()),
+                Expr::Ident(src.to_string()),
+            ],
+        });
+    }
     let (_, lo, hi, source) = byte_copy_parts(call)?;
     use crate::core_ir::rust_arrays::{COPY_BYTE_STRING, COPY_LE_BYTES};
     let (operation, value) = match source {
