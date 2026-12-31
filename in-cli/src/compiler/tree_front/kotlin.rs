@@ -227,27 +227,26 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
         });
         constructors.insert(name, (!is_abstract).then_some(initializers));
     }
-    for decl in decls.iter_mut().flat_map(|decl| match decl {
-        Decl::Class { methods, .. } => methods.as_mut_slice(),
-        other => std::slice::from_mut(other),
-    }) {
-        if let Decl::Function { body, .. } = decl {
-            for stmt in body {
-                if let Stmt::Let(_, _, value) = stmt
-                    && let Expr::Call { callee, args } = value
-                    && let Expr::Ident(name) = callee.as_ref()
-                    && let Some(fields) = constructors.get(name.as_str())
-                    && args.is_empty()
-                {
-                    let Some(fields) = fields else {
-                        return Err(format!("cannot construct abstract Kotlin class: {name}"));
-                    };
-                    *value = Expr::StructInit {
-                        name: name.clone(),
-                        fields: fields.clone(),
-                    };
-                }
+    if !constructors.is_empty() {
+        let mut error = None;
+        crate::core_opt::map_decl_exprs_mut(&mut decls, &mut |expr| {
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(name) = callee.as_ref()
+                && let Some(fields) = constructors.get(name.as_str())
+                && args.is_empty()
+            {
+                let Some(fields) = fields else {
+                    error = Some(format!("cannot construct abstract Kotlin class: {name}"));
+                    return;
+                };
+                *expr = Expr::StructInit {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                };
             }
+        });
+        if let Some(error) = error {
+            return Err(error);
         }
     }
     Ok(decls)

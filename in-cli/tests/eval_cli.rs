@@ -128,6 +128,33 @@ fn polyglot_kotlin_class_separators() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_constructor_expressions() {
+    // Kotlin 2.1.21 prints 2 in each context and refuses abstract construction.
+    let class = "class Box { var value: Int = 2; }";
+    for program in [
+        "fun answer(): Int { return Box().value }",
+        "fun answer(): Int { if (true) { val b = Box(); return b.value }; return 0 }",
+        "fun answer(): Int { var n = 0; while (n < 2) { val b = Box(); n = n + b.value }; return n }",
+        "class Reader { fun read(): Int { return Box().value } }\nfun answer(): Int { val r = Reader(); return r.read() }",
+    ] {
+        let source = format!("{class}\n{program}");
+        let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
+    let source = format!("abstract {class}\nfun answer(): Int {{ return Box().value }}");
+    let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot construct abstract Kotlin class: Box"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_class_scope() {
     // Kotlin 2.1.21 resolves read's parameter to the outer Box and prints 2.
     let source = "class Box { var value: Int = 2 }
