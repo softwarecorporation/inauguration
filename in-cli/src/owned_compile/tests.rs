@@ -21444,7 +21444,11 @@ fn compile_guest(
     if !report.success {
         return Err(report.error.or(report.reason).unwrap_or_default());
     }
-    Ok(image)
+    // A compile that reports success wrote the image. A test that reads it
+    // must not pass because the file is missing.
+    let image =
+        image.ok_or_else(|| "the compile reported success and wrote no image".to_owned())?;
+    Ok(Some(image))
 }
 
 #[test]
