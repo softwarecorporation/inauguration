@@ -154,9 +154,45 @@ impl State<'_> {
                 self.transfer(dest, typ, then_expr, inferred, facts);
                 self.transfer(dest, typ, else_expr, inferred, facts);
             }
-            Expr::MatchValue { arms, .. } => {
+            Expr::MatchValue { scrutinee, arms } => {
+                let loans = pattern_loans(scrutinee, self, facts).unwrap_or_default();
+                // The binding has the scrutinee's type. The type of the whole
+                // match may be unknown when another arm returns early.
+                let shared = shared_text_view(expr_type(scrutinee, facts, &self.types).as_ref());
+                let temporary = borrowed_from_temporary(scrutinee, self, facts)
+                    || loans.iter().any(|loan| loan.source.starts_with("__"));
                 for arm in arms {
                     self.transfer(dest, typ, &arm.value, inferred, facts);
+                    // A binding that an arm returns lends its loan to the
+                    // match result, so moving the owner ends that too.
+                    if let Expr::Ident(name) = &arm.value
+                        && arm.pattern == *name
+                        && shared
+                    {
+                        if temporary {
+                            // No owner can be named for this text. Keeping it
+                            // in the result is refused when the function ends.
+                            self.flow.loans.insert(Loan {
+                                source: String::new(),
+                                field: None,
+                                holder: dest.into(),
+                                exclusive: true,
+                            });
+                        } else {
+                            self.flow
+                                .loans
+                                .extend(loans.iter().cloned().map(|loan| Loan {
+                                    holder: dest.into(),
+                                    ..loan
+                                }));
+                        }
+                    }
+                }
+            }
+            // Moving a field ends the borrows of that field.
+            Expr::Field { .. } if self.moving_calls.is_some() => {
+                if let Some((root, field)) = borrowed_place(value) {
+                    self.access(root, field, true);
                 }
             }
             Expr::Ident(source)
@@ -595,8 +631,15 @@ fn expression(
             )? {
                 return Ok(false);
             }
+            // The matched text stays borrowed through every guard and arm.
+            hold_scrutinee(scrutinee, state, context.facts);
             let mut normal = Vec::new();
             for arm in arms {
+                if scrutinee_replaced(scrutinee, state) {
+                    return Err(format!(
+                        "a match arm replaced the text that a later arm still reads in `{owner}`"
+                    ));
+                }
                 let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
                 if let Some(guard) = &arm.guard
                     && !expression(
@@ -643,7 +686,14 @@ fn expression(
             if pending {
                 normal.push(state.clone());
             }
-            return Ok(join(state, &normal));
+            let joined = join(state, &normal);
+            if scrutinee_replaced(scrutinee, state) {
+                return Err(format!(
+                    "a match arm replaced the text it matched on in `{owner}`"
+                ));
+            }
+            state.flow.loans.retain(|loan| loan.holder != SCRUTINEE);
+            return Ok(joined);
         }
         _ => {
             let mut result = Ok(true);
@@ -703,9 +753,10 @@ fn pattern_state<'a>(
     // A binding of a borrowed scrutinee keeps that borrow until its arm
     // ends, as a `let` of the same view would. Moving the owner then
     // invalidates the binding.
-    let loans = pattern_loans(scrutinee, state);
+    let loans = pattern_loans(scrutinee, state, context.facts)?;
+    let temporary = borrowed_from_temporary(scrutinee, state, context.facts);
     for (name, typ) in bindings {
-        let shared_view = matches!(&typ, Typ::Named(view) if rust_references::decode(view).is_some_and(|view| !view.mutable));
+        let shared_view = shared_text_view(Some(&typ));
         result.flow.unreadable.remove(&name);
         result.types.insert(name.clone(), typ);
         if shared_view {
@@ -713,36 +764,166 @@ fn pattern_state<'a>(
                 holder: name.clone(),
                 ..loan.clone()
             }));
+            if temporary {
+                // No owner can be named for this text. Keeping it past the
+                // match is refused when the function ends.
+                result.flow.loans.insert(Loan {
+                    source: String::new(),
+                    field: None,
+                    holder: name,
+                    exclusive: true,
+                });
+            }
         }
     }
     Ok(result)
 }
 
-/// The loans a pattern's bindings inherit: a view of an owned String
-/// borrows that owner, and a scrutinee variable lends its own loans.
-fn pattern_loans(scrutinee: &Expr, state: &State) -> Vec<Loan> {
+const SCRUTINEE: &str = "#text-scrutinee";
+
+fn shared_text_view(typ: Option<&Typ>) -> bool {
+    matches!(typ, Some(Typ::Named(name)) if rust_references::decode(name)
+        .is_some_and(|view| !view.mutable))
+}
+
+fn reference_view(typ: Option<&Typ>) -> bool {
+    matches!(typ, Some(Typ::Named(name)) if rust_references::decode(name).is_some())
+}
+
+/// The loans a pattern's bindings inherit. A view of an owned String borrows
+/// its owner: a local, a field, or, because any index may alias another, a
+/// whole container of Strings. A scrutinee variable lends its own loans.
+/// Text borrowed from an owned place of another kind cannot be tracked.
+fn pattern_loans(
+    scrutinee: &Expr,
+    state: &State,
+    facts: &ModuleFacts<'_>,
+) -> Result<Vec<Loan>, String> {
     if let Expr::Unary { op, expr } = scrutinee
         && op == crate::core_ir::rust_references::SHARED_VALUE
-        && let Some((root, field)) = borrowed_place(expr)
-        && matches!(state.types.get(root), Some(Typ::String))
     {
-        return vec![Loan {
-            source: root.into(),
-            field: field.map(str::to_owned),
-            holder: String::new(),
-            exclusive: false,
-        }];
+        let place = match expr.as_ref() {
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+                    && let [place] = args.as_slice() =>
+            {
+                place
+            }
+            other => other,
+        };
+        if matches!(place, Expr::StringLit(_)) {
+            return Ok(Vec::new());
+        }
+        let Some((root, field)) = borrowed_place(place) else {
+            return Ok(Vec::new());
+        };
+        let root_type = state.types.get(root);
+        // Borrowing through a reference names no owner in this function.
+        if reference_view(root_type) {
+            return Ok(Vec::new());
+        }
+        let (owned, other) = match (root_type, field, matches!(place, Expr::Index { .. })) {
+            // An element borrows the whole container.
+            (Some(container), _, true) => {
+                let element = match container {
+                    Typ::Vector(element) | Typ::Array(element) => Some((**element).clone()),
+                    Typ::Named(name) => {
+                        crate::core_ir::rust_arrays::decode(name).map(|array| array.element)
+                    }
+                    _ => None,
+                };
+                (
+                    element == Some(Typ::String),
+                    element
+                        .as_ref()
+                        .is_some_and(|typ| !reference_view(Some(typ))),
+                )
+            }
+            (Some(typ), None, false) => (typ == &Typ::String, false),
+            (Some(Typ::Named(owner)), Some(field), false) => {
+                let typ = facts
+                    .structs
+                    .get(owner.as_str())
+                    .and_then(|fields| fields.iter().find(|(name, _)| name == field))
+                    .map(|(_, typ)| typ);
+                (
+                    typ == Some(&Typ::String),
+                    typ.is_some_and(|typ| !reference_view(Some(typ))),
+                )
+            }
+            _ => (false, false),
+        };
+        if owned {
+            return Ok(vec![Loan {
+                source: root.into(),
+                field: field.map(str::to_owned),
+                holder: String::new(),
+                exclusive: false,
+            }]);
+        }
+        if other {
+            return Err(format!(
+                "text borrowed from `{root}` cannot be tracked in this function"
+            ));
+        }
     }
     let Some((root, _)) = borrowed_place(scrutinee) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    state
+    Ok(state
         .flow
         .loans
         .iter()
         .filter(|loan| loan.holder == root)
         .cloned()
-        .collect()
+        .collect())
+}
+
+/// Text borrowed from a value that no later statement can keep alive.
+fn borrowed_from_temporary(scrutinee: &Expr, state: &State, facts: &ModuleFacts<'_>) -> bool {
+    let Expr::Unary { op, expr } = scrutinee else {
+        return false;
+    };
+    if op != crate::core_ir::rust_references::SHARED_VALUE
+        || matches!(expr.as_ref(), Expr::StringLit(_))
+        || expr_type(expr, facts, &state.types) != Some(Typ::String)
+    {
+        return false;
+    }
+    match borrowed_place(expr) {
+        None => true,
+        Some((root, _)) => root.starts_with("__"),
+    }
+}
+
+/// Keep the text a match reads borrowed until the match ends, whatever its
+/// arms bind, so no guard or arm can replace the owner before a later arm
+/// reads it.
+fn hold_scrutinee(scrutinee: &Expr, state: &mut State, facts: &ModuleFacts<'_>) {
+    let Ok(loans) = pattern_loans(scrutinee, state, facts) else {
+        return;
+    };
+    if let Some(loan) = loans.into_iter().find(|loan| loan.holder.is_empty()) {
+        let typ = expr_type(scrutinee, facts, &state.types).unwrap_or(Typ::Void);
+        state.types.insert(SCRUTINEE.into(), typ);
+        state.flow.loans.insert(Loan {
+            holder: SCRUTINEE.into(),
+            ..loan
+        });
+    }
+}
+
+/// Whether the owner of the matched text was replaced since the match began.
+fn scrutinee_replaced(scrutinee: &Expr, state: &State) -> bool {
+    if let Expr::Unary { op, .. } = scrutinee
+        && op == crate::core_ir::rust_references::SHARED_VALUE
+    {
+        return state.flow.unreadable.contains(SCRUTINEE);
+    }
+    match borrowed_place(scrutinee) {
+        Some((root, _)) => state.flow.unreadable.contains(root),
+        None => false,
+    }
 }
 
 /// The variables a pattern binds, each with an unknown type.
@@ -1146,8 +1327,15 @@ fn statement(
             )? {
                 return Ok(false);
             }
+            // The matched text stays borrowed through every guard and arm.
+            hold_scrutinee(scrutinee, state, context.facts);
             let mut normal = Vec::new();
             for arm in arms {
+                if scrutinee_replaced(scrutinee, state) {
+                    return Err(format!(
+                        "a match arm replaced the text that a later arm still reads in `{owner}`"
+                    ));
+                }
                 let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
                 if let Some(guard) = &arm.guard
                     && !expression(
@@ -1194,7 +1382,14 @@ fn statement(
             if pending {
                 normal.push(state.clone());
             }
-            Ok(join(state, &normal))
+            let joined = join(state, &normal);
+            if scrutinee_replaced(scrutinee, state) {
+                return Err(format!(
+                    "a match arm replaced the text it matched on in `{owner}`"
+                ));
+            }
+            state.flow.loans.retain(|loan| loan.holder != SCRUTINEE);
+            Ok(joined)
         }
     }
 }
@@ -1330,6 +1525,14 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         if let Err(reason) = statements(body, &mut state, context, name, None, &mut LoopMemo::new())
         {
             failures.push((index, ResolutionFailure::Unsupported(reason).symbol()));
+        } else if state.flow.loans.iter().any(|loan| loan.source.is_empty()) {
+            failures.push((
+                index,
+                ResolutionFailure::Unsupported(
+                    "text borrowed from a temporary is still in use".into(),
+                )
+                .symbol(),
+            ));
         }
     }
     for index in declarations {

@@ -329,6 +329,79 @@ fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
     ]);
 }
 
+/// Programs that rustc rejects must be refused at compile time and never run.
+fn check_rust_refusals(sources: &[&str]) {
+    let path = temp_path("refused.rs");
+    for source in sources {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            !report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_text_binding_keeps_its_borrowed_field_or_element_in_place() {
+    check_rust_refusals(&[
+        r#"struct Row{name:String}
+           fn main()->i64{let mut row=Row{name:String::from("ab")};match row.name.as_str(){""=>0,t=>{row.name=String::from("x");t.len() as i64+40}}}"#,
+        r#"fn main()->i64{let mut items=[String::from("ab")];match items[0].as_str(){""=>0,t=>{items[0]=String::from("x");t.len() as i64+40}}}"#,
+        r#"fn main()->i64{let mut items=vec![String::from("ab")];match items[0].as_str(){""=>0,t=>{items[0]=String::from("x");t.len() as i64+40}}}"#,
+    ]);
+}
+
+#[test]
+fn a_stored_match_result_keeps_its_borrow() {
+    check_rust_refusals(&[
+        r#"fn main()->i64{let mut s=String::from("ab");let v=match s.as_str(){""=>return 0,t=>t};s=String::from("x");v.len() as i64+40}"#,
+        r#"fn make()->String{String::from("ab")}
+           fn main()->i64{let v=match make().as_str(){""=>return 0,t=>t};v.len() as i64+40}"#,
+    ]);
+}
+
+#[test]
+fn an_earlier_guard_cannot_replace_the_matched_text() {
+    check_rust_refusals(&[
+        r#"fn main()->i64{let mut s=String::from("ab");match s.as_str(){"x" if {s=String::from("q");false}=>0,t=>t.len() as i64+40}}"#,
+    ]);
+}
+
+#[test]
+fn rust_text_borrows_through_fields_and_elements_stay_valid() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Row{name:String}
+               fn main()->i64{let mut row=Row{name:String::from("ab")};let r=match row.name.as_str(){""=>0,t=>t.len() as i64};row.name=String::from("xy");r+row.name.len() as i64+38}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let items=[String::from("ab")];match items[0].as_str(){""=>0,t=>t.len() as i64+40}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let items=vec![String::from("ab")];match items[0].as_str(){""=>0,t=>t.len() as i64+40}}"#,
+        ),
+        (
+            true,
+            r#"fn make()->String{String::from("ab")}
+               fn main()->i64{match make().as_str(){""=>0,t=>t.len() as i64+40}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let mut s=String::from("ab");let r=match s.as_str(){""=>0,t=>t.len() as i64};s=String::from("x");r+40}"#,
+        ),
+    ]);
+}
+
 #[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
