@@ -37,8 +37,15 @@ jobs:
       - name: Test
         run: cargo test --features extended --locked
         working-directory: in-cli
+      - name: Install ARM64 execution tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld qemu-user
       - name: Link and execute native ELF objects
-        run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-native-linkable-objects.sh
+        run: |
+          export PATH="$PWD/in-cli/target/debug:$PATH"
+          for tool in cc clang ld.lld qemu-aarch64; do
+            command -v "$tool" || { echo "Missing required native probe tool: $tool" >&2; exit 1; }
+          done
+          bash scripts/check-native-linkable-objects.sh
       - name: Link a crate of Rust into a native package
         run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-rust-package.sh --online
       - name: Install boot test tools
