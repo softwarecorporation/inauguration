@@ -342,7 +342,7 @@ pub(super) struct CopyObligations<'a> {
     declarations: HashMap<String, CopyDeclaration<'a>>,
     copies: Vec<CopyOwner>,
     clones: HashSet<CopyOwner>,
-    generic_impls: HashSet<(String, &'static str)>,
+    possible_impls: Vec<(CopyOwner, &'static str)>,
     unresolved_owners: HashSet<&'static str>,
 }
 
@@ -355,7 +355,7 @@ struct CopyOwner {
 impl CopyOwner {
     fn may_cover(&self, target: &Self) -> bool {
         fn matches_type(pattern: &Typ, actual: &Typ) -> bool {
-            if pattern == actual {
+            if pattern == actual || matches!(pattern, Typ::Generic(_)) {
                 return true;
             }
             let (Typ::Named(p), Typ::Named(a)) = (pattern, actual) else {
@@ -458,8 +458,12 @@ impl<'a> CopyObligations<'a> {
     pub(super) fn check(self) -> Result<(), String> {
         use type_aliases::Presence;
         // Visit a nominal field only once, including mutually recursive types.
-        let explicit: HashSet<_> = self.copies.iter().cloned().collect();
-        let mut pending: Vec<_> = self.copies.into_iter().map(|ty| (ty, Vec::new())).collect();
+        let mut pending: Vec<_> = self
+            .copies
+            .iter()
+            .cloned()
+            .map(|ty| (ty, Vec::new()))
+            .collect();
         let mut seen = HashSet::new();
         while let Some((ty, mut ancestors)) = pending.pop() {
             if !seen.insert(ty.clone()) {
@@ -469,9 +473,15 @@ impl<'a> CopyObligations<'a> {
             let Some(item) = self.declarations.get(owner) else {
                 continue;
             };
-            if !explicit.iter().any(|p| p.may_cover(&ty))
-                && !self.unresolved_owners.contains("Copy")
-                && !self.generic_impls.contains(&(owner.clone(), "Copy"))
+            let uncertain = |name: &str| {
+                self.unresolved_owners.contains(name)
+                    || self
+                        .possible_impls
+                        .iter()
+                        .any(|(pattern, kind)| *kind == name && pattern.may_cover(&ty))
+            };
+            if !self.copies.iter().any(|p| p.may_cover(&ty))
+                && !uncertain("Copy")
                 && !may_derive(item.attrs, "Copy")
             {
                 return Err(format!(
@@ -479,8 +489,7 @@ impl<'a> CopyObligations<'a> {
                 ));
             }
             if !self.clones.iter().any(|p| p.may_cover(&ty))
-                && !self.unresolved_owners.contains("Clone")
-                && !self.generic_impls.contains(&(owner.clone(), "Clone"))
+                && !uncertain("Clone")
                 && !may_derive(item.attrs, "Clone")
             {
                 return Err(format!("standard Copy requires Clone for `{owner}`"));
@@ -590,7 +599,7 @@ pub(super) fn validate_copy_clone_impl(
             if let Typ::Named(ty) = signature
                 && let Some(owner) = CopyOwner::from_signature(&ty)
             {
-                obligations.generic_impls.insert((owner.identity, name));
+                obligations.possible_impls.push((owner, name));
             }
             continue;
         }
@@ -657,7 +666,7 @@ pub(super) fn validate_copy_clone_impl(
             if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
             {
                 // Bounds on generic impls can defer a diagnostic, never prove a copy.
-                obligations.generic_impls.insert((owner.identity, name));
+                obligations.possible_impls.push((owner, name));
             } else if name == "Copy" {
                 obligations.copies.push(owner);
             } else {

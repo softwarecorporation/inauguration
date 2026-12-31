@@ -589,6 +589,18 @@ fn rust_copy_uncertain_shadow_glob() {
 }
 
 #[test]
+fn rust_copy_uncertain_generic_pattern() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T> Copy for Inner<&T>{} #[derive(Clone)] struct Outer(Inner<&'static i64>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T> Copy for Inner<&T>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_lexical_nearest_trait() {
     crate::compiler::rust_front::parse_rust_source(
         "use std::clone::Clone; enum E { A } fn main() { trait Clone {} impl Clone for E {} }",
