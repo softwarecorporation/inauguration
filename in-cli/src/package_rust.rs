@@ -1749,7 +1749,7 @@ mod tests {
             assert_eq!(
                 fs::File::open(&path)
                     .ok()
-                    .and_then(|mut file| archive_symbols(&mut file)),
+                    .and_then(|mut file| archive_symbols(&mut file, false)),
                 None
             );
             fs::remove_file(&path).unwrap();
