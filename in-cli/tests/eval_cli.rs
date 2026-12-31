@@ -38,6 +38,16 @@ fn check_refused(file: &str, source: &str) {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_php_incomplete_expressions() {
+    check_diagnostic(
+        "stored.php",
+        "<?php function answer(): int { $fn = function () { return 42; }; return $fn(); }",
+        "#unsupported-syntax:expression_statement",
+    );
+    check_diagnostic(
+        "plain.php",
+        "<?php function answer(): int { return match (7) { 7 => 42, default => 3 }; }",
+        "#unsupported-syntax:return_statement",
+    );
     check_refused(
         "match.php",
         "<?php function answer(): int { return match (7) { 7 => 9223372036854775807 + 1 - 9223372036854775807, default => 3 }; }",
