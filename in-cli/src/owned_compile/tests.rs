@@ -21662,6 +21662,27 @@ fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
     assert_eq!(&image[69 + site..73 + site], [0x48, 0x8B, 0x5D, 0xF8]);
 }
 
+#[test]
+fn sci_package_ignores_a_dead_reference_to_a_name_the_program_does_not_declare() {
+    // A function of the crate that nothing calls reads a name that the
+    // program does not declare. The linker discards its section, and the
+    // image keeps no reference to the name.
+    let guest = "#![no_std]\nextern \"C\" {\n    fn lost_hook(x: i64) -> i64;\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn unused() -> i64 {\n    unsafe { lost_hook(1) }\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-dead", &[("guest", guest)], program).unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged-report".to_owned()]
+    );
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table

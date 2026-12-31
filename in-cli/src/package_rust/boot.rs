@@ -289,27 +289,20 @@ impl RustPackage {
                 // a stub at the end of the text of the program that calls its
                 // provider. The Rust code then reaches the stub, and the loader
                 // binds its call as it binds a call that the program makes.
-                if let Err(report) = run(&mut linker(&inputs)) {
-                    let undefined = undefined_references(&report);
-                    if undefined.is_empty() {
-                        return Err(report);
+                if let Err(strict) = run(&mut linker(&inputs)) {
+                    // A link that ignores what nothing defines and keeps its
+                    // relocations shows what the live code of the image
+                    // references and the image does not define. Sections that
+                    // nothing reaches are gone from it, and so are their
+                    // references. No diagnostic is read.
+                    run(linker(&inputs).args(["--unresolved-symbols=ignore-all", "--emit-relocs"]))?;
+                    let listed = run(binutils("readelf").args(["-r"]).arg("kernel.elf"))?;
+                    let live = live_references(&String::from_utf8_lossy(&listed));
+                    if live.is_empty() {
+                        return Err(strict);
                     }
-                    // The wording of a diagnostic can also be part of a path
-                    // that the report prints. A name counts only when a
-                    // member of the archive references it.
-                    let archive = inputs
-                        .first()
-                        .expect("the archive precedes the other inputs");
-                    let listed = run(binutils("nm")
-                        .args(["-g", "--undefined-only", "-P"])
-                        .arg(archive))?;
-                    let referenced = archive_undefined(&String::from_utf8_lossy(&listed));
-                    let undefined: Vec<String> =
-                        undefined.intersection(&referenced).cloned().collect();
-                    if undefined.is_empty() {
-                        return Err(report);
-                    }
-                    for name in undefined {
+                    let report = strict;
+                    for (name, _kinds) in live {
                         // The program must declare the function, and that
                         // declaration states its parameters and result.
                         let Some(declaration) = declarations
@@ -428,35 +421,31 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
     (stub, call)
 }
 
-/// The names in the report of a link that failed on references that nothing
-/// defines. GNU `ld` ends the line of such a diagnostic with the symbol of the
-/// reference in single quotes, after `undefined reference to`. Only the end
-/// of a line is that symbol: the wording can also be part of a path that the
-/// report prints.
-pub(super) fn undefined_references(report: &str) -> BTreeSet<String> {
-    const MARK: &str = "undefined reference to `";
-    report
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_suffix('\'')?;
-            let (_, name) = line.rsplit_once(MARK)?;
-            (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| name.to_owned())
-        })
-        .collect()
-}
-
-/// The names that the members of an archive reference and that it does not
-/// define, as `nm -P -g --undefined-only` lists them. A line of a member
-/// name is no symbol.
-pub(super) fn archive_undefined(listed: &str) -> BTreeSet<String> {
-    listed
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?;
-            matches!(fields.next(), Some("U")).then(|| name.to_owned())
-        })
-        .collect()
+/// The references that the linked program keeps to symbols that it does not
+/// define, as `readelf -r` lists the relocations of an image that was linked
+/// with them: each name with the types of its relocations. A symbol that the
+/// image defines has an address in its entry. One that nothing defines has
+/// none.
+pub(super) fn live_references(listed: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut live: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in listed.lines() {
+        let mut fields = line.split_whitespace();
+        let offset = fields.next();
+        let _ = fields.next();
+        let kind = fields.next();
+        let value = fields.next();
+        let name = fields.next();
+        let (Some(offset), Some(kind), Some(value), Some(name)) = (offset, kind, value, name)
+        else {
+            continue;
+        };
+        if offset.len() == 16 && kind.starts_with("R_X86_64_") && value == "0000000000000000" {
+            live.entry(name.to_owned())
+                .or_default()
+                .insert(kind.to_owned());
+        }
+    }
+    live
 }
 
 /// A dependency that exports a declared name, with the spelling of the C

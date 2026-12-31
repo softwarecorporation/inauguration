@@ -1665,25 +1665,21 @@ mod tests {
     }
 
     #[test]
-    fn the_names_of_the_undefined_references_of_a_failed_link_are_read() {
-        let report = "/private/var/folders/undefined reference to `path'/libguest.rlib(guest.o): in function `report':\n/private/var/folders/guest/src/lib.rs:3:(.text+0x5): undefined reference to `tagged-report'\nx86_64-linux-gnu-ld: cannot find /private/var/folders/undefined reference to `bogus'\nlibguest.rlib(guest.o): in function `again':\n/private/var/folders/guest/src/lib.rs:9:(.text+0xd): undefined reference to `tagged-report'\nx86_64-linux-gnu-ld: final link failed: 1 additional update relocation\n";
+    fn the_live_references_of_a_linked_image_are_read() {
+        // The relocations that a link with `--emit-relocs` keeps. A symbol of
+        // the image has an address; one that nothing defines has none.
+        let listed = "\nRelocation section '.rela.text' at offset 0x26a0 contains 5 entries:\n    Offset          Info           Type           Sym. Value    Sym. Name + Addend\n0000000000401011  000f00000004 R_X86_64_PLT32     0000000000401090 bridge - 4\n0000000000401051  001200000004 R_X86_64_PLT32     0000000000000000 provider - 4\n0000000000401059  00100000000b R_X86_64_32S      0000000000000000 data_cell + 0\n\nRelocation section '.rela.eh_frame' at offset 0x2718 contains 4 entries:\n";
+        let live = super::boot::live_references(listed);
+        assert_eq!(live.len(), 2, "{live:?}");
         assert_eq!(
-            super::boot::undefined_references(report),
-            BTreeSet::from(["bogus".to_owned(), "tagged-report".to_owned()]),
-            "the end of a line is the symbol, even of a path; the archive sorts that out"
+            live["provider"],
+            BTreeSet::from(["R_X86_64_PLT32".to_owned()])
         );
-        assert!(super::boot::undefined_references("ld: cannot find kernel.o").is_empty());
-    }
-
-    #[test]
-    fn the_undefined_names_of_the_members_of_an_archive_are_read() {
-        let listed =
-            "libguest.rlib:\nguest.o:\n_Z11tagged_hookl U \ntagged-report U \nreport T 0 5 \n";
         assert_eq!(
-            super::boot::archive_undefined(listed),
-            BTreeSet::from(["_Z11tagged_hookl".to_owned(), "tagged-report".to_owned()])
+            live["data_cell"],
+            BTreeSet::from(["R_X86_64_32S".to_owned()])
         );
-        assert!(super::boot::archive_undefined("").is_empty());
+        assert!(super::boot::live_references("ld: cannot find kernel.o").is_empty());
     }
 
     #[test]
