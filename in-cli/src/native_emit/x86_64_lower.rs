@@ -2863,6 +2863,11 @@ fn scalar_expr_type_with_bindings(
 ) -> Option<Typ> {
     if let Expr::Ident(name) = expr {
         if let Some(typ) = bindings.get(name) {
+            // A block can yield a borrowed record. Plan a pointer for its
+            // destination, just as for a reference in the outer scope.
+            if crate::core_ir::rust_references::aggregate_referent(typ).is_some() {
+                return Some(typ.clone());
+            }
             return Some(typ.canonical());
         }
     }
