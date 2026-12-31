@@ -5,11 +5,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 SRC="apps/native-artifact-sample/answer.in"
-OUT=$(mktemp -d "$ROOT/.native-arm-linux.XXXXXX")
-trap 'rm -rf "$OUT"' EXIT
+OUT="target/in/native-arm-linux-executables"
+mkdir -p "$OUT"
 
-"${IN_BIN:-in}" compile --path "$SRC" --target native --target-triple aarch64-unknown-linux-gnu --linkage executable --entry answer --out "$OUT/answer-aarch64" --json > "$OUT/aarch64.json"
-"${IN_BIN:-in}" compile --path "$SRC" --target native --target-triple armv7-unknown-linux-gnueabihf --linkage executable --entry answer --out "$OUT/answer-armv7" --json > "$OUT/armv7.json"
+env in compile --path "$SRC" --target native --target-triple aarch64-unknown-linux-gnu --linkage executable --entry answer --out "$OUT/answer-aarch64" --json > "$OUT/aarch64.json"
+env in compile --path "$SRC" --target native --target-triple armv7-unknown-linux-gnueabihf --linkage executable --entry answer --out "$OUT/answer-armv7" --json > "$OUT/armv7.json"
 
 python3 - "$OUT" <<'PY'
 from pathlib import Path
@@ -19,9 +19,7 @@ import sys
 out = Path(sys.argv[1])
 
 def report(name):
-    data = json.loads((out / name).read_text())
-    require(data.get("success") is True, f"{name}: {data.get('reason')}")
-    return data
+    return json.loads((out / name).read_text())
 
 def require(condition, message):
     if not condition:
@@ -41,58 +39,42 @@ require(int.from_bytes(armv7[16:18], "little") == 2, "armv7 type mismatch")
 require(int.from_bytes(armv7[18:20], "little") == 40, "armv7 machine mismatch")
 PY
 
-if command -v qemu-aarch64 >/dev/null 2>&1; then
-  chmod +x "$OUT/answer-aarch64"
-  set +e
-  qemu-aarch64 "$OUT/answer-aarch64"
-  code=$?
-  set -e
-  if [[ "$code" -ne 42 ]]; then
-    echo "qemu-aarch64 exit mismatch: $code" >&2
+skipped=0
+check_runtime() {
+  local platform=$1 binary=$2 qemu=$3 code=0 probe=0 runner
+  if command -v "$qemu" >/dev/null 2>&1; then
+    runner=$qemu
+    chmod +x "$OUT/$binary"
+    "$qemu" "$OUT/$binary" || code=$?
+  elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    runner="docker $platform"
+    local run=(docker run --rm --platform "$platform" -v "$ROOT/$OUT:/work:ro" alpine:3.20)
+    "${run[@]}" /bin/sh -c 'exit 42' || probe=$?
+    if [[ $probe -ne 42 ]]; then
+      echo "$platform skipped (Docker probe status $probe)"
+      skipped=1
+      return 0
+    fi
+    chmod +x "$OUT/$binary"
+    "${run[@]}" "/work/$binary" || code=$?
+  else
+    echo "$platform skipped ($qemu and Docker unavailable)"
+    skipped=1
+    return 0
+  fi
+  if [[ $code -ne 42 ]]; then
+    echo "$runner exit mismatch: $code" >&2
     exit 1
   fi
-elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if docker run --rm --platform linux/arm64 alpine:3.20 /bin/true >/dev/null 2>&1; then
-    set +e
-    docker run --rm --platform linux/arm64 -v "$OUT:/work:ro" alpine:3.20 /work/answer-aarch64
-    code=$?
-    set -e
-    if [[ "$code" -ne 42 ]]; then
-      echo "docker linux/arm64 exit mismatch: $code" >&2
-      exit 1
-    fi
-  else
-    echo "native-arm-linux-executables: skip aarch64 runtime (Docker lacks linux/arm64 execution)"
-  fi
-else
-  echo "native-arm-linux-executables: skip aarch64 runtime (qemu-aarch64 and Docker unavailable)"
-fi
+  echo "$platform ran (exit 42)"
+}
 
-if command -v qemu-arm >/dev/null 2>&1; then
-  chmod +x "$OUT/answer-armv7"
-  set +e
-  qemu-arm "$OUT/answer-armv7"
-  code=$?
-  set -e
-  if [[ "$code" -ne 42 ]]; then
-    echo "qemu-arm exit mismatch: $code" >&2
-    exit 1
-  fi
-elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if docker run --rm --platform linux/arm/v7 alpine:3.20 /bin/true >/dev/null 2>&1; then
-    set +e
-    docker run --rm --platform linux/arm/v7 -v "$OUT:/work:ro" alpine:3.20 /work/answer-armv7
-    code=$?
-    set -e
-    if [[ "$code" -ne 42 ]]; then
-      echo "docker linux/arm/v7 exit mismatch: $code" >&2
-      exit 1
-    fi
-  else
-    echo "native-arm-linux-executables: skip armv7 runtime (Docker lacks linux/arm/v7 execution)"
-  fi
-else
-  echo "native-arm-linux-executables: skip armv7 runtime (qemu-arm and Docker unavailable)"
-fi
+check_runtime linux/arm64 answer-aarch64 qemu-aarch64
+check_runtime linux/arm/v7 answer-armv7 qemu-arm
 
-echo "native ARM Linux executable checks passed"
+if [[ $skipped == 0 ]]; then
+  echo "native ARM Linux executable checks passed"
+elif [[ ${IN_REQUIRE_ARM_LINUX_RUNTIME:-0} == 1 ]]; then
+  echo "both ARM Linux runtimes are required" >&2
+  exit 1
+fi

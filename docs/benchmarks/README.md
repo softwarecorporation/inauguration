@@ -95,7 +95,7 @@ The terminal calculators produced identical output (234,003 bytes). Median wall 
 
 ```bash
 ./scripts/bench-self-host.sh && python3 scripts/render-self-host-bench-md.py
-./scripts/bench_polyglot_compilers.v
+./scripts/bench-polyglot-compilers.sh  # set IN_BIN and IN_COMMIT as shown in the polyglot report
 ```
 
 `in bench` summarizes local hot-reload events. Run `in run` and edit a watched file to record events in `.brisk/hotreload/metrics/latest.ndjson`, or use `in bench --metrics <path>` with an existing NDJSON log. The command exits non-zero if the file is missing or contains no valid rows. The JSON comparison reports in this directory use different fields.
