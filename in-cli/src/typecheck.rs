@@ -2808,8 +2808,7 @@ impl TypeChecker {
             use crate::core_ir::{
                 self, rust_arrays, rust_references, type_proofs::ResolutionFailure,
             };
-            let shared_text =
-                |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
+            use rust_references::shared_text;
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
             // A trait method on String can win before dereferencing to str.
             let competing_text_method = |receiver: &Typ, method: &str| {
@@ -2852,15 +2851,37 @@ impl TypeChecker {
             }
             let hex = name == crate::compiler::rust_front::FORMAT_HEX;
             if name == rust_references::PATH_VIEW {
-                if matches!(resolved_arguments.as_deref(), Some([Some(source)]) if *source == rust_references::shared_str())
+                let input = if resolved_arguments.as_deref().is_some_and(borrowed_string) {
+                    Some(args.remove(0))
+                } else if let [call @ Expr::Call { .. }] = args.as_slice()
+                    && let Some((rust_references::TextPlace::StrRef, carrier)) =
+                        rust_references::TextPlace::operand(call, None, &|value| {
+                            self.expr_type(value, facts, env)
+                        })
+                    && let Some(typ) = self.expr_type(carrier, facts, env)
+                    && (typ == Typ::String || shared_text(&typ))
+                    && !competing_text_method(&typ, "as_str")
                 {
+                    Some(if typ == Typ::String {
+                        Expr::Unary {
+                            op: rust_references::SHARED_VALUE.into(),
+                            expr: Box::new(carrier.clone()),
+                        }
+                    } else {
+                        carrier.clone()
+                    })
+                } else {
+                    None
+                };
+                if let Some(input) = input {
                     *expr = Expr::Unary {
                         op: rust_references::PATH_VIEW.into(),
-                        expr: Box::new(args.remove(0)),
+                        expr: Box::new(input),
                     };
                 } else {
-                    *name =
-                        ResolutionFailure::unsupported_symbol("Path::new requires a proven &str");
+                    *name = ResolutionFailure::unsupported_symbol(
+                        "Path::new requires a proven &str or &String",
+                    );
                 }
             } else if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
                 // Formatting forwards through references. Use the same source
