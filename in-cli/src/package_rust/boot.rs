@@ -223,7 +223,7 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
 }
 
 impl RustPackage {
-    pub(super) fn definitions(&self, symbols: &str, prefixed: bool) -> Definitions {
+    pub(super) fn definitions(&self, symbols: &str) -> Definitions {
         symbols
             .lines()
             .filter_map(|line| {
@@ -233,11 +233,6 @@ impl RustPackage {
                 let (_, member) = head.rsplit_once(['[', '('])?;
                 let mut fields = tail.split_whitespace();
                 let name = fields.next()?;
-                let name = if prefixed {
-                    name.strip_prefix('_').unwrap_or(name)
-                } else {
-                    name
-                };
                 matches!(fields.next(), Some("T" | "W"))
                     .then(|| (name.to_owned(), self.provider(member)))
             })
@@ -289,39 +284,41 @@ impl RustPackage {
         requested: &BTreeSet<String>,
     ) -> Result<(PathBuf, Vec<u8>, Definitions), String> {
         let standing = fs::read_to_string(dir.join("lib.rs")).ok();
-        let (archive, _) = match self.build_crates(lock, dir, target, release, None) {
+        let (archive, _) = match self.build_crates(lock, dir, target, release, None, "") {
             Ok(built) => built,
             // A binding that an earlier program declared may no longer hold.
             Err(error) if standing.is_some() => self
-                .build_crates(lock, dir, target, release, Some(&[]))
+                .build_crates(lock, dir, target, release, Some(&[]), "")
                 .map_err(|_| error.message)?,
             Err(error) => return Err(error.message),
         };
         // A freestanding archive holds ELF objects. The hosted library holds
-        // objects of the host, and macOS prefixes each of their symbols with
-        // an underscore.
+        // objects of the host. No tool of Apple reads the objects that a newer
+        // LLVM builds, so a hosted link on macOS asks rustc instead.
         let freestanding = target == BOOT_TARGET;
-        let nm = match (cfg!(target_os = "macos"), freestanding) {
-            (true, true) => "x86_64-linux-gnu-nm",
-            (true, false) => "/usr/bin/nm",
-            _ => "nm",
+        let hosted_macos = cfg!(target_os = "macos") && !freestanding;
+        let definitions = if hosted_macos {
+            self.probed_definitions(lock, dir, target, release, declarations)?
+        } else {
+            let nm = if freestanding {
+                "x86_64-linux-gnu-nm"
+            } else {
+                "nm"
+            };
+            let listed = Command::new(nm)
+                .args(["-A", "-P", "-g", "--defined-only"])
+                .arg(&archive)
+                .output()
+                .map_err(|err| format!("run {nm} on {}: {err}", archive.display()))?;
+            if !listed.status.success() {
+                return Err(format!(
+                    "{nm} could not list {}: {}",
+                    archive.display(),
+                    String::from_utf8_lossy(&listed.stderr)
+                ));
+            }
+            self.definitions(&String::from_utf8_lossy(&listed.stdout))
         };
-        let listed = Command::new(nm)
-            .args(["-A", "-P", "-g", "--defined-only"])
-            .arg(&archive)
-            .output()
-            .map_err(|err| format!("run {nm} on {}: {err}", archive.display()))?;
-        if !listed.status.success() {
-            return Err(format!(
-                "{nm} could not list {}: {}",
-                archive.display(),
-                String::from_utf8_lossy(&listed.stderr)
-            ));
-        }
-        let definitions = self.definitions(
-            &String::from_utf8_lossy(&listed.stdout),
-            cfg!(target_os = "macos") && !freestanding,
-        );
         // The linker takes one member for a symbol that two dependencies
         // export, without a diagnostic. Refuse before the program is linked,
         // naming each dependency.
@@ -391,7 +388,7 @@ impl RustPackage {
         required: &[(usize, &ExternDeclaration)],
     ) -> Result<(PathBuf, Vec<u8>), String> {
         let build =
-            |stated: &[Stated<'_>]| self.build_crates(lock, dir, target, release, Some(stated));
+            |stated: &[Stated<'_>]| self.build_crates(lock, dir, target, release, Some(stated), "");
         // A library that already states these bindings keeps what it proved.
         let library = fs::read_to_string(dir.join("lib.rs")).unwrap_or_default();
         let mut stated = required
@@ -415,18 +412,8 @@ impl RustPackage {
         // one that matches its declaration.
         let reported = reported_all(&failure.diagnostics);
         let library = fs::read_to_string(dir.join("lib.rs")).unwrap_or_default();
-        let statements = library
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.starts_with("const _:"))
-            .map(|(index, _)| index + 1)
-            .collect::<Vec<_>>();
-        let refused = statements
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| failure.diagnostics.contains(&format!("--> lib.rs:{line}:")))
-            .map(|(position, _)| position)
-            .collect::<std::collections::HashSet<_>>();
+        let library = fs::read_to_string(dir.join("lib.rs")).unwrap_or_default();
+        let refused = refused(&failure.diagnostics, &library, "const _:");
         let mut complaints = Vec::new();
         for (position, statement) in stated.iter_mut().enumerate() {
             if !refused.contains(&position) {
@@ -459,6 +446,56 @@ impl RustPackage {
         })
     }
 
+    /// Ask rustc which dependency holds each name the program declares. The
+    /// generated library refers to every name in every dependency; rustc
+    /// refuses each reference to a name that a dependency lacks.
+    fn probed_definitions(
+        &self,
+        lock: &File,
+        dir: &Path,
+        target: &str,
+        release: bool,
+        declarations: &[ExternDeclaration],
+    ) -> Result<Definitions, String> {
+        let mut probes = String::new();
+        let mut positions = Vec::new();
+        for (position, declaration) in declarations.iter().enumerate() {
+            for dependency in 0..self.crates.len() {
+                writeln!(
+                    probes,
+                    "fn in_probe_{position}_{dependency}() {{ let _ = dep{dependency}::{}; }}",
+                    declaration.name
+                )
+                .unwrap();
+                positions.push((position, dependency));
+            }
+        }
+        if positions.is_empty() {
+            return Ok(Definitions::new());
+        }
+        let refused = match self.build_crates(lock, dir, target, release, Some(&[]), &probes) {
+            Ok(_) => std::collections::HashSet::new(),
+            Err(failure) => {
+                // Cargo wrote the library that rustc refused.
+                let library = fs::read_to_string(dir.join("lib.rs")).unwrap_or_default();
+                refused(&failure.diagnostics, &library, "fn in_probe_")
+            }
+        };
+        let mut definitions = Definitions::new();
+        for (position, (declaration, dependency)) in positions.into_iter().enumerate() {
+            if !refused.contains(&position) {
+                definitions
+                    .entry(declarations[declaration].name.clone())
+                    .or_default()
+                    .insert(Provider {
+                        origin: self.crates[dependency].name.clone(),
+                        dependency: Some(dependency),
+                    });
+            }
+        }
+        Ok(definitions)
+    }
+
     pub(super) fn label(&self, provider: &Provider) -> String {
         match provider.dependency {
             Some(_) => format!("dependency `{}`", provider.origin),
@@ -484,4 +521,25 @@ impl RustPackage {
             })
             .collect()
     }
+}
+
+/// The positions, among the lines that start with `prefix`, at which rustc
+/// refused to compile. It points at the line of each statement it refuses.
+pub(super) fn refused(
+    diagnostics: &str,
+    library: &str,
+    prefix: &str,
+) -> std::collections::HashSet<usize> {
+    let mut position = 0;
+    library
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with(prefix))
+        .filter_map(|(index, _)| {
+            let at_line = diagnostics.contains(&format!("--> lib.rs:{}:", index + 1));
+            let found = position;
+            position += 1;
+            at_line.then_some(found)
+        })
+        .collect()
 }
