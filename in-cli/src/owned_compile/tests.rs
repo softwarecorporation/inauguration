@@ -20295,3 +20295,86 @@ fn main() -> Int { return 1; }
     }
     fs::remove_dir_all(workspace).unwrap();
 }
+
+#[test]
+fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod keys { pub const SECOND:&str="π"; }
+               use keys::SECOND as RIGHT;
+               const FIRST:&str="a";
+               fn member(s:&str)->bool{matches!(s, | FIRST | RIGHT | "a\0b",)}
+               fn main()->i64 {
+                   let mut calls=0;
+                   let yes=matches!({calls+=1;"π"}, "other" | keys::SECOND);
+                   if yes && calls==1 && member("a") && member("π") && member("a\0b")
+                       && !member("a\0c") && !member("") {42}else{1}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn punctuation(s:&str)->bool{matches!(s,"|"|"=="|"||"|"<=")}
+               fn main()->i64{if punctuation("||") && !punctuation("=") && matches!("x","x"){42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let n=42usize;
+                   assert!(matches!("ok", "ok" | "yes"));
+                   if format!("{n:02x}")=="2a" {42}else{1}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{
+                   use core::stringify as assert;
+                   assert!(false);
+                   if matches!("ok","ok"){42}else{1}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{if matches!(String::from("x"),"x"){42}else{0}}"#,
+        ),
+        (false, r#"fn main()->i64{if matches!(42,"42"){42}else{0}}"#),
+        (
+            false,
+            r#"fn main()->i64{if matches!("x","x" if false){42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{if matches!("x","x" | missing){42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"macro_rules! matches { ($($t:tt)*) => {false} }
+               fn main()->i64{if matches!("x","x"){42}else{9}}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_conversions_distinguish_owned_nontrait_imports_from_competing_traits() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod types{pub enum Mode{A}} use crate::types::Mode;
+               fn byte(n:u64)->Result<u64,String>{
+                   if n>42{return Err("too large".into());}Ok(n)
+               }
+               fn main()->i64{
+                   let a=match byte(40){Ok(n)=>n as i64,Err(_)=>1};
+                   match byte(43){Err(msg)=>if msg=="too large"{a+2}else{0},Ok(_)=>3}
+               }"#,
+        ),
+        (
+            false,
+            r#"mod types{pub trait Mode{fn into(self)->String;}
+                   impl Mode for &str{fn into(self)->String{String::new()}}}
+               use crate::types::Mode as Unrelated;
+               fn byte()->Result<u64,String>{Err("ambiguous".into())}
+               fn main()->i64{match byte(){Ok(_)=>1,Err(_)=>42}}"#,
+        ),
+    ]);
+}
