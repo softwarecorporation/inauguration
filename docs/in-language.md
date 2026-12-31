@@ -378,6 +378,13 @@ Rust function that a crate defines inside a module. The build links it and
 prints a warning for it. To have such a function checked, export it at the root
 of the crate.
 
+When a crate itself calls a function that no library of the build defines, the
+program must declare that function, with `Int` parameters and an `Int` or no
+result. A shared library image then imports it, and its loader binds the call
+as it binds a call made in the program. A name that a library of the build
+defines is linked to it and is not imported. A boot image has no loader, so
+its link still fails on such a call.
+
 The program is compiled to a native object, which `cc` links with the library.
 No JIT runs it and none of the runtime that `in execute` lends a program is
 linked into it, so it can call its own functions and the C functions that it
