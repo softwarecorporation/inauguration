@@ -1,6 +1,6 @@
 //! Public field evidence only. Never synthesize a layout from a partial declaration.
 use super::{
-    imports, item_macros,
+    CrateRoot, imports, item_macros,
     type_aliases::{self, Presence, attrs_presence, item_presence},
 };
 use crate::core_ir::{Typ, rust_boxes};
@@ -110,7 +110,7 @@ pub(crate) fn read(
     target: Option<&[String]>,
     remaining: &mut usize,
 ) -> Option<HashMap<String, Typ>> {
-    type_aliases::with_cargo_cfg(features, target, || {
+    type_aliases::with_cargo_cfg(Some(features), target, CrateRoot::Linked, None, || {
         let root = parse(lib, remaining)?;
         let exports = bindings(&root, true);
         let (path, false) = exports.get(name)?.as_ref()? else {
