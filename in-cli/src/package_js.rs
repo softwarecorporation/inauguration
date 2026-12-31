@@ -449,7 +449,7 @@ fn division_by_variable(body: &[Stmt]) -> Option<&'static str> {
                 Expr::FloatLit(value) => value.0 != 0.0,
                 _ => false,
             };
-            if found.is_none() && !literal && matches!(op.as_str(), "/" | "%") {
+            if found.is_none() && !literal && (op == "/" || op == "%") {
                 found = Some(if op == "/" { "/" } else { "%" });
             }
         });
@@ -521,9 +521,10 @@ fn unresolvable_call(
                 ));
                 return;
             };
-            let Some((param_types, _)) = signatures.get(name.as_str()) else {
+            let name: &str = name.as_str();
+            let Some((param_types, _)) = signatures.get(name) else {
                 // `exports.f` is a property, so `f` is no name another function can call.
-                reason = Some(if declared.contains(name.as_str()) {
+                reason = Some(if declared.contains(name) {
                     Unresolved::WaitsFor(name.to_string())
                 } else {
                     Unresolved::Own(format!(
@@ -961,7 +962,7 @@ fn note(expr: &Expr, types: Types<'_>, usage: &mut Usage<'_>) {
                 let Some(other) = type_of(other, types) else {
                     continue;
                 };
-                if let Some(required) = operand_requires(op, &other) {
+                if let Some(required) = operand_requires(op, other) {
                     usage
                         .constraints
                         .entry(target.to_string())
@@ -980,7 +981,7 @@ fn note(expr: &Expr, types: Types<'_>, usage: &mut Usage<'_>) {
             for (arg, param) in args.iter().zip(param_types) {
                 let Some(target) = parameter_named(arg, types) else {
                     if let Some(actual) = type_of(arg, types)
-                        && actual != *param
+                        && &actual != param
                         && usage.mismatch.is_none()
                     {
                         usage.mismatch = Some(format!(
@@ -1015,14 +1016,14 @@ fn require(value: &Expr, typ: Typ, types: Types<'_>, usage: &mut Usage<'_>) {
     }
 }
 
-fn operand_requires(op: &str, other: &Typ) -> Option<Typ> {
+fn operand_requires(op: &str, other: Typ) -> Option<Typ> {
     match op {
-        "+" if *other == Typ::String => Some(Typ::String),
-        "+" | "-" | "*" | "/" | "<" | ">" | "<=" | ">=" if *other == Typ::Float => Some(Typ::Float),
-        "&&" | "||" if *other == Typ::Bool => Some(Typ::Bool),
+        "+" if other == Typ::String => Some(Typ::String),
+        "+" | "-" | "*" | "/" | "<" | ">" | "<=" | ">=" if other == Typ::Float => Some(Typ::Float),
+        "&&" | "||" if other == Typ::Bool => Some(Typ::Bool),
         // A comparison for equality fixes no type beyond the other operand's.
         "==" | "!=" | "===" | "!==" => match other {
-            Typ::Bool | Typ::Float | Typ::String => Some(other.clone()),
+            Typ::Bool | Typ::Float | Typ::String => Some(other),
             _ => None,
         },
         _ => None,
@@ -1045,8 +1046,8 @@ fn type_of(expr: &Expr, types: Types<'_>) -> Option<Typ> {
             TEMPLATE_SUBSTITUTION => {
                 (type_of(expr, types) == Some(Typ::String)).then_some(Typ::String)
             }
-            "!" => type_of(expr, types).and_then(|typ| (typ == Typ::Bool).then_some(Typ::Bool)),
-            "-" => type_of(expr, types).and_then(|typ| (typ == Typ::Float).then_some(Typ::Float)),
+            "!" => (type_of(expr, types) == Some(Typ::Bool)).then_some(Typ::Bool),
+            "-" => (type_of(expr, types) == Some(Typ::Float)).then_some(Typ::Float),
             _ => None,
         },
         Expr::Binary { op, lhs, rhs } => binary_type(op, type_of(lhs, types), type_of(rhs, types)),
@@ -1119,14 +1120,14 @@ fn return_type(returned: &[Option<Typ>], body: &[Stmt]) -> Result<Typ, String> {
     }
     match types.as_slice() {
         [typ] => Ok(typ.clone()),
-        _ => Err(format!(
-            "it returns both {}",
-            types
+        _ => {
+            let names: String = types
                 .iter()
                 .map(|typ| type_name(typ))
                 .collect::<Vec<_>>()
-                .join(" and ")
-        )),
+                .join(" and ");
+            Err(format!("it returns both {names}"))
+        }
     }
 }
 
