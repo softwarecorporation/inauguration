@@ -2175,6 +2175,33 @@ fn rust_aggregate_vector_refuses_untyped_record_transfer() {
 }
 
 #[test]
+fn rust_aggregate_vector_callback_requires_a_proven_environment_to_run() {
+    let source = "fn forward(value:i64, slot:&mut Option<String>)->i64 {value}
+        fn main()->i64 {
+            let mut slot = None;
+            let mut callback = |value| forward(value, &mut slot);
+            callback(42i64)
+        }";
+    let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    let module =
+        crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+    let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
+    assert_eq!(
+        proofs["main"].message(),
+        "captured closure requires a stable read-only scalar environment"
+    );
+    check_rust_execution_cases(&[
+        (true, &source.replace("callback(42i64)", "42i64")),
+        (false, source),
+        (
+            true,
+            "fn forward(value:i64, bias:i64)->i64 {value+bias}
+             fn main()->i64 {let bias=13i64;let callback=|value|forward(value,bias);callback(29i64)}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_aggregate_vector_record_argument() {
     check_rust_execution_cases(&[(
         true,
@@ -2556,6 +2583,26 @@ macro_rules! range_probe {
         }
     };
 }
+
+range_probe!(
+    rust_aggregate_vector_direct_result_after_growth,
+    fn rows() -> Result<Vec<(i64, i64)>, String> {
+        let mut v: Vec<(i64, i64)> = Vec::with_capacity(1);
+        v.push((19i64, 5i64));
+        v.push((11i64, 23i64));
+        Ok(v)
+    },
+    fn read() -> Result<i64, String> {
+        let v = rows()?;
+        Ok(v[0].0 + v[1].1)
+    },
+    fn main() -> i64 {
+        match read() {
+            Ok(value) => value,
+            Err(_) => 7,
+        }
+    }
+);
 
 range_probe!(
     rangeindex_slice_parameter,
