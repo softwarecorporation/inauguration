@@ -297,121 +297,36 @@ struct Scope {
     imports_try_from: bool,
 }
 impl Scope {
-    // The macro body never reaches ordinary expression lowering. Prove only
-    // closed initializers here, after collecting even imports below the macro.
-    fn checked_thread_local(&self, mac: &syn::Macro) -> bool {
-        let Ok(item) = syn::parse2::<syn::ItemStatic>(mac.tokens.clone()) else {
+    // Initializers bypass ordinary lowering. This checks macro scope only,
+    // not the types or values of otherwise macro-free initializers.
+    fn macro_free_thread_local(mac: &syn::Macro) -> bool {
+        let Ok(body) = syn::parse2::<syn::File>(mac.tokens.clone()) else {
             return false;
         };
-        if !item.attrs.is_empty() || !matches!(item.mutability, syn::StaticMutability::None) {
-            return false;
-        }
-        let unbound =
-            |name: &str| !self.bindings.contains_key(name) && !self.imports.contains_key(name);
-        let standard = |name: &str| unbound(name) && unbound(&format!("r#{name}"));
-        let imported = |name: &str, module: &str| {
-            !self.bindings.contains_key(name)
-                && unbound(&format!("r#{name}"))
-                && matches!(self.imports.get(name).map(Vec::as_slice),
-                    Some([Binding::Visible(binding, _)]) if matches!(binding.as_ref(),
-                        Binding::Import(path, _) if path.as_slice() == ["std", module, name]))
-        };
-        let (expr, constant) = match item.expr.as_ref() {
-            syn::Expr::Const(block) if block.attrs.is_empty() => match &block.block.stmts[..] {
-                [syn::Stmt::Expr(expr, None)] => (expr, true),
-                _ => return false,
-            },
-            expr => (expr, false),
-        };
-        fn plain(ty: &syn::Type, name: &str) -> bool {
-            matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident(name))
-        }
-        let scalar = |ty: &syn::Type, expr: &syn::Expr| {
-            let syn::Expr::Lit(lit) = expr else {
-                return false;
-            };
-            lit.attrs.is_empty()
-                && match &lit.lit {
-                    syn::Lit::Bool(_) => plain(ty, "bool") && standard("bool"),
-                    syn::Lit::Int(n) => ["u32", "usize"].into_iter().any(|name| {
-                        plain(ty, name)
-                            && standard(name)
-                            && (n.suffix().is_empty() || n.suffix() == name)
-                            && n.base10_parse::<u32>().is_ok()
-                    }),
-                    _ => false,
-                }
-        };
-        if scalar(&item.ty, expr) {
-            return true;
-        }
-        fn wrapper<'a>(
-            ty: &'a syn::Type,
-            expr: &'a syn::Expr,
-            path: &[&str],
-        ) -> Option<(&'a syn::Type, &'a syn::ExprCall)> {
-            let (syn::Type::Path(ty), syn::Expr::Call(call)) = (ty, expr) else {
-                return None;
-            };
-            let syn::Expr::Path(func) = call.func.as_ref() else {
-                return None;
-            };
-            if ty.qself.is_some()
-                || func.qself.is_some()
-                || !call.attrs.is_empty()
-                || !func.attrs.is_empty()
-                || ty.path.leading_colon.is_some()
-                || func.path.leading_colon.is_some()
-                || ty.path.segments.len() != path.len()
-                || func.path.segments.len() != path.len() + 1
-                || !func
-                    .path
-                    .segments
-                    .iter()
-                    .zip(path.iter().copied().chain(["new"]))
-                    .all(|(s, name)| s.ident == name && s.arguments.is_none())
-                || !ty
-                    .path
-                    .segments
-                    .iter()
-                    .zip(path)
-                    .enumerate()
-                    .all(|(i, (s, name))| {
-                        s.ident == *name && (i + 1 == path.len() || s.arguments.is_none())
-                    })
-            {
-                return None;
+        struct MacroFree(bool);
+        impl<'ast> syn::visit::Visit<'ast> for MacroFree {
+            fn visit_macro(&mut self, _: &'ast syn::Macro) {
+                self.0 = false;
             }
-            let syn::PathArguments::AngleBracketed(args) = &ty.path.segments.last()?.arguments
-            else {
-                return None;
-            };
-            match args.args.first()? {
-                syn::GenericArgument::Type(inner) if args.args.len() == 1 => Some((inner, call)),
-                _ => None,
+            fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+                self.0 &= attr.path().is_ident("doc")
+                    && matches!(&attr.meta, syn::Meta::NameValue(doc)
+                        if matches!(&doc.value, syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_))));
+            }
+            // Verbatim syntax can hide invocations from the AST visitor.
+            fn visit_token_stream(&mut self, _: &'ast proc_macro2::TokenStream) {
+                self.0 = false;
             }
         }
-        if !standard("std") {
-            return false;
-        }
-        if let Some((inner, call)) = wrapper(&item.ty, expr, &["std", "cell", "Cell"]) {
-            return call.args.len() == 1 && scalar(inner, &call.args[0]);
-        }
-        let cell = if imported("RefCell", "cell") {
-            &["RefCell"][..]
-        } else {
-            &["std", "cell", "RefCell"][..]
-        };
-        if !constant
-            && imported("HashSet", "collections")
-            && standard("String")
-            && let Some((inner, call)) = wrapper(&item.ty, expr, cell)
-            && call.args.len() == 1
-            && let Some((element, set)) = wrapper(inner, &call.args[0], &["HashSet"])
-        {
-            return set.args.is_empty() && plain(element, "String");
-        }
-        false
+        let mut check = MacroFree(true);
+        syn::visit::Visit::visit_file(&mut check, &body);
+        check.0
+            && body.attrs.is_empty()
+            && !body.items.is_empty()
+            && body.items.iter().all(|item| {
+                matches!(item, syn::Item::Static(s)
+                if matches!(s.mutability, syn::StaticMutability::None))
+            })
     }
 
     fn glob_sources(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
@@ -486,7 +401,8 @@ impl Scope {
                         && presence == Presence::Active
                         && item.attrs.is_empty()
                         && item.ident.is_none()
-                        && item.mac.path.is_ident("thread_local") =>
+                        && item.mac.path.is_ident("thread_local")
+                        && Self::macro_free_thread_local(&item.mac) =>
                 {
                     // Resolve only after all imports in this module are known.
                     scope.thread_local_items = true;
@@ -734,10 +650,7 @@ impl Catalog {
                 && (thread_local_shadowed
                     || scope.glob
                     || scope.imports.contains_key("thread_local")
-                    || scope.imports.contains_key("r#thread_local")
-                    || items.iter().any(|item| matches!(item, syn::Item::Macro(m)
-                        if m.mac.path.is_ident("thread_local") && item_presence(item) == Presence::Active
-                            && !scope.checked_thread_local(&m.mac))))
+                    || scope.imports.contains_key("r#thread_local"))
             {
                 scope.shadowed_macros.extend(PRELUDE_MACROS);
             }
@@ -3243,14 +3156,11 @@ mod tests {
     #[test]
     fn rust_format_thread_local_requires_standard_macro_scope() {
         let tls = "thread_local! { static N: u32 = 0; }";
-        let set = "thread_local! { static S: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new()); }";
-        assert!(frame(&format!("{set} use std::collections::HashSet;")).standard_macro("format"));
-        assert!(frame("thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }").standard_macro("format"));
         for source in [
-            format!("{set} use other::HashSet;"),
-            "thread_local! { static N: u32 = false; }".into(),
-            "thread_local! { static N: u32 = 0; static M: u32 = missing; }".into(),
-            "thread_local! { static N: u32 = const { missing(); 0 }; }".into(),
+            "thread_local! { static N: u32 = 0; static M: u32 = wrap(nested!()); }".into(),
+            "thread_local! { static N: u32 = const { unchecked!(); 0 }; }".into(),
+            "thread_local! { static N: u32 = ; }".into(),
+            "thread_local! { fn other() {} }".into(),
             format!("{tls} use unknown::thread_local;"),
             format!("{tls} use unknown::other as r#thread_local;"),
             format!("{tls} use unknown::*;"),

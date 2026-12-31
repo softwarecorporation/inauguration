@@ -4891,6 +4891,20 @@ fn rust_format_survives_standard_thread_local_and_same_named_function() {
 }
 
 #[test]
+fn rust_format_survives_macro_free_thread_local_constructors() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::cell::RefCell;
+           thread_local! {
+               /// Pending names.
+               pub(crate) static NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+               static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
+           }
+           fn main()->i64{let n=42usize;if format!("n={n}")=="n=42"{42}else{0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_format_refuses_unchecked_thread_local_initializer() {
     check_rust_execution_cases(&[(
         false,
