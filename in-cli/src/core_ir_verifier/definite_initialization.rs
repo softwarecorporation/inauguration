@@ -136,7 +136,7 @@ impl State<'_> {
     // operand used to compute it. At a join, any returning arm can supply it.
     fn transfer(
         &mut self,
-        dest: &str,
+        dest: Option<&str>,
         typ: Option<&Typ>,
         value: &Expr,
         inferred: bool,
@@ -160,16 +160,16 @@ impl State<'_> {
                 }
             }
             Expr::Ident(source)
-                if self
-                    .types
-                    .get(source)
-                    .is_some_and(|t| consumes_value(t, facts)) =>
+                if self.types.get(source).is_some_and(|t| {
+                    (dest.is_some() || typ.is_none_or(|expected| expected == t))
+                        && consumes_value(t, facts)
+                }) =>
             {
                 self.access(source, None, true);
                 self.flow.unreadable.insert(source.clone());
             }
             _ => {
-                if let Some(typ) = typ {
+                if let (Some(dest), Some(typ)) = (dest, typ) {
                     self.bind_view(dest, typ, value, inferred);
                 }
             }
@@ -378,7 +378,7 @@ fn expression(
                 && let Some(shape) = result_fields(name).or_else(|| rust_options::fields(name)) =>
         {
             // Some(s) and Err(s) transfer s before the next argument runs.
-            for ((_, value), (field, typ)) in fields.iter().zip(shape) {
+            for ((_, value), (_, typ)) in fields.iter().zip(shape) {
                 if !expression(
                     value,
                     state,
@@ -390,7 +390,7 @@ fn expression(
                     return Ok(false);
                 }
                 if consumes_value(&typ, context.facts) {
-                    state.transfer(&field, None, value, false, context.facts);
+                    state.transfer(None, None, value, false, context.facts);
                 }
             }
         }
@@ -425,7 +425,7 @@ fn expression(
                 )? {
                     return Ok(false);
                 }
-                let Some((parameter, typ)) = signature.params.get(index) else {
+                let Some((_, typ)) = signature.params.get(index) else {
                     continue;
                 };
                 if let Some(mutable) = array_borrow(typ)
@@ -454,7 +454,7 @@ fn expression(
                 // A by-value argument moves at its evaluation point. Later
                 // arguments in the same call see the updated binding state.
                 if consumes_value(typ, context.facts) {
-                    state.transfer(parameter, None, arg, false, context.facts);
+                    state.transfer(None, Some(typ), arg, false, context.facts);
                 }
             }
             // An implicit mutable receiver is activated after its arguments.
@@ -769,7 +769,7 @@ fn statement(
                 .or_else(|| expr_type(value, context.facts, &state.types));
             if state.moving_calls.is_some() {
                 state.transfer(
-                    name,
+                    Some(name),
                     typ.as_ref(),
                     value,
                     annotation.is_none(),
@@ -800,7 +800,7 @@ fn statement(
                     .loans
                     .retain(|loan| loan.holder != *name && loan.source != *name);
                 let typ = state.types.get(name).cloned();
-                state.transfer(name, typ.as_ref(), value, false, context.facts);
+                state.transfer(Some(name), typ.as_ref(), value, false, context.facts);
             }
             state.flow.unreadable.remove(name);
             Ok(true)
@@ -1497,6 +1497,18 @@ mod tests {
                 "{argument}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn consuming_block_argument_only_leaves_the_destination_readable() {
+        let check = |read: &str| {
+            rust_contract(&format!(
+                r#"fn take(p:String)->String {{ p }} fn main()->i64 {{ let p=String::from("dir"); let destination=take({{ p }}); {read}.len() as i64 }}"#
+            ))
+        };
+        check("destination").unwrap();
+        let error = check("p").unwrap_err();
+        assert!(error.contains("moved or uninitialized `p`"), "{error}");
     }
 
     fn function(name: &str, body: Vec<Stmt>) -> Decl {
