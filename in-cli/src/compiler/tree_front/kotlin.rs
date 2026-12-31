@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, ast_defined_body, ast_expr, extract_fn_nodes, first_named, named_descendant,
-    node_txt, normalize_entry,
+    AstShape, ast_defined_body, extract_fn_nodes, first_named, named_descendant, node_txt,
+    normalize_entry,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use std::collections::{HashMap, HashSet};
@@ -64,8 +64,13 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         let is_abstract = first_named(node, "modifiers")
             .and_then(|mods| first_named(mods, "inheritance_modifier"))
             .is_some_and(|modifier| node_txt(src, modifier) == "abstract");
-        if first_named(node, "primary_constructor").is_some()
-            || first_named(node, "delegation_specifiers").is_some()
+        if first_named(node, "primary_constructor").is_some_and(|ctor| {
+            !is_abstract
+                || ctor.child_count() != 1
+                || ctor.has_error()
+                || first_named(ctor, "class_parameters")
+                    .is_none_or(|params| params.named_child_count() != 0)
+        }) || first_named(node, "delegation_specifiers").is_some()
         {
             return Err(format!(
                 "unsupported Kotlin constructor or inheritance: {name}"
@@ -93,10 +98,9 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                     {
                         return Err(format!("unsupported Kotlin property in {name}"));
                     }
-                    initializers.push((
-                        node_txt(src, id).to_string(),
-                        ast_expr(src, literal, KOTLIN_AST).ok_or("invalid field initializer")?,
-                    ));
+                    let value = int_literal(node_txt(src, literal), false)
+                        .ok_or("invalid Kotlin Int field initializer")?;
+                    initializers.push((node_txt(src, id).to_string(), Expr::IntLit(value.into())));
                 }
                 "function_declaration" => {
                     let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
@@ -232,10 +236,36 @@ fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     ast_defined_body(src, body, KOTLIN_AST)
 }
 
+fn int_literal(raw: &str, negative: bool) -> Option<i32> {
+    // The grammar checks separators. Keep suffixes so Long and UInt fail parsing.
+    let digits = raw.replace('_', "");
+    let (digits, radix) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
+        [b'0', b'b' | b'B', ..] => (&digits[2..], 2),
+        [b'0', _, ..] => return None,
+        _ => (digits.as_str(), 10),
+    };
+    let value = i64::from_str_radix(digits, radix).ok()?;
+    i32::try_from(if negative { -value } else { value }).ok()
+}
+
 pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
     use crate::core_ir::Expr;
 
     fn operation(lhs: Expr, op: &str, rhs: Expr) -> Option<Expr> {
+        // Fold at Kotlin width so a divisor that wraps to zero stays unsafe.
+        if let (Expr::IntLit(a), Expr::IntLit(b)) = (&lhs, &rhs) {
+            let (a, b) = (*a as i32, *b as i32);
+            let value = match op {
+                "+" => a.wrapping_add(b),
+                "-" => a.wrapping_sub(b),
+                "*" => a.wrapping_mul(b),
+                "/" if b != 0 => a.wrapping_div(b),
+                "%" if b != 0 => a.wrapping_rem(b),
+                _ => return None,
+            };
+            return Some(Expr::IntLit(value.into()));
+        }
         match op {
             "+" | "-" | "*" => (),
             "/" | "%" if matches!(rhs, Expr::IntLit(n) if n != 0) => (),
@@ -254,13 +284,29 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
 
     fn operand(src: &[u8], stmt: Node<'_>, node: Node<'_>) -> Option<Expr> {
         match node.kind() {
-            // Read the original token: generic lowering strips Long suffixes.
             "number_literal" => Some(Expr::IntLit(
-                node_txt(src, node).parse::<i32>().ok()?.into(),
+                int_literal(node_txt(src, node), false)?.into(),
             )),
+            "unary_expression" => {
+                let arg = node.child_by_field_name("argument")?;
+                match node.child_by_field_name("operator")?.kind() {
+                    "+" => operand(src, stmt, arg),
+                    "-" if arg.kind() == "number_literal" => {
+                        Some(Expr::IntLit(int_literal(node_txt(src, arg), true)?.into()))
+                    }
+                    "-" => operation(Expr::IntLit(0), "-", operand(src, stmt, arg)?),
+                    _ => None,
+                }
+            }
             "identifier" => {
                 let name = node_txt(src, node);
-                int_local(src, stmt, name)?;
+                let decl = int_local(src, stmt, name)?;
+                // A mutable local's initializer says nothing about its current value.
+                if decl.child(0)?.kind() == "val"
+                    && let Some(literal) = first_named(decl, "number_literal")
+                {
+                    return operand(src, decl, literal);
+                }
                 Some(Expr::Ident(name.into()))
             }
             "parenthesized_expression" if node.named_child_count() == 1 => {
@@ -311,9 +357,7 @@ fn int_local<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
             match first_named(var, "user_type") {
                 Some(ty) if node_txt(src, ty) == "Int" => (),
                 None if var.named_child_count() == 1 => {
-                    node_txt(src, first_named(prev, "number_literal")?)
-                        .parse::<i32>()
-                        .ok()?;
+                    int_literal(node_txt(src, first_named(prev, "number_literal")?), false)?;
                 }
                 _ => return None,
             }
