@@ -438,13 +438,23 @@ fn gnu_symbols(text: &[u8], width: usize) -> Option<BTreeSet<String>> {
 /// The index of BSD `ar`: the number of bytes of its entries, the entries,
 /// each a place in the table of names and an offset to a member, the number
 /// of bytes of that table, and the table. Every number has four bytes in the
-/// order of the machine that wrote the archive.
+/// order of the machine that wrote the archive. An index that runs past its
+/// end, that holds an entry cut short, or whose table ends before a name
+/// does, is no index.
 fn bsd_symbols(text: &[u8]) -> Option<BTreeSet<String>> {
     let entries = u32::from_ne_bytes(text.get(..4)?.try_into().ok()?) as usize;
-    let table = &text[8 + entries..];
+    let end = 4usize.checked_add(entries)?;
+    let table_at = end.checked_add(4)?;
+    let table_len = u32::from_ne_bytes(text.get(end..table_at)?.try_into().ok()?) as usize;
+    let table = text.get(table_at..table_at.checked_add(table_len)?)?;
+    // An entry that is cut short by the end of the entries may be missing
+    // its name, so the index is malformed.
+    let (whole, cut) = text.get(4..end)?.as_chunks::<8>();
+    if !cut.is_empty() {
+        return None;
+    }
     let mut names = BTreeSet::new();
-    // Entries that are cut short by the end of the index lead nowhere.
-    for entry in text.get(4..4 + entries)?.as_chunks::<8>().0 {
+    for entry in whole {
         let place = u32::from_ne_bytes(entry[..4].try_into().ok()?) as usize;
         let name = table.get(place..)?;
         let end = name.iter().position(|byte| *byte == 0)?;
@@ -1788,6 +1798,42 @@ mod tests {
             read_archive(&archive, false),
             Some(BTreeSet::from(["shared".to_owned()]))
         );
+    }
+
+    #[test]
+    fn a_malformed_index_is_no_index() {
+        // A BSD index whose entries and table of names are `entries` and
+        // `table`, in a member with a name after its header.
+        let bsd = |entries: &[u8], table: &[u8]| -> Vec<u8> {
+            let mut data = (entries.len() as u32).to_ne_bytes().to_vec();
+            data.extend_from_slice(entries);
+            data.extend_from_slice(&(table.len() as u32).to_ne_bytes());
+            data.extend_from_slice(table);
+            let mut archive = b"!<arch>\n".to_vec();
+            archive.extend(archive_member("#1/12", b"__.SYMDEF\0\0\0"));
+            // The member holds the twelve bytes of its name and the index.
+            archive[56..66].copy_from_slice(format!("{:<10}", data.len() + 12).as_bytes());
+            archive.truncate(68);
+            archive.extend_from_slice(b"__.SYMDEF\0\0\0");
+            archive.extend_from_slice(&data);
+            archive
+        };
+        // One entry and a half: an entry that is cut short makes the index
+        // malformed, since a name may be missing from it.
+        let mut cut = 0u32.to_ne_bytes().to_vec();
+        cut.extend_from_slice(&[0; 4]);
+        cut.extend_from_slice(&7u32.to_ne_bytes());
+        cut.extend_from_slice(&[0; 3]);
+        assert_eq!(read_archive(&bsd(&cut, b"shared\0total\0"), false), None);
+        // A length of the entries that no index can hold.
+        let mut far = 0u32.to_ne_bytes().to_vec();
+        far.extend_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(read_archive(&bsd(&far, b"shared\0"), false), None);
+        // A place in the table of names that lies beyond it.
+        assert_eq!(read_archive(&bsd(&[255u8; 8], b"shared\0"), false), None);
+        // A table that ends before the name does.
+        let end = 3u32.to_ne_bytes();
+        assert_eq!(read_archive(&bsd(&[0u8; 8], &end), false), None);
     }
 
     #[test]
