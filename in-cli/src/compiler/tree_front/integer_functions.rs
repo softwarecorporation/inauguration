@@ -27,8 +27,7 @@ pub(super) fn lower(id: ParserId, name: &str, source: &str, previous: &[Decl]) -
         ParserId::Hare
             if prefix.strip_prefix("fn ")?.trim() == name && suffix.trim() == "int =" =>
         {
-            // The line-oriented Hare front requires separate header and closing lines.
-            block.strip_prefix('\n')?.strip_suffix("\n};")?
+            block.strip_suffix("};")?
         }
         _ => return None,
     };
@@ -152,6 +151,12 @@ fn statements(
         };
         let expression = |s: &str| {
             let s = s.trim();
+            // A closed Hare constant takes its int width from the destination.
+            if id == ParserId::Hare
+                && let Some(Expr::IntLit(n)) = super::extract::integer_arithmetic(s)
+            {
+                return Some(Expr::IntLit(i32::try_from(n).ok()?.into()));
+            }
             if let Some((callee, arg)) = s.strip_suffix(')').and_then(|s| s.split_once("(")) {
                 let callee = identifier(callee)?;
                 let args = if arg.trim().is_empty() {

@@ -37,6 +37,31 @@ fn check_refused(file: &str, source: &str) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_hare_inline_integer_returns() {
+    check_integer_answers(&[
+        ("literal.ha", "fn answer() int = { return 37; };", 37),
+        (
+            "precedence.ha",
+            "fn answer() int = { return 9 + 4 * 3; };",
+            21,
+        ),
+        ("group.ha", "fn answer() int = { return (9 + 4) * 3; };", 39),
+        ("left.ha", "fn answer() int = { return 25 - 8 - 3; };", 14),
+        (
+            "negative.ha",
+            "fn answer() int = { return 7 - 3 * 5; };",
+            -8,
+        ),
+    ]);
+    check_refused(
+        "overflow.ha",
+        "fn answer() int = { return 2147483647 + 1; };",
+    );
+    check_refused("effect.ha", "fn answer() int = { effect(); return 37; };");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_integer_bindings_on_every_front() {
     use inauguration::{
         language_support::LANGUAGE_SUPPORT, parser_registry::parser_id_from_extension,
