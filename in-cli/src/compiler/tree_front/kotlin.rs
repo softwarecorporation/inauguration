@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, ast_defined_body, ast_expr, extract_fn_nodes, first_named, named_descendant,
-    node_txt, normalize_entry,
+    AstShape, ast_defined_body, extract_fn_nodes, first_named, named_descendant, node_txt,
+    normalize_entry,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use std::collections::{HashMap, HashSet};
@@ -64,8 +64,13 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         let is_abstract = first_named(node, "modifiers")
             .and_then(|mods| first_named(mods, "inheritance_modifier"))
             .is_some_and(|modifier| node_txt(src, modifier) == "abstract");
-        if first_named(node, "primary_constructor").is_some()
-            || first_named(node, "delegation_specifiers").is_some()
+        if first_named(node, "primary_constructor").is_some_and(|ctor| {
+            !is_abstract
+                || ctor.child_count() != 1
+                || ctor.has_error()
+                || first_named(ctor, "class_parameters")
+                    .is_none_or(|params| params.named_child_count() != 0)
+        }) || first_named(node, "delegation_specifiers").is_some()
         {
             return Err(format!(
                 "unsupported Kotlin constructor or inheritance: {name}"
@@ -93,10 +98,9 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
                     {
                         return Err(format!("unsupported Kotlin property in {name}"));
                     }
-                    initializers.push((
-                        node_txt(src, id).to_string(),
-                        ast_expr(src, literal, KOTLIN_AST).ok_or("invalid field initializer")?,
-                    ));
+                    let value = int_literal(node_txt(src, literal), false)
+                        .ok_or("invalid Kotlin Int field initializer")?;
+                    initializers.push((node_txt(src, id).to_string(), Expr::IntLit(value.into())));
                 }
                 "function_declaration" => {
                     let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;

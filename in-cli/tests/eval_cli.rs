@@ -97,6 +97,28 @@ fn polyglot_kotlin_abstract_receiver() {
     assert!(ok, "{report}");
     assert_eq!(report["eval_result"]["Int"], 42);
     let (ok, report) = polyglot_report(
+        "empty-constructor.kt",
+        "abstract class Counter() { var total: Int = 0x7fff_ffff }\nfun answer(): Int { return 42 }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 42);
+    for value in ["2147483648", "1L"] {
+        let (ok, report) = polyglot_report(
+            "invalid-field.kt",
+            &format!(
+                "abstract class Counter {{ var total: Int = {value} }}\nfun answer(): Int {{ return 42 }}"
+            ),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{value}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Kotlin Int field initializer"),
+            "{value}: {report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
         "abstract.kt",
         "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
     );
