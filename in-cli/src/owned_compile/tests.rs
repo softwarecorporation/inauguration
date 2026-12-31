@@ -21612,6 +21612,31 @@ fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
     );
 }
 
+#[test]
+fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
+    // Seven integer arguments place the seventh on the stack. A stub that
+    // returns through a call must keep a frame to move that argument to
+    // where the provider reads it.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"wide-hook\"]\n    fn wide_hook(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { wide_hook(1, 2, 3, 4, 5, 6, x) }\n}\n";
+    let program = "extern c fn wide-hook(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-wide", &[("guest", guest)], program).unwrap() else {
+        return;
+    };
+    let [_, _, _, _, _, _, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["wide-hook".to_owned()]
+    );
+    let [site] = sci_sites(&image, imports, imported)[..] else {
+        panic!("one import record");
+    };
+    let site = site as usize;
+    assert_eq!(image[64 + site], 0xE8);
+    // The stub restores its frame before it returns, instead of only
+    // popping the register of the frame.
+    assert_eq!(&image[69 + site..74 + site], [0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table

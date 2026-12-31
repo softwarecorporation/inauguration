@@ -327,22 +327,26 @@ impl RustPackage {
                             ));
                         }
                         // The stub keeps the register of the frame and the
-                        // alignment of the stack: it pushes that register, calls
-                        // its provider, pops the register and returns. The call
-                        // is a placeholder for the loader, as a call that the
-                        // program makes is, and the import record names its
-                        // opcode.
+                        // alignment of the stack, and calls its provider. The
+                        // call is a placeholder for the loader, as a call that
+                        // the program makes is, and the import record names
+                        // its opcode.
+                        let (stub, call) = import_stub(declaration.arguments);
                         let start = image.code.len();
-                        let (start, site) = (u32::try_from(start), u32::try_from(start + 1));
-                        let (Ok(start), Ok(site)) = (start, site) else {
+                        let (Ok(start), Ok(call)) = (u32::try_from(start), u32::try_from(call))
+                        else {
                             return Err(
                                 "the text of an SCI image is too large for a stub of an import"
                                     .to_owned(),
                             );
                         };
-                        image
-                            .code
-                            .extend_from_slice(&[0x55, 0xE8, 0, 0, 0, 0, 0x5D, 0xC3]);
+                        image.code.extend_from_slice(&stub);
+                        let Some(site) = start.checked_add(call) else {
+                            return Err(
+                                "the text of an SCI image is too large for a stub of an import"
+                                    .to_owned(),
+                            );
+                        };
                         stubs.push((name.clone(), site));
                         object_symbols.push((name, start));
                     }
@@ -372,6 +376,51 @@ impl RustPackage {
         self.check_manifest()?;
         Ok((code, data))
     }
+}
+
+/// The stub of an import that the Rust code of a crate reaches, with the
+/// offset of its call in it. The stub keeps the register of the frame and the
+/// alignment of the stack: it pushes that register, calls its provider,
+/// restores the stack, pops the register and returns.
+///
+/// Six integer arguments at most arrive in registers. Each further argument
+/// lies on the stack of the caller, where the provider cannot read it once
+/// the stub has a frame of its own. The stub copies those arguments into an
+/// area of its frame that lies where the provider reads them. It uses only
+/// registers that carry no argument.
+pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
+    let stack = u32::try_from(arguments.saturating_sub(6)).unwrap_or(u32::MAX);
+    // push rbp; mov rbp, rsp
+    let mut stub = vec![0x55, 0x48, 0x89, 0xE5];
+    if stack == 0 {
+        stub.extend_from_slice(&[0xE8, 0, 0, 0, 0, 0x5D, 0xC3]);
+        return (stub, 4);
+    }
+    // The area holds the stack arguments at the places the provider reads
+    // them, below the return address of the call and the saved register. Its
+    // size keeps the stack aligned to sixteen bytes before the call.
+    let frame = 16 + 8 * stack + if stack.is_multiple_of(2) { 0 } else { 8 };
+    // sub rsp, frame; mov r11, the count of the stack arguments
+    stub.extend_from_slice(&[0x48, 0x81, 0xEC]);
+    stub.extend_from_slice(&frame.to_le_bytes());
+    stub.extend_from_slice(&[0x49, 0xC7, 0xC3]);
+    stub.extend_from_slice(&stack.to_le_bytes());
+    // lea rax, [rbp + 16]: the first stack argument of the caller.
+    // lea r10, [rsp + 16]: the first one for the provider.
+    stub.extend_from_slice(&[0x48, 0x8D, 0x45, 0x10, 0x4C, 0x8D, 0x54, 0x24, 0x10]);
+    let copying = stub.len();
+    // mov rax, [rax]; mov [r10], rax; add rax, 8; add r10, 8; dec r11
+    stub.extend_from_slice(&[
+        0x48, 0x8B, 0x00, 0x49, 0x89, 0x02, 0x48, 0x83, 0xC0, 0x08, 0x49, 0x83, 0xC2, 0x08, 0x49,
+        0xFF, 0xCB,
+    ]);
+    // jnz to the start of the copying: the seventeen bytes of the loop and the two of the jump.
+    stub.extend_from_slice(&[0x75, 0xED]);
+    stub.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+    // mov rsp, rbp; pop rbp; ret
+    stub.extend_from_slice(&[0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+    let call = stub.len() - 10;
+    (stub, call)
 }
 
 /// The names in the report of a link that failed on references that nothing
