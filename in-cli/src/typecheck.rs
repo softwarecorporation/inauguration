@@ -2791,8 +2791,7 @@ impl TypeChecker {
             use crate::core_ir::{
                 self, rust_arrays, rust_references, type_proofs::ResolutionFailure,
             };
-            let shared_text =
-                |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
+            use rust_references::shared_text;
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
             // A trait method on String can win before dereferencing to str.
             let competing_text_method = |receiver: &Typ, method: &str| {
@@ -6546,10 +6545,7 @@ impl TypeChecker {
                 Some(crate::core_ir::rust_arrays::typ(element, length))
             }
             Expr::Unary { op, expr }
-                if op == crate::core_ir::rust_references::SHARED_VALUE
-                    && (matches!(expr.as_ref(), Expr::StringLit(_))
-                        || matches!(expr.as_ref(), Expr::Call { callee, .. }
-                            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_arrays::TRIM))) =>
+                if crate::core_ir::rust_references::shared_str_operand(op, expr) =>
             {
                 Some(crate::core_ir::rust_references::shared_str())
             }
@@ -6617,10 +6613,7 @@ impl TypeChecker {
             Expr::Unary { op, expr, .. } => match op.as_str() {
                 crate::core_ir::rust_references::STRING_SUCCESS => Some(Typ::String),
                 crate::core_ir::rust_references::PATH_VIEW => {
-                    crate::core_ir::rust_references::value_type(
-                        crate::core_ir::rust_references::SHARED_VALUE,
-                        Typ::Named(crate::core_ir::source_types::PATH.into()),
-                    )
+                    Some(crate::core_ir::rust_references::shared_path())
                 }
                 // Preserve the complement diagnostic instead of mistaking
                 // an invalid operand for the source of a borrowed string.

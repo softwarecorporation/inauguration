@@ -2154,6 +2154,16 @@ fn check_expr_with_array_borrow(
         }
         Expr::Unary { op, expr } => {
             check_expr_in_loop(fn_name, expr, facts, env, call_edges, loop_depth)?;
+            if op == crate::core_ir::rust_references::PATH_VIEW
+                && !expr_type(expr, facts, env)
+                    .as_ref()
+                    .is_some_and(crate::core_ir::rust_references::shared_text)
+            {
+                return Err((
+                    "type-mismatch".into(),
+                    "Path::new requires a proven &str or &String".into(),
+                ));
+            }
             if crate::core_ir::rust_references::iteration_reference(op).is_some()
                 && expr_type(expr, facts, env).is_none_or(|typ| {
                     crate::core_ir::rust_references::iteration_type(op, typ).is_none()
@@ -2908,6 +2918,11 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             Typ::Int => Some(Typ::Int), // Raw Int pointer.
             sequence => crate::core_ir::rust_arrays::indexed_element(sequence),
         },
+        Expr::Unary { op, expr }
+            if crate::core_ir::rust_references::shared_str_operand(op, expr) =>
+        {
+            Some(crate::core_ir::rust_references::shared_str())
+        }
         Expr::Unary { op, expr, .. }
             if crate::core_ir::rust_references::value_kind(op).is_some() =>
         {
@@ -2934,6 +2949,9 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             crate::core_ir::rust_boxes::value_type(op, &expr_type(expr, facts, env)?)
         }
         Expr::Unary { op, expr, .. } => match op.as_str() {
+            crate::core_ir::rust_references::PATH_VIEW => {
+                Some(crate::core_ir::rust_references::shared_path())
+            }
             "!" => Some(Typ::Bool),
             "bool-to-int" | "float-to-int" => Some(Typ::Int),
             op if crate::core_ir::integer_float_cast_spec(op).is_some()
