@@ -592,6 +592,15 @@ fn rust_copy_last_repeated_parameter() {
 }
 
 #[test]
+fn rust_copy_last_broad_defer_probe() {
+    check_rust_refusal(
+        "struct Other<'a>(&'a i64); impl<'a> Clone for Other<'a>{fn clone(&self)->Self{Other(self.0)}} struct S; impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_uncertain_lifetime() {
     crate::compiler::rust_front::parse_rust_source(
         "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
