@@ -1635,6 +1635,9 @@ mod implicit_argument_tests {
             r#"
             fn consume<T>(value: &T) -> bool { true }
             fn concrete<T>(value: T, node: &syn::Type) -> bool { true }
+            fn same<T>(a: &T, b: &T) -> bool { true }
+            fn fixed(node: &syn::Type, i: &syn::ItemImpl) -> bool { same(node, &i.self_ty) }
+            fn mismatch(node: &syn::Expr, i: &syn::ItemImpl) -> bool { same(node, &i.self_ty) }
             fn shadow(i: &syn::ItemImpl, other: &other::Holder) -> bool {
                 let i = &other.child;
                 consume(&i.self_ty)
@@ -1671,6 +1674,11 @@ mod implicit_argument_tests {
         assert!(callee("direct").starts_with("#rust-specialization:consume:"));
         assert_eq!(callee("shadow"), "consume");
         assert_eq!(callee("coerce"), "concrete");
+        assert_eq!(callee("fixed"), "same");
+        assert!(
+            crate::core_ir::type_proofs::decode(callee("mismatch"))
+                .is_some_and(|failure| failure.is_invalid())
+        );
     }
     fn infer(
         source: &str,

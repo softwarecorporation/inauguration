@@ -342,5 +342,13 @@ fn child_macro_use_can_shadow_an_inherited_owner_macro() {
     assert_eq!(lookup().unwrap()["node"], Typ::Named("dep::Leaf".into()));
     fs::write(&model, format!("{child} {invocation}")).unwrap();
     assert!(lookup().is_none_or(|fields| !fields.contains_key("node")));
+    let install = "macro_rules! install { () => {
+        macro_rules! declare { (pub struct Owner { pub node: Leaf }) => {
+            pub struct Owner { node: Leaf }
+        } }
+    } }
+    install!();";
+    fs::write(&model, format!("{install} {invocation}")).unwrap();
+    assert!(lookup().is_none_or(|fields| !fields.contains_key("node")));
     fs::remove_dir_all(dir).unwrap();
 }
