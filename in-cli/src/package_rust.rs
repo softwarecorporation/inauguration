@@ -718,6 +718,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         target: &str,
         release: bool,
         stated: Option<&[Stated<'_>]>,
+        appended: &str,
     ) -> Result<(PathBuf, Vec<u8>), Unbuilt> {
         let io = |err: std::io::Error| {
             format!(
@@ -731,6 +732,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         let keep_library = stated.is_none();
         let stated = stated.unwrap_or(&[]);
         let mut lib = self.lib_source(stated);
+        lib.push_str(appended);
         if target == BOOT_TARGET {
             manifest.push_str("\n[profile.release]\npanic = \"abort\"\n");
             lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
@@ -1092,6 +1094,17 @@ mod tests {
     }
 
     #[test]
+    fn a_diagnostic_names_the_statement_rustc_refused() {
+        let library = "pub extern crate dep0;\nconst _: A;\nconst _: B;\nfn in_probe_0_0() {}\n";
+        let diagnostics = " --> lib.rs:3:5\n --> lib.rs:12:1\n --> lib.rs:1:1\n";
+        assert_eq!(
+            super::boot::refused(diagnostics, library, "const _:"),
+            [1].into_iter().collect::<std::collections::HashSet<_>>()
+        );
+        assert!(super::boot::refused(diagnostics, library, "fn in_probe_").is_empty());
+    }
+
+    #[test]
     fn two_dependencies_that_export_one_symbol_are_two_providers() {
         let (_folder, found) = package(&format!("{ADDER}{INUIT}"));
         let package = found.unwrap();
@@ -1102,7 +1115,7 @@ mod tests {
                       deps.a[in_package_deps-2ee5b2dce49a469c.in_package_deps.aaaa-cgu.0.rcgu.o]: in_bytes_adder_sum T 0 5\n\
                       deps.a[compiler_builtins-ef64629c0e22717c.compiler_builtins.a9d37eaac892a4b3-cgu.283.rcgu.o]: memcpy W 0 2f\n\
                       deps.a[adjust.o]: adjust T 0 5\n";
-        let definitions = package.definitions(units, false);
+        let definitions = package.definitions(units);
         // Units of one crate are one provider; a hyphen in the name of a
         // dependency becomes an underscore in the name rustc gives its crate.
         let shared = definitions["shared"]
