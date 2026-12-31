@@ -462,6 +462,47 @@ fn rust_clone_declaration_missing_member() {
 }
 
 #[test]
+fn rust_nested_declaration_unsafe_copy() {
+    check_rust_refusal(
+        "mod child { #[derive(Clone)] enum E{A} unsafe impl Copy for E{} } fn main(){}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_invalid_clone() {
+    check_rust_refusal(
+        "mod child { enum E{A} impl Clone for E{unsafe fn clone(&self)->Self{E::A}} } fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_imports_and_shadowing() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "mod child { trait Clone {} enum E{A} impl Clone for E{} } fn main()->i64{42}",
+        ),
+        (
+            true,
+            "mod child { trait Copy {} enum E{A} impl Copy for E{} } fn main()->i64{42}",
+        ),
+        (
+            true,
+            "mod child { #[derive(Clone)] enum E{A} impl Copy for E{} } fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "mod child { use core::marker::Copy as Duplicate; #[derive(Clone)] enum E{A} unsafe impl Duplicate for E{} } fn main(){}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
 fn rust_invalid_standard_impls_fail_without_a_copy_use() {
     check_rust_execution_cases(&[(
         true,
