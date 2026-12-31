@@ -166,6 +166,9 @@ impl State<'_> {
                 }) =>
             {
                 self.access(source, None, true);
+                if let Some(dest) = dest {
+                    self.inherit_loans(dest, source, None);
+                }
                 self.flow.unreadable.insert(source.clone());
             }
             _ => {
@@ -1512,6 +1515,21 @@ mod tests {
                 "{argument}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn forwarded_optional_borrow_keeps_its_owner() {
+        let check = |tail: &str| {
+            rust_contract(&format!(
+                "fn main()->i64 {{ let mut v=vec![42u8]; let saved=Some(&mut v[0]); let forwarded=saved; {tail} }}"
+            ))
+        };
+        check("let n=forwarded.is_some(); v.push(7); if n {42} else {0}").unwrap();
+        let error = check("v.push(7); if forwarded.is_some() {42} else {0}").unwrap_err();
+        assert!(
+            error.contains("moved or uninitialized `forwarded`"),
+            "{error}"
+        );
     }
 
     #[test]
