@@ -32,8 +32,16 @@ pub(crate) fn parse_file(path: &Path, require_main: bool) -> Result<UnifiedModul
     if !is_inx(path) {
         return Err(".inx: mixed syntax requires the .inx extension".into());
     }
-    let source = std::fs::read_to_string(path)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            let mut complaint = String::from("read ");
+            complaint.push_str(&path.to_string_lossy());
+            complaint.push_str(": ");
+            complaint.push_str(&error.to_string());
+            return Err(complaint);
+        }
+    };
     let parts = parse_regions(path, &source)?;
     crate::in_lang_parse::module::parse_in_with_foreign(
         path,
