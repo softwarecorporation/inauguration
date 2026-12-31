@@ -931,6 +931,39 @@ func answer() -> Int {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_inferred_long_fields() {
+    for fields in [
+        "var total = 1L",
+        "var total = 2147483648",
+        "var total = 1L\n var offset: Int = 2\n var value = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "inferred.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(ok, "{fields}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 42);
+    }
+    for fields in [
+        "var total = 9223372036854775808",
+        "var total = 1L\n var offset: Int = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "invalid-long.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{fields}: {report}");
+    }
+    let (ok, report) = polyglot_report(
+        "read-long.kt",
+        "class Counter {\n var total = 2147483648\n fun value(): Long { return total }\n}\nfun answer(): Long { val c = Counter(); return c.value() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_abstract_receiver() {
     let (ok, report) = polyglot_report(
         "unused.kt",
@@ -1087,7 +1120,65 @@ fn c_family_ascii_character_literals_preserve_values() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_val_reassignment() {
+    for body in [
+        "val y = 2; y = 0; return y",
+        "var x: Int = 8; val y: Int = 2; y = 0; x /= y; return x",
+        "var x: Int = 8; val y: Int = 2; if (x > 0) { y = 0 }; x /= y; return x",
+    ] {
+        let (ok, report) =
+            polyglot_report("reassigned.kt", &format!("fun answer(): Int {{ {body} }}"));
+        assert!(!ok && report["eval_result"].is_null(), "{body}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin val reassignment"),
+            "{report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "shadow.kt",
+        "fun answer(): Int { var x: Int = 8; val y: Int = 2; if (x > 0) { var y: Int = 1; y = 0 }; x /= y; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 4);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_compound_divisors() {
+    for (local, update, expected) in [
+        ("val y: Int = -2", "/=", -4),
+        ("val y = -2", "/=", -4),
+        ("val y: Int = (1 + 1)", "/=", 4),
+        ("val y = (1 + 1)", "/=", 4),
+        ("var y: Int = 2", "/=", 4),
+        ("val y: Byte = 2", "/=", 4),
+        ("val y: Short = 3", "%=", 2),
+        ("var y: Byte = -2", "/=", -4),
+    ] {
+        let (ok, report) = polyglot_report(
+            "local-divisor.kt",
+            &format!("fun answer(): Int {{ var x: Int = 8; {local}; x {update} y; return x }}"),
+        );
+        assert!(ok, "{local}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{local}");
+    }
+    for local in [
+        "var y: Int = 2; y = 0",
+        "var y: Int = 2; if (x > 0) { y = 0 }",
+        "val y: Int = (1 - 1)",
+        "val y: Long = 2L",
+        "val y = 2L",
+        "val y: Byte = 128",
+    ] {
+        let (ok, report) = polyglot_report(
+            "unsafe-divisor.kt",
+            &format!("fun answer(): Int {{ var x: Int = 8; {local}; x /= y; return x }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{local}: {report}");
+    }
     for (update, expected) in [
         ("/= y", 4),
         ("%= y", 0),
