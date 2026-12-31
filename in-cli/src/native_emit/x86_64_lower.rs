@@ -5154,10 +5154,10 @@ fn store_struct_value(
         return Ok(());
     }
     let Some(Typ::Named(name)) = scalar_expr_type(expr, ctx) else {
-        return Err("x86_64-lower: struct value needs a known scalar-field layout".into());
+        return Err(format!("unknown type {expr:?} {fields:?}"));
     };
-    if crate::native_emit::struct_layout::x86_fields(ctx.structs, &name).is_err() {
-        return Err("x86_64-lower: struct value needs a known scalar-field layout".into());
+    if let Err(e)=crate::native_emit::struct_layout::x86_fields(ctx.structs, &name) {
+        return Err(format!("unknown layout {e} {expr:?} {fields:?}"));
     }
     if let Expr::Index { base, .. } = expr {
         let typ =
