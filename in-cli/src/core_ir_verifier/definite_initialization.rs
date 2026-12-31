@@ -156,14 +156,20 @@ impl State<'_> {
             }
             Expr::MatchValue { scrutinee, arms } => {
                 let loans = pattern_loans(scrutinee, self, facts);
+                // The binding has the scrutinee's type. The type of the whole
+                // match may be unknown when another arm returns early.
+                let shared = matches!(
+                    expr_type(scrutinee, facts, &self.types),
+                    Some(Typ::Named(name)) if rust_references::decode(name)
+                        .is_some_and(|view| !view.mutable)
+                );
                 for arm in arms {
                     self.transfer(dest, typ, &arm.value, inferred, facts);
                     // A binding that an arm returns lends its loan to the
                     // match result, so moving the owner ends that too.
                     if let Expr::Ident(name) = &arm.value
                         && arm.pattern == *name
-                        && matches!(typ, Some(Typ::Named(name)) if rust_references::decode(name)
-                            .is_some_and(|view| !view.mutable))
+                        && shared
                     {
                         self.flow
                             .loans
@@ -661,6 +667,20 @@ fn expression(
                 &state.types,
                 context,
             );
+            // A variable that every normal arm assigns keeps the borrows
+            // those arms gave it, so it stays borrowed after the match.
+            for branch in &normal {
+                for loan in &branch.flow.loans {
+                    if !state.types.contains_key(&loan.holder)
+                        && normal
+                            .iter()
+                            .all(|other| other.types.contains_key(&loan.holder))
+                        && let Some(typ) = branch.types.get(&loan.holder)
+                    {
+                        state.types.insert(loan.holder.clone(), typ.clone());
+                    }
+                }
+            }
             if pending {
                 normal.push(state.clone());
             }
@@ -1225,6 +1245,20 @@ fn statement(
                 &state.types,
                 context,
             );
+            // A variable that every normal arm assigns keeps the borrows
+            // those arms gave it, so it stays borrowed after the match.
+            for branch in &normal {
+                for loan in &branch.flow.loans {
+                    if !state.types.contains_key(&loan.holder)
+                        && normal
+                            .iter()
+                            .all(|other| other.types.contains_key(&loan.holder))
+                        && let Some(typ) = branch.types.get(&loan.holder)
+                    {
+                        state.types.insert(loan.holder.clone(), typ.clone());
+                    }
+                }
+            }
             if pending {
                 normal.push(state.clone());
             }
