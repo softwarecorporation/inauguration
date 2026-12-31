@@ -1833,16 +1833,40 @@ mod tests {
         cut.extend_from_slice(&[0; 4]);
         cut.extend_from_slice(&7u32.to_ne_bytes());
         cut.extend_from_slice(&[0; 3]);
-        assert_eq!(read_archive(&bsd(&cut, b"shared\0total\0"), false), None);
-        // A length of the entries that no index can hold.
-        let mut far = 0u32.to_ne_bytes().to_vec();
-        far.extend_from_slice(&u32::MAX.to_ne_bytes());
-        assert_eq!(read_archive(&bsd(&far, b"shared\0"), false), None);
-        // A place in the table of names that lies beyond it.
-        assert_eq!(read_archive(&bsd(&[255u8; 8], b"shared\0"), false), None);
-        // A table that ends before the name does.
-        let end = 3u32.to_ne_bytes();
-        assert_eq!(read_archive(&bsd(&[0u8; 8], &end), false), None);
+        assert_eq!(
+            read_archive(&bsd(&cut, b"shared\0total\0"), false),
+            None,
+            "an index with an entry that is cut short"
+        );
+        // An entry whose place in the table of names lies beyond every
+        // table. The first number of an entry is that place.
+        let mut beyond = u32::MAX.to_ne_bytes().to_vec();
+        beyond.extend_from_slice(&[0; 4]);
+        assert_eq!(
+            read_archive(&bsd(&beyond, b"shared\0"), false),
+            None,
+            "an index with a place beyond its table"
+        );
+        // A table of three bytes that ends before the name it holds does.
+        assert_eq!(
+            read_archive(&bsd(&[0u8; 8], b"shared\0"[..3].as_slice()), false),
+            None,
+            "an index whose table ends before a name"
+        );
+        // Entries that declare more bytes than the index holds.
+        let mut data = 16u32.to_ne_bytes().to_vec();
+        data.extend_from_slice(&[0u8; 8]);
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member("#1/12", b"__.SYMDEF\0\0\0"));
+        archive[56..66].copy_from_slice(format!("{:<10}", data.len() + 12).as_bytes());
+        archive.truncate(68);
+        archive.extend_from_slice(b"__.SYMDEF\0\0\0");
+        archive.extend_from_slice(&data);
+        assert_eq!(
+            read_archive(&archive, false),
+            None,
+            "an index that runs past its end"
+        );
     }
 
     #[test]

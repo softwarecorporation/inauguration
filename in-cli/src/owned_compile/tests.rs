@@ -20823,10 +20823,10 @@ fn sci_package_calls_keep_the_calls_of_their_loader() {
     let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
     // An SCI image exports every function that its program defines, and a
     // function of a Rust region is one of them.
-    assert_eq!(
-        sci_names(&image, exports, exported),
-        ["add".to_owned(), "lib-entry".to_owned()]
-    );
+    // The order of the exports is no part of the image's contract.
+    let mut names = sci_names(&image, exports, exported);
+    names.sort();
+    assert_eq!(names, ["add".to_owned(), "lib-entry".to_owned()]);
     // The export of the archive is linked. The call that only the loader
     // can supply stays a call placeholder in the text and is the only
     // import of the image.
