@@ -38,6 +38,9 @@ pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
 pub(crate) const FORMAT_HEX: &str = "#rust-format-lower-hex";
 pub(crate) const MATCH_TEXT: &str = "#rust-match-text";
+/// Prefix of the binding that holds one explicit `format!` argument from its
+/// evaluation until the call's result has been built.
+pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -145,12 +148,10 @@ fn lower_source_unit(
     } else {
         type_aliases::Catalog::module_source(&file)
     };
-    let mut obligations = derive_macros::CopyObligations::default();
-    let failures =
-        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root, obligations)?;
+    let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root)?;
     retain_alias_declaration_failures(&mut artifact, failures);
     integer_parse::retain_helpers(&mut artifact.semantic)?;
     collections::retain_helpers(&mut artifact.semantic);
@@ -256,15 +257,11 @@ fn lower_file_items_at(
     file: &syn::File,
     base_dir: &Path,
     owns_crate_root: bool,
-    mut obligations: derive_macros::CopyObligations,
 ) -> Result<CompileArtifact, String> {
     let LoweredRustArtifact {
         mut artifact,
         access,
-    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0, &mut obligations)?;
-    if owns_crate_root {
-        obligations.check(file)?;
-    }
+    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0)?;
     let module = &mut artifact.semantic;
     // A standard library function the engine owns is called through its
     // wrapper, never lowered from the library's source, when a call names it
@@ -945,17 +942,21 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
         }
         match item {
             syn::Item::ExternCrate(value) => {
+                use syn::ext::IdentExt;
                 let alias = value
                     .rename
                     .as_ref()
                     .map(|(_, name)| name)
                     .unwrap_or(&value.ident);
                 check_name(alias)?;
-                // shortcut: external aliases need crate identity resolution before primitive folding.
-                if (alias == "std" || alias == "core")
-                    && value.ident != "std"
-                    && value.ident != "core"
-                {
+                let alias = alias.unraw();
+                let source = value.ident.unraw();
+                // A self alias has a known identity. Keep the folding guard if
+                // the source actually refers to its primitive namespace.
+                if (alias == "std" || alias == "core") && source != "std" && source != "core" {
+                    if source == "self" && !type_aliases::uses_primitive_namespace(items, &alias) {
+                        continue;
+                    }
                     return Err(format!(
                         "rust front: external primitive root `{alias}` requires crate identity resolution"
                     ));
@@ -1080,7 +1081,6 @@ fn lower_file_items_at_visited(
     base_dir: &Path,
     visited: &mut HashSet<PathBuf>,
     depth: u32,
-    obligations: &mut derive_macros::CopyObligations,
 ) -> Result<LoweredRustArtifact, String> {
     if depth > 8 {
         return Err("rust front: module nest limit".into());
@@ -1227,7 +1227,6 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Impl(i) => {
-                derive_macros::validate_copy_clone_impl(i, file, obligations)?;
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
                     option_try::lower_method(file, i, &mut method);
@@ -1387,13 +1386,8 @@ fn lower_file_items_at_visited(
                         };
                         let _aliases = type_aliases::current()
                             .map(|frame| frame.module(&m.ident.to_string()).enter());
-                        let inner = lower_file_items_at_visited(
-                            &inner_file,
-                            base_dir,
-                            visited,
-                            depth + 1,
-                            obligations,
-                        )?;
+                        let inner =
+                            lower_file_items_at_visited(&inner_file, base_dir, visited, depth + 1)?;
                         access.merge_prefixed(&m.ident.to_string(), inner.access);
                         let inner = unary_methods::prefix(
                             inner.artifact,
@@ -1495,18 +1489,11 @@ fn load_external_module(
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
     let catalog = type_aliases::Catalog::module_source_with_presence(&file, presence);
-    let mut obligations = derive_macros::CopyObligations::default();
-    let failures =
-        type_aliases::validate_source_declarations(&file, catalog.clone(), &mut obligations)?;
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact = lower_file_items_at_visited(
-        &file,
-        path.parent().unwrap_or(base_dir),
-        visited,
-        depth,
-        &mut obligations,
-    )?;
+    let mut artifact =
+        lower_file_items_at_visited(&file, path.parent().unwrap_or(base_dir), visited, depth)?;
     retain_alias_declaration_failures(&mut artifact.artifact, failures);
     let mut access = function_access::FunctionAccessFacts::default();
     access.merge_prefixed(name, artifact.access);
@@ -3856,8 +3843,8 @@ fn lower_remaining_macro(mac: &syn::Macro, local_types: &HashMap<String, String>
         let parsed = parser.parse2(mac.tokens.clone());
         if let Ok((value, pattern, None)) = &parsed
             && mac.path.is_ident("matches")
-            && type_aliases::current().is_some_and(|frame| frame.standard_macro("matches"))
-            && let Some(arms) = enums::text_predicate(pattern, local_types)
+            && type_aliases::current().is_some_and(|frame| frame.unshadowed_prelude_name("matches"))
+            && let Some(arms) = enums::text_predicate(pattern)
         {
             return Expr::MatchValue {
                 scrutinee: Box::new(enums::text_scrutinee(lower_expr_with_types(
@@ -5069,7 +5056,7 @@ fn lower_block_inner_with_types_go(
                         continue;
                     }
                     if presence == type_aliases::Presence::Active
-                        && type_aliases::current().is_some_and(|frame| frame.standard_macro("assert"))
+                        && type_aliases::current().is_some_and(|frame| frame.standard_assert())
                         && let Ok(args) = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
                             .parse2(m.mac.tokens.clone())
                         && args.len() == 1
@@ -5809,13 +5796,6 @@ fn unparenthesized(mut source: &syn::Expr) -> &syn::Expr {
 }
 
 fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Option<Expr> {
-    if !type_aliases::current().is_some_and(|frame| frame.standard_macro("format")) {
-        return Some(Expr::Ident(
-            crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
-                "Rust format! requires an unshadowed standard macro",
-            ),
-        ));
-    }
     let mut args = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
         .parse2(mac.tokens.clone())
         .ok()?
@@ -5826,9 +5806,6 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
     let syn::Lit::Str(template) = first.lit else {
         return None;
     };
-    if !first.attrs.is_empty() || !template.suffix().is_empty() {
-        return None;
-    }
     let template = template.value();
     let mut rest = template.as_str();
     let mut text = String::new();
@@ -5848,35 +5825,17 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
         }
         let (field, tail) = rest.strip_prefix('{')?.split_once('}')?;
         rest = tail;
-        let (field, width) = match field.split_once(':') {
-            None => (field, None),
-            Some((field, "x" | "0x")) => (field, Some(0)),
-            Some((field, spec)) => {
-                let digits = spec.strip_prefix('0')?.strip_suffix('x')?;
-                if !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                (field, Some(digits.parse::<u16>().ok()?))
-            }
-        };
-        // An explicit argument runs once in source order, before any implicit
-        // capture, even when the capture appears first in the template. It is
-        // bound through the formatter, unless the template gives it a width:
-        // the width is applied where the template stands, so that argument is
-        // bound as it is lowered.
-        let (value, formatted) = if field.is_empty() {
+        let value = if field.is_empty() {
             let arg = args.next()?;
             if matches!(arg, syn::Expr::Assign(_)) {
                 return None;
             }
-            let name = format!("#format-arg-{}", body.len());
+            // Explicit arguments run once in source order, before any implicit
+            // capture, even when the capture appears first in the template.
+            let name = format!("{FORMAT_ARGUMENT}{}", body.len());
             let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
-            let bound = match width {
-                Some(_) => arg,
-                None => format_value(arg),
-            };
-            body.push(Stmt::Let(name.clone(), None, bound));
-            (Expr::Ident(name), width.is_none())
+            body.push(Stmt::Let(name.clone(), None, format_value(arg)));
+            Expr::Ident(name)
         } else {
             // Do not turn a format specifier, malformed brace, or expression
             // into literal output. A capture names one lexical binding.
@@ -5884,21 +5843,13 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if ident != field || field.starts_with("r#") {
                 return None;
             }
-            (Expr::Ident(field.into()), false)
+            format_value(Expr::Ident(field.into()))
         };
         // Even a single capture must produce fresh owned text.
         if parts.is_empty() || !text.is_empty() {
             parts.push(Expr::StringLit(std::mem::take(&mut text)));
         }
-        let part = match width {
-            Some(width) => Expr::Call {
-                callee: Box::new(Expr::Ident(FORMAT_HEX.into())),
-                args: vec![value, rust_integer_literal(width.into(), "usize")],
-            },
-            None if formatted => value,
-            None => format_value(value),
-        };
-        parts.push(part);
+        parts.push(value);
     }
     if args.next().is_some() {
         return None;
@@ -7972,75 +7923,6 @@ fn main() -> i64 {
     }
 
     #[test]
-    fn string_constant_patterns_resolve_in_declaration_scope_and_never_bind() {
-        use crate::core_ir::MatchPattern;
-        let source = r#"
-            mod keys { pub const RIGHT: &'static str = "r\x7c\""; }
-            use keys::RIGHT as B;
-            const A: &str = "outside";
-            fn score(s: &str) -> i64 {
-                const A: &str = "left";
-                let n: i64;
-                match s { A | B => n = 2, "outside" => n = 5, other => n = 7 }
-                n
-            }
-        "#;
-        let module = parse_rust_source(source).unwrap();
-        crate::core_ir_verifier::check_definite_initialization(&module).unwrap();
-        let arms = module
-            .decls
-            .iter()
-            .find_map(|decl| match decl {
-                Decl::Function { name, body, .. } if name == "score" => {
-                    body.iter().find_map(|stmt| match stmt {
-                        Stmt::Match { arms, .. } => Some(arms),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            arms.iter()
-                .map(|arm| MatchPattern::parse(&arm.pattern).unwrap())
-                .collect::<Vec<_>>(),
-            [
-                MatchPattern::StringPat("left".into()),
-                MatchPattern::StringPat("r|\"".into()),
-                MatchPattern::StringPat("outside".into()),
-                MatchPattern::IdentPat("other".into())
-            ]
-        );
-        let missing = parse_rust_source(&source.replace("other => n = 7", "_ => {}")).unwrap();
-        let error = crate::core_ir_verifier::check_definite_initialization(&missing).unwrap_err();
-        assert!(error.contains("before assignment"), "{error}");
-    }
-
-    #[test]
-    fn string_constant_patterns_refuse_unproven_values_instead_of_binding() {
-        for declarations in [
-            r#"const SOURCE: &str = "x"; const KEY: &str = SOURCE;"#,
-            r#"mod keys { type str = u32; pub const KEY: &str = "x"; } use keys::KEY;"#,
-            r#"mod keys { const HIDDEN: &str = "x"; } use keys::HIDDEN as KEY;"#,
-            r#"mod a { pub const KEY: &str = "x"; } mod b { pub const KEY: &str = "x"; } use a::*; use b::*;"#,
-        ] {
-            let source = format!(
-                "{declarations} fn score(s: &str) -> i64 {{
-                let n: i64; match s {{ KEY => n = 2, _ => n = 7 }} n
-            }}"
-            );
-            let module = parse_rust_source(&source).unwrap();
-            let errors = crate::core_ir_verifier::initialization_errors_by_function(&module.decls);
-            assert!(
-                errors
-                    .get("score")
-                    .is_some_and(|error| error.contains("match pattern")),
-                "{source}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
     fn lowers_break_in_loop() {
         let module = parse_rust_source(
             r#"
@@ -9754,6 +9636,10 @@ mod primitive_constant_tests {
         for source in [
             "extern crate alloc as std;fn main()->u8{::std::primitive::u8::MAX}",
             "extern crate alloc as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as r#core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as core;use ::core::{primitive::u8};",
+            "extern crate self as r#core;use r#core::primitive::*;",
         ] {
             assert!(
                 parse_rust_source(source)
