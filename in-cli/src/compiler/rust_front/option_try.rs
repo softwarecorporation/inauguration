@@ -113,6 +113,102 @@ impl Carrier {
 
 type Locals = HashMap<String, Carrier>;
 
+// Block-local impls participate in lookup even when they produce no Core declaration.
+// Keep concrete conflicts specific to their payload. A blanket impl or default
+// method needs trait resolution before we can substitute the standard clone.
+#[derive(Default)]
+struct CloneConflicts {
+    unknown: bool,
+    payloads: HashSet<Typ>,
+}
+
+fn standard_option_clone(file: &syn::File) -> impl Fn(&Typ) -> bool + '_ {
+    let conflicts = std::cell::LazyCell::new(move || {
+        let mut conflicts = CloneConflicts::default();
+        syn::visit::Visit::visit_file(&mut conflicts, file);
+        conflicts
+    });
+    move |payload| !conflicts.unknown && !conflicts.payloads.contains(payload)
+}
+
+impl<'ast> syn::visit::Visit<'ast> for CloneConflicts {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::ext::IdentExt;
+        use type_aliases::Presence;
+        if self.unknown || type_aliases::item_presence(item) == Presence::Inactive {
+            return;
+        }
+        let competes = |sig: &syn::Signature, attrs: &[syn::Attribute]| {
+            sig.ident.unraw() == "clone"
+                && sig.receiver().is_some()
+                && type_aliases::attrs_presence(attrs) != Presence::Inactive
+        };
+        match item {
+            syn::Item::Trait(t) => {
+                self.unknown = t.items.iter().any(|member| match member {
+                    syn::TraitItem::Fn(f) => f.default.is_some() && competes(&f.sig, &f.attrs),
+                    syn::TraitItem::Macro(_) => true,
+                    _ => false,
+                });
+            }
+            syn::Item::Impl(i)
+                if i.trait_.is_some()
+                    && i.items.iter().any(|member| match member {
+                        syn::ImplItem::Fn(f) => competes(&f.sig, &f.attrs),
+                        syn::ImplItem::Macro(_) => true,
+                        _ => false,
+                    }) =>
+            {
+                if !i.generics.params.is_empty() {
+                    self.unknown = true;
+                    return;
+                }
+                let Some(ty) = type_aliases::source_signature_type(&i.self_ty)
+                    .ok()
+                    .and_then(|ty| collections::storage(&ty))
+                else {
+                    self.unknown = true;
+                    return;
+                };
+                if let Carrier::Owned(Some(payload)) | Carrier::Borrowed { payload, .. } =
+                    Carrier::from_type(&ty)
+                {
+                    self.payloads.insert(payload);
+                }
+            }
+            _ => {}
+        }
+        let _scope = if let syn::Item::Mod(module) = item {
+            type_aliases::current().map(|frame| frame.module(&module.ident.to_string()).enter())
+        } else {
+            None
+        };
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let _scope = block
+            .stmts
+            .iter()
+            .any(|stmt| matches!(stmt, syn::Stmt::Item(_)))
+            .then(|| type_aliases::block_scope(block));
+        syn::visit::visit_block(self, block);
+    }
+
+    fn visit_expr_try(&mut self, expr: &'ast syn::ExprTry) {
+        use syn::ext::IdentExt;
+        // An unresolved import may put a trait in scope without a local impl.
+        if let syn::Expr::MethodCall(call) = unparenthesized(&expr.expr)
+            && call.method.unraw() == "clone"
+            && !type_aliases::current().is_some_and(|frame| frame.standard_conversion("clone"))
+        {
+            self.unknown = true;
+            return;
+        }
+        syn::visit::visit_expr_try(self, expr);
+    }
+}
+
 fn checked_method(name: &str) -> bool {
     crate::core_ir::receiver_name(name)
         .and_then(rust_options::CheckedInteger::parse)
@@ -302,6 +398,7 @@ pub(super) fn lower(
                 .then(|| (declaration.ident.to_string(), Carrier::from_type(&typ)))
         })
         .collect();
+    let standard_clone = standard_option_clone(file);
     for index in consumers {
         let Decl::Function {
             name, params, body, ..
@@ -342,6 +439,7 @@ pub(super) fn lower(
                     if matches!(locals.get(input), Some(Carrier::Text(t)) if t == text)))
             && tied_views::elided_return(file, name);
         Lowering {
+            standard_clone: &standard_clone,
             signatures: &signatures,
             constants: &constants,
             receiver_fields: HashMap::new(),
@@ -502,6 +600,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
         }
     }
     Lowering {
+        standard_clone: &standard_option_clone(file),
         signatures: &HashMap::new(),
         constants: &HashMap::new(),
         receiver_fields,
@@ -520,6 +619,7 @@ pub(super) fn lower_method(file: &syn::File, implementation: &syn::ItemImpl, dec
 }
 
 struct Lowering<'a> {
+    standard_clone: &'a dyn Fn(&Typ) -> bool,
     signatures: &'a HashMap<String, (Carrier, Vec<Typ>)>,
     constants: &'a Locals,
     receiver_fields: HashMap<String, Typ>,
@@ -1506,12 +1606,12 @@ impl Lowering<'_> {
             };
             match &mut stmt {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
-                    // In `xs.first()?.as_ref()?` the inner try is a block.
+                    // In `xs.first()?.as_ref()?` or `xs.first()?.clone()?` the inner try is a block.
                     // Resolve it once, before projecting the shared Option.
                     if returns_option
                         && matches!(statements.as_slice(), [Stmt::Propagate, ..])
                         && let Expr::Call { callee, args } = value
-                        && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_ref"))
+                        && matches!(callee.as_ref(), Expr::Ident(name) if matches!(crate::core_ir::receiver_name(name), Some("as_ref" | "clone")))
                         && let [place] = args.as_mut_slice()
                         && matches!(place, Expr::Block { body, .. } if matches!(body.as_slice(), [Stmt::Let(..), Stmt::Propagate]))
                     {
@@ -1568,8 +1668,43 @@ impl Lowering<'_> {
                     {
                         statements.next();
                         // Only a stable shared place can be projected twice.
-                        // Test its tag before taking the payload's address.
+                        // Test its tag before borrowing or cloning the payload.
                         let mut view = None;
+                        let mut cloned = None;
+                        if let Some([place @ Expr::Ident(id)]) = method_args(value, "clone")
+                            && let Some(Carrier::Borrowed {
+                                payload,
+                                mutable: false,
+                            }) = locals.get(id)
+                            && (self.standard_clone)(payload)
+                        {
+                            let source = Expr::Field {
+                                base: Box::new(place.clone()),
+                                name: "value".into(),
+                            };
+                            cloned = match payload {
+                                Typ::String => Some(Expr::Call {
+                                    callee: Box::new(Expr::Ident(
+                                        crate::core_ir::rust_arrays::SLICE_FROM.into(),
+                                    )),
+                                    args: vec![source, Expr::IntLit(0)],
+                                }),
+                                Typ::Vector(item) if crate::core_ir::rust_arrays::scalar(item) => {
+                                    Some(Expr::Unary {
+                                        op: "vector-clone".into(),
+                                        expr: Box::new(source),
+                                    })
+                                }
+                                scalar if crate::core_ir::rust_arrays::scalar(scalar) => {
+                                    Some(source)
+                                }
+                                _ => None,
+                            };
+                            if cloned.is_some() {
+                                view = Some(place.clone());
+                                carrier = Carrier::Owned(Some(payload.clone()));
+                            }
+                        }
                         if let Some([place]) = method_args(value, "as_ref")
                             && let Some(payload) = (match place {
                                 Expr::Field { base, name } if matches!(base.as_ref(), Expr::Ident(id) if id == "self") => {
@@ -1604,7 +1739,9 @@ impl Lowering<'_> {
                                 ),
                                 name: name.into(),
                             };
-                            if view.is_some() {
+                            if let Some(copy) = cloned {
+                                *value = copy;
+                            } else if view.is_some() {
                                 *value = Expr::Unary {
                                     op: rust_references::SHARED_VALUE.into(),
                                     expr: Box::new(Expr::Call {
