@@ -127,6 +127,19 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
     use crate::core_ir::Expr;
 
     fn operation(lhs: Expr, op: &str, rhs: Expr) -> Option<Expr> {
+        // Fold at Kotlin width so a divisor that wraps to zero stays unsafe.
+        if let (Expr::IntLit(a), Expr::IntLit(b)) = (&lhs, &rhs) {
+            let (a, b) = (*a as i32, *b as i32);
+            let value = match op {
+                "+" => a.wrapping_add(b),
+                "-" => a.wrapping_sub(b),
+                "*" => a.wrapping_mul(b),
+                "/" if b != 0 => a.wrapping_div(b),
+                "%" if b != 0 => a.wrapping_rem(b),
+                _ => return None,
+            };
+            return Some(Expr::IntLit(value.into()));
+        }
         match op {
             "+" | "-" | "*" => (),
             "/" | "%" if matches!(rhs, Expr::IntLit(n) if n != 0) => (),
@@ -161,7 +174,13 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
             }
             "identifier" => {
                 let name = node_txt(src, node);
-                int_local(src, stmt, name)?;
+                let decl = int_local(src, stmt, name)?;
+                // A mutable local's initializer says nothing about its current value.
+                if decl.child(0)?.kind() == "val"
+                    && let Some(literal) = first_named(decl, "number_literal")
+                {
+                    return operand(src, decl, literal);
+                }
                 Some(Expr::Ident(name.into()))
             }
             "parenthesized_expression" if node.named_child_count() == 1 => {
