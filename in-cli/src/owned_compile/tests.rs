@@ -4452,6 +4452,17 @@ fn rust_optional_borrows_preserve_record_owners() {
 #[test]
 fn rust_optional_shared_slice_preserves_alias_element_widths() {
     check_rust_execution_cases(&[
+        // Only AArch64 supports slice headers in record fields.
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "type Item = Option<i64>;
+            fn score(resolved: Option<&[Item]>) -> i64 {
+                match resolved { Some(items) => items.len() as i64 + 2, None => 4 }
+            }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { score(None) * 10 + read(&[]) }",
+        ),
         #[cfg(target_arch = "aarch64")]
         (
             true,
