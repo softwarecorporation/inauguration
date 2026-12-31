@@ -20827,6 +20827,16 @@ fn sci_package_calls_keep_the_calls_of_their_loader() {
         sci_names(&image, exports, exported),
         ["add".to_owned(), "lib-entry".to_owned()]
     );
+    // The export of the archive is linked. The call that only the loader
+    // can supply stays a call placeholder in the text and is the only
+    // import of the image.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["host_hook".to_owned()]
+    );
+    let site = sci_sites(&image, imports, imported)[0] as usize;
+    assert_eq!(image[64 + site], 0xE8);
+    assert_eq!(&image[65 + site..69 + site], [0; 4]);
     fs::remove_dir_all(folder).unwrap();
 }
 
@@ -20853,6 +20863,16 @@ fn parse_sci_header(image: &[u8]) -> [u64; 8] {
         field(48),
         field(56),
     ]
+}
+
+/// The places of the calls of the records of a table of imports.
+fn sci_sites(image: &[u8], table: u64, count: u64) -> Vec<u64> {
+    (0..count as usize)
+        .map(|index| {
+            let at = table as usize + 16 * index;
+            u64::from_le_bytes(image[at + 8..at + 16].try_into().unwrap())
+        })
+        .collect()
 }
 
 fn sci_names(image: &[u8], table: u64, count: u64) -> Vec<String> {
