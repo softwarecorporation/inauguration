@@ -82,6 +82,7 @@ pub(super) fn extract_php(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, Strin
         }
     }
 
+    super::integer_functions::check_wide_bindings(crate::parser_registry::ParserId::Php, &decls)?;
     Ok(decls)
 }
 

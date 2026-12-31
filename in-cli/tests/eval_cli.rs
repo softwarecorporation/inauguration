@@ -37,6 +37,33 @@ fn check_refused(file: &str, source: &str) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_php_and_elixir_integer_range() {
+    check_diagnostic(
+        "promotion.php",
+        "<?php function answer(): int { $x = 9223372036854775807; $y = $x + 1; return $y - $x; }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "bignum.ex",
+        "defmodule S do; def answer() do; x = 2000000000; y = x * x; y * 3; end; end",
+        "signed 64-bit integer range",
+    );
+    check_integer_answers(&[
+        (
+            "exact.php",
+            "<?php function answer(): int { $x = 9223372036854775806; $y = $x + 1; return $y - $x; }",
+            1,
+        ),
+        (
+            "exact.ex",
+            "defmodule S do; def answer() do; x = 2000000000; y = x * x; y * 2; end; end",
+            8_000_000_000_000_000_000,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_php_binding_radix() {
     check_integer_answers(&[
         (
