@@ -6520,6 +6520,29 @@ fn lower_expr_with_types_inner(
             {
                 name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
             }
+            // Preserve the original method for ordinary lookup if the receiver
+            // later turns out not to be a Result with an owned String error.
+            if fallible_result
+                && m.method == "map_err"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Closure(f) = unparenthesized(&m.args[0])
+                && f.attrs.is_empty()
+                && f.asyncness.is_none()
+                && f.lifetimes.is_none()
+                && f.constness.is_none()
+                && f.inputs.len() == 1
+                && let Some(syn::Pat::Ident(id)) = f.inputs.first()
+                && id.attrs.is_empty()
+                && id.by_ref.is_none()
+                && id.subpat.is_none()
+                && matches!(f.output, syn::ReturnType::Default)
+                && let syn::Expr::Macro(mac) = unparenthesized(&f.body)
+                && mac.attrs.is_empty()
+                && mac.mac.path.is_ident("format")
+            {
+                name.insert_str(0, option_try::FORMAT_ERROR);
+            }
             // Rust accepts an empty turbofish and a late-bound lifetime on slice::iter.
             let callee = match &m.turbofish {
                 Some(arguments)
