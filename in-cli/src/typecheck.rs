@@ -3502,6 +3502,7 @@ impl TypeChecker {
                 && let (Some(dest), Some(src)) = (expected, &typ)
                 && let Some(failure) = rust_options::destination_failure(dest, src, expr)
             {
+                eprintln!("TRACE destination_failure dest={dest:?} src={src:?} expr={expr:?}");
                 *expr = Expr::Ident(failure.symbol());
                 typ = Some(failure.typ());
             }
