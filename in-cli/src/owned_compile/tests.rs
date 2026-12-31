@@ -2152,6 +2152,28 @@ fn rust_aggregate_vector_tuple_growth() {
     )]);
 }
 
+const MIXED_TUPLE_GROWTH: &str = "fn main() -> i64 {
+    let mut v: Vec<(u8, u64, bool)> = Vec::with_capacity(1);
+    v.push((3, 7, true));
+    let i = 0usize;
+    v.push((5, 11, false));
+    v[i].1 = 31;
+    v[i].1 as i64 + v[1].1 as i64
+}";
+
+#[test]
+fn rust_aggregate_vector_writes_mixed_tuple_after_growth() {
+    check_rust_execution_cases(&[(true, MIXED_TUPLE_GROWTH)]);
+}
+
+#[test]
+fn rust_aggregate_vector_refuses_untyped_record_transfer() {
+    check_rust_execution_cases(&[(
+        false,
+        "struct Row{x:i64} fn main()->i64 {let v=vec![Row{x:42}];v[0]}",
+    )]);
+}
+
 #[test]
 fn rust_aggregate_vector_record_argument() {
     check_rust_execution_cases(&[(
@@ -2228,22 +2250,25 @@ fn rust_aggregate_vector_refuses_invalid_writes() {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn rust_aggregate_vector_checks_length_before_field_access() {
-    for init in ["vec![]", "vec![Row{x:17}]", "Vec::with_capacity(3)"] {
+    let reads = ["vec![]", "vec![Row{x:17}]", "Vec::with_capacity(3)"].map(|init| {
+        format!("struct Row{{x:i64}} fn main()->i64 {{let v:Vec<Row>={init};v[v.len()].x+42}}")
+    });
+    let write = MIXED_TUPLE_GROWTH.replace("v[i].1 = 31", "v[2].1 = 31");
+    for source in reads.into_iter().chain([write]) {
         let path = temp_path("record-bound.rs");
         let out = temp_path("record-bound-native");
-        let source =
-            format!("struct Row{{x:i64}} fn main()->i64 {{let v:Vec<Row>={init};v[v.len()].x+42}}");
-        fs::write(&path, source).unwrap();
+        fs::write(&path, &source).unwrap();
         let report = compile_owned(&default_request(
             path.clone(),
             CompileTarget::Native,
             Some("main"),
             Some(out.clone()),
         ));
-        assert!(report.success, "{report:?}");
+        assert!(report.success, "{source}: {report:?}");
         assert_eq!(
             std::process::Command::new(&out).status().unwrap().code(),
-            Some(1)
+            Some(1),
+            "{source}"
         );
         fs::remove_file(path).unwrap();
         fs::remove_file(out).unwrap();
