@@ -62,6 +62,53 @@ fn polyglot_hare_inline_integer_returns() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_integer_proof_branches_calls_and_signs() {
+    check_diagnostic(
+        "branch.php",
+        "<?php function answer(): int { if (1 < 2) { return 9223372036854775807 + 1 - 9223372036854775807; } return 42; }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "recursive.php",
+        "<?php function answer(): int { return answer(); }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "negate-min.php",
+        "<?php function answer(): int { return -(-9223372036854775807 - 1); }",
+        "signed 64-bit integer range",
+    );
+    check_integer_answers(&[
+        (
+            "twice.php",
+            "<?php function seven(): int { return 7; } function answer(): int { return seven() + 1 - seven(); }",
+            1,
+        ),
+        (
+            "twice.ex",
+            "defmodule S do; def twice(n) do; n * 2; end; def answer() do; twice(3) + twice(8); end; end",
+            22,
+        ),
+        (
+            "negative.php",
+            "<?php function answer(): int { return -1; }",
+            -1,
+        ),
+        (
+            "positive.php",
+            "<?php function answer(): int { return +1; }",
+            1,
+        ),
+        (
+            "signed.ex",
+            "defmodule S do; def answer() do; +3 - -4; end; end",
+            7,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_php_and_elixir_integer_range() {
     check_diagnostic(
         "promotion.php",

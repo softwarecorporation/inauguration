@@ -57,7 +57,6 @@ pub(super) fn extract_elixir(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
         if let Some(second) = kids.get(1).copied() {
             let mod_name = node_txt(src, second).trim().to_string();
             let (fields, methods) = elixir_module_body(src, c);
-            module_methods.extend(methods.iter().cloned());
             decls.push(Decl::Class {
                 name: mod_name,
                 fields,
@@ -109,8 +108,13 @@ pub(super) fn extract_elixir(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
 
     super::integer_functions::check_wide_bindings(
         crate::parser_registry::ParserId::Elixir,
-        &decls,
+        &mut decls,
     )?;
+    for decl in &decls {
+        if let Decl::Class { methods, .. } = decl {
+            module_methods.extend(methods.iter().cloned());
+        }
+    }
     for method in module_methods {
         if let Decl::Function { name, .. } = &method
             && !decls.iter().any(
@@ -330,6 +334,19 @@ fn elixir_integer_expr(src: &[u8], node: Node<'_>) -> Option<Expr> {
     match node.kind() {
         "integer" => integer_arithmetic(node_txt(src, node)),
         "identifier" => Some(Expr::Ident(node_txt(src, node).to_string())),
+        "unary_operator" => {
+            let op = node_txt(src, node.child_by_field_name("operator")?);
+            if !matches!(op, "+" | "-") {
+                return None;
+            }
+            Some(Expr::Unary {
+                op: op.into(),
+                expr: Box::new(elixir_integer_expr(
+                    src,
+                    node.child_by_field_name("operand")?,
+                )?),
+            })
+        }
         "binary_operator" => {
             let op = node_txt(src, node.child_by_field_name("operator")?);
             if !matches!(op, "+" | "-" | "*") {
