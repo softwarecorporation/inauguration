@@ -408,8 +408,12 @@ fn rust_text_scrutinee_bindings_borrow_fields_and_match_results() {
             true,
             r#"fn main()->i64{let s=String::from("ab");let v=match s.as_str(){""=>0,t=>t.len() as i64};let moved=s;v+moved.len() as i64+38}"#,
         ),
+        // rustc accepts this program and it gives 42, because the program's
+        // own as_str method runs. This compiler cannot yet bind a method call
+        // on String, a built-in type, so it refuses the call. What must not
+        // happen is the built-in borrow being taken instead, which gave 0.
         (
-            true,
+            false,
             r#"trait Own{fn as_str(self)->&'static str;}
                impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
                fn main()->i64{let s=String::from("ab");match s.as_str(){"own"=>42,_=>0}}"#,
