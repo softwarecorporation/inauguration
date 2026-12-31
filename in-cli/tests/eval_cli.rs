@@ -466,6 +466,18 @@ fn polyglot_typescript_update_statements() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_ocaml_operator_boundaries() {
+    check_diagnostic(
+        "operator.ml",
+        "let answer () = 1--2\n",
+        "OCaml infix operator",
+    );
+    check_refused("nested.ml", "let answer () = 4 * (1--2)\n");
+    check_integer_answers(&[("subtract.ml", "let answer () = 1 - -2\n", 3)]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_grouping_and_precedence() {
     for (file, template) in [
         ("expr.cr", "def answer : Int32\n  return EXPR\nend\n"),
