@@ -1019,6 +1019,17 @@ pub(super) fn ast_stmt(
         );
     }
     if kind_in(stmt, shape.assignment_kinds) {
+        #[cfg(feature = "parse-extended")]
+        if stmt.kind() == "assignment"
+            && let Some(op) = stmt.child_by_field_name("operator")
+            && op.kind() != "="
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+        {
+            return Some(
+                super::kotlin::compound_assignment(src, stmt, op)
+                    .unwrap_or_else(|| refused_stmt("Kotlin compound assignment")),
+            );
+        }
         return ast_assignment(src, stmt, shape, locals);
     }
     if kind_in(stmt, shape.if_kinds) {
@@ -1387,7 +1398,7 @@ fn ast_assignment(
     }
     if let Some(operator) = expr.child_by_field_name("operator")
         && matches!(node_txt(src, operator), "+=" | "-=" | "*=")
-        && [ParserId::Go, ParserId::V, ParserId::Kotlin, ParserId::Dart]
+        && [ParserId::Go, ParserId::V, ParserId::Dart]
             .into_iter()
             .filter_map(try_lang_for)
             .any(|language| language == *expr.language())
