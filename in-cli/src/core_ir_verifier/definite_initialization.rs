@@ -375,9 +375,9 @@ fn expression(
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
-                && let Some(shape) = result_fields(name) =>
+                && let Some(shape) = result_fields(name).or_else(|| rust_options::fields(name)) =>
         {
-            // Constructing Err(s) transfers s before the next argument runs.
+            // Some(s) and Err(s) transfer s before the next argument runs.
             for ((_, value), (field, typ)) in fields.iter().zip(shape) {
                 if !expression(
                     value,
@@ -1461,6 +1461,24 @@ pub(crate) fn check_definite_initialization_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rust_contract(source: &str) -> Result<(), String> {
+        let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        let module =
+            crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &module);
+        crate::core_ir_verifier::check_execution_contracts(&module)
+    }
+
+    #[test]
+    fn some_moves_owned_payloads_only() {
+        rust_contract("fn main()->i64 { let s=42i64; let wrapped=Some(s); s }").unwrap();
+        let error = rust_contract(
+            r#"fn main()->i64 { let s=String::from("hi"); let wrapped=Some(s); s.len() as i64 }"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("moved or uninitialized `s`"), "{error}");
+    }
+
     fn function(name: &str, body: Vec<Stmt>) -> Decl {
         Decl::Function {
             name: name.into(),
