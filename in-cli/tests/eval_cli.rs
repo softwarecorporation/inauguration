@@ -169,6 +169,48 @@ fn polyglot_kotlin_local_classes() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_receiver_widths() {
+    // Kotlin 2.1.21 returns 2 at the declared width and rejects each Int return.
+    for ty in ["Byte", "Short"] {
+        for ret in [ty, "Int"] {
+            for body in [
+                format!(
+                    "fun read(b: Box): {ret} {{ return b.value }}\nfun answer(): {ret} {{ val b = Box(); return read(b) }}"
+                ),
+                format!("fun answer(): {ret} {{ val b = Box(); val c = b; return c.value }}"),
+                format!(
+                    "fun answer(): {ret} {{ val b = Box(); val c = b; val d = c; return d.value }}"
+                ),
+            ] {
+                let source = format!("class Box {{ var value: {ty} = 2 }}\n{body}");
+                let (ok, report) = polyglot_report("receiver-width.kt", &source);
+                if ret == ty {
+                    assert!(ok, "{source}: {report}");
+                    assert_eq!(report["eval_result"]["Int"], 2);
+                } else {
+                    assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+                    assert!(
+                        report["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("expected Int, got {ty}")),
+                        "{report}"
+                    );
+                }
+            }
+        }
+    }
+    // Kotlin 2.1.21 preserves the full Long result across a method call.
+    let (ok, report) = polyglot_report(
+        "receiver-width.kt",
+        "class Box { var value: Long = 2147483648; fun get(): Long { return value } }\nfun answer(): Long { val b = Box(); return b.get() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_integer_boundaries() {
     for ty in ["Byte", "Short"] {
         for body in [
