@@ -274,68 +274,72 @@ impl RustPackage {
                 }
             }
         }
-        // A boot image has no loader. Its link fails on a reference that
-        // nothing defines.
-        if sci_base.is_some() && !self.crates.is_empty() {
-            // The Rust code of a crate may call a function that no library of
-            // the build defines. A link names each reference that nothing
-            // defines once every reachable member is linked. Each name gets
-            // a stub at the end of the text of the program that calls its
-            // provider. The Rust code then reaches the stub, and the loader
-            // binds its call as it binds a call that the program makes.
-            if let Err(report) = run(&mut linker(&inputs)) {
-                let undefined = undefined_references(&report);
-                if undefined.is_empty() {
-                    return Err(report);
-                }
-                let mut stubs = Vec::new();
-                for name in undefined {
-                    // The program must declare the function, and that
-                    // declaration states its parameters and result.
-                    let Some(declaration) = declarations
-                        .iter()
-                        .find(|declaration| declaration.name == name)
-                    else {
-                        return Err(format!(
-                            "Rust code of `{}` calls `{name}`, which no library of the build defines; declare it in the program to import it\n{report}",
-                            self.manifest.name
-                        ));
-                    };
-                    if !declaration.supported {
-                        return Err(format!(
-                            "binding `{name}` is called from Rust code and must take Int parameters and return Int or Void to be imported"
-                        ));
+        if sci_base.is_some() {
+            let mut stubs: Vec<(String, u32)> = Vec::new();
+            if !self.crates.is_empty() {
+                // The Rust code of a crate may call a function that no library
+                // of the build defines. A link names each reference that nothing
+                // defines once every reachable member is linked. Each name gets
+                // a stub at the end of the text of the program that calls its
+                // provider. The Rust code then reaches the stub, and the loader
+                // binds its call as it binds a call that the program makes.
+                if let Err(report) = run(&mut linker(&inputs)) {
+                    let undefined = undefined_references(&report);
+                    if undefined.is_empty() {
+                        return Err(report);
                     }
-                    // The stub keeps the register of the frame and the
-                    // alignment of the stack: it pushes that register, calls
-                    // its provider, pops the register and returns. The call
-                    // is a placeholder for the loader, as a call that the
-                    // program makes is, and the import record names its
-                    // opcode.
-                    let start = image.code.len();
-                    let (start, site) = (u32::try_from(start), u32::try_from(start + 1));
-                    let (Ok(start), Ok(site)) = (start, site) else {
-                        return Err(
-                            "the text of an SCI image is too large for a stub of an import"
-                                .to_owned(),
-                        );
-                    };
-                    image
-                        .code
-                        .extend_from_slice(&[0x55, 0xE8, 0, 0, 0, 0, 0x5D, 0xC3]);
-                    stubs.push((name.clone(), site));
-                    object_symbols.push((name, start));
+                    for name in undefined {
+                        // The program must declare the function, and that
+                        // declaration states its parameters and result.
+                        let Some(declaration) = declarations
+                            .iter()
+                            .find(|declaration| declaration.name == name)
+                        else {
+                            return Err(format!(
+                                "Rust code of `{}` calls `{name}`, which no library of the build defines; declare it in the program to import it\n{report}",
+                                self.manifest.name
+                            ));
+                        };
+                        if !declaration.supported {
+                            return Err(format!(
+                                "binding `{name}` is called from Rust code and must take Int parameters and return Int or Void to be imported"
+                            ));
+                        }
+                        // The stub keeps the register of the frame and the
+                        // alignment of the stack: it pushes that register, calls
+                        // its provider, pops the register and returns. The call
+                        // is a placeholder for the loader, as a call that the
+                        // program makes is, and the import record names its
+                        // opcode.
+                        let start = image.code.len();
+                        let (start, site) = (u32::try_from(start), u32::try_from(start + 1));
+                        let (Ok(start), Ok(site)) = (start, site) else {
+                            return Err(
+                                "the text of an SCI image is too large for a stub of an import"
+                                    .to_owned(),
+                            );
+                        };
+                        image
+                            .code
+                            .extend_from_slice(&[0x55, 0xE8, 0, 0, 0, 0, 0x5D, 0xC3]);
+                        stubs.push((name.clone(), site));
+                        object_symbols.push((name, start));
+                    }
+                    fs::write(
+                        dir.join("kernel.o"),
+                        x86_object_bytes(image, &object_symbols, true)?,
+                    )
+                    .map_err(io)?;
                 }
-                fs::write(
-                    dir.join("kernel.o"),
-                    x86_object_bytes(image, &object_symbols, true)?,
-                )
-                .map_err(io)?;
-                image.extern_calls.extend(stubs);
             }
+            // The linker bound each call to a name that the archive defines.
+            // An image keeps as its imports only the calls and the names that
+            // the archive does not define, which its loader binds, with the
+            // stubs of the Rust code.
+            image.extern_calls = stubs;
+            image.extern_calls.extend(loader);
+            image.externs = imports;
         }
-        image.extern_calls.extend(loader);
-        image.externs.extend(imports);
         run(&mut linker(&inputs))?;
         let section = |name: &str| {
             let file = format!("{name}.bin");
