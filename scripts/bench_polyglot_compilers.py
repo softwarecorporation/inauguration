@@ -149,8 +149,13 @@ def compile_once(cmd, out, side, work, measure=False):
     work.mkdir()
     if measure:
         start = time.perf_counter_ns()
-    result = subprocess.run(cmd, capture_output=True, check=True)
+    result = subprocess.run(cmd, capture_output=True)
     elapsed = (time.perf_counter_ns() - start) / 1e6 if measure else None
+    if result.returncode:
+        detail = (result.stderr or result.stdout).decode(errors="replace").strip()
+        if side == "in":
+            detail = detail.replace(str(cmd[0]), "$IN_BIN")
+        return elapsed, f"exit {result.returncode}" + (f": {detail}" if detail else "")
     if side == "in":
         report = json.loads(result.stdout)
         if not report["success"]:
@@ -181,13 +186,17 @@ def prepare(case, binary, work):
     ]
     if mode == "object":
         in_cmd.extend(["--linkage", "static-lib"])
+    display_binary = '"$IN_BIN"'
+    if binary.is_relative_to(Path.cwd()):
+        relative = str(binary.relative_to(Path.cwd()))
+        display_binary = shlex.quote(relative if os.sep in relative else f"./{relative}")
     row = dict(
         language=language,
         example=str(src),
         mode=mode,
         compiler=cmd[0],
         native_command=shlex.join(cmd),
-        in_command=shlex.join(map(str, in_cmd)),
+        in_command=display_binary + " " + shlex.join(map(str, in_cmd[1:])),
         status="ok",
         expected="42",
     )
@@ -314,7 +323,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
-    binary = Path(os.path.relpath(os.environ["IN_BIN"]))
+    binary = Path(os.environ["IN_BIN"]).resolve(strict=True)
     runs = int(os.getenv("BENCH_RUNS", "7"))
     warmups = int(os.getenv("BENCH_WARMUP_RUNS", "1"))
     if runs < 7 or warmups < 1:
