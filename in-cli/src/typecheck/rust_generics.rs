@@ -715,7 +715,7 @@ fn lift_borrowed_visitors(module: &mut UnifiedModule) {
             Decl::Function { params, body, .. } => {
                 let mut bound: HashSet<String> =
                     params.iter().map(|(name, _)| name.clone()).collect();
-                crate::core_bindings::reserve_body(body, &mut bound);
+                crate::lower_core::collect_bound_names_in_body(body, &mut bound);
                 bound
             }
             _ => HashSet::new(),
