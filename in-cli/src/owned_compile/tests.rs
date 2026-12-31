@@ -4032,7 +4032,21 @@ fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
             false,
             "struct A{n:i64}async fn plan()->Result<A,i64>{Ok(A{n:42})}
             fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
-        ),
+            ),
+            // A record taken out of a field of a holder moves the holder.
+            (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h.a;h.a.n},Err(_)=>1}}",
+            ),
+            // A holder that contains a record moves with it.
+            (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h;h.a.n},Err(_)=>1}}",
+            ),
         (
             false,
             "struct A{n:&'static str}fn plan()->Result<A,i64>{Err(1)}
@@ -20217,4 +20231,36 @@ fn hosted_link_keeps_the_convention_of_each_export_it_checked() {
     assert!(library.contains("in_u1(dep1::again);"), "{library}");
     assert_eq!(exit_code(&folder.join("demo")), Some(42));
     fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_calls_the_export_that_rustc_checked() {
+    // A module of the crate exports `total`. The root of the crate re-exports
+    // another function of that name, whose symbol is mangled.
+    let export = "mod hidden {\n    #[no_mangle]\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 1\n    }\n}\npub use checked::total;\nmod checked {\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 41\n    }\n}\n";
+    let program = "extern c fn total(x: Int) -> Int;\nfn main() -> Int { return total(1); }\n";
+    let folder = host_link(
+        &[("first", export, "")],
+        program,
+        "hosted-link-checked-item",
+    )
+    .unwrap();
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_a_symbol_that_two_libraries_of_one_name_export() {
+    // Cargo identifies each dependency by its package, although both
+    // libraries have the name `same`.
+    let first = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 11 }\n";
+    let second = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 42 }\n";
+    let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n";
+    let error = host_link(
+        &[("first", first, "same"), ("second", second, "same")],
+        program,
+        "hosted-link-two-library-names",
+    )
+    .expect_err("a binding cannot choose between two exports of `shared`");
+    assert!(error.contains("defines `shared` twice"), "{error}");
 }
