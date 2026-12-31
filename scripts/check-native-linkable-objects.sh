@@ -9,10 +9,12 @@ if [[ "$(uname -s)" != "Linux" ]] || [[ "$(uname -m)" != "x86_64" ]]; then
   exit 0
 fi
 
-if ! command -v cc >/dev/null 2>&1; then
-  echo "native-linkable-objects: skip x86_64 linker runtime (cc not installed)"
-  exit 0
-fi
+for tool in cc clang ld.lld qemu-aarch64; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Missing required native probe tool: $tool" >&2
+    exit 1
+  fi
+done
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -198,21 +200,17 @@ cc "$TMP/bool.c" "$TMP/bool.o" -o "$TMP/bool"
 for target in aarch64-linux-android aarch64-unknown-linux-gnu; do
   env in compile --path "$TMP/hfa.in" --target native --target-triple "$target" \
     --linkage static-lib --profile lean --out "$TMP/$target.o"
-  if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
-    clang --target="$target" -fuse-ld=lld -nostdlib -static -fno-stack-protector \
-      "$TMP/records.c" "$TMP/$target.o" -o "$TMP/$target"
-    qemu-aarch64 "$TMP/$target"
-  fi
+  clang --target="$target" -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+    "$TMP/records.c" "$TMP/$target.o" -o "$TMP/$target"
+  qemu-aarch64 "$TMP/$target"
 done
 
-if command -v clang >/dev/null && command -v ld.lld >/dev/null && command -v qemu-aarch64 >/dev/null; then
-  clang --target=aarch64-linux-android24 -fuse-ld=lld -nostdlib -static -fno-stack-protector \
-    "$TMP/android.c" "$TMP/aarch64.o" -o "$TMP/android-arm64"
-  qemu-aarch64 "$TMP/android-arm64"
-  clang --target=aarch64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static -fno-stack-protector \
-    "$TMP/android.c" "$TMP/arm-linux.o" -o "$TMP/linux-arm64"
-  qemu-aarch64 "$TMP/linux-arm64"
-fi
+clang --target=aarch64-linux-android24 -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+  "$TMP/android.c" "$TMP/aarch64.o" -o "$TMP/android-arm64"
+qemu-aarch64 "$TMP/android-arm64"
+clang --target=aarch64-unknown-linux-gnu -fuse-ld=lld -nostdlib -static -fno-stack-protector \
+  "$TMP/android.c" "$TMP/arm-linux.o" -o "$TMP/linux-arm64"
+qemu-aarch64 "$TMP/linux-arm64"
 
 # SysV requires rsp % 16 == 8 at entry, including calls made with a spilled
 # left operand. Read rsp before any C compiler prologue can change it.

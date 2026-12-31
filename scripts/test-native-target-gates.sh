@@ -4,7 +4,7 @@ set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/scripts"
-cp "$(dirname "$0")"/check-native-{arm-linux-executables,answer-sample}.sh "$tmp/scripts/"
+cp "$(dirname "$0")"/check-native-{arm-linux-executables,answer-sample,linkable-objects}.sh "$tmp/scripts/"
 # Hide any installed emulators, Docker and compiler.
 for tool in bash cat chmod dirname env mkdir mktemp python3 rm; do
   ln -s "$(command -v "$tool")" "$tmp/$tool"
@@ -20,6 +20,7 @@ case $out in
   */answer-sample) printf '#!/bin/sh\nexit %s\n' "$RESULT" > "$out"; chmod +x "$out" ;;
   */answer-aarch64) reason=native-aarch64-linux-exit-subset; printf '\177ELF\002%011d\002\000\267\000' 0 > "$out" ;;
   */answer-armv7) reason=native-armv7-linux-exit-subset; printf '\177ELF\001%011d\002\000\050\000' 0 > "$out" ;;
+  */x86_64.o) echo 'reached fake compiler' >&2; exit 99 ;;
   *) exit 1 ;;
 esac
 printf '{"success":true,"owned":true,"external_invocations":[],"eval_exit_code":42,"reason_code":"%s"}\n' "$reason"
@@ -27,7 +28,8 @@ SH
 cat > "$tmp/uname" <<'SH'
 #!/bin/sh
 case $1 in
-  -s) echo Darwin ;; -m) echo arm64 ;;
+  -s) echo "${FAKE_OS:-Darwin}" ;;
+  -m) echo "${FAKE_ARCH:-arm64}" ;;
 esac
 SH
 printf '{"success":true}\n' > "$tmp/lends.json"
@@ -101,3 +103,15 @@ check arm-linux-executables 7 1 'qemu-arm exit mismatch: 7'
 ln -s "$tmp/qemu-arm" "$tmp/qemu-aarch64"
 check arm-linux-executables 7 1 'qemu-aarch64 exit mismatch: 7'
 check arm-linux-executables 42 0 'executable checks passed'
+
+FAKE_OS=Darwin FAKE_ARCH=x86_64 check linkable-objects skip 0 'requires Linux x86_64'
+FAKE_OS=Linux FAKE_ARCH=aarch64 check linkable-objects skip 0 'requires Linux x86_64'
+for tool in cc clang ld.lld; do
+  ln -s "$tmp/qemu-arm" "$tmp/$tool"
+done
+for tool in cc clang ld.lld qemu-aarch64; do
+  rm "$tmp/$tool"
+  FAKE_OS=Linux FAKE_ARCH=x86_64 check linkable-objects "$tool" 1 "Missing required native probe tool: $tool"
+  ln -s "$tmp/qemu-arm" "$tmp/$tool"
+done
+FAKE_OS=Linux FAKE_ARCH=x86_64 check linkable-objects ready 99 'reached fake compiler'

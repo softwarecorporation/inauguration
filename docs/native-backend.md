@@ -139,7 +139,7 @@ Explicit `--target-triple` requests fail closed when the owned backend has no ta
 
 The runnable cross-artifact example lives in `apps/native-artifact-sample/`. Run `bash scripts/check-native-artifact-sample.sh` to build and inspect the supported ELF, PE, Mach-O bundle, AppDir, object, archive, and WASM outputs from one `.in` source file.
 
-`bash scripts/check-native-linkable-objects.sh` links the x86_64 ELF relocatable object into a C harness and runs it on Linux x86_64 hosts with `cc`; other hosts skip that runtime gate.
+On Linux x86_64, `bash scripts/check-native-linkable-objects.sh` runs the x86_64 C harnesses locally and the ARM64 Linux and Android harnesses under QEMU. It requires `cc`, `clang`, `ld.lld` and `qemu-aarch64` on `PATH`. Other hosts skip this check.
 
 `bash scripts/check-native-windows-executable.sh` validates the PE32+ import table and runs the generated `.exe` through Wine when Wine or Docker is available. This is a runtime smoke test, not a replacement for native Windows CI.
 
