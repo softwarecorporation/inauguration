@@ -93,6 +93,89 @@ pub(super) fn consuming_result(typ: &Typ) -> bool {
     }
 }
 
+// At an Option<&str> argument, Some(s.as_str()) has the same coercion as
+// Some(&s). Keep the ordinary borrow marker so a moved owner stays invalid.
+pub(super) fn borrow_string_arguments(
+    target: &str,
+    args: &mut [Expr],
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) {
+    use crate::compiler::rust_front::{source_owned_string, source_result};
+    let arity = args.len();
+    for index in 0..arity {
+        let (prior, rest) = args.split_at_mut(index);
+        let (arg, later) = rest.split_first_mut().unwrap();
+        let Expr::Call {
+            callee,
+            args: payload,
+        } = arg
+        else {
+            continue;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::SOME) {
+            continue;
+        }
+        let [
+            Expr::Call {
+                callee,
+                args: receiver,
+            },
+        ] = payload.as_slice()
+        else {
+            continue;
+        };
+        let [Expr::Ident(owner)] = receiver.as_slice() else {
+            continue;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(name) if receiver_name(name) == Some("as_str"))
+            || env.get(owner) != Some(&Typ::String)
+            || env.contains_key(target)
+        {
+            continue;
+        }
+        let Some(signature) = facts.callable_signatures.get(target) else {
+            continue;
+        };
+        let Some((params, _)) = facts.function_signature(target) else {
+            continue;
+        };
+        if !signature.ordinary_rust_form()
+            || !facts
+                .generic_parameters
+                .get(target)
+                .is_some_and(Vec::is_empty)
+            || params.len() != arity
+            || signature.parameters.len() != arity
+            || !rust_options::accepts_view(&signature.parameters[index], &params[index].1)
+            || !rust_options::text_option(&params[index].1)
+        {
+            continue;
+        }
+        // A non-generic record and an owned String error cannot carry the view.
+        if !consuming_result(&signature.result)
+            && !matches!(source_result(&signature.result), Some((Typ::Named(ok), error))
+                if crate::core_ir::source_types::nominal_identity(&ok).is_some()
+                    && source_owned_string(&error))
+        {
+            continue;
+        }
+        let mut other_uses = HashSet::new();
+        for arg in prior.iter().chain(later.iter()) {
+            crate::core_bindings::reserve_expr(arg, &mut other_uses);
+        }
+        if !other_uses.contains(owner) {
+            payload[0] = Expr::Unary {
+                op: rust_references::SHARED_VALUE.into(),
+                expr: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident(BORROW.into())),
+                    args: vec![Expr::Ident(owner.clone())],
+                }),
+            };
+        }
+    }
+}
+
 // Only authorize the exact chain leading into a proven consumer. Type
 // resolution still owns the receiver, fallback type and normal method lookup.
 fn permit(
