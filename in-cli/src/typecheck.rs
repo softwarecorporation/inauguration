@@ -2367,6 +2367,11 @@ impl TypeChecker {
             );
             resolved_callee = Some(callee_value.typ);
             let arity = args.len();
+            if policy == ResolvePolicy::RustGenericArguments
+                && let Expr::Ident(target) = callee.as_ref()
+            {
+                rust_option_views::borrow_string_arguments(target, args, facts, env);
+            }
             let mut destinations = params.as_deref();
             let mut argument_types = Vec::with_capacity(arity);
             for (index, arg) in args.iter_mut().enumerate() {
