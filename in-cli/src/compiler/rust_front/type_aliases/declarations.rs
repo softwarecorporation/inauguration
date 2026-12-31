@@ -97,11 +97,6 @@ fn pattern_active(pattern: &syn::Pat) -> bool {
 // Both phases traverse precisely the same active parsed syntax; macro tokens remain opaque.
 macro_rules! presence_visitors {
     () => {
-        fn visit_item(&mut self, item: &'ast syn::Item) {
-            if item_presence(item) == Presence::Active {
-                visit::visit_item(self, item);
-            }
-        }
         fn visit_expr(&mut self, expr: &'ast syn::Expr) {
             if expression_active(expr) {
                 visit::visit_expr(self, expr);
@@ -239,6 +234,11 @@ impl Prepared {
 }
 impl<'ast> Visit<'ast> for Prepared {
     presence_visitors!();
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if item_presence(item) == Presence::Active {
+            visit::visit_item(self, item);
+        }
+    }
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some((_, items)) = &module.content else {
             return;
@@ -262,6 +262,36 @@ impl<'ast> Visit<'ast> for Prepared {
         );
         self.blocks.insert(node(block), scope);
         visit::visit_block(self, block);
+    }
+}
+
+// Conditional subtrees contribute possible impls, never declaration errors.
+struct ConditionalImpls<'a, 'ast> {
+    frame: Frame,
+    obligations: &'a mut derive_macros::CopyObligations<'ast>,
+}
+impl<'ast> Visit<'ast> for ConditionalImpls<'_, 'ast> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if item_presence(item) != Presence::Inactive {
+            visit::visit_item(self, item);
+        }
+    }
+    fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+        let frame = self.frame.module(&module.ident.to_string());
+        let outer = std::mem::replace(&mut self.frame, frame);
+        visit::visit_item_mod(self, module);
+        self.frame = outer;
+    }
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let frame = self.frame.block(block);
+        let outer = std::mem::replace(&mut self.frame, frame);
+        visit::visit_block(self, block);
+        self.frame = outer;
+    }
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let _scope = self.frame.generics(&item.generics).enter();
+        self.obligations.conditional_impl(item);
+        visit::visit_item_impl(self, item);
     }
 }
 
@@ -300,6 +330,17 @@ macro_rules! generic_visitor {
 }
 impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
     presence_visitors!();
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        match item_presence(item) {
+            Presence::Active => visit::visit_item(self, item),
+            Presence::Inactive => (),
+            Presence::Conditional => ConditionalImpls {
+                frame: self.frame.clone(),
+                obligations: &mut self.obligations,
+            }
+            .visit_item(item),
+        }
+    }
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some(path) = self.modules.get(&node(module)) else {
             return;

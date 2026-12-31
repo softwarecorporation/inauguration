@@ -545,6 +545,32 @@ fn rust_nested_declaration_imports_and_shadowing() {
 }
 
 #[test]
+fn rust_copy_last_conditional() {
+    for source in [
+        "struct S; #[cfg(flag)] impl Clone for S{fn clone(&self)->Self{S}} #[cfg(not(flag))] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(flag)] mod a{impl Clone for crate::S{fn clone(&self)->Self{crate::S}}} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] mod a{impl Clone for super::S{fn clone(&self)->Self{super::S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+    ] {
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    }
+}
+
+#[test]
+fn rust_copy_last_inactive() {
+    check_rust_refusal(
+        "struct S; #[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl Copy for S{} #[cfg(flag)] fn f(){#[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_uncertain_lifetime() {
     crate::compiler::rust_front::parse_rust_source(
         "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
