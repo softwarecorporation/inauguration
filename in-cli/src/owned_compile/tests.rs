@@ -5512,6 +5512,10 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
             None,
         ),
         (
+            "struct S{n:i64}impl S{fn read(&self,ref x:Option<i64>)->Option<i64>{let v=x?;Some(v)}}fn main(){let s=S{n:0};let v=s.read(Some(42i64));}",
+            None,
+        ),
+        (
             "fn read(x:Option<usize>)->Option<usize>{let ref y=x;let v=y?;Some(v)}fn main(){let v=read(Some(42usize));}",
             None,
         ),

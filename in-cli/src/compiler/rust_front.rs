@@ -2546,8 +2546,13 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
             }
-            let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
-            mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+            let mut body = if let Some(failure) = ref_parameter_failure(&f.sig) {
+                vec![failure]
+            } else {
+                let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
+                mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+                body
+            };
             if i.trait_.is_none()
                 && i.generics.params.is_empty()
                 && i.generics.where_clause.is_none()
@@ -2858,6 +2863,23 @@ fn retain_generic_scope(decl: &mut Decl, parameters: Vec<String>) {
     }
 }
 
+fn ref_parameter_failure(sig: &syn::Signature) -> Option<Stmt> {
+    sig.inputs
+        .iter()
+        .any(|arg| {
+            matches!(arg, syn::FnArg::Typed(pat)
+            if matches!(pat.pat.as_ref(), syn::Pat::Ident(id) if id.by_ref.is_some()))
+        })
+        .then(|| {
+            Stmt::Expr(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "a ref parameter pattern borrows the incoming value".into(),
+                )
+                .symbol(),
+            ))
+        })
+}
+
 fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
@@ -2918,19 +2940,8 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
             )),
         );
     }
-    if f.sig.inputs.iter().any(|arg| {
-        matches!(arg, syn::FnArg::Typed(pat)
-        if matches!(pat.pat.as_ref(), syn::Pat::Ident(id) if id.by_ref.is_some()))
-    }) {
-        body.insert(
-            0,
-            Stmt::Expr(Expr::Ident(
-                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "a ref parameter pattern borrows the incoming value".into(),
-                )
-                .symbol(),
-            )),
-        );
+    if let Some(failure) = ref_parameter_failure(&f.sig) {
+        body.insert(0, failure);
     }
     mark_option_reborrow(&f.sig, &params, &ret, &mut body);
     match signature {
