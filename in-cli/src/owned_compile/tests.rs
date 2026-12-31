@@ -5570,6 +5570,14 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
             None,
         ),
         (
+            "struct S{n:i64}impl S{fn read(&self,ref x:i64)->i64{42}}fn main()->i64{S{n:0}.read(1)}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "struct S{n:i64}impl S{fn read(&self,ref x:i64)->i64{*x+1}}fn main()->i64{S{n:0}.read(41)}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
             "struct S{n:i64}impl S{fn read(&self,ref x:Option<i64>)->Option<i64>{let v=x?;Some(v)}}fn main(){let s=S{n:0};let v=s.read(Some(42i64));}",
             None,
         ),

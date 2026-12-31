@@ -2497,7 +2497,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             // Trait methods retain their receiver/trait namespace.
             let method_name = impl_method_symbol(i, &f.sig.ident);
             // Prepend self param if present
-            let params: Vec<(String, Typ)> = f
+            let mut params: Vec<(String, Typ)> = f
                 .sig
                 .inputs
                 .iter()
@@ -2546,13 +2546,39 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
             }
-            let mut body = if let Some(failure) = ref_parameter_failure(&f.sig) {
-                vec![failure]
-            } else {
-                let mut body = lower_block_with_types(&f.block, &mut local_types, Some(&ret));
-                mark_option_reborrow(&f.sig, &params, &ret, &mut body);
-                body
-            };
+            // A ref pattern borrows the incoming slot, not the caller's place.
+            let mut body = Vec::new();
+            for ((name, _), arg) in params.iter_mut().zip(&f.sig.inputs) {
+                if let syn::FnArg::Typed(arg) = arg
+                    && let syn::Pat::Ident(binding) = arg.pat.as_ref()
+                    && binding.by_ref.is_some()
+                {
+                    let incoming = format!("#ref-param-{name}");
+                    let local = std::mem::replace(name, incoming.clone());
+                    let op = if binding.mutability.is_some() {
+                        crate::core_ir::rust_references::MUTABLE_VALUE
+                    } else {
+                        crate::core_ir::rust_references::SHARED_VALUE
+                    };
+                    body.push(Stmt::Let(
+                        local,
+                        None,
+                        Expr::Unary {
+                            op: op.into(),
+                            expr: Box::new(Expr::Call {
+                                callee: Box::new(Expr::Ident(crate::core_ir::BORROW.into())),
+                                args: vec![Expr::Ident(incoming)],
+                            }),
+                        },
+                    ));
+                }
+            }
+            body.extend(lower_block_with_types(
+                &f.block,
+                &mut local_types,
+                Some(&ret),
+            ));
+            mark_option_reborrow(&f.sig, &params, &ret, &mut body);
             if i.trait_.is_none()
                 && i.generics.params.is_empty()
                 && i.generics.where_clause.is_none()

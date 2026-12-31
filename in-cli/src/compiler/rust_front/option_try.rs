@@ -1516,13 +1516,14 @@ impl Lowering<'_> {
                             });
                             carrier = payload.as_ref().map_or(Carrier::Other, Carrier::from_type);
                         } else {
-                            body.push(Stmt::Expr(Expr::Ident(
+                            // Do not pass the rejected operand on as the payload of `?`.
+                            *value = Expr::Ident(
                                 ResolutionFailure::Unsupported(
                                     "Option ? requires an owned Option operand and Option return"
                                         .into(),
                                 )
                                 .symbol(),
-                            )));
+                            );
                             carrier = Carrier::Other;
                         }
                     } else if propagates && self.check_error {
