@@ -124,6 +124,15 @@ fn polyglot_kotlin_class_separators() {
         assert!(ok, "{source}: {report}");
         assert_eq!(report["eval_result"]["Int"], 2);
     }
+    for body in [
+        " fun read(): Int { val text = \"}\"; return 2 } ",
+        "\n    fun read(): Int {\n        val text = \"}\"\n        return 2\n    }\n",
+    ] {
+        let source = format!("class Box {{{body}}}\nfun answer(): Int {{ return Box().read() }}");
+        let (ok, report) = polyglot_report("string-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
 }
 
 #[cfg(feature = "parse-extended")]
