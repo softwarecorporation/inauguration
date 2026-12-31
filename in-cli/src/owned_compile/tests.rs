@@ -4900,6 +4900,34 @@ fn rust_format_displays_buffers_from_borrowed_text() {
 }
 
 #[test]
+fn rust_first_propagates_borrowed_and_cloned_optional_elements() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn read(items:&[Option<i64>])->Option<i64>{let n=items.first()?.as_ref()?;Some(*n+1)}
+               fn score(items:&[Option<i64>])->i64{match read(items){Some(n)=>n,None=>5}}
+               fn main()->i64{score(&[Some(31),Some(12)])+score(&[None,Some(9)])+score(&[])}"#,
+        ),
+        (
+            true,
+            r#"fn read(items:&[Option<i64>])->Option<i64>{let n=items.first()?.clone()?;Some(n+1)}
+               fn score(items:&[Option<i64>])->i64{match read(items){Some(n)=>n,None=>7}}
+               fn main()->i64{score(&[Some(27),None])+score(&[None,Some(9)])+score(&[])}"#,
+        ),
+        (
+            false,
+            r#"fn read(items:&[Option<i64>])->Option<i64>{let n=items.first()?.as_ref()?;Some(n)}
+               fn main()->i64{match read(&[Some(42)]){Some(n)=>n,None=>1}}"#,
+        ),
+        (
+            false,
+            r#"fn read(items:&[Option<i64>])->Option<i64>{let n=items.first()??;Some(n)}
+               fn main()->i64{match read(&[Some(42)]){Some(n)=>n,None=>1}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_first_propagates_borrowed_record_fields() {
     check_rust_execution_cases(&[(
         true,
