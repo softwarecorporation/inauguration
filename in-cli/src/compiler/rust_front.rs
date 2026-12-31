@@ -5955,9 +5955,10 @@ fn lower_expr_with_types_inner(
                     && (scoped_path.segments.len() == 2
                         || (scoped_path.get_ident().is_some()
                             && !local_types.contains_key(&format!("{LENGTH_LOCAL}{path}"))))
-                    && let Some(target) = type_aliases::imported_call(&scoped_path)
+                    && let Some((module, member)) = type_aliases::imported_module(&scoped_path)
                 {
-                    target
+                    // Keep the crate anchor until both modules are linked.
+                    format!("crate::{module}::{member}")
                 } else {
                     path
                 }

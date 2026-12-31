@@ -2593,9 +2593,8 @@ pub(super) fn source_module_path(path: &syn::Path) -> Result<Option<Vec<String>>
     }
 }
 
-/// Sibling declarations are not in this module's lowered declarations when
-/// aliases are applied. Keep the crate anchor until both modules are linked.
-pub(super) fn imported_call(path: &syn::Path) -> Option<String> {
+/// Resolve the source module and original member name before linking siblings.
+pub(super) fn imported_module(path: &syn::Path) -> Option<(String, String)> {
     let frame = current()?;
     let scope = frame.catalog.modules.get(&frame.module)?;
     if !frame.catalog.owns_crate_root {
@@ -2612,7 +2611,7 @@ pub(super) fn imported_call(path: &syn::Path) -> Option<String> {
         }
         let module = source_module_path(&syn::Path::from(first.ident.clone())).ok()??;
         return (!module.is_empty())
-            .then(|| format!("crate::{}::{}", module.join("::"), path.segments[1].ident));
+            .then(|| (module.join("::"), path.segments[1].ident.to_string()));
     }
     let name = name.as_str();
     if scope.values.contains_key(name)
@@ -2670,7 +2669,7 @@ pub(super) fn imported_call(path: &syn::Path) -> Option<String> {
     {
         return None;
     }
-    Some(format!("crate::{}::{member}", module.join("::")))
+    Some((module.join("::"), member.to_owned()))
 }
 
 /// Exact current source module identity; an owned crate root is Some(empty).
