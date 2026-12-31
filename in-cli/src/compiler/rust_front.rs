@@ -7554,13 +7554,53 @@ fn main() -> Result<i64, i64> {
 
     #[test]
     fn lowers_simple_format_macro() {
-        let module = parse_rust_source("fn main() -> String { format!(\"{}:{}\", \"a\", \"b\") }")
-            .expect("parse format macro");
+        let module = parse_rust_source(
+            r#"fn main(prefix: &str) -> String { format!("{prefix}{}:{}", "a", "b") }"#,
+        )
+        .expect("parse format macro");
         let Decl::Function { body, .. } = &module.decls[0] else {
             panic!("main must be a function");
         };
-        assert!(
-            matches!(body.last(), Some(Stmt::Return(Some(Expr::Call { callee, .. }))) if matches!(callee.as_ref(), Expr::Ident(name) if name == "str-concat"))
+        let call = |name: &str, args| Expr::Call {
+            callee: Box::new(Expr::Ident(name.into())),
+            args,
+        };
+        let bind = |name: &str, text: &str| {
+            Stmt::Let(
+                name.into(),
+                None,
+                call(FORMAT_VALUE, vec![Expr::StringLit(text.into())]),
+            )
+        };
+        let concat = |a, b| call("str-concat", vec![a, b]);
+        let prefix = call(FORMAT_VALUE, vec![Expr::Ident("prefix".into())]);
+        let start = concat(Expr::StringLit(String::new()), prefix);
+        let first = concat(start, Expr::Ident("#format-arg-0".into()));
+        let separator = concat(first, Expr::StringLit(":".into()));
+        let result = concat(separator, Expr::Ident("#format-arg-1".into()));
+        assert_eq!(
+            body.last(),
+            Some(&Stmt::Return(Some(Expr::Block {
+                body: vec![bind("#format-arg-0", "a"), bind("#format-arg-1", "b")],
+                result: Some(Box::new(result)),
+            })))
+        );
+
+        // An unsupported width must not be discarded to produce plain text.
+        let module = parse_rust_source(
+            r#"fn main(prefix: &str) -> String { format!("{prefix}{:4}:{}", "a", "b") }"#,
+        )
+        .expect("parse format macro with a width");
+        let Decl::Function { body, .. } = &module.decls[0] else {
+            panic!("main must be a function");
+        };
+        assert_eq!(
+            body.last(),
+            Some(&Stmt::Return(Some(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
+                    "Rust format! requires a literal template with plain captures or {} arguments",
+                ),
+            ))))
         );
     }
 
