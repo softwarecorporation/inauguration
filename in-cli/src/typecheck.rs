@@ -1695,6 +1695,34 @@ impl TypeChecker {
         {
             *expr = borrow_box(args.remove(0));
         }
+        // String::as_str borrows the text and leaves its owner usable. An
+        // owned String becomes a shared borrow of it; a borrowed String is
+        // already that borrow. A user's own as_str method keeps its place.
+        if let Expr::Call { callee, args } = expr
+            && facts.unary_methods.is_none()
+            && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_str"))
+            && let [receiver] = args.as_slice()
+            && let Some(typ) = self.expr_type(receiver, facts, env)
+            && (typ == Typ::String
+                || matches!(&typ, Typ::Named(name) if crate::core_ir::rust_references::decode(name)
+                    .is_some_and(|view| !view.mutable && view.referent == Typ::String)))
+            && !facts.functions.iter().any(|(target, (params, _))| {
+                target
+                    .rsplit_once("::")
+                    .is_some_and(|(_, name)| name == "as_str")
+                    && matches!(params.first(), Some((arg, _)) if arg == "self")
+            })
+        {
+            let receiver = args.remove(0);
+            *expr = if typ == Typ::String {
+                Expr::Unary {
+                    op: crate::core_ir::rust_references::SHARED_VALUE.into(),
+                    expr: Box::new(receiver),
+                }
+            } else {
+                receiver
+            };
+        }
         if let Expr::Unary { op, expr: inner } = expr
             && op == "*"
             && let Some(Typ::Named(reference)) = self.expr_type(inner, facts, env)

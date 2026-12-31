@@ -427,6 +427,30 @@ fn rust_expression_body_visitors_get_a_function_identity() {
 }
 
 #[test]
+fn rust_string_as_str_proves_borrowed_text_in_option_payloads() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn pick(s:&String)->Option<&str>{Some(s.as_str())}
+               fn main()->i64{let s=String::from("ab");match pick(&s){Some(t)=>t.len() as i64+40,None=>1}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let s=String::from("ab");
+                   let o:Option<&str>=Some(s.as_str());
+                   match o{Some(t)=>t.len() as i64+s.len() as i64+38,None=>1}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn pick(n:&i64)->Option<&str>{Some(n.as_str())}
+               fn main()->i64{let n=1;match pick(&n){Some(t)=>t.len() as i64+40,None=>1}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
         (
