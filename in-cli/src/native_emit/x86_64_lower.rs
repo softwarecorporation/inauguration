@@ -2387,7 +2387,7 @@ fn emit_string_match_test(
     layout: X86StringLayout,
 ) -> Result<Vec<u32>, String> {
     if x86_64::is_32bit() {
-        return Err("x86_64-lower: string matching requires 64-bit mode".into());
+        return Err("x86_64-lower: string matching requires 64-bit mode".to_string());
     }
     // Preserve RAX for later arms; R8/R9 walk the two payloads.
     let mut misses = Vec::with_capacity(3);
@@ -2624,16 +2624,16 @@ fn error_slot_offset(ctx: &LowerCtx<'_>, name: &str) -> Result<i32, String> {
         || x86_64::is_32bit()
         || ctx.is_interrupt
     {
+        let function: &str = ctx.fn_name.as_str();
         return Err(format!(
-            "x86_64-lower: `{}` uses throw/try/propagate without a runtime-provided writable error slot",
-            ctx.fn_name
+            "x86_64-lower: `{function}` uses throw/try/propagate without a runtime-provided writable error slot"
         ));
     }
     match name {
         "__inrt_err_flag" => Ok(0),
         "__inrt_err_val" => Ok(8),
         "__inrt_err_type" => Ok(16),
-        other => Err(format!("x86_64-lower: unknown error slot `{other}`")),
+        _ => Err(format!("x86_64-lower: unknown error slot `{name}`")),
     }
 }
 
@@ -4570,18 +4570,20 @@ fn emit_aligned_host_call(emitter: &mut CodeEmitter, ptr: *const u8) {
 
 /// Call the native SysV target in RAX without any language error-page contract.
 fn emit_aligned_indirect_host_call(emitter: &mut CodeEmitter) {
-    emit_aligned_register_call(emitter, |emitter| emitter.emit_insns(&[0xFF, 0xD0]));
+    emit_aligned_register_call(emitter, &[0xFF, 0xD0]);
 }
 
-fn emit_aligned_register_call(emitter: &mut CodeEmitter, call: impl FnOnce(&mut CodeEmitter)) {
+fn emit_aligned_register_call(emitter: &mut CodeEmitter, instruction: &[u8]) -> u32 {
     // Operand spills and Harden frames may leave the stack unaligned for C calls.
     emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
     emitter.emit_insns(&x86_64::load_i64(10, -16));
     emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
     emitter.emit_insns(&x86_64::sub_rsp_i8(16));
     emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-    call(emitter);
+    let site = emitter.len();
+    emitter.emit_insns(instruction);
     emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
+    site
 }
 
 /// Both runtimes return a replacement header, or null on allocation failure.
@@ -4596,12 +4598,9 @@ fn emit_vector_call(
         emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
         emit_aligned_host_call(emitter, jit);
     } else {
-        emit_aligned_register_call(emitter, |e| {
-            pending_calls.push(PendingCall {
-                site: e.len(),
-                target: linux.into(),
-            });
-            e.emit_insns(&x86_64::call_rel32(0));
+        pending_calls.push(PendingCall {
+            site: emit_aligned_register_call(emitter, &x86_64::call_rel32(0)),
+            target: linux.into(),
         });
     }
     emitter.emit_insns(&x86_64::test_rr(RAX, RAX));
@@ -4681,12 +4680,9 @@ fn lower_call_expr(
                 crate::native_stdlib::in_vec_join as *const () as *const u8,
             );
         } else {
-            emit_aligned_register_call(emitter, |e| {
-                pending_calls.push(PendingCall {
-                    site: e.len(),
-                    target: "@rt_in_vec_join".into(),
-                });
-                e.emit_insns(&x::call_rel32(0));
+            pending_calls.push(PendingCall {
+                site: emit_aligned_register_call(emitter, &x::call_rel32(0)),
+                target: "@rt_in_vec_join".into(),
             });
         }
         if target_reg != RAX {
@@ -5084,19 +5080,17 @@ fn lower_call_expr(
     if antidecomp::harden_active() {
         emitter.emit_insns(&antidecomp::junk_pad());
     }
-    let call = |emitter: &mut CodeEmitter| {
-        let site = emitter.len() as u32;
-        emitter.emit_insns(&x86_64::call_rel32(0));
-        pending_calls.push(PendingCall {
-            site,
-            target: target_name,
-        });
-    };
-    if align {
-        emit_aligned_register_call(emitter, call);
+    let site = if align {
+        emit_aligned_register_call(emitter, &x86_64::call_rel32(0))
     } else {
-        call(emitter);
-    }
+        let site = emitter.len();
+        emitter.emit_insns(&x86_64::call_rel32(0));
+        site
+    };
+    pending_calls.push(PendingCall {
+        site,
+        target: target_name,
+    });
 
     emit_stack_cleanup(emitter, args.len());
 
@@ -6363,12 +6357,9 @@ fn lower_shared_slice(
             emitter.emit_insns(&x::shl_reg_imm(RDI, 3));
         }
         emitter.emit_insns(&x::add_rmi8(RDI, header));
-        emit_aligned_register_call(emitter, |e| {
-            pending_calls.push(PendingCall {
-                site: e.len(),
-                target: "malloc".into(),
-            });
-            e.emit_insns(&x::call_rel32(0));
+        pending_calls.push(PendingCall {
+            site: emit_aligned_register_call(emitter, &x::call_rel32(0)),
+            target: "malloc".into(),
         });
         emitter.emit_insns(&x::test_rr(RAX, RAX));
         require(emitter, 5);
@@ -7043,6 +7034,23 @@ fn lower_expr_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aligned_call_relocation_points_at_opcode_before_stack_restore() {
+        let mut direct = CodeEmitter::new();
+        direct.emit_u8(0x90);
+        let site = emit_aligned_register_call(&mut direct, &x86_64::call_rel32(0)) as usize;
+        assert_eq!(&direct.bytes[site..site + 5], &[0xE8, 0, 0, 0, 0]);
+        let restore = x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0);
+        assert_eq!(&direct.bytes[site + 5..], restore.as_slice());
+
+        let mut indirect = CodeEmitter::new();
+        indirect.emit_u8(0x90);
+        emit_aligned_indirect_host_call(&mut indirect);
+        assert_eq!(&indirect.bytes[..site], &direct.bytes[..site]);
+        assert_eq!(&indirect.bytes[site..site + 2], &[0xFF, 0xD0]);
+        assert_eq!(&indirect.bytes[site + 2..], restore.as_slice());
+    }
+
     /// A call that puts arguments on the stack finds the stack aligned to 16
     /// bytes there, as the ABI of System V asks. A function of C keeps a local
     /// that asks for that alignment where the pointer of its caller says it
