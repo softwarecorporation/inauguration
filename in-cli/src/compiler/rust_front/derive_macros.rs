@@ -320,6 +320,27 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
             .any(|attr| attr.path().is_ident("cfg_attr") || attr.path().is_ident("no_core"))
 }
 
+// Use source identities here: aliases can name the owner, and different
+// nominal types can have the same runtime representation.
+fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
+    if matches!(actual, syn::Type::Path(p) if p.path.is_ident("Self")) {
+        return false;
+    }
+    match (
+        type_aliases::source_signature_type(owner),
+        type_aliases::source_signature_type(actual),
+    ) {
+        (Ok(expected), Ok(found)) => expected != found,
+        _ => {
+            matches!(actual, syn::Type::Tuple(t) if t.elems.is_empty())
+                || matches!(actual, syn::Type::Path(p) if p.path.get_ident().is_some_and(|id| {
+                    type_aliases::current().is_some_and(|frame| frame.unshadowed_root_name(&id.to_string()))
+                        && crate::core_ir::rust_integer_type_name(&id.to_string()).is_some()
+                }))
+        }
+    }
+}
+
 // Validate definite errors even when no caller ever requests a copy. Unknown
 // paths and unsupported signatures still cannot supply an ownership proof.
 pub(super) fn validate_copy_clone_impl(
@@ -346,15 +367,23 @@ pub(super) fn validate_copy_clone_impl(
         if implementation.unsafety.is_some() {
             return Err(format!("unsafe impl of safe standard trait `{name}`"));
         }
+        let mut has_clone = false;
         for item in &implementation.items {
+            if matches!(item, syn::ImplItem::Macro(_) | syn::ImplItem::Verbatim(_)) {
+                // An unexpanded member can still supply the required method.
+                has_clone = true;
+            }
             let syn::ImplItem::Fn(f) = item else { continue };
-            if type_aliases::attrs_presence(&f.attrs) != Presence::Active {
+            let presence = type_aliases::attrs_presence(&f.attrs);
+            let is_clone = f.sig.ident.unraw() == "clone";
+            has_clone |= is_clone && presence != Presence::Inactive;
+            if presence != Presence::Active {
                 continue;
             }
             if name == "Copy" {
                 return Err("standard Copy has no methods".into());
             }
-            if f.sig.ident == "clone"
+            if is_clone
                 && f.sig.inputs.iter().all(|arg| match arg {
                     syn::FnArg::Receiver(r) => r.attrs.is_empty(),
                     syn::FnArg::Typed(t) => t.attrs.is_empty(),
@@ -368,19 +397,29 @@ pub(super) fn validate_copy_clone_impl(
                     || f.sig.generics.type_params().next().is_some()
                     || f.sig.generics.const_params().next().is_some()
                     || f.sig.inputs.len() != 1
-                    || f.sig.receiver().is_none_or(|r| {
-                        r.colon_token.is_none() && (r.reference.is_none() || r.mutability.is_some())
+                    || f.sig.receiver().is_none_or(|r| match r.ty.as_ref() {
+                        syn::Type::Reference(reference) => {
+                            reference.mutability.is_some()
+                                || reference
+                                    .lifetime
+                                    .as_ref()
+                                    .is_some_and(|lt| lt.ident == "static")
+                                || clone_type_mismatch(&implementation.self_ty, &reference.elem)
+                        }
+                        _ => true,
                     })
                     || matches!(f.sig.output, syn::ReturnType::Default)
                     || matches!(&f.sig.output, syn::ReturnType::Type(_, result)
-                    if matches!(result.as_ref(), syn::Type::Path(ty) if ty.path.get_ident().is_some_and(|id|
-                        frame.unshadowed_root_name(&id.to_string()) && crate::core_ir::rust_integer_type_name(&id.to_string()).is_some()))))
+                        if clone_type_mismatch(&implementation.self_ty, result)))
             {
                 return Err(
                     "invalid standard Clone signature: expected safe fn clone(&self) -> Self"
                         .into(),
                 );
             }
+        }
+        if name == "Clone" && !has_clone {
+            return Err("standard Clone requires a clone method".into());
         }
     }
     Ok(())

@@ -408,6 +408,60 @@ fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
 }
 
 #[test]
+fn rust_clone_declaration_valid_receivers_and_results() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum E{A} impl Clone for E{fn clone(self: &Self)->E{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} type Alias=E; impl Clone for E{fn clone(&self)->Alias{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} impl Clone for E{fn clone<'a>(&'a self)->Self{E::A}} fn main()->i64{42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_clone_declaration_bool_result() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(&self)->bool{true}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_unit_result() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(&self)->(){}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_typed_mutable_receiver() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(self: &mut Self)->Self{E::A}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_missing_member() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{} fn main(){}",
+        "standard Clone requires a clone method",
+        true,
+    );
+}
+
+#[test]
 fn rust_invalid_standard_impls_fail_without_a_copy_use() {
     check_rust_execution_cases(&[(
         true,
