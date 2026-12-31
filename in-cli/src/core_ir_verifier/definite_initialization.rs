@@ -22,6 +22,7 @@ struct State<'a> {
 #[derive(Clone, Default)]
 struct Flow {
     unreadable: HashSet<String>,
+    moved_fields: HashSet<Vec<String>>,
     loans: HashSet<Loan>,
     // A move cancels readability, but never permits a second initialization.
     write_once: HashMap<String, bool>,
@@ -31,7 +32,14 @@ impl Flow {
     // Each set tracks facts true on at least one path. Only bindings in the
     // enclosing scope can survive a branch, continue or break.
     fn merge(&mut self, other: &Self, scope: &HashMap<String, Typ>) -> bool {
-        let before = (self.unreadable.len(), self.loans.len());
+        let before = self.unreadable.len() + self.loans.len() + self.moved_fields.len();
+        self.moved_fields.extend(
+            other
+                .moved_fields
+                .iter()
+                .filter(|path| scope.contains_key(&path[0]))
+                .cloned(),
+        );
         self.unreadable.extend(
             other
                 .unreadable
@@ -46,7 +54,8 @@ impl Flow {
                 .filter(|l| scope.contains_key(&l.holder))
                 .cloned(),
         );
-        let mut changed = before != (self.unreadable.len(), self.loans.len());
+        let mut changed =
+            before != self.unreadable.len() + self.loans.len() + self.moved_fields.len();
         for (name, written) in &other.write_once {
             if scope.contains_key(name) {
                 let seen = self.write_once.entry(name.clone()).or_default();
@@ -97,6 +106,19 @@ fn mutates_place(name: &str) -> bool {
             | crate::core_ir::FIELD_MODIFY_VALUE_FIRST
             | crate::core_ir::FIELD_MODIFY_PLACE_FIRST
     )
+}
+
+// Only named projections can be moved independently of their siblings.
+fn field_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Ident(root) => Some(vec![root.clone()]),
+        Expr::Field { base, name } => {
+            let mut path = field_path(base)?;
+            path.push(name.clone());
+            Some(path)
+        }
+        _ => None,
+    }
 }
 
 // Sibling fields are disjoint, but an index can alias any other index.
@@ -158,6 +180,15 @@ impl State<'_> {
                 for arm in arms {
                     self.transfer(dest, typ, &arm.value, inferred, facts);
                 }
+            }
+            Expr::Field { .. }
+                if let Some(field_type) = expr_type(value, facts, &self.types)
+                    && consumes_value(&field_type, facts)
+                    && (dest.is_some() || typ.is_none_or(|expected| expected == &field_type))
+                    && let Some(path) = field_path(value) =>
+            {
+                self.access(&path[0], Some(&path[1]), true);
+                self.flow.moved_fields.insert(path);
             }
             Expr::Ident(source)
                 if self.types.get(source).is_some_and(|t| {
@@ -363,7 +394,19 @@ fn unsupported(owner: &str, feature: &str) -> String {
         "definite-initialization-unsupported: `{owner}` contains {feature} with explicit declarations"
     )
 }
-fn read(name: &str, state: &State, owner: &str) -> Result<(), String> {
+fn read(path: &[String], state: &State, owner: &str) -> Result<(), String> {
+    let name = &path[0];
+    if let Some(moved) = state
+        .flow
+        .moved_fields
+        .iter()
+        .find(|moved| moved.starts_with(path) || path.starts_with(moved))
+    {
+        return Err(format!(
+            "use of moved or uninitialized `{}` in `{owner}`",
+            moved.join(".")
+        ));
+    }
     if state.flow.unreadable.contains(name) {
         if state.moving_calls.is_some() {
             return Err(format!(
@@ -401,8 +444,15 @@ fn expression_result(
 ) -> Result<bool, String> {
     match value {
         Expr::Ident(name) => {
-            read(name, state, owner)?;
+            read(std::slice::from_ref(name), state, owner)?;
             state.access(name, None, false);
+        }
+        Expr::Field { .. }
+            if !state.flow.moved_fields.is_empty()
+                && let Some(path) = field_path(value) =>
+        {
+            read(&path, state, owner)?;
+            state.access(&path[0], None, false);
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
@@ -822,6 +872,7 @@ fn statement(
             if let Some(typ) = typ {
                 state.types.insert(name.clone(), typ);
             }
+            state.flow.moved_fields.retain(|path| path[0] != *name);
             state.flow.unreadable.remove(name);
             Ok(true)
         }
@@ -845,6 +896,7 @@ fn statement(
                 let typ = state.types.get(name).cloned();
                 state.transfer(Some(name), typ.as_ref(), value, false, context.facts);
             }
+            state.flow.moved_fields.retain(|path| path[0] != *name);
             state.flow.unreadable.remove(name);
             Ok(true)
         }
@@ -951,7 +1003,24 @@ fn statement(
             Ok(join(state, &normal))
         }
         Stmt::FieldAssign { base, name, value } => {
-            if !expression(
+            let mut target = None;
+            if !state.flow.moved_fields.is_empty()
+                && let Some(mut path) = field_path(base)
+            {
+                path.push(name.clone());
+                // Writing a field restores it, but its parent must still exist.
+                if state.flow.unreadable.contains(&path[0])
+                    || state
+                        .flow
+                        .moved_fields
+                        .iter()
+                        .any(|p| path.len() > p.len() && path.starts_with(p))
+                {
+                    read(&path, state, owner)?;
+                }
+                state.access(&path[0], None, false);
+                target = Some(path);
+            } else if !expression(
                 base,
                 state,
                 context,
@@ -962,6 +1031,12 @@ fn statement(
                 return Ok(false);
             }
             let normal = expression(value, state, context, owner, loop_control, memo)?;
+            if let Some(path) = target {
+                state
+                    .flow
+                    .moved_fields
+                    .retain(|moved| !moved.starts_with(&path));
+            }
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field.or(Some(name)), true);
             }
@@ -1583,6 +1658,22 @@ mod tests {
                 error.contains(&format!("moved or uninitialized `{name}`")),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn moving_a_field_preserves_its_siblings_only() {
+        let check = |tail: &str| {
+            rust_contract(&format!(
+                "struct Pair {{ a:String, b:String }} fn take(value:String) {{}}
+             fn apply(mut p:Pair)->i64 {{ take({{ p.a }}); {tail} }}"
+            ))
+        };
+        check("p.b.len() as i64").unwrap();
+        check(r#"p.a=String::from("ok"); let whole=p; whole.a.len() as i64"#).unwrap();
+        for tail in ["p.a.len() as i64", "let whole=p; whole.b.len() as i64"] {
+            let error = check(tail).unwrap_err();
+            assert!(error.contains("moved or uninitialized `p.a`"), "{error}");
         }
     }
 
