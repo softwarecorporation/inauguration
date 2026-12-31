@@ -21644,6 +21644,22 @@ fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
             .any(|bytes| bytes == [0x4C, 0x8D, 0x14, 0x24]),
         "{before:02x?}"
     );
+    // The address that is read and the value that is copied are two
+    // registers: `mov rbx, [rax]` and `mov [r10], rbx`. The register rbx is
+    // saved before the call and restored after it.
+    assert!(
+        before
+            .windows(6)
+            .any(|bytes| bytes == [0x48, 0x8B, 0x18, 0x49, 0x89, 0x1A]),
+        "{before:02x?}"
+    );
+    assert!(
+        before
+            .windows(4)
+            .any(|bytes| bytes == [0x48, 0x89, 0x5D, 0xF8]),
+        "{before:02x?}"
+    );
+    assert_eq!(&image[69 + site..73 + site], [0x48, 0x8B, 0x5D, 0xF8]);
 }
 
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,

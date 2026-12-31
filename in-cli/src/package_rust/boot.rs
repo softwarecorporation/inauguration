@@ -387,7 +387,8 @@ impl RustPackage {
 /// lies on the stack of the caller, where the provider cannot read it once
 /// the stub has a frame of its own. The stub copies those arguments into an
 /// area of its frame that lies where the provider reads them. It uses only
-/// registers that carry no argument.
+/// registers that carry no argument, and keeps the one of them that a
+/// function must preserve in a slot of its frame.
 pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
     let stack = u32::try_from(arguments.saturating_sub(6)).unwrap_or(u32::MAX);
     // push rbp; mov rbp, rsp
@@ -405,22 +406,25 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
     // sub rsp, frame; mov r11, the count of the stack arguments
     stub.extend_from_slice(&[0x48, 0x81, 0xEC]);
     stub.extend_from_slice(&frame.to_le_bytes());
+    // mov r11, the count of the stack arguments
     stub.extend_from_slice(&[0x49, 0xC7, 0xC3]);
     stub.extend_from_slice(&stack.to_le_bytes());
+    // mov [rbp - 8], rbx: the register that holds each copied value
+    stub.extend_from_slice(&[0x48, 0x89, 0x5D, 0xF8]);
     // lea rax, [rbp + 16]: the first stack argument of the caller.
     // lea r10, [rsp]: the first one for the provider.
     stub.extend_from_slice(&[0x48, 0x8D, 0x45, 0x10, 0x4C, 0x8D, 0x14, 0x24]);
-    // mov rax, [rax]; mov [r10], rax; add rax, 8; add r10, 8; dec r11
+    // mov rbx, [rax]; mov [r10], rbx; add rax, 8; add r10, 8; dec r11
     stub.extend_from_slice(&[
-        0x48, 0x8B, 0x00, 0x49, 0x89, 0x02, 0x48, 0x83, 0xC0, 0x08, 0x49, 0x83, 0xC2, 0x08, 0x49,
+        0x48, 0x8B, 0x18, 0x49, 0x89, 0x1A, 0x48, 0x83, 0xC0, 0x08, 0x49, 0x83, 0xC2, 0x08, 0x49,
         0xFF, 0xCB,
     ]);
     // jnz back to the start of the copying: seventeen bytes of loop and two of jump.
     stub.extend_from_slice(&[0x75, 0xED]);
+    let call = stub.len();
     stub.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
-    // mov rsp, rbp; pop rbp; ret
-    stub.extend_from_slice(&[0x48, 0x89, 0xEC, 0x5D, 0xC3]);
-    let call = stub.len() - 10;
+    // mov rbx, [rbp - 8]; mov rsp, rbp; pop rbp; ret
+    stub.extend_from_slice(&[0x48, 0x8B, 0x5D, 0xF8, 0x48, 0x89, 0xEC, 0x5D, 0xC3]);
     (stub, call)
 }
 
