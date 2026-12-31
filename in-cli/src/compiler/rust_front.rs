@@ -3270,6 +3270,13 @@ fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> 
                 .is_some());
     let owner_type = type_aliases::resolve_value_owner(&owner);
     if call_target
+        && member.ident == "new"
+        && matches!(member.arguments, syn::PathArguments::None)
+        && matches!(&owner_type, Ok(Some(Typ::Named(n))) if n == crate::core_ir::source_types::PATH)
+    {
+        return Some(crate::core_ir::rust_references::PATH_VIEW.into());
+    }
+    if call_target
         && matches!(member.arguments, syn::PathArguments::None)
         && matches!(owner_type, Ok(Some(Typ::String)))
         && !ambiguous_primitive_root(&owner)
