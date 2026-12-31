@@ -521,6 +521,9 @@ struct ModuleFacts<'a> {
     declared_functions: HashSet<&'a str>,
     structs: HashMap<&'a str, &'a [(String, Typ)]>,
     result_records: HashSet<&'a str>,
+    /// The owners of success records and every aggregate with one of them
+    /// among its fields, directly or through another aggregate.
+    result_holders: HashSet<&'a str>,
     globals: HashMap<&'a str, GlobalSig<'a>>,
 }
 
@@ -978,6 +981,7 @@ fn module_type_facts(module: &UnifiedModule) -> ModuleFacts<'_> {
         declared_functions,
         structs,
         result_records: HashSet::new(),
+        result_holders: HashSet::new(),
         globals,
     }
 }

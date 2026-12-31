@@ -4033,6 +4033,33 @@ fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
             "struct A{n:i64}async fn plan()->Result<A,i64>{Ok(A{n:42})}
             fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
         ),
+        // A record taken out of a field of a holder moves the holder.
+        (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h.a;h.a.n},Err(_)=>1}}",
+        ),
+        // A holder that contains a record moves with it.
+        (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h;h.a.n},Err(_)=>1}}",
+            ),
+            // A holder stays readable while nothing is taken out of it.
+            (
+            true,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};h.a.n},Err(_)=>1}}",
+            ),
+            // A record two holders deep moves the binding that holds the outer one.
+            (
+            false,
+            "struct A{n:i64}struct H{a:A}struct O{h:H}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let o=O{h:H{a:v}};let moved=o.h;o.h.a.n},Err(_)=>1}}",
             ),
         (
             false,
