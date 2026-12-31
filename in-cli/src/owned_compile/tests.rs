@@ -20060,17 +20060,25 @@ fn main() -> Int { return 1; }
 }
 
 /// Link a program of a package with local crates, as `in build` does, in a
-/// folder of its own. Returns the executable, or the complaint of the compiler
-/// or of the linker.
-fn host_link(crates: &[(&str, &str)], program: &str, name: &str) -> Result<PathBuf, String> {
+/// folder of its own. Each crate has a package name, its source and the name
+/// of its library, or none for the name of the package. Returns the folder of
+/// the package, or the complaint of the compiler or of the linker.
+fn host_link(crates: &[(&str, &str, &str)], program: &str, name: &str) -> Result<PathBuf, String> {
     let folder = temp_path(name);
     let _ = fs::remove_dir_all(&folder);
     let mut manifest = String::from("name: sample\nversion: 0.1.0\ndependencies:\n");
-    for (name, source) in crates {
+    for (name, source, library) in crates {
         fs::create_dir_all(folder.join(name).join("src")).unwrap();
+        let library = if library.is_empty() {
+            String::new()
+        } else {
+            format!("[lib]\nname = \"{library}\"\n")
+        };
         fs::write(
             folder.join(name).join("Cargo.toml"),
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{library}"
+            ),
         )
         .unwrap();
         fs::write(folder.join(name).join("src/lib.rs"), source).unwrap();
@@ -20080,23 +20088,33 @@ fn host_link(crates: &[(&str, &str)], program: &str, name: &str) -> Result<PathB
     fs::write(folder.join("inauguration.package"), manifest).unwrap();
     let source = folder.join("main.in");
     fs::write(&source, program).unwrap();
-    let out = folder.join("demo");
     let (_, package) = crate::package_rust::RustPackage::resolve(&source)?;
     let package = package.ok_or("the package depends on no crate of Rust")?;
-    let mut request = default_request(source, CompileTarget::Native, Some("main"), None);
-    let lock = package.prepare(&mut request)?;
-    let report = compile_owned(&request);
-    if !report.success {
-        return Err(report.error.or(report.reason).unwrap_or_default());
+    for _ in 0..2 {
+        // A second link, as a second build does, must need nothing new.
+        let mut request =
+            default_request(source.clone(), CompileTarget::Native, Some("main"), None);
+        let lock = package.prepare(&mut request)?;
+        let report = compile_owned(&request);
+        if !report.success {
+            return Err(report.error.or(report.reason).unwrap_or_default());
+        }
+        package.link(
+            &lock,
+            &folder.join("demo"),
+            false,
+            &report.wide_externs,
+            &report.extern_declarations,
+        )?;
     }
-    package.link(
-        &lock,
-        &out,
-        false,
-        &report.wide_externs,
-        &report.extern_declarations,
-    )?;
-    Ok(out)
+    Ok(folder)
+}
+
+fn exit_code(executable: &Path) -> Option<i32> {
+    std::process::Command::new(executable)
+        .status()
+        .unwrap()
+        .code()
 }
 
 #[test]
@@ -20105,7 +20123,7 @@ fn hosted_link_refuses_a_symbol_that_two_dependencies_export() {
     let second = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 42 }\n";
     let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n";
     let error = host_link(
-        &[("first", first), ("second", second)],
+        &[("first", first, ""), ("second", second, "")],
         program,
         "hosted-link-two-providers",
     )
@@ -20114,11 +20132,28 @@ fn hosted_link_refuses_a_symbol_that_two_dependencies_export() {
 }
 
 #[test]
+fn hosted_link_ignores_a_function_that_is_not_an_export() {
+    // The second crate has a function of that name with the Rust calling
+    // convention. Its symbol is mangled, so it does not export `shared`.
+    let export = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 11 }\n";
+    let mangled = "pub fn shared(x: u64) -> u64 { x + 42 }\n";
+    let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(31); }\n";
+    let folder = host_link(
+        &[("first", export, ""), ("second", mangled, "")],
+        program,
+        "hosted-link-mangled",
+    )
+    .unwrap();
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
 fn hosted_link_refuses_a_binding_whose_export_has_another_arity() {
     let export = "#[no_mangle]\npub extern \"C\" fn rust_add(x: i64, y: i64) -> i64 { x + y }\n";
     let program =
         "extern c fn rust_add(x: Int) -> Int;\nfn main() -> Int { return rust_add(19); }\n";
-    let error = host_link(&[("adder", export)], program, "hosted-link-other-arity")
+    let error = host_link(&[("adder", export, "")], program, "hosted-link-other-arity")
         .expect_err("a binding of one argument cannot call an export of two");
     assert!(
         error.contains("export `rust_add` of dependency `adder` does not match its binding"),
@@ -20127,17 +20162,59 @@ fn hosted_link_refuses_a_binding_whose_export_has_another_arity() {
 }
 
 #[test]
-fn hosted_link_checks_each_export_and_runs_a_matching_program() {
+fn hosted_link_checks_a_crate_whose_library_has_another_name() {
+    let export = "#[no_mangle]\npub extern \"C\" fn rust_add(x: i64, y: i64) -> i64 { x + y }\n";
+    let program =
+        "extern c fn rust_add(x: Int) -> Int;\nfn main() -> Int { return rust_add(19); }\n";
+    let error = host_link(
+        &[("adder", export, "math")],
+        program,
+        "hosted-link-library-name",
+    )
+    .expect_err("a library of another name exports no less");
+    assert!(
+        error.contains("export `rust_add` of dependency `adder` does not match its binding"),
+        "{error}"
+    );
+}
+
+#[test]
+fn hosted_link_refuses_an_export_that_returns_nothing_for_an_int_result() {
+    for (export, program) in [
+        (
+            "#[no_mangle]\npub extern \"C\" fn answer(x: i64) {}\n",
+            "extern c fn answer(x: Int) -> Int;\nfn main() -> Int { return answer(1); }\n",
+        ),
+        (
+            "#[no_mangle]\npub extern \"C\" fn answer(x: i64) -> i64 { x }\n",
+            "extern c fn answer(x: Int) -> Void;\nfn main() -> Int { answer(1); return 42; }\n",
+        ),
+    ] {
+        let error = host_link(&[("first", export, "")], program, "hosted-link-result-kind")
+            .expect_err("no result is not a whole number");
+        assert!(
+            error.contains("export `answer` of dependency `first` does not match its binding"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn hosted_link_keeps_the_convention_of_each_export_it_checked() {
     let plain = "#[no_mangle]\npub extern \"C\" fn answer(x: i64) -> i64 { x + 41 }\n";
     let unwinding = "#[no_mangle]\npub extern \"C-unwind\" fn again(x: u64) -> u64 { x }\n";
     let program = "extern c fn answer(x: Int) -> Int;\nextern c fn again(x: Int) -> Int;\nfn main() -> Int { return answer(again(1)); }\n";
-    let executable = host_link(
-        &[("first", plain), ("second", unwinding)],
+    let folder = host_link(
+        &[("first", plain, ""), ("second", unwinding, "")],
         program,
         "hosted-link-mixed",
     )
     .unwrap();
-    let status = std::process::Command::new(&executable).status().unwrap();
-    fs::remove_dir_all(executable.parent().unwrap()).unwrap();
-    assert_eq!(status.code(), Some(42));
+    // The library of the package states each export with the convention
+    // rustc named, so that a later build compiles no Rust.
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(library.contains("in_c1(dep0::answer);"), "{library}");
+    assert!(library.contains("in_u1(dep1::again);"), "{library}");
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
 }
