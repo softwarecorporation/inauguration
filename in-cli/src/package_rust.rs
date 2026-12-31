@@ -1849,7 +1849,7 @@ mod tests {
         );
         // A table of three bytes that ends before the name it holds does.
         assert_eq!(
-            read_archive(&bsd(&[0u8; 8], b"shared\0"[..3].as_slice()), false),
+            read_archive(&bsd(&[0u8; 8], &b"shared\0"[..3]), false),
             None,
             "an index whose table ends before a name"
         );
