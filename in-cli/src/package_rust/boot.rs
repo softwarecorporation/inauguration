@@ -284,6 +284,7 @@ impl RustPackage {
             // provider. The Rust code then reaches the stub, and the loader
             // binds its call as it binds a call that the program makes.
             if let Err(report) = run(&mut linker(&inputs)) {
+                eprintln!("in: the link before the imports of the Rust code failed:\n{report}");
                 let undefined = undefined_references(&report);
                 if undefined.is_empty() {
                     return Err(report);
