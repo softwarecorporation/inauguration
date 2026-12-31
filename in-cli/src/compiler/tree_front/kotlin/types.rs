@@ -73,9 +73,17 @@ struct Binding<'s> {
 
 #[derive(Default)]
 struct Symbols<'s> {
-    classes: HashMap<&'s str, usize>,
+    classes: HashMap<(usize, &'s str), usize>,
     fields: HashMap<(usize, &'s str), Integer>,
     functions: HashMap<(usize, &'s str), Signature>,
+}
+
+impl Symbols<'_> {
+    fn class(&self, src: &[u8], name: Node<'_>) -> Option<usize> {
+        let id = node_txt(src, name);
+        std::iter::successors(name.parent(), |n| n.parent())
+            .find_map(|scope| self.classes.get(&(scope.id(), id)).copied())
+    }
 }
 
 struct Scope<'s, 'f> {
@@ -103,7 +111,14 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<(usize, usize)>, S
         ) else {
             continue;
         };
-        symbols.classes.insert(node_txt(src, name), body.id());
+        let parent = class.parent().ok_or("missing Kotlin class scope")?;
+        if symbols
+            .classes
+            .insert((parent.id(), node_txt(src, name)), body.id())
+            .is_some()
+        {
+            return Err(format!("duplicate Kotlin class: {}", node_txt(src, name)));
+        }
         let mut cursor = body.walk();
         for prop in body
             .named_children(&mut cursor)
@@ -141,7 +156,7 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<(usize, usize)>, S
                         name: node_txt(src, id),
                         integer: annotation(src, param),
                         class: first_named(param, "user_type")
-                            .and_then(|ty| symbols.classes.get(node_txt(src, ty)).copied()),
+                            .and_then(|ty| symbols.class(src, ty)),
                     });
                 }
             }
@@ -197,11 +212,7 @@ impl Scope<'_, '_> {
             return self.owner;
         }
         if node.kind() == "call_expression" {
-            return self
-                .symbols
-                .classes
-                .get(node_txt(self.src, node.named_child(0)?))
-                .copied();
+            return self.symbols.class(self.src, node.named_child(0)?);
         }
         self.bindings.iter().rev().find(|b| b.name == name)?.class
     }
@@ -215,7 +226,7 @@ impl Scope<'_, '_> {
         let text = |n| node_txt(src, n);
         let mut cursor = node.walk();
         let actual = match node.kind() {
-            "function_declaration" => None,
+            "function_declaration" | "class_declaration" => None,
             "property_declaration" => {
                 if let Some(var) = first_named(node, "variable_declaration")
                     && let Some(id) = first_named(var, "identifier")
@@ -224,7 +235,7 @@ impl Scope<'_, '_> {
                     let written = annotation(src, var);
                     let inferred = self.visit(init, written)?;
                     let class = first_named(var, "user_type")
-                        .and_then(|ty| self.symbols.classes.get(text(ty)).copied())
+                        .and_then(|ty| self.symbols.class(src, ty))
                         .or_else(|| self.receiver(init));
                     self.bindings.push(Binding {
                         name: text(id),

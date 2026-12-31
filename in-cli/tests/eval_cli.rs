@@ -96,6 +96,31 @@ fn polyglot_kotlin_call_identity() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_class_scope() {
+    // Kotlin 2.1.21 resolves read's parameter to the outer Box and prints 2.
+    let source = "class Box { var value: Int = 2 }
+fun read(b: Box): Int { return b.value }
+fun other(): Int { class Box { var value: Byte = 2 }; return 0 }
+fun answer(): Int { val b = Box(); return read(b) }";
+    let (ok, report) = polyglot_report("class-scope.kt", source);
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2);
+    // Kotlin rejects the reverse: the local constructor produces a Byte field.
+    let (ok, report) = polyglot_report(
+        "class-scope.kt",
+        "class Box { var value: Int = 2 }\nfun answer(): Int { class Box { var value: Byte = 3 }; val b = Box(); return b.value }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected Int, got Byte"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_integer_boundaries() {
     for ty in ["Byte", "Short"] {
         for body in [
