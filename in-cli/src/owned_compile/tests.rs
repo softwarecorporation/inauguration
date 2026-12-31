@@ -2545,7 +2545,7 @@ range_probe!(
 range_probe!(
     rangeindex_vector_suffix,
     fn main() -> i64 {
-        let bytes = vec![3u8, 42, 7];
+        let bytes: Vec<u8> = vec![3u8, 42, 7];
         let part = &bytes[1..];
         part[0] as i64
     }
