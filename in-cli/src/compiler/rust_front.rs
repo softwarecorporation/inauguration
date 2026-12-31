@@ -74,7 +74,7 @@ pub(crate) fn parse_rust_module_artifact(path: &Path) -> Result<CompileArtifact,
 }
 
 fn read_rust_file(path: &Path) -> Result<syn::File, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let src = super::read_source_text(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     syn::parse_file(&src).map_err(|e| format!("rust parse failed in {}: {e}", path.display()))
 }
 
@@ -206,7 +206,7 @@ fn load_source_modules(
         if !active.insert(canonical.clone()) {
             return Err(format!("cyclic Rust source module: {}", path.display()));
         }
-        let source = std::fs::read_to_string(&path)
+        let source = super::read_source_text(&path)
             .map_err(|error| format!("read Rust module {}: {error}", path.display()))?;
         let mut file = syn::parse_file(&source)
             .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
@@ -1460,7 +1460,7 @@ fn load_external_module(
     if !visited.insert(canonical) {
         return Ok(None);
     }
-    let source = std::fs::read_to_string(&path)
+    let source = super::read_source_text(&path)
         .map_err(|error| format!("read Rust module {}: {error}", path.display()))?;
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;

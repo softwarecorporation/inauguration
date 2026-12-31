@@ -351,6 +351,24 @@ fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
     ]);
 }
 
+#[test]
+fn invalid_source_utf8_reports_the_byte_after_a_multibyte_prefix() {
+    for name in ["bad.in", "bad.rs"] {
+        let path = temp_path(name);
+        fs::write(&path, b"// \xce\xbb\xe2\x82").unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(!report.success && !report.execution_started);
+        assert_eq!(report.reason_code.as_deref(), Some("frontend-read-failed"));
+        assert_eq!(report.reason.as_deref(), Some("byte 5: invalid UTF-8"));
+    }
+}
+
 fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
     let path = temp_path("refusal.rs");
     fs::write(&path, source).unwrap();
