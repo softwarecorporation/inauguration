@@ -1387,12 +1387,18 @@ impl<'a> LowerCtx<'a> {
             if *bits == 0 {
                 continue;
             }
-            let Some(offset) = self.params.get(name).copied() else {
-                continue;
+            let mut assign = |offset| {
+                self.float_params.push((register, offset, *bits));
+                register += 1;
+                moved.push(offset);
             };
-            self.float_params.push((register, offset, *bits));
-            register += 1;
-            moved.push(offset);
+            if let Some(LocalSlot::Struct { typ, fields }) = self.locals.get(name) {
+                for (field, _) in &self.structs[typ] {
+                    assign(fields[field]);
+                }
+            } else if let Some(&offset) = self.params.get(name) {
+                assign(offset);
+            }
         }
         if moved.is_empty() {
             return;

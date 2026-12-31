@@ -44,13 +44,7 @@ jobs:
       - name: Boot Rust and C++ package dependencies
         run: IN_BIN="$PWD/in-cli/target/debug/in" bash scripts/check-boot-package.sh
       - name: Render the Inuit fixture through the hosted JIT
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/in-cli/target
-          INUIT_LIB_DIR: ${{ github.workspace }}/in-cli/target/release
-        run: |
-          cargo build --manifest-path shared/inuit/host/Cargo.toml --release --locked
-          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --lib inuit
-          cargo test --manifest-path in-cli/Cargo.toml --features extended,inuit --locked --bin in inuit
+        run: bash scripts/check-inuit-host.sh
       - name: Execute i386 and i686 writable boot data
         run: python3 scripts/check-i386-boot-data.py --compiler in-cli/target/debug/in
 

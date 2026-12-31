@@ -3937,12 +3937,14 @@ impl TypeChecker {
                         got: actual,
                     });
                 }
-                if matches!(op.as_str(), "float-cast-f32" | "float-cast-f64")
-                    && let Some(actual) = self.expr_type(inner, facts, env)
+                if matches!(
+                    op.as_str(),
+                    "float-cast-f32" | "float-cast-f64" | "float-sqrt-f32"
+                ) && let Some(actual) = self.expr_type(inner, facts, env)
                     && actual != Typ::Float
                 {
                     errors.push(TypeError::TypeMismatch {
-                        context: format!("floating width cast in `{fn_name}`"),
+                        context: format!("{op} in `{fn_name}`"),
                         expected: Typ::Float,
                         got: actual,
                     });
@@ -4689,7 +4691,7 @@ impl TypeChecker {
                     Some(Typ::Float)
                 }
                 op if crate::core_ir::float_to_bits_width(op).is_some() => Some(Typ::Int),
-                "float-cast-f32" | "float-cast-f64" => Some(Typ::Float),
+                "float-cast-f32" | "float-cast-f64" | "float-sqrt-f32" => Some(Typ::Float),
                 op if crate::core_ir::integer_cast_spec(op).is_some()
                     || crate::core_ir::saturating_float_cast_spec(op).is_some() =>
                 {

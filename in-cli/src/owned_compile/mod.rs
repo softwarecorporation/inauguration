@@ -245,6 +245,25 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         &request.path
     };
     let resolved = parser_registry::resolve_parser_id(primary_path, request.parser);
+    let guest_tables = request.target == CompileTarget::Native
+        && request.linkage == NativeLinkage::StaticLib
+        && request.target_triple.as_deref()
+            == Some(crate::native_emit::x86_64_lower::X86_64_TRIPLE);
+    let parse_source = |resolved, path: &Path| {
+        if guest_tables
+            && matches!(
+                resolved,
+                parser_registry::ResolvedBuildParser::CoreIr(parser_registry::ParserId::In)
+            )
+        {
+            in_lang_parse::module::parse_in_file_with_imports(path, false, true)
+                .map(crate::boundary_ir::CompileArtifact::from_semantic)
+                .map(Some)
+                .map_err(parser_registry::ParserRegistryError::Msg)
+        } else {
+            parser_registry::parse_artifact_with_resolved(resolved, path)
+        }
+    };
     let mut unary_methods = crate::boundary_ir::UnaryMethodBindings::new();
     let mut pkg_entry = None;
     let foreign_dir = primary_path
@@ -317,7 +336,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             .map(Some)
             .map_err(parser_registry::ParserRegistryError::Msg)
     } else {
-        parser_registry::parse_artifact_with_resolved(resolved, primary_path)
+        parse_source(resolved, primary_path)
     };
     let mut module = match primary_artifact {
         Ok(Some(artifact)) => {
@@ -367,6 +386,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     if primary_path.extension().is_some_and(|e| e == "in") {
         let source_dir = primary_path.parent().map(PathBuf::from).unwrap_or_default();
         let mut import_resolver = crate::module_resolver::ModuleResolver::new();
+        import_resolver.keep_int_tables = guest_tables;
         import_resolver.add_search_path(source_dir.clone());
         import_resolver.add_search_path(PathBuf::from("."));
 
@@ -394,7 +414,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 // Expr::Ident references are treated as uninitialized global
                 // variables by the native lowering, producing 0 instead of the
                 // constant value.
-                crate::in_lang_parse::inline_const_values(&mut module);
+                in_lang_parse::validate::inline_constants(&mut module, guest_tables);
             }
             Err(e) => {
                 if request.debug {
@@ -548,7 +568,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     .map(Some)
                     .map_err(parser_registry::ParserRegistryError::Msg)
             } else {
-                parser_registry::parse_artifact_with_resolved(resolved, path)
+                parse_source(resolved, path)
             };
             if let Some(extra) = match artifact {
                 Ok(artifact) => artifact,
@@ -638,6 +658,22 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         }
     }
 
+    // Hash resolved imports before lowering erases f32 widths and record layouts.
+    if request.target != CompileTarget::Jit {
+        // A manifest can change the reported package or optimizer root without
+        // changing any of the merged declarations.
+        let context = format!(
+            "resolved-abi-v1:{frontend_hash}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            request.profile,
+            request.emit,
+            request.base,
+            report.package_name,
+            request.entry.as_ref().or(pkg_entry.as_ref())
+        );
+        frontend_hash = compile_cache::resolved_artifact_hash(&context, &module, &unary_methods);
+        report.frontend_hash = Some(frontend_hash.clone());
+    }
+
     let integer_semantics = if request.target == CompileTarget::Jit {
         crate::integer_semantics::IntegerSemantics::Word64
     } else {
@@ -709,20 +745,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.reason = Some(error.clone());
         report.error = Some(error);
         return finalize_report(report, started, &cwd, &frontend_hash);
-    }
-    if request.target != CompileTarget::Jit {
-        // A manifest can change the reported package or optimizer root without
-        // changing any of the merged declarations.
-        let context = format!(
-            "{frontend_hash}:{:?}:{:?}:{:?}:{:?}:{:?}",
-            request.profile,
-            request.emit,
-            request.base,
-            report.package_name,
-            request.entry.as_ref().or(pkg_entry.as_ref())
-        );
-        frontend_hash = compile_cache::resolved_artifact_hash(&context, &module, &unary_methods);
-        report.frontend_hash = Some(frontend_hash.clone());
     }
 
     report.frontend_level = "core-ir-direct".to_string();

@@ -6,7 +6,7 @@ use super::lower_stmt::lower_struct_expr_into_slots;
 use super::lower_util::pick_scratch;
 use super::{
     FunctionInfo, LocalSlot, LowerCtx, PendingCall, PendingInrtCall, TL_EXTERNAL_REFS,
-    TL_NATIVE_MODE, base_struct_name, find_field_offset, is_native_scalar_type, native_link_name,
+    base_struct_name, find_field_offset, is_native_mode, is_native_scalar_type,
     native_param_abi_slots, native_struct_fields,
 };
 use crate::core_ir::{Expr, Typ};
@@ -234,7 +234,7 @@ pub(crate) fn lower_call(
     let declared = functions
         .get(target)
         .filter(|function| function.body.is_empty());
-    let is_native = TL_NATIVE_MODE.with(|m| *m.borrow());
+    let is_native = is_native_mode();
     if !functions.contains_key(target) || (is_native && declared.is_some()) {
         let width = |index: usize| {
             declared
@@ -292,12 +292,9 @@ pub(crate) fn lower_call(
         }
         ctx.release_call_arg_temps();
         if is_native {
-            // Native mode: emit BL 0 + record external symbol reference
-            // Map Rust function names to C/mangled linker names
-            let link_name = native_link_name(target);
             let call_site = emitter.len() as u32;
             emitter.emit_u32(aarch64::bl(0));
-            TL_EXTERNAL_REFS.with(|refs| refs.borrow_mut().push((call_site, link_name)));
+            TL_EXTERNAL_REFS.with(|refs| refs.borrow_mut().push((call_site, target.clone())));
         } else if let Some(native_ptr) =
             crate::native_emit::native_link::resolve_native_fn(match target.as_str() {
                 "std::process::exit" | "std::process::abort" => "exit",
@@ -344,7 +341,7 @@ pub(crate) fn lower_call(
     let max_args = args.len().min(target_info.params.len());
 
     let temp_base = ctx.acquire_call_arg_slots(fn_name, abi_arg_count.max(8))?;
-    let c_abi = TL_NATIVE_MODE.with(|mode| *mode.borrow());
+    let c_abi = is_native_mode();
     let mut words = 0usize;
     // A float argument: its word among the arguments and the width of the float.
     let mut float_words: Vec<(usize, u8)> = Vec::new();
@@ -389,6 +386,9 @@ pub(crate) fn lower_call(
                     pending_calls,
                     fn_name,
                 )?;
+            }
+            if c_abi && target_info.float_params.get(index) == Some(&32) {
+                float_words.extend((words..words + count).map(|word| (word, 32)));
             }
             words += count;
         } else {
@@ -555,7 +555,7 @@ fn lower_box_allocation(
             emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, ctx.call_arg_temps[base]));
         }
         // Use the runtime's owned allocation arena; no Rust allocator or parser ABI is imported.
-        if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+        if is_native_mode() {
             emitter.emit_insns(&aarch64::load_i64(0, words as i64));
             let site = emitter.len();
             emitter.emit_u32(aarch64::bl(0));
@@ -684,7 +684,7 @@ pub(crate) fn lower_inrt_call(
     }
     ctx.release_call_arg_temps();
 
-    if !TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if !is_native_mode() {
         let wrapper = match target {
             crate::inrt::INRT_PRINT => Some("in_jit_print_bytes"),
             crate::inrt::INRT_PRINT_INT => Some("in_print_int"),
@@ -1626,7 +1626,7 @@ pub(crate) fn lower_struct_call_arg(
 /// Puts the carrier in `rd` into the register of floats `fp` as a 32-bit
 /// float. A float that is not a number changes by whole numbers and keeps
 /// every bit. The registers x2 and x3 are borrowed and given back.
-fn carrier_to_f32_register(emitter: &mut CodeEmitter, rd: u8, fp: u8) {
+pub(super) fn carrier_to_f32_register(emitter: &mut CodeEmitter, rd: u8, fp: u8) {
     super::lower_expr::emit_f32_bit_conversion(emitter, rd, true);
     emitter.emit_u32(aarch64::fmov_s_from_gp(fp, rd));
 }
@@ -1634,7 +1634,7 @@ fn carrier_to_f32_register(emitter: &mut CodeEmitter, rd: u8, fp: u8) {
 /// Makes the 32-bit float in the register of floats `fp` the carrier in `rd`,
 /// with every bit of a float that is not a number. The registers x2 and x3
 /// are borrowed and given back.
-fn f32_register_to_carrier(emitter: &mut CodeEmitter, fp: u8, rd: u8) {
+pub(super) fn f32_register_to_carrier(emitter: &mut CodeEmitter, fp: u8, rd: u8) {
     emitter.emit_u32(aarch64::fmov_s_to_gp(rd, fp));
     super::lower_expr::emit_f32_bit_conversion(emitter, rd, false);
 }

@@ -1,0 +1,36 @@
+name: Android painter
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/android-painter.yml'
+      - 'scripts/windows-painter/**'
+      - 'scripts/android-painter.sh'
+      - 'in-cli/src/**'
+      - 'in-cli/build.rs'
+      - 'in-cli/Cargo.toml'
+      - 'in-cli/Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-painter-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  paint:
+    name: Android 15 painter (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - name: Build with the hosted NDK and required Inauguration linkage
+        run: bash scripts/windows-painter/build.sh android
+      - name: Run the painter and pixel corruption control on Android 15
+        run: bash scripts/android-painter.sh

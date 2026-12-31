@@ -1,0 +1,55 @@
+name: Windows painter
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-painter.yml'
+      - 'scripts/windows-painter/**'
+      - 'in-cli/src/**'
+      - 'in-cli/build.rs'
+      - 'in-cli/Cargo.toml'
+      - 'in-cli/Cargo.lock'
+
+permissions: {}
+
+concurrency:
+  group: windows-painter-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Install cross-linker and import library tools
+        run: sudo apt-get update && sudo apt-get install -y clang llvm lld
+      - name: Build the MSVC painter with required Inauguration linkage
+        run: bash scripts/windows-painter/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-painter
+          path: in-cli/target/paintwin.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  paint:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-painter
+      - name: Compare forced Numbers and Whole pixels with Rust
+        shell: pwsh
+        run: |
+          .\paintwin.exe
+          if ($LASTEXITCODE -ne 0) { throw "Painter failed with exit code $LASTEXITCODE" }

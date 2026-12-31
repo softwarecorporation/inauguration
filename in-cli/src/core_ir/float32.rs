@@ -9,10 +9,9 @@
 //! has 53 (Figueroa, "When is double rounding innocuous?", 1995; Roux,
 //! "Innocuous Double Rounding of Basic Arithmetic Operations", 2014).
 //!
-//! The other operations move bits or work on whole numbers, where each step is
-//! exact. A front names them as calls, such as `#float32-floor`, and the same
-//! lowering writes them in basic Core IR. All of it is ordinary Core IR, so
-//! every backend lowers it with operations it already has.
+//! A front names methods as calls, such as `#float32-floor`. Most expand to
+//! arithmetic and bit operations. `float-sqrt-f32` stays a single operation so
+//! the backend can take the root directly in binary32 or use integer arithmetic.
 
 use super::{Decl, Expr, FloatVal, LoopKind, Stmt, Typ, UnifiedModule};
 use std::collections::HashMap;
@@ -85,6 +84,7 @@ pub(crate) fn operation(method: &str, count: usize) -> Option<&'static str> {
         ("to_bits", 0) => "#float32-to-bits",
         ("from_bits", 1) => "#float32-from-bits",
         ("abs", 0) => "#float32-abs",
+        ("sqrt", 0) => "#float32-sqrt",
         ("floor", 0) => "#float32-floor",
         ("ceil", 0) => "#float32-ceil",
         ("round", 0) => "#float32-round",
@@ -113,7 +113,8 @@ pub(crate) fn call_result(name: &str) -> Option<Typ> {
     Some(match name {
         "#float32-to-bits" | "#float32-to-int" | "#float32-to-i32" | "#float32-to-u32" => Typ::Int,
         "#float32-from-bits" | "#float32-abs" | "#float32-floor" | "#float32-ceil"
-        | "#float32-round" | "#float32-trunc" | "#float32-min" | "#float32-max" => typ(),
+        | "#float32-round" | "#float32-trunc" | "#float32-min" | "#float32-max"
+        | "#float32-sqrt" => typ(),
         _ => return None,
     })
 }
@@ -121,7 +122,7 @@ pub(crate) fn call_result(name: &str) -> Option<Typ> {
 /// The type an operation of Core IR gives, or `None` for any other operation.
 pub(crate) fn unary_result(op: &str) -> Option<Typ> {
     match op {
-        ROUND | FROM_BITS | FROM_INT | "uint-to-float-f32" => Some(typ()),
+        ROUND | FROM_BITS | FROM_INT | "uint-to-float-f32" | "float-sqrt-f32" => Some(typ()),
         BITS => Some(Typ::Int),
         op if op.starts_with("float-saturate-") => Some(Typ::Int),
         _ => None,
@@ -154,6 +155,8 @@ pub(crate) fn unary_result(op: &str) -> Option<Typ> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FloatSignatures {
     functions: HashMap<String, (Vec<u8>, Option<u8>)>,
+    /// Preserve packed record widths before the carrier erases field types.
+    pub(crate) f32_records: HashMap<String, usize>,
 }
 
 impl FloatSignatures {
@@ -262,7 +265,10 @@ pub(crate) fn lower_module(
                 pass.expr(init, Some(typ), &env, &Typ::Void)?;
                 store_as_float(typ);
             }
-            Decl::Struct { fields, .. } => {
+            Decl::Struct { name, fields, .. } => {
+                if fields.iter().all(|(_, typ)| is_f32(typ)) {
+                    signatures.f32_records.insert(name.clone(), fields.len());
+                }
                 for (_, typ) in fields {
                     store_as_float(typ);
                 }
@@ -299,6 +305,7 @@ fn expand(name: &str, mut args: Vec<Expr>, id: u32, quiet_nan: bool) -> Expr {
     match name {
         "#float32-to-bits" => unary(BITS, receiver()),
         "#float32-from-bits" => unary(FROM_BITS, receiver()),
+        "#float32-sqrt" => unary("float-sqrt-f32", receiver()),
         "#float32-abs" => from_bits(binary(
             "&",
             unary(BITS, receiver()),

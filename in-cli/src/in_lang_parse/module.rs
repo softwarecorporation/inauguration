@@ -12,7 +12,7 @@ use super::types::{parse_fn_header, parse_in_type};
 use super::util::*;
 use super::validate::{
     collect_top_level_type_names, desugar_method_calls, duplicate_top_level_names,
-    infer_in_expr_type, inline_const_values, type_known, validate_class_contracts,
+    infer_in_expr_type, inline_constants, type_known, validate_class_contracts,
     validate_stmt_types,
 };
 use crate::core_ir::{CoreModuleIdentity, Decl, Typ, UnifiedModule};
@@ -316,7 +316,11 @@ fn parse_in_module_from_items(
 }
 
 /// Resolve private omitted-type metadata only after the complete import graph is available.
-fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<UnifiedModule, String> {
+fn finalize_in_module(
+    parsed: ParsedInModule,
+    require_main: bool,
+    keep_int_tables: bool,
+) -> Result<UnifiedModule, String> {
     let ParsedInModule {
         mut module,
         mut pending_globals,
@@ -403,7 +407,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
         }
     }
     desugar_method_calls(&mut module);
-    inline_const_values(&mut module);
+    inline_constants(&mut module, keep_int_tables);
     super::record_view::lower(&mut module)?;
     validate_module(&module, require_main)?;
     Ok(module)
@@ -491,7 +495,7 @@ pub(crate) fn validate_module(module: &UnifiedModule, require_main: bool) -> Res
 /// Parse and validate `.in` v0.2 source; returns human-readable errors as strings.
 pub fn parse_in_source(source: &str) -> Result<UnifiedModule, String> {
     let parsed = parse_in_module_without_validation(&normalize_human_in_source(source))?;
-    finalize_in_module(parsed, true)
+    finalize_in_module(parsed, true, false)
 }
 
 /// Preserve source-item order and the generated-binding prefix for canonical output.
@@ -516,7 +520,7 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
         .len()
         .checked_sub(user_count)
         .ok_or(".in: inconsistent source declaration provenance")?;
-    let module = finalize_in_module(parsed, true)?;
+    let module = finalize_in_module(parsed, true, false)?;
     Ok(CanonicalSource {
         module,
         items,
@@ -528,7 +532,7 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
 /// Parse library source without requiring a `main` entry point.
 pub fn parse_in_library_source(source: &str) -> Result<UnifiedModule, String> {
     let parsed = parse_in_module_without_validation(&normalize_human_in_source(source))?;
-    finalize_in_module(parsed, false)
+    finalize_in_module(parsed, false, false)
 }
 
 pub(crate) fn local_in_import_path(base: &Path, raw: &str) -> Option<PathBuf> {
@@ -644,7 +648,11 @@ fn parse_in_files(files: &[InFile]) -> Result<Vec<ParsedInModule>, String> {
     })
 }
 
-fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
+pub(crate) fn parse_in_file_with_imports(
+    path: &Path,
+    require_main: bool,
+    keep_int_tables: bool,
+) -> Result<UnifiedModule, String> {
     let mut inputs = ImportTraversal::default();
     // Earlier imports' declaration errors precede a later missing file.
     let collected = inputs.visit(path);
@@ -687,21 +695,22 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
     module.decls = decls;
     pending_globals.extend(root.pending_globals);
     empty_brace_fns.extend(root.empty_brace_fns);
-    Ok(ParsedInModule {
+    let parsed = ParsedInModule {
         module,
         pending_globals,
         empty_brace_fns,
         package_decls,
-    })
+    };
+    finalize_in_module(parsed, require_main, keep_int_tables)
 }
 
 /// Read a `.in` file and parse to core IR.
 pub fn parse_in_file(path: &Path) -> Result<UnifiedModule, String> {
-    finalize_in_module(parse_in_file_with_imports(path)?, true)
+    parse_in_file_with_imports(path, true, false)
 }
 
 pub fn parse_in_library_file(path: &Path) -> Result<UnifiedModule, String> {
-    finalize_in_module(parse_in_file_with_imports(path)?, false)
+    parse_in_file_with_imports(path, false, false)
 }
 
 #[cfg(test)]
