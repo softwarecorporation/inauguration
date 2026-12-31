@@ -376,6 +376,62 @@ fn rust_generic_mutable_record_visitors() {
     ]);
 }
 
+/// Programs that rustc rejects, or that this compiler cannot yet accept,
+/// must be refused at compile time and never run.
+fn check_rust_refusals(sources: &[&str]) {
+    let path = temp_path("refused.rs");
+    for source in sources {
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(
+            !report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_visitor_callback_that_is_not_self_contained_is_refused() {
+    check_rust_refusals(&[
+        // Captures a local by reading it.
+        r#"struct Node{value:i64}
+           fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+           fn main()->i64{let mut n=Node{value:40};let k=2;walk(&mut n,&mut |x|{x.value+=k;});n.value}"#,
+        // Captures a local only by writing it.
+        r#"struct Node{value:i64}
+           fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+           fn main()->i64{let mut n=Node{value:40};let mut count=0;walk(&mut n,&mut |x|{count+=1;});n.value}"#,
+        // Captures through a nested closure.
+        r#"struct Node{value:i64}
+           fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+           fn main()->i64{let mut n=Node{value:40};let k=2;walk(&mut n,&mut |x|{let inner=||{let _=k;};inner();});n.value}"#,
+        // The callback is stored before it is passed.
+        r#"struct Node{value:i64}
+           fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+           fn main()->i64{let mut n=Node{value:40};let mut f=|x:&mut Node|x.value+=2;walk(&mut n,&mut f);n.value}"#,
+        // Two callbacks capture the same local.
+        r#"struct Node{value:i64}
+           fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node),g:&mut impl FnMut(&mut Node)){f(node);g(node);}
+           fn main()->i64{let mut n=Node{value:40};let k=2;walk(&mut n,&mut |x|{x.value+=k;},&mut |x|{x.value+=k;});n.value}"#,
+    ]);
+}
+
+#[test]
+fn a_visitor_body_the_audit_does_not_model_is_refused() {
+    // Rust deref-coerces the borrowed Box here. That coercion is not
+    // modelled for a visitor argument in this change, so the program is
+    // refused rather than compiled wrongly.
+    check_rust_refusals(&[r#"struct Node{value:i64}
+           fn walk(node:&mut Box<Node>,f:&mut impl FnMut(&mut Node)){f(node);}
+           fn main()->i64{let mut b=Box::new(Node{value:40});walk(&mut b,&mut |x|{x.value+=2;});b.as_ref().value}"#]);
+}
+
 #[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
