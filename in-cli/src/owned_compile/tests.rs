@@ -5269,6 +5269,10 @@ fn rust_optional_record_borrows_require_live_owners() {
             "use of moved or uninitialized `saved",
         ),
         (
+            format!("{saved} let forwarded = saved; {replace} apply(forwarded) }}"),
+            "use of moved or uninitialized `forwarded",
+        ),
+        (
             static_slice.to_owned(),
             "alias borrow lacks an exact native representation",
         ),
