@@ -288,14 +288,15 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
         for path in paths {
             let spelling = compact_rust_tokens(&path);
             let name = match spelling.as_str() {
-                "std::clone::Clone" | "::std::clone::Clone"
+                "std::clone::Clone"
                     if frame.unshadowed_root_name("std")
                         && !file.attrs.iter().any(|attr| attr.path().is_ident("no_std")) =>
                 {
                     "Clone"
                 }
-                "core::clone::Clone" | "::core::clone::Clone"
-                    if frame.unshadowed_root_name("core") =>
+                "core::clone::Clone" if frame.unshadowed_root_name("core") => "Clone",
+                "::std::clone::Clone" | "::core::clone::Clone"
+                    if unary_methods::standard_trait(&path, file, "clone", "Clone") =>
                 {
                     "Clone"
                 }
@@ -304,7 +305,9 @@ fn builtin_clone(item: &syn::ItemEnum, file: &syn::File, frame: &type_aliases::F
                 }
                 _ => return false,
             };
-            if !frame.unshadowed_root_name(name) || !derives.insert(name.to_owned()) {
+            if (path.leading_colon.is_none() && !frame.unshadowed_root_name(name))
+                || !derives.insert(name.to_owned())
+            {
                 return false;
             }
         }
@@ -393,6 +396,8 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                 continue;
             }
             if presence != Presence::Active
+                || implementation.unsafety.is_some()
+                || implementation.defaultness.is_some()
                 || !implementation.generics.params.is_empty()
                 || implementation.generics.where_clause.is_some()
                 || !proofs.insert(name.into())
@@ -409,8 +414,19 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                 };
                 let receiver = f.sig.receiver()?;
                 if f.sig.ident != "clone"
+                    || !matches!(f.vis, syn::Visibility::Inherited)
+                    || f.defaultness.is_some()
+                    || f.sig.constness.is_some()
+                    || f.sig.asyncness.is_some()
+                    || f.sig.unsafety.is_some()
+                    || f.sig.abi.is_some()
+                    || f.sig.variadic.is_some()
+                    || !f.sig.generics.params.is_empty()
+                    || f.sig.generics.where_clause.is_some()
                     || f.sig.inputs.len() != 1
-                    || receiver.reference.is_none()
+                    || !matches!(receiver.reference, Some((_, None)))
+                    || receiver.colon_token.is_some()
+                    || type_aliases::attrs_presence(&receiver.attrs) != Presence::Active
                     || receiver.mutability.is_some()
                     || !matches!(result.as_ref(), syn::Type::Path(ty) if ty.qself.is_none() && (ty.path.is_ident(owner) || ty.path.is_ident("Self")))
                     || type_aliases::attrs_presence(&f.attrs) != Presence::Active

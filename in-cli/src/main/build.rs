@@ -212,6 +212,9 @@ fn run_pipeline_for_path(
     let (source_path, package) =
         RustPackage::resolve(&resolve_project_path(path)?).map_err(InError::Message)?;
     let is_rust = source_path.extension().is_some_and(|e| e == "rs");
+    let entry = (source_path.file_name().and_then(|name| name.to_str())
+        != Some(inauguration::foreign_stage::FOREIGN_STAGE_FILE))
+    .then(|| "main".to_string());
     if package.is_some() && result_channel {
         return Err(InError::Message(
             "a program with Rust dependencies does not support --result-channel".into(),
@@ -250,7 +253,7 @@ fn run_pipeline_for_path(
             module_id: module_id.to_string(),
             parser,
             target: CompileTarget::Native,
-            entry: Some("main".to_string()),
+            entry: entry.clone(),
             out: Some(out_path.clone()),
             linkage: inauguration::native_emit::NativeLinkage::Executable,
             target_triple: None,
@@ -306,7 +309,7 @@ fn run_pipeline_for_path(
             module_id: module_id.to_string(),
             parser,
             target: CompileTarget::Jit,
-            entry: Some("main".to_string()),
+            entry: entry.clone(),
             out: None,
             linkage: inauguration::native_emit::NativeLinkage::Executable,
             target_triple: None,
@@ -341,7 +344,7 @@ fn run_pipeline_for_path(
         module_id: module_id.to_string(),
         parser,
         target: CompileTarget::Jit,
-        entry: Some("main".to_string()),
+        entry,
         out: None,
         linkage: inauguration::native_emit::NativeLinkage::Executable,
         target_triple: None,

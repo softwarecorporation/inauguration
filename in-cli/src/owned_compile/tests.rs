@@ -454,6 +454,48 @@ fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
 }
 
 #[test]
+fn rust_enum_copy_refuses_unsafe_impl() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"#[derive(Clone)] enum Flag { On }
+           unsafe impl core::marker::Copy for Flag {}
+           impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
+           fn main() -> i64 { Flag::On.read() }"#,
+    )]);
+}
+
+#[test]
+fn rust_enum_copy_requires_a_valid_clone_signature() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"enum Flag { On }
+           impl Clone for Flag { unsafe fn clone(&self) -> Self { Flag::On } }
+           impl core::marker::Copy for Flag {}
+           impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
+           fn main() -> i64 { Flag::On.read() }"#,
+    )]);
+}
+
+#[test]
+fn rust_enum_copy_requires_an_available_crate_under_no_std() {
+    for (prefix, root, accepted) in [
+        ("", "core", true),
+        ("extern crate std;", "std", true),
+        ("extern crate std as library;", "library", true),
+        ("extern crate std as library;", "std", false),
+        ("", "std", false),
+    ] {
+        let source = format!(
+            "#![no_std] {prefix} #[derive(Clone)] enum Flag {{ On }}
+             impl {root}::marker::Copy for Flag {{}}
+             impl Flag {{ fn take(self) -> i64 {{ 42 }} fn read(&self) -> i64 {{ self.take() }} }}
+             fn main() -> i64 {{ Flag::On.read() }}"
+        );
+        check_rust_execution_cases(&[(accepted, &source)]);
+    }
+}
+
+#[test]
 fn rust_borrowed_enum_calls_copy_only_proven_values_after_receiver_lookup() {
     check_rust_execution_cases(&[
         (
@@ -619,6 +661,14 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
             "{source}: {report:?}"
         );
     }
+
+    check_rust_execution_cases(&[(
+        true,
+        r#"mod core {} use std::fmt::Debug as Clone;
+           #[derive(::core::clone::Clone)] enum Flag { On, Off }
+           fn duplicate(x: &Flag) -> Flag { x.clone() }
+           fn main() -> i64 { match duplicate(&Flag::On) { Flag::On => 42, _ => 9 } }"#,
+    )]);
 
     for declaration in [
         "enum Flag { On, Off }",
@@ -4487,6 +4537,14 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn main()->i64{
+                   let mut text="old";
+                   let out=format!("{text}{}", { text="new"; "!" });
+                   if out=="new!" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
             r#"const PREFIX:&str="array-copy:";
                fn operation(count:usize)->String{format!("{PREFIX}{count}")}
                fn main()->i64{
@@ -6191,6 +6249,10 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
         ),
         (
             "fn read(ref x:Option<usize>)->Option<usize>{let v=x?;Some(v)}fn main(){let v=read(Some(42usize));}",
+            None,
+        ),
+        (
+            "struct S{n:i64}impl S{fn read(&self,ref x:Option<i64>)->Option<i64>{let v=x?;Some(v)}}fn main(){let s=S{n:0};let v=s.read(Some(42i64));}",
             None,
         ),
         (
