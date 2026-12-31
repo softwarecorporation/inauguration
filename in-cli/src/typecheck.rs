@@ -10929,6 +10929,23 @@ mod generic_policy_purity_tests {
             .semantic
     }
     #[test]
+    fn closure_inference_preserves_borrowed_call_results() {
+        let mut module = parsed(
+            "fn text(s: &str) -> &str { s }
+             fn name(s: &str, yes: bool) -> Option<&str> { yes.then(|| text(s)) }",
+        );
+        let checker = TypeChecker::new();
+        checker.resolve_typed_operators(&mut module, ResolvePolicy::RustFloatInference, None, None);
+        let mut results = Vec::new();
+        crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+            if let Expr::Closure { ret, .. } = expr {
+                results.push(ret.clone());
+            }
+        });
+        assert_eq!(results, [crate::core_ir::rust_references::shared_str()]);
+    }
+
+    #[test]
     fn generic_argument_phase_preserves_closure_return_inference_ownership() {
         let mut module = parsed(
             "fn identity<T>(value:T)->T{value}fn main()->i64{let zero=identity(0i64);let answer=||[20,22];let items=answer();items[0]+items[1]+zero}",
