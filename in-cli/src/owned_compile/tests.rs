@@ -20113,6 +20113,49 @@ int main(void) { return probe() != EXPECTED; }
     fs::remove_dir_all(&folder).unwrap();
 }
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn native_cache_tracks_the_effective_package_entry() {
+    let folder = temp_path("package-entry");
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("call.in");
+    let out = folder.join("program");
+    fs::write(
+        &source,
+        "fn answer() -> Int { return 42; }\nfn main() -> Int { return 7; }\n",
+    )
+    .unwrap();
+    let build = |entry: &str, override_entry: Option<&str>, expected, cache_hit| {
+        fs::write(
+            folder.join("inauguration.package"),
+            format!("name: sample\nversion: 0.1.0\nentry: {entry}\n"),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Native,
+            override_entry,
+            Some(out.clone()),
+        ));
+        assert!(report.success, "{report:?}");
+        assert_eq!(
+            std::process::Command::new(&out).status().unwrap().code(),
+            Some(expected),
+            "{report:?}"
+        );
+        assert_eq!(report.cache_hit, cache_hit, "{report:?}");
+    };
+    build("answer", None, 42, false);
+    build("answer", None, 42, true);
+    build("main", None, 7, false);
+    build("main", Some("answer"), 42, false);
+    build("answer", Some("answer"), 42, true);
+    fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn native_cache_tracks_current_rust_dependencies_for_files_and_folders() {
     const PLAIN: &str = "name: sample\nversion: 0.1.0\n";
