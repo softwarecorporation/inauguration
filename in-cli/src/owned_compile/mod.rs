@@ -1,5 +1,5 @@
 use crate::compile_cache;
-use crate::core_ir::{Decl, ModuleIdentityReport};
+use crate::core_ir::{Decl, Expr, ModuleIdentityReport, UnifiedModule};
 use crate::core_ir_verifier;
 use crate::in_lang_parse;
 
@@ -10,6 +10,7 @@ use crate::native_emit::NativeLinkage;
 use crate::native_emit::lower::LoweringDegradation;
 use crate::parser_registry::{self, ParserCli};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -26,8 +27,8 @@ mod tests;
 pub use jit::resolve_jit_entry;
 pub use report::report_to_json;
 use report::{
-    base_report, count_call_edges, count_functions, finalize_report, jobs_for_request,
-    module_has_function, timing_waves_for_jobs,
+    base_report, count_call_edges, count_functions, finalize_report, finalize_report_uncached,
+    jobs_for_request, module_has_function, timing_waves_for_jobs,
 };
 
 use jit::compile_jit_with_execution_state;
@@ -162,6 +163,46 @@ pub struct OwnedCompileReport {
 }
 
 pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
+    compile(request, None)
+}
+
+/// Compile `request` as `compile_owned` does, with each call to a function
+/// named in `extern_names` addressed under the other name. The package linker
+/// uses it to send the calls of a program through the bridges it generated.
+/// The object replaces one that an entry of the compile cache still describes,
+/// so this compile reads no entry and keeps none.
+pub(crate) fn compile_with_extern_names(
+    request: &OwnedCompileRequest,
+    extern_names: &BTreeMap<String, String>,
+) -> OwnedCompileReport {
+    compile(request, Some(extern_names))
+}
+
+/// Address each declaration named in `names` and each call to it under the
+/// other name.
+fn rename_externs(module: &mut UnifiedModule, names: &BTreeMap<String, String>) {
+    for decl in &mut module.decls {
+        if let Decl::Function { name, body, .. } = decl
+            && body.is_empty()
+            && let Some(other) = names.get(name.as_str())
+        {
+            *name = other.clone();
+        }
+    }
+    let mut rename = |expr: &mut Expr| {
+        if let Expr::Ident(name) = expr
+            && let Some(other) = names.get(name.as_str())
+        {
+            *name = other.clone();
+        }
+    };
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut rename);
+}
+
+fn compile(
+    request: &OwnedCompileRequest,
+    extern_names: Option<&BTreeMap<String, String>>,
+) -> OwnedCompileReport {
     let _human_debug_guard = crate::in_lang_parse::lexer::HumanInDebugGuard::new(request.debug);
     let started = Instant::now();
     let jobs = jobs_for_request(request);
@@ -243,8 +284,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         }
     };
     let mut frontend_hash = compile_cache::source_frontend_hash(&request.path, &source);
-    let reuse_cache =
-        request.target != CompileTarget::Jit && request.profile == EmitProfile::Default;
+    let reuse_cache = extern_names.is_none()
+        && request.target != CompileTarget::Jit
+        && request.profile == EmitProfile::Default;
+    let finish = |report: OwnedCompileReport, hash: &str| {
+        if extern_names.is_some() {
+            finalize_report_uncached(report, started, &cwd, hash)
+        } else {
+            finalize_report(report, started, &cwd, hash)
+        }
+    };
     let _guard = ExternalInvocationGuard::enter();
 
     report.timing_micros = 0;
@@ -284,15 +333,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                             inputs.push_str(&text);
                         }
                         Err(error) => {
-                            return finalize_report(
+                            return finish(
                                 OwnedCompileReport {
                                     reason_code: Some("foreign-stage-failed".into()),
                                     reason: Some(error.to_string()),
                                     error: Some(error.to_string()),
                                     ..report
                                 },
-                                started,
-                                &cwd,
                                 &frontend_hash,
                             );
                         }
@@ -345,7 +392,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             report.reason_code = Some("frontend-parse-failed".to_string());
             report.reason = Some(reason.clone());
             report.error = Some(reason);
-            return finalize_report(report, started, &cwd, &frontend_hash);
+            return finish(report, &frontend_hash);
         }
         Err(err) => {
             // For freestanding targets (e.g. x86_64-unknown-none), retry without requiring `fn main`.
@@ -371,7 +418,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                         report.reason_code = Some("frontend-parse-failed".to_string());
                         report.reason = Some(reason.clone());
                         report.error = Some(reason);
-                        return finalize_report(report, started, &cwd, &frontend_hash);
+                        return finish(report, &frontend_hash);
                     }
                 }
             } else {
@@ -379,7 +426,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 report.reason_code = Some("frontend-parse-failed".to_string());
                 report.reason = Some(reason.clone());
                 report.error = Some(reason);
-                return finalize_report(report, started, &cwd, &frontend_hash);
+                return finish(report, &frontend_hash);
             }
         }
     };
@@ -471,7 +518,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 report.reason_code = Some("dependency-resolution-failed".into());
                 report.reason = Some(error.clone());
                 report.error = Some(error);
-                return finalize_report(report, started, &cwd, &frontend_hash);
+                return finish(report, &frontend_hash);
             }
         }
         // Source lookup and linking must agree on the library target, even
@@ -528,7 +575,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                             report.reason_code = Some("dependency-resolution-failed".into());
                             report.reason = Some(error.clone());
                             report.error = Some(error);
-                            return finalize_report(report, started, &cwd, &frontend_hash);
+                            return finish(report, &frontend_hash);
                         }
                     }
                     Some(Err(err)) => {
@@ -571,7 +618,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     report.reason_code = Some("dependency-resolution-failed".into());
                     report.reason = Some(error.clone());
                     report.error = Some(error);
-                    return finalize_report(report, started, &cwd, &frontend_hash);
+                    return finish(report, &frontend_hash);
                 }
             } {
                 // Empty crate name preserves direct-append naming, while keeping
@@ -584,7 +631,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     report.reason_code = Some("dependency-resolution-failed".into());
                     report.reason = Some(error.clone());
                     report.error = Some(error);
-                    return finalize_report(report, started, &cwd, &frontend_hash);
+                    return finish(report, &frontend_hash);
                 }
             }
         }
@@ -647,7 +694,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 report.reason_code = Some("dependency-resolution-failed".into());
                 report.reason = Some(error.clone());
                 report.error = Some(error);
-                return finalize_report(report, started, &cwd, &frontend_hash);
+                return finish(report, &frontend_hash);
             }
         }
     }
@@ -680,7 +727,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.reason_code = Some("frontend-parse-failed".into());
         report.reason = Some(error.clone());
         report.error = Some(error);
-        return finalize_report(report, started, &cwd, &frontend_hash);
+        return finish(report, &frontend_hash);
     }
     // A byte store needs matching initializers, callers and returns even for
     // native libraries. Detect it before desugaring expands the operation.
@@ -710,7 +757,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.reason_code = Some("rust-unary-resolution-failed".into());
         report.reason = Some(error.clone());
         report.error = Some(error);
-        return finalize_report(report, started, &cwd, &frontend_hash);
+        return finish(report, &frontend_hash);
     }
 
     let proof_entry = request
@@ -728,13 +775,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.reason_code = Some("rust-invalid-associated-type".into());
         report.reason = Some(error.clone());
         report.error = Some(error);
-        return finalize_report(report, started, &cwd, &frontend_hash);
+        return finish(report, &frontend_hash);
     }
     if let Err(error) = reject_uninitialized_locals(&module, proof_roots) {
         report.reason_code = Some("uninitialized-local".into());
         report.reason = Some(error.clone());
         report.error = Some(error);
-        return finalize_report(report, started, &cwd, &frontend_hash);
+        return finish(report, &frontend_hash);
     }
     if request.target != CompileTarget::Jit {
         let context = format!(
@@ -787,7 +834,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             report.reason_code = Some("native-lowering-failed".into());
             report.reason = Some(error.clone());
             report.error = Some(error);
-            return finalize_report(report, started, &cwd, &frontend_hash);
+            return finish(report, &frontend_hash);
         }
         let verify_opts = core_ir_verifier::VerifyOptions {
             require_entry: entry.is_some(),
@@ -802,7 +849,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             report.reason = verify_report.reason.clone();
             report.error = verify_report.reason;
             report.call_edge_count = verify_report.call_edges.len();
-            return finalize_report(report, started, &cwd, &frontend_hash);
+            return finish(report, &frontend_hash);
         }
         report.call_edge_count = verify_report.call_edges.len();
     }
@@ -819,6 +866,9 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             }
         }
         report.extern_declarations = crate::package_rust::extern_declarations(&module);
+        if let Some(names) = extern_names {
+            rename_externs(&mut module, names);
+        }
     }
     if reuse_cache
         && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
@@ -899,7 +949,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             report.reason = Some(error.clone());
             report.error = Some(error);
             report.call_edge_count = count_call_edges(&module, &request.module_id);
-            return finalize_report(report, started, &cwd, &frontend_hash);
+            return finish(report, &frontend_hash);
         }
         // Counting edges lowers the full module. Only the retained graph is
         // reported, so never lower a second graph just to overwrite its count.
@@ -918,7 +968,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             report.reason_code = Some("sci-target-unsupported".to_string());
             report.reason = Some(err.clone());
             report.error = Some(err);
-            return finalize_report(report, started, &cwd, &frontend_hash);
+            return finish(report, &frontend_hash);
         }
         let out_path = match request.out.as_ref() {
             Some(path) => path,
@@ -927,7 +977,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 report.reason_code = Some("sci-missing-output".to_string());
                 report.reason = Some(err.clone());
                 report.error = Some(err);
-                return finalize_report(report, started, &cwd, &frontend_hash);
+                return finish(report, &frontend_hash);
             }
         };
         crate::native_emit::x86_64::set_32bit(false);
@@ -947,7 +997,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                     report.reason_code = Some("sci-write-failed".to_string());
                     report.reason = Some(err.clone());
                     report.error = Some(err);
-                    return finalize_report(report, started, &cwd, &frontend_hash);
+                    return finish(report, &frontend_hash);
                 }
                 metadata::emit_component_metadata_with_layout(
                     &module,
@@ -976,7 +1026,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 report.error = Some(err);
             }
         }
-        return finalize_report(report, started, &cwd, &frontend_hash);
+        return finish(report, &frontend_hash);
     }
 
     // Native code passes a float as the convention of C says, which needs the
@@ -1112,7 +1162,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.error = report.reason.clone();
     }
 
-    finalize_report(report, started, &cwd, &frontend_hash)
+    finish(report, &frontend_hash)
 }
 
 fn merge_retained_dependency_artifacts(
