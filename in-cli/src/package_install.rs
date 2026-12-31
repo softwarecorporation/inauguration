@@ -805,13 +805,11 @@ fn verify_archive_checksum(path: &Path, checksum: &ArtifactChecksum) -> Result<(
                 let f = archive.by_index(i).map_err(|err| {
                     format!("failed to read zip entry {}: {}", path.display(), err)
                 })?;
-                // Go's dirhash ignores directories (they are inherently skipped or
-                // we shouldn't hash directory entries). Wait, Go's HashZip says:
-                // "Only the file names and their contents are included in the hash"
-                if f.is_dir() {
-                    continue;
-                }
-                files.push(f.name().to_string());
+                // Go's dirhash.HashZip includes explicit directory entries as empty files.
+                let name = f.name().map_err(|err| {
+                    format!("failed to read zip entry name {}: {}", path.display(), err)
+                })?;
+                files.push(name.into_owned());
             }
             files.sort();
 
@@ -1120,6 +1118,40 @@ mod tests {
         assert!(verify_archive_checksum(&path, &go).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_go_module_checksum_includes_explicit_directories_in_sorted_order() {
+        use std::io::Write;
+
+        let dir = tempfile_dir("verify-go-checksum");
+        let path = dir.join("module.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        archive
+            .start_file("example.org/mod@v1.2.3/z.txt", options)
+            .unwrap();
+        archive.write_all(b"last\n").unwrap();
+        archive
+            .add_directory("example.org/mod@v1.2.3/", options)
+            .unwrap();
+        archive
+            .start_file("example.org/mod@v1.2.3/a.txt", options)
+            .unwrap();
+        archive.write_all(b"first\n").unwrap();
+        archive.finish().unwrap();
+
+        // `go mod download -json` for the same ZIP with and without the directory entry.
+        let checksum = ArtifactChecksum::GoModuleSum(
+            "h1:PGYFeBGfzXPP0Uzu8xDdf+X6bTZCLlFvg+fF5pC5VQQ=".to_string(),
+        );
+        verify_archive_checksum(&path, &checksum).unwrap();
+        let without_directory = ArtifactChecksum::GoModuleSum(
+            "h1:DLWuhv6jzSFl7OKjMctc8W2AQRgS3XWtz8qahxhxu0I=".to_string(),
+        );
+        assert!(verify_archive_checksum(&path, &without_directory).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     use crate::package_manifest::parse_package_manifest_source;
