@@ -423,6 +423,15 @@ fn rust_expression_body_visitors_get_a_function_identity() {
                fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
                fn main()->i64{let mut n=Node{value:40};walk(&mut n,&mut |x|size(x));n.value}"#,
         ),
+        (
+            // A local closure shadows the function of the same name, and it
+            // is the local one that runs.
+            true,
+            r#"struct Node{value:i64}
+               fn add(node:&mut Node){node.value+=3;}
+               fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut n=Node{value:40};let add=|x:&mut Node|x.value+=2;walk(&mut n,&mut |x|add(x));n.value}"#,
+        ),
     ]);
 }
 
