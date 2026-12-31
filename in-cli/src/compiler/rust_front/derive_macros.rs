@@ -341,11 +341,95 @@ fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
     }
 }
 
+// Implementations may follow their use or live in a different module. Only
+// compare resolved owners, and only require completeness for a whole crate.
+#[derive(Default)]
+pub(super) struct CopyObligations {
+    copies: Vec<String>,
+    clones: HashSet<String>,
+}
+
+impl CopyObligations {
+    pub(super) fn check(self) -> Result<(), String> {
+        use type_aliases::Presence;
+        for owner in self.copies {
+            let Some((scope, declaration)) = type_aliases::enum_declaration(&owner) else {
+                continue;
+            };
+            let _scope = scope.enter();
+            let item = &declaration.item;
+            if !scope.source_is_active()
+                || type_aliases::attrs_presence(&item.attrs) != Presence::Active
+            {
+                continue;
+            }
+            // A conditional derive may supply Clone, but never proves a copy use.
+            let derives_clone = item.attrs.iter().any(|attr| {
+                attr.path().is_ident("cfg_attr")
+                    || attr.path().is_ident("derive")
+                        && attr
+                            .parse_args_with(DeriveList::parse_terminated)
+                            .is_ok_and(|paths| {
+                                paths.iter().any(|path| {
+                                    path.segments.last().is_some_and(|s| s.ident == "Clone")
+                                })
+                            })
+            });
+            if !derives_clone && !self.clones.contains(&owner) {
+                return Err(format!("standard Copy requires Clone for `{owner}`"));
+            }
+            for variant in &item.variants {
+                if type_aliases::attrs_presence(&variant.attrs) != Presence::Active {
+                    continue;
+                }
+                for field in &variant.fields {
+                    if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
+                        continue;
+                    }
+                    if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
+                        || type_aliases::source_signature_type(&field.ty)
+                            .is_ok_and(|ty| non_copy_field(&ty))
+                    {
+                        return Err(format!("standard Copy requires Copy fields in `{owner}`"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn non_copy_field(ty: &Typ) -> bool {
+    let Typ::Named(name) = ty else { return false };
+    if matches!(
+        name.as_str(),
+        "#rust-source-signature:std:string:String" | crate::core_ir::source_types::PATH_BUF
+    ) {
+        return true;
+    }
+    let Some(fields) = crate::core_ir::tuples::fields(name) else {
+        return false;
+    };
+    let Some((_, Typ::Named(constructor))) = fields.first() else {
+        return false;
+    };
+    match constructor.as_str() {
+        "#rust-source-signature:std:vec:Vec"
+        | "#rust-source-signature:std:boxed:Box"
+        | "#rust-source-signature:ref-mut" => true,
+        "#rust-source-signature:std:option:Option"
+        | "#rust-source-signature:std:result:Result"
+        | "#rust-source-signature:tuple" => fields[1..].iter().any(|(_, ty)| non_copy_field(ty)),
+        _ => false,
+    }
+}
+
 // Validate definite errors even when no caller ever requests a copy. Unknown
 // paths and unsupported signatures still cannot supply an ownership proof.
 pub(super) fn validate_copy_clone_impl(
     implementation: &syn::ItemImpl,
     file: &syn::File,
+    obligations: &mut CopyObligations,
 ) -> Result<(), String> {
     use type_aliases::Presence;
     let Some((None, path, _)) = &implementation.trait_ else {
@@ -420,6 +504,15 @@ pub(super) fn validate_copy_clone_impl(
         }
         if name == "Clone" && !has_clone {
             return Err("standard Clone requires a clone method".into());
+        }
+        if let Ok(Typ::Named(ty)) = type_aliases::source_signature_type(&implementation.self_ty)
+            && let Some(owner) = crate::core_ir::source_types::nominal_identity(&ty)
+        {
+            if name == "Copy" {
+                obligations.copies.push(owner.to_owned());
+            } else {
+                obligations.clones.insert(owner.to_owned());
+            }
         }
     }
     Ok(())

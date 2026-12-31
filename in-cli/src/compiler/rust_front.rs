@@ -252,10 +252,14 @@ fn lower_file_items_at(
     base_dir: &Path,
     owns_crate_root: bool,
 ) -> Result<CompileArtifact, String> {
+    let mut obligations = derive_macros::CopyObligations::default();
     let LoweredRustArtifact {
         mut artifact,
         access,
-    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0)?;
+    } = lower_file_items_at_visited(file, base_dir, &mut HashSet::new(), 0, &mut obligations)?;
+    if owns_crate_root {
+        obligations.check()?;
+    }
     let module = &mut artifact.semantic;
     // A standard library function the engine owns is called through its
     // wrapper, never lowered from the library's source, when a call names it
@@ -1056,6 +1060,7 @@ fn lower_file_items_at_visited(
     base_dir: &Path,
     visited: &mut HashSet<PathBuf>,
     depth: u32,
+    obligations: &mut derive_macros::CopyObligations,
 ) -> Result<LoweredRustArtifact, String> {
     if depth > 8 {
         return Err("rust front: module nest limit".into());
@@ -1202,7 +1207,7 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Impl(i) => {
-                derive_macros::validate_copy_clone_impl(i, file)?;
+                derive_macros::validate_copy_clone_impl(i, file, obligations)?;
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
                     option_try::lower_method(file, i, &mut method);
@@ -1362,8 +1367,13 @@ fn lower_file_items_at_visited(
                         };
                         let _aliases = type_aliases::current()
                             .map(|frame| frame.module(&m.ident.to_string()).enter());
-                        let inner =
-                            lower_file_items_at_visited(&inner_file, base_dir, visited, depth + 1)?;
+                        let inner = lower_file_items_at_visited(
+                            &inner_file,
+                            base_dir,
+                            visited,
+                            depth + 1,
+                            obligations,
+                        )?;
                         access.merge_prefixed(&m.ident.to_string(), inner.access);
                         let inner = unary_methods::prefix(
                             inner.artifact,
@@ -1468,8 +1478,13 @@ fn load_external_module(
     let failures = type_aliases::validate_declarations(&file, catalog.clone());
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
-    let mut artifact =
-        lower_file_items_at_visited(&file, path.parent().unwrap_or(base_dir), visited, depth)?;
+    let mut artifact = lower_file_items_at_visited(
+        &file,
+        path.parent().unwrap_or(base_dir),
+        visited,
+        depth,
+        &mut Default::default(),
+    )?;
     retain_alias_declaration_failures(&mut artifact.artifact, failures);
     let mut access = function_access::FunctionAccessFacts::default();
     access.merge_prefixed(name, artifact.access);

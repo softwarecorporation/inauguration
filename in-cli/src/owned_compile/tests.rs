@@ -503,6 +503,43 @@ fn rust_nested_declaration_imports_and_shadowing() {
 }
 
 #[test]
+fn rust_copy_declaration_missing_clone() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum E{A} impl Copy for E{} impl Clone for E{fn clone(&self)->Self{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} impl Copy for E{} mod child{impl Clone for super::E{fn clone(&self)->Self{super::E::A}}} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} mod child{#[derive(Clone)] enum E{A}} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_declaration_non_copy_field() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] enum E{A(i64)} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum E{A(String)} impl Copy for E{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
 fn rust_invalid_standard_impls_fail_without_a_copy_use() {
     check_rust_execution_cases(&[(
         true,
