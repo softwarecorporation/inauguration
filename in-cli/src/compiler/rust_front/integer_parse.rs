@@ -7,6 +7,7 @@ pub(crate) const USIZE_TEXT: &str = "#rust-format-usize";
 pub(crate) const USIZE_HEX: &str = "#rust-format-usize-hex";
 pub(crate) const STR_BYTE: &str = "#rust-str-byte";
 pub(crate) const SPLIT_ONCE: &str = "#rust-str-split-once";
+pub(crate) const FIND: &str = "#rust-str-find";
 pub(crate) const REPLACE: &str = "#rust-str-replace";
 pub(crate) const FIRST_LINE: &str = "#rust-str-first-line";
 
@@ -79,6 +80,7 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
     let mut format_index = false;
     let mut format_hex = false;
     let mut split = false;
+    let mut find = false;
     let mut replace = false;
     let mut first_line = false;
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
@@ -90,11 +92,10 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
             format_index |= name == USIZE_TEXT || name == FORMAT_VALUE;
             format_hex |= name == FORMAT_HEX;
             replace |= crate::core_ir::receiver_name(name) == Some("replace");
-            split |= matches!(
-                crate::core_ir::receiver_name(name)
-                    .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN)),
-                Some("split_once" | "rsplit_once")
-            );
+            let method = crate::core_ir::receiver_name(name)
+                .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN));
+            split |= matches!(method, Some("split_once" | "rsplit_once"));
+            find |= method == Some("find");
         }
     });
     if first_line {
@@ -117,32 +118,43 @@ pub(super) fn retain_helpers(module: &mut UnifiedModule) -> Result<(), String> {
         "#,
         )?;
     }
+    // Only a complete UTF-8 match proves that both slice boundaries are
+    // valid. Search one byte at a time to retain overlapping candidates.
+    let search = |result: &str, found: &str| {
+        format!(
+            r#"
+        fn search<'a>(text: &'a str, pattern: &str, reverse: bool) -> Option<{result}> {{
+            let width = pattern.len();
+            if width > text.len() {{ return None; }}
+            let last = text.len() - width;
+            let mut offset: usize = 0;
+            while offset <= last {{
+                let start = if reverse {{ last - offset }} else {{ offset }};
+                let mut i: usize = 0;
+                while i < width {{
+                    if __in_str_byte(text, start+i) != __in_str_byte(pattern, i) {{ break; }}
+                    i += 1;
+                }}
+                if i == width {{ return Some({found}); }}
+                offset += 1;
+            }}
+            None
+        }}
+        "#
+        )
+    };
     if split {
-        // Only a complete UTF-8 match proves that both slice boundaries are
-        // valid. Search one byte at a time to retain overlapping candidates.
         add_helper(
             module,
             SPLIT_ONCE,
-            r#"
-        fn split<'a>(text: &'a str, pattern: &str, reverse: bool) -> Option<(&'a str, &'a str)> {
-            let width = pattern.len();
-            if width > text.len() { return None; }
-            let last = text.len() - width;
-            let mut offset: usize = 0;
-            while offset <= last {
-                let start = if reverse { last - offset } else { offset };
-                let mut i: usize = 0;
-                while i < width {
-                    if __in_str_byte(text, start+i) != __in_str_byte(pattern, i) { break; }
-                    i += 1;
-                }
-                if i == width { return Some((&text[..start], &text[start+width..])); }
-                offset += 1;
-            }
-            None
-        }
-        "#,
+            &search(
+                "(&'a str, &'a str)",
+                "(&text[..start], &text[start+width..])",
+            ),
         )?;
+    }
+    if find {
+        add_helper(module, FIND, &search("usize", "start"))?;
     }
     if replace {
         // A nonempty match consumes its full width. Empty matches instead

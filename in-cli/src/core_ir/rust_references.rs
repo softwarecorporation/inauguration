@@ -9,11 +9,12 @@ const ADDRESS_PREFIX: &str = "#rust-reference-address:";
 pub(crate) const NEGATE_VALUE: &str = "#rust-negate";
 pub(crate) const COPY_ENUM: &str = "#rust-copy-enum";
 pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
-pub(crate) const PATH_VIEW: &str = "#rust-path-view";
 // A direct Result call uses an error slot. Its text carrier is not an owned
 // String until `?` propagates the error or a handler selects the success arm.
 pub(crate) const STRING_RESULT: &str = "#rust-string-result";
 pub(crate) const STRING_SUCCESS: &str = "#rust-string-success";
+pub(crate) const PATH_VIEW: &str = "#rust-path-view";
+pub(crate) const PATH_BUFFER: &str = "#rust-path-buffer";
 pub(crate) const SHARED_VALUE: &str = "#rust-reference-shared";
 pub(crate) const MUTABLE_VALUE: &str = "#rust-reference-mutable";
 pub(crate) const ITER_SHARED: &str = "#rust-iterate-shared";
@@ -360,7 +361,10 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
 
 pub(crate) fn erase_value(value: &mut Expr) {
     if let Expr::Unary { op, expr } = value {
-        if matches!(op.as_str(), VIEW_READ | STRING_SUCCESS | PATH_VIEW) {
+        if matches!(
+            op.as_str(),
+            VIEW_READ | STRING_SUCCESS | PATH_VIEW | PATH_BUFFER
+        ) {
             *value = std::mem::replace(expr.as_mut(), Expr::UnitLit);
             return;
         }

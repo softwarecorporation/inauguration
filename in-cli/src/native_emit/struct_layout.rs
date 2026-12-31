@@ -29,8 +29,11 @@ pub(crate) fn flat_record_fields(
         .collect()
 }
 
-fn is_tagged_record(fields: &[(String, Typ)]) -> bool {
+fn is_tagged_record(name: &str, fields: &[(String, Typ)]) -> bool {
     matches!(fields.first(), Some((field, Typ::Int)) if field == "__discriminant")
+        || matches!(fields, [(_, Typ::Bool), (_, payload)]
+            if matches!(payload.canonical(), Typ::Named(_))
+                && crate::core_ir::rust_options::fields(name).as_deref() == Some(fields))
 }
 
 /// Local fixed-array record payloads: flat scalar records plus proven finite
@@ -41,7 +44,7 @@ pub(crate) fn local_record_array_fields(
 ) -> Result<Vec<(String, Typ)>, String> {
     if structs
         .get(name)
-        .is_some_and(|schema| is_tagged_record(schema))
+        .is_some_and(|schema| is_tagged_record(name, schema))
     {
         fields(structs, name, FieldLayout::Tagged)
     } else {
@@ -109,7 +112,7 @@ fn fields(
             .get(name)
             .ok_or_else(|| format!("unknown scalar-field layout `{name}`"))?;
         if matches!(layout, FieldLayout::Tagged | FieldLayout::VectorRecord) {
-            if (matches!(layout, FieldLayout::Tagged) && !is_tagged_record(fields))
+            if (matches!(layout, FieldLayout::Tagged) && !is_tagged_record(name, fields))
                 || fields.is_empty()
                 || fields.len() > 4096 - out.len()
             {
@@ -302,7 +305,7 @@ mod flat_record_admission_tests {
         .unwrap();
         let boxed_e2 = crate::core_ir::rust_boxes::address(Typ::Named("E2".into()));
         let boxed_int = crate::core_ir::rust_boxes::address(Typ::Int);
-        let schemas = HashMap::from([
+        let mut schemas = HashMap::from([
             (
                 "E2".into(),
                 vec![
@@ -429,6 +432,23 @@ mod flat_record_admission_tests {
         assert_eq!(arm_fields(&schemas, "E").unwrap(), expected_e);
         assert_eq!(x86_fields(&schemas, "E").unwrap(), expected_e);
         assert!(flat_record_fields(&schemas, "E").is_err());
+
+        let Typ::Named(option) = crate::core_ir::rust_options::typ(Typ::Named("E2".into())) else {
+            unreachable!()
+        };
+        let fields = crate::core_ir::rust_options::fields(&option).unwrap();
+        schemas.insert(option.clone(), fields.clone());
+        schemas.insert("Lookalike".into(), fields);
+        assert_eq!(
+            local_record_array_fields(&schemas, &option).unwrap(),
+            vec![
+                ("tag".into(), Typ::Bool),
+                ("value.__discriminant".into(), Typ::Int),
+                ("value.V_0".into(), Typ::String),
+            ]
+        );
+        assert!(flat_record_fields(&schemas, &option).is_err());
+        assert!(local_record_array_fields(&schemas, "Lookalike").is_err());
 
         for valid in ["Plain", "E2", "UnitEnum", "Diamond", "Deep"] {
             assert_eq!(
