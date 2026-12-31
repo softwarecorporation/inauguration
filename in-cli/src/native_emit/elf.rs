@@ -103,26 +103,27 @@ pub fn arm32_linux_exit_code(status: u8) -> Vec<u8> {
 }
 
 pub fn write_x86_64_relocatable_object(object: &ElfObject, out: &mut Vec<u8>) {
-    write_elf64_relocatable_object(object, EM_X86_64, &object.x86_plt_relocs, out);
+    write_elf64_relocatable_object(object, 0, EM_X86_64, &object.x86_plt_relocs, out);
 }
 
 pub fn write_aarch64_relocatable_object(object: &ElfObject, out: &mut Vec<u8>) {
-    write_aarch64_object_with_calls(object, &[], out);
+    write_aarch64_object_with_calls(object, 0, &[], out);
 }
 
 pub(super) fn write_aarch64_object_with_calls(
     object: &ElfObject,
+    primary_offset: u32,
     calls: &[(u32, String)],
     out: &mut Vec<u8>,
 ) {
-    write_elf64_relocatable_object(object, EM_AARCH64, calls, out);
+    write_elf64_relocatable_object(object, primary_offset, EM_AARCH64, calls, out);
 }
 
-fn build_elf64_exports(object: &ElfObject) -> Vec<(&str, u64)> {
+fn build_elf64_exports(object: &ElfObject, primary_offset: u32) -> Vec<(&str, u64)> {
     let mut all_exports = Vec::new();
-    all_exports.push((object.export_name.as_str(), 0));
+    all_exports.push((object.export_name.as_str(), u64::from(primary_offset)));
     for (name, offset) in &object.exports {
-        if name == &object.export_name && *offset == 0 {
+        if name == &object.export_name && *offset == primary_offset {
             continue;
         }
         all_exports.push((name.as_str(), *offset as u64));
@@ -180,6 +181,7 @@ fn write_elf64_header(out: &mut Vec<u8>, machine: u16, shoff: u64, shnum: u16) {
 
 fn write_elf64_relocatable_object(
     object: &ElfObject,
+    primary_offset: u32,
     machine: u16,
     calls: &[(u32, String)],
     out: &mut Vec<u8>,
@@ -191,7 +193,7 @@ fn write_elf64_relocatable_object(
         b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
     };
 
-    let all_exports = build_elf64_exports(object);
+    let all_exports = build_elf64_exports(object, primary_offset);
     let (strtab, name_indices, undef_indices) = build_elf64_strtab(object, &all_exports);
 
     let sym_count = all_exports.len() as u64 + object.undefs.len() as u64 + 1;

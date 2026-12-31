@@ -556,24 +556,25 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
     let nlist_off = strtab_off + strtab.len() as u32;
     let file_size = nlist_off + num_syms * NLIST64_SIZE;
 
-    // Each call to a function of the object is a relocation to that function,
+    // Each call to a public function of the object is a relocation to that function,
     // with no distance of its own. A linker then keeps the call on its function
-    // when it moves or removes code.
+    // when it moves or removes code. Private calls keep their patched distances.
     let mut code = code.clone();
     let internal: Vec<(u32, u32)> = image
         .internal_refs
         .iter()
         .filter_map(|(site, name)| {
+            let index = exports_sorted
+                .iter()
+                .position(|export| &export.name == name)?;
             let insn =
                 u32::from_le_bytes(code[*site as usize..*site as usize + 4].try_into().ok()?);
             code[*site as usize..*site as usize + 4]
                 .copy_from_slice(&(insn & 0xfc00_0000).to_le_bytes());
-            exports_sorted
-                .iter()
-                .position(|export| &export.name == name)
-                .map(|index| (*site, index as u32))
+            Some((*site, index as u32))
         })
         .collect();
+    let has_private_calls = internal.len() != image.internal_refs.len();
     let mut reloc_data: Vec<(u32, u32)> = image
         .external_refs
         .iter()
@@ -593,12 +594,13 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
 
     // Mach-O 64 header: magic + cputype + cpusubtype + filetype + ncmds + sizeofcmds + flags + reserved = 32 bytes
     out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
-    // Intel internal calls and SysV entry thunks already have relative displacements.
+    // Intel internal calls, SysV entry thunks and private ARM64 calls already have relative displacements.
     // Keep the whole section together instead of allowing dead stripping by symbol.
     let (cpu, subtype, flags) = if target.is_intel() {
         (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL, 0u32)
     } else {
-        (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, 0x2000) // MH_SUBSECTIONS_VIA_SYMBOLS
+        let flags = if has_private_calls { 0 } else { 0x2000 }; // MH_SUBSECTIONS_VIA_SYMBOLS
+        (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, flags)
     };
     out.extend_from_slice(&cpu.to_le_bytes());
     out.extend_from_slice(&subtype.to_le_bytes());

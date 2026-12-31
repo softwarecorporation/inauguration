@@ -83,8 +83,8 @@ pub(crate) fn try_emit_native_object(
                 )),
             }))
         }
-        (AARCH64_LINUX_TRIPLE | ANDROID_ARM64, NativeLinkage::StaticLib) => {
-            emit_aarch64_elf_object(request)
+        (AARCH64_LINUX_TRIPLE | ANDROID_ARM64 | AARCH64_NONE_TRIPLE, NativeLinkage::StaticLib) => {
+            emit_aarch64_elf_object(request, package_program)
         }
         (AARCH64_LINUX_TRIPLE, NativeLinkage::Executable) => {
             Ok(Some(emit_aarch64_elf_executable(request)))
@@ -99,13 +99,12 @@ pub(crate) fn try_emit_native_object(
         ("i386-unknown-none", NativeLinkage::StaticLib)
         | ("i686-unknown-none", NativeLinkage::StaticLib)
         | (X86_64_TRIPLE, NativeLinkage::StaticLib) => emit_x86_64_freestanding_object(request),
-        (AARCH64_NONE_TRIPLE, NativeLinkage::StaticLib) => emit_aarch64_elf_object(request),
         (THUMBV8M_MAIN_NONE_EABI_TRIPLE, NativeLinkage::StaticLib) => {
             emit_thumbv8m_freestanding_object(request).map(Some)
         }
         (triple, NativeLinkage::StaticLib) => match apple_target(triple) {
             Some(target) if target.is_intel() => emit_x86_64_macho_archive(request, target),
-            Some(target) => emit_aarch64_macho_archive(request, target),
+            Some(target) => emit_aarch64_macho_archive(request, target, package_program),
             None => Ok(None),
         },
         _ => Ok(None),
@@ -230,6 +229,7 @@ fn emit_x86_64_elf_object(
 
 fn emit_aarch64_elf_object(
     request: &NativeObjectRequest<'_>,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     let mut lowered = crate::native_emit::lower::lower_native_module_for_target(
         request.module,
@@ -245,10 +245,17 @@ fn emit_aarch64_elf_object(
     {
         return Ok(None);
     }
+    // A private main can precede the first public symbol and still be called.
+    let Some(base) = lowered.exports.iter().map(|export| export.offset).min() else {
+        return Ok(None);
+    };
+    if !freestanding && !package_program {
+        lowered.exports.retain(|export| export.name != "main");
+    }
     let Some(first) = lowered.exports.iter().min_by_key(|export| export.offset) else {
         return Ok(None);
     };
-    let base = first.offset;
+    let primary_offset = first.offset - base;
     let export_name = first.name.clone();
     let mut undefs = Vec::new();
     for (site, symbol) in &mut lowered.external_refs {
@@ -260,7 +267,7 @@ fn emit_aarch64_elf_object(
             undefs.push(symbol.clone());
         }
     }
-    // ELF's primary export starts at zero; remove the unused executable-entry prefix.
+    // Remove only the unused executable-entry prefix.
     // Internal references are PC-relative, so a uniform shift preserves them.
     let object = ElfObject {
         code: lowered.code.split_off(base as usize),
@@ -277,7 +284,7 @@ fn emit_aarch64_elf_object(
         x86_plt_relocs: vec![],
     };
     let mut bytes = Vec::new();
-    write_aarch64_object_with_calls(&object, &lowered.external_refs, &mut bytes);
+    write_aarch64_object_with_calls(&object, primary_offset, &lowered.external_refs, &mut bytes);
     Ok(Some(NativeObjectArtifact {
         bytes,
         artifact_kind: "elf-relocatable-object",
@@ -296,7 +303,7 @@ fn emit_aarch64_elf_object(
         } else {
             NATIVE_OBJECT_SUBSET
         },
-        reason: "inauguration emits ELF64 AArch64 relocatable objects with real Core IR function bodies and every function exported",
+        reason: "inauguration emits ELF64 AArch64 relocatable objects with real Core IR function bodies and public function exports",
         abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     }))
 }
@@ -429,12 +436,16 @@ fn emit_x86_64_macho_archive(
 fn emit_aarch64_macho_archive(
     request: &NativeObjectRequest<'_>,
     target: AppleTarget,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
-    let lowered = crate::native_emit::lower::lower_native_module(
+    let mut lowered = crate::native_emit::lower::lower_native_module(
         request.module,
         request.entry,
         NativeLinkage::StaticLib,
     )?;
+    if !package_program {
+        lowered.exports.retain(|export| export.name != "main");
+    }
     // The object writer has no writable data section; every export must be fully lowered.
     if lowered.exports.is_empty()
         || !lowered.global_relocs.is_empty()
@@ -592,6 +603,7 @@ mod tests {
         for (module, caller) in [
             (crate::in_lang_parse::parse_in_library_source("fn _answer() -> Int { return 42; }").unwrap(), "long long _answer(void); int main(void) { return (int)_answer(); }"),
             (scalar_answer_module(), "long long answer(void); int main(void) { return (int)answer(); }"),
+            (crate::in_lang_parse::parse_in_source("fn helper() -> Int { return 35; }\nfn main() -> Int { return helper() + 7; }\nfn answer() -> Int { return main(); }").unwrap(), "long long answer(void); int main(void) { return (int)answer(); }"),
             (crate::in_lang_parse::parse_in_library_source("fn answer(base: Int) -> Int { base[1] = 7; return (base + 16)[-1] + 35; }").unwrap(), "long long answer(long long); int main(void) { long long words[] = {10, 20, 30, 40}; long long result = answer((long long)words); if (result != 42 || words[0] != 10 || words[1] != 7 || words[2] != 30 || words[3] != 40) return 99; return 42; }"),
             (crate::in_lang_parse::parse_in_library_source("fn answer() -> Int { return _add(5, 37); }").unwrap(), "long long _add(long long a, long long b) { return a + b; } long long answer(void); int main(void) { return (int)answer(); }"),
             (crate::in_lang_parse::parse_in_library_source("fn add(a: Int, b: Int) -> Int { return a + b; }\nfn answer() -> Int { return add(5, 37); }").unwrap(), "long long add(long long, long long); int main(void) { return (int)add(-5, 47); }"),
@@ -713,12 +725,21 @@ mod tests {
     }
 
     #[test]
-    fn x86_archives_keep_the_callers_main_out_of_the_abi() {
+    fn hosted_libraries_keep_the_callers_main_out_of_the_abi() {
         let module = crate::in_lang_parse::parse_in_source(
             "fn answer() -> Int { return 42; }\nfn main() -> Int { return answer(); }",
         )
         .unwrap();
-        for target_triple in [COFF_WINDOWS_TRIPLE, "x86_64-apple-darwin"] {
+        for target_triple in [
+            COFF_WINDOWS_TRIPLE,
+            "x86_64-apple-darwin",
+            AARCH64_LINUX_TRIPLE,
+            ANDROID_ARM64,
+            "aarch64-apple-darwin",
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "aarch64-apple-ios-macabi",
+        ] {
             let artifact = emit_native_object(&NativeObjectRequest {
                 target_triple,
                 linkage: NativeLinkage::StaticLib,
@@ -731,9 +752,33 @@ mod tests {
             .expect("static archive");
             let abi: BoundaryModule =
                 serde_json::from_str(&artifact.abi_manifest.unwrap()).unwrap();
-            assert!(matches!(abi.symbols.as_slice(), [symbol] if symbol.name == "answer"));
-            assert!(!artifact.bytes.windows(5).any(|w| w == b"main\0"));
+            assert!(
+                matches!(abi.symbols.as_slice(), [symbol] if symbol.name == "answer"),
+                "{target_triple}"
+            );
+            assert!(
+                !artifact.bytes.windows(5).any(|w| w == b"main\0"),
+                "{target_triple}"
+            );
         }
+    }
+
+    #[test]
+    fn apple_silicon_package_programs_keep_their_main() {
+        let module =
+            crate::in_lang_parse::parse_in_source("fn main() -> Int { return 42; }").unwrap();
+        let request = NativeObjectRequest {
+            target_triple: "aarch64-apple-darwin",
+            linkage: NativeLinkage::StaticLib,
+            entry: "main",
+            exit_code: 0,
+            module: &module,
+            module_id: "App",
+            base: None,
+        };
+        let archive = try_emit_native_object(&request, true).unwrap().unwrap();
+        assert!(archive.bytes.windows(6).any(|w| w == b"_main\0"));
+        assert!(emit_native_object(&request).is_none());
     }
 
     #[test]
@@ -1183,10 +1228,11 @@ mod tests {
 
     #[test]
     fn aarch64_elf_objects_export_real_function_bodies() {
-        let module = crate::in_lang_parse::parse_in_library_source(
-            "fn a_add(a: Int, b: Int) -> Int { return a + b; }\nfn z_answer() -> Int { return a_add(5, 37); }",
+        // The body of main precedes both public functions and is called by one of them.
+        let module = crate::in_lang_parse::parse_in_source(
+            "fn sum(a: Int, b: Int) -> Int { return a + b; }\nfn main() -> Int { return sum(5, 37); }\nfn z_answer() -> Int { return main(); }",
         ).unwrap();
-        for target in [AARCH64_LINUX_TRIPLE, AARCH64_NONE_TRIPLE] {
+        for target in [AARCH64_LINUX_TRIPLE, ANDROID_ARM64, AARCH64_NONE_TRIPLE] {
             let request = NativeObjectRequest {
                 target_triple: target,
                 linkage: NativeLinkage::StaticLib,
@@ -1221,15 +1267,14 @@ mod tests {
                     0,
                 ));
             }
-            assert_eq!(
-                exports.len(),
-                2,
-                "{target}: every function must be exported"
-            );
-            assert_eq!(exports[0].0, "a_add");
-            assert_eq!(exports[0].1, 0);
-            assert_eq!(exports[1].0, "z_answer");
-            assert!(exports[1].1 > 0);
+            let names: Vec<_> = exports.iter().map(|e| e.0.as_str()).collect();
+            if target == AARCH64_NONE_TRIPLE {
+                assert_eq!(names, ["main", "sum", "z_answer"]);
+                assert_eq!(exports[0].1, 0);
+            } else {
+                assert_eq!(names, ["sum", "z_answer"], "{target}");
+            }
+            assert!(exports.windows(2).all(|pair| pair[0].1 < pair[1].1));
             let text = &bytes[text_offset..text_offset + text_size];
             assert_ne!(
                 &text[..4],
@@ -1241,7 +1286,7 @@ mod tests {
                 // Execute the emitted ISA on the host; this does not claim Linux runtime coverage.
                 let mut rt = crate::jit_runtime::JitRuntime::new();
                 rt.load(text, &exports, &[]).unwrap();
-                assert_eq!(unsafe { rt.invoke("a_add", &[-5, 47]).unwrap() }, 42);
+                assert_eq!(unsafe { rt.invoke("sum", &[-5, 68]).unwrap() }, 63);
                 assert_eq!(unsafe { rt.invoke("z_answer", &[]).unwrap() }, 42);
             }
         }
