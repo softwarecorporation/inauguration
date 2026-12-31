@@ -37,8 +37,8 @@ enum Shape {
 
 impl Shape {
     fn from_type(typ: &Typ) -> Self {
-        // Preserve source proofs until reference, array and numeric operator resolution.
-        if super::rust_references::has_reference_proof(typ)
+        // Keep source identities until the owning pass projects their storage.
+        if super::rust_references::preserves_view_identity(typ)
             || matches!(typ, Typ::Named(name) if super::rust_arrays::decode(name).is_some())
             || matches!(typ, Typ::Named(name) if super::rust_integer_type_name(name).is_some() || super::rust_floats::is_proof(name))
         {

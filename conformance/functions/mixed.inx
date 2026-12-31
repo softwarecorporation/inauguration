@@ -1,0 +1,15 @@
+// @expect parse: ok
+// @expect has-call-edge: above
+// @expect result: 42
+
+rust {
+    fn above(value: i64, limit: i64) -> bool { value > limit }
+}
+
+score(points, bonus):
+  if above(points, 30):
+    return points + bonus
+  return points
+
+main:
+  return score(31, 5) + score(6, 20)

@@ -80,7 +80,7 @@ fn parse_return_stmt_with_context(
 }
 
 /// Compound operators reuse assignment lowering; indexed targets spill their place once.
-const COMPOUND_ASSIGN_OPS: [&str; 10] =
+pub(super) const COMPOUND_ASSIGN_OPS: [&str; 10] =
     ["<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
 
 fn find_compound_assign_op(s: &str) -> Option<(usize, &'static str)> {

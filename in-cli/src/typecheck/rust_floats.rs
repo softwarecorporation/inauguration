@@ -4,7 +4,7 @@ use crate::core_ir::{
     Expr, FloatVal, Typ, rust_floats as floats,
     type_proofs::{self, ResolutionFailure},
 };
-use floats::Kind;
+use floats::{Kind, Method};
 use std::collections::HashMap;
 
 fn weak(typ: &Typ) -> bool {
@@ -46,6 +46,7 @@ pub(super) struct Constraints {
     values: HashMap<String, Typ>,
     changed: bool,
     failure: Option<ResolutionFailure>,
+    next_round: u32,
 }
 impl Constraints {
     pub(super) fn bind(&mut self, name: &str, typ: &Typ) {
@@ -117,10 +118,10 @@ pub(super) fn join_types(types: &[Option<Typ>]) -> Option<Typ> {
     ))
 }
 #[derive(Clone, Copy)]
-struct BitMethod {
+struct FloatMethod {
     kind: Kind,
-    to_bits: bool,
-    receiver_syntax: bool,
+    operation: Method,
+    borrowed_receiver: bool,
 }
 fn receiver_float_kind(mut typ: Typ) -> Option<Kind> {
     loop {
@@ -163,49 +164,8 @@ fn argument_type(
         None => source_type(checker, args.get(index)?, facts, env),
     }
 }
-fn bit_method_with_types(
-    checker: &TypeChecker,
-    expr: &Expr,
-    facts: &Facts,
-    env: &HashMap<String, Typ>,
-    resolved_arguments: Option<&[Option<Typ>]>,
-) -> Option<BitMethod> {
-    let Expr::Call { callee, args } = expr else {
-        return None;
-    };
-    let Expr::Ident(name) = callee.as_ref() else {
-        return None;
-    };
-    if env.contains_key(name) || facts.functions.contains_key(name) {
-        return None;
-    }
-    if let Some((kind, to_bits)) = floats::bit_method(name) {
-        return Some(BitMethod {
-            kind,
-            to_bits,
-            receiver_syntax: false,
-        });
-    }
-    let method = name.strip_prefix(crate::core_ir::METHOD_PREFIX)?;
-    if !matches!(method, "to_bits" | "from_bits") {
-        return None;
-    }
-    let kind = receiver_float_kind(argument_type(
-        checker,
-        args,
-        0,
-        facts,
-        env,
-        resolved_arguments,
-    )?)?;
-    Some(BitMethod {
-        kind,
-        to_bits: method == "to_bits",
-        receiver_syntax: true,
-    })
-}
-fn bit_result(method: BitMethod) -> Typ {
-    if method.to_bits {
+fn method_result(method: FloatMethod) -> Typ {
+    if method.operation == Method::ToBits {
         Typ::Named(format!(
             "#rust-integer-{}",
             if method.kind == Kind::F32 {
@@ -218,95 +178,94 @@ fn bit_result(method: BitMethod) -> Typ {
         floats::typ(method.kind)
     }
 }
-fn definite_bit_operand(typ: &Typ, facts: &Facts) -> bool {
+fn definite_operand(typ: &Typ, facts: &Facts) -> bool {
     definite(typ)
         || crate::core_ir::rust_references::has_reference_proof(typ)
         || matches!(typ,Typ::Named(name)if facts.structs.contains_key(name))
 }
-fn bit_call_type(
-    checker: &TypeChecker,
-    expr: &Expr,
-    facts: &Facts,
-    env: &HashMap<String, Typ>,
-) -> Option<Typ> {
-    bit_call_type_with_types(checker, expr, facts, env, None)
-}
-fn bit_call_type_with_types(
+fn method_call(
     checker: &TypeChecker,
     expr: &Expr,
     facts: &Facts,
     env: &HashMap<String, Typ>,
     resolved_arguments: Option<&[Option<Typ>]>,
-) -> Option<Typ> {
-    let method = bit_method_with_types(checker, expr, facts, env, resolved_arguments)?;
-    let Expr::Call { args, .. } = expr else {
+) -> Option<(FloatMethod, Typ)> {
+    let Expr::Call { callee, args } = expr else {
         return None;
     };
-    let failure = if args.len() != 1 || (method.receiver_syntax && !method.to_bits) {
-        Some(ResolutionFailure::Invalid(
-            "Rust float bit method arity or receiver syntax is invalid".into(),
-        ))
+    let Expr::Ident(name) = callee.as_ref() else {
+        return None;
+    };
+    if env.contains_key(name) || facts.functions.contains_key(name) {
+        return None;
+    }
+    let associated = floats::associated_method(name);
+    let dot = crate::core_ir::receiver_name(name);
+    if associated.is_none() && !matches!(dot, Some("to_bits" | "from_bits" | "round")) {
+        return None;
+    }
+    // Resolve the receiver just once, including when it is another method call.
+    let actual = argument_type(checker, args, 0, facts, env, resolved_arguments);
+    let (kind, operation) = if let Some(method) = associated {
+        method
     } else {
-        let actual = argument_type(checker, args, 0, facts, env, resolved_arguments);
-        if let Some(proof) = actual.as_ref().and_then(type_proofs::failure_in_type) {
-            Some(proof)
-        } else if method.to_bits {
-            match actual.as_ref() {
-                Some(typ)
-                    if (if method.receiver_syntax {
-                        receiver_float_kind(typ.clone())
-                    } else {
-                        floats::kind(typ)
-                    }) == Some(method.kind) =>
-                {
-                    None
-                }
-                Some(typ) if source(typ) || definite_bit_operand(typ, facts) => {
-                    Some(ResolutionFailure::Invalid(
-                        "Rust to_bits receiver has the wrong source type".into(),
-                    ))
-                }
-                _ => Some(ResolutionFailure::Unsupported(
-                    "Rust to_bits receiver source identity is unresolved".into(),
-                )),
+        let kind = receiver_float_kind(actual.clone()?)?;
+        (kind, kind.method(dot?)?)
+    };
+    let method = FloatMethod {
+        kind,
+        operation,
+        borrowed_receiver: dot.is_some()
+            && actual
+                .as_ref()
+                .is_some_and(crate::core_ir::rust_references::has_reference_proof),
+    };
+    let failure = if args.len() != 1 || (dot.is_some() && operation == Method::FromBits) {
+        Some(ResolutionFailure::Invalid(
+            "Rust float method arity or receiver syntax is invalid".into(),
+        ))
+    } else if let Some(proof) = actual.as_ref().and_then(type_proofs::failure_in_type) {
+        Some(proof)
+    } else if dot.is_some() {
+        // Lookup already proved a float receiver, including any autoderef.
+        None
+    } else if operation != Method::FromBits {
+        match actual.as_ref() {
+            // An explicit f64::round path supplies the literal's width.
+            Some(typ) if operation == Method::Round && weak(typ) => None,
+            Some(typ) if floats::kind(typ) == Some(kind) => None,
+            Some(typ) if source(typ) || definite_operand(typ, facts) => {
+                Some(ResolutionFailure::Invalid(
+                    "Rust float method receiver has the wrong source type".into(),
+                ))
             }
-        } else {
-            let expected = if method.kind == Kind::F32 {
-                "u32"
-            } else {
-                "u64"
-            };
-            match actual.as_ref() {
-                Some(Typ::Named(name))
-                    if crate::core_ir::rust_integer_type_name(name) == Some(expected) =>
-                {
-                    None
-                }
-                Some(Typ::Int) => None, // Contextual integer inference owns unsuffixed values.
-                Some(typ) if source(typ) || definite_bit_operand(typ, facts) => {
-                    Some(ResolutionFailure::Invalid(
-                        "Rust from_bits requires its exact unsigned integer source type".into(),
-                    ))
-                }
-                _ => Some(ResolutionFailure::Unsupported(
-                    "Rust from_bits integer source identity is unresolved".into(),
-                )),
+            _ => Some(ResolutionFailure::Unsupported(
+                "Rust float method receiver source identity is unresolved".into(),
+            )),
+        }
+    } else {
+        let expected = if kind == Kind::F32 { "u32" } else { "u64" };
+        match actual.as_ref() {
+            Some(Typ::Named(name))
+                if crate::core_ir::rust_integer_type_name(name) == Some(expected) =>
+            {
+                None
             }
+            Some(Typ::Int) => None, // Contextual integer inference owns unsuffixed values.
+            Some(typ) if source(typ) || definite_operand(typ, facts) => {
+                Some(ResolutionFailure::Invalid(
+                    "Rust from_bits requires its exact unsigned integer source type".into(),
+                ))
+            }
+            _ => Some(ResolutionFailure::Unsupported(
+                "Rust from_bits integer source identity is unresolved".into(),
+            )),
         }
     };
-    Some(failure.map_or_else(|| bit_result(method), ResolutionFailure::typ))
+    let result = failure.map_or_else(|| method_result(method), ResolutionFailure::typ);
+    Some((method, result))
 }
-#[cfg(test)]
-fn finish_bit_call(
-    checker: &TypeChecker,
-    expr: &mut Expr,
-    facts: &Facts,
-    env: &HashMap<String, Typ>,
-    policy: ResolvePolicy,
-) -> bool {
-    finish_bit_call_with_types(checker, expr, facts, env, policy, None)
-}
-fn finish_bit_call_with_types(
+fn finish_method_call(
     checker: &TypeChecker,
     expr: &mut Expr,
     facts: &Facts,
@@ -314,10 +273,26 @@ fn finish_bit_call_with_types(
     policy: ResolvePolicy,
     resolved_arguments: Option<&[Option<Typ>]>,
 ) -> bool {
-    let Some(method) = bit_method_with_types(checker, expr, facts, env, resolved_arguments) else {
-        return false;
-    };
-    let Some(typ) = bit_call_type_with_types(checker, expr, facts, env, resolved_arguments) else {
+    // Reject an ambiguous dot call after inference converges, before untyped
+    // local initializers receive the ordinary f64 storage default.
+    if policy == ResolvePolicy::RustFloatValidate
+        && let Some([Some(receiver)]) = resolved_arguments
+        && weak(receiver)
+        && let Expr::Call { callee, .. } = expr
+        && let Expr::Ident(name) = callee.as_ref()
+        && crate::core_ir::receiver_name(name) == Some("round")
+        && !env.contains_key(name)
+        && !facts.functions.contains_key(name)
+    {
+        report(
+            expr,
+            ResolutionFailure::Invalid("ambiguous Rust float receiver for round".into()),
+            facts,
+            policy,
+        );
+        return true;
+    }
+    let Some((method, typ)) = method_call(checker, expr, facts, env, resolved_arguments) else {
         return false;
     };
     if let Some(proof) = type_proofs::failure_in_type(&typ) {
@@ -330,10 +305,10 @@ fn finish_bit_call_with_types(
     let Expr::Call { args, .. } = expr else {
         return true;
     };
-    let borrowed_receiver = method.receiver_syntax
-        && argument_type(checker, args, 0, facts, env, resolved_arguments)
-            .is_some_and(|typ| crate::core_ir::rust_references::has_reference_proof(&typ));
-    if method.to_bits && !borrowed_receiver && resolved_arguments.is_none() {
+    if method.operation != Method::FromBits
+        && !method.borrowed_receiver
+        && resolved_arguments.is_none()
+    {
         finish_value(
             checker,
             &mut args[0],
@@ -344,7 +319,7 @@ fn finish_bit_call_with_types(
         );
     }
     let mut operand = args.remove(0);
-    if borrowed_receiver {
+    if method.borrowed_receiver {
         // Scalar reference runtime representation is the proven Float value.
         // Autoderef only the owned dot receiver, never by-value UFCS arguments.
         loop {
@@ -369,8 +344,14 @@ fn finish_bit_call_with_types(
             }
         }
     }
-    *expr = if method.to_bits {
-        Expr::Unary {
+    *expr = match method.operation {
+        Method::Round => {
+            let mut constraints = facts.float_constraints.borrow_mut();
+            let id = constraints.next_round;
+            constraints.next_round += 1;
+            floats::value(crate::core_ir::float32::round_f64(operand, id), Kind::F64)
+        }
+        Method::ToBits => Expr::Unary {
             op: format!(
                 "rust-integer-value-{}",
                 if method.kind == Kind::F32 {
@@ -383,15 +364,14 @@ fn finish_bit_call_with_types(
                 op: format!("float-to-bits-{}", method.kind.name()),
                 expr: Box::new(operand),
             }),
-        }
-    } else {
-        floats::value(
+        },
+        Method::FromBits => floats::value(
             Expr::Unary {
                 op: format!("#rust-float-from-bits-{}", method.kind.name()),
                 expr: Box::new(operand),
             },
             method.kind,
-        )
+        ),
     };
     true
 }
@@ -479,7 +459,8 @@ pub(super) fn call_type(
     facts: &Facts,
     env: &HashMap<String, Typ>,
 ) -> Option<Typ> {
-    bit_call_type(checker, expr, facts, env)
+    method_call(checker, expr, facts, env, None)
+        .map(|(_, typ)| typ)
         .or_else(|| effective_direct_call(checker, expr, None, facts, env).map(|(_, typ)| typ))
 }
 fn finish_direct_call_with_types(
@@ -529,6 +510,14 @@ pub(super) fn argument_contexts(
     env: &HashMap<String, Typ>,
     policy: ResolvePolicy,
 ) -> Option<Vec<Option<Typ>>> {
+    if let Expr::Call { callee, .. } = expr
+        && let Expr::Ident(name) = callee.as_ref()
+        && let Some((kind, Method::Round)) = floats::associated_method(name)
+        && !env.contains_key(name)
+        && !facts.functions.contains_key(name)
+    {
+        return Some(vec![Some(floats::typ(kind))]);
+    }
     if let Some((signature, result)) = effective_direct_call(checker, expr, expected, facts, env) {
         return Some(
             signature
@@ -621,7 +610,7 @@ pub(super) fn finish_call_with_types(
     policy: ResolvePolicy,
     resolved_arguments: Option<&[Option<Typ>]>,
 ) -> bool {
-    if finish_bit_call_with_types(checker, expr, facts, env, policy, resolved_arguments) {
+    if finish_method_call(checker, expr, facts, env, policy, resolved_arguments) {
         return true;
     }
     if let Expr::Call { callee, args } = expr
@@ -651,7 +640,8 @@ pub(super) fn call_type_with_arguments(
     env: &HashMap<String, Typ>,
     types: &[Option<Typ>],
 ) -> Option<Typ> {
-    bit_call_type_with_types(checker, expr, facts, env, Some(types))
+    method_call(checker, expr, facts, env, Some(types))
+        .map(|(_, typ)| typ)
         .or_else(|| {
             effective_direct_call_with_types(checker, expr, expected, facts, env, Some(types))
                 .map(|(_, typ)| typ)
@@ -1213,9 +1203,11 @@ pub(super) fn finish_value_with_actual(
         .filter(|typ| structural_source(typ))
     {
         constrain_result(checker, expr, context, facts, env);
-    }
-    if let Some(tuple) = finish_tuple(checker, expr, expected, facts, env, policy, &resolved) {
-        return Some(tuple);
+        // A float elsewhere in the module must not reinterpret non-float
+        // tuple fields, such as the storage behind a borrowed string view.
+        if let Some(tuple) = finish_tuple(checker, expr, expected, facts, env, policy, &resolved) {
+            return Some(tuple);
+        }
     }
     if let Some(aggregate) =
         finish_aggregate(checker, expr, expected, facts, env, policy, &resolved)
@@ -2402,6 +2394,30 @@ mod integer_cast_deferral_tests {
 mod ieee_source_tests {
     use super::*;
     use crate::core_ir::{Decl, Stmt};
+
+    #[test]
+    fn rust_f64_round_selects_the_percentile_float_cast_before_integer_lowering() {
+        let mut module = crate::compiler::rust_front::parse_rust_source(
+            "fn index(values: Vec<u64>, p: f64) -> usize {
+                ((values.len() - 1) as f64 * p).round() as usize
+            }",
+        )
+        .unwrap();
+        TypeChecker.resolve_complements(&mut module);
+        TypeChecker.resolve_rust_floats(&mut module, ResolvePolicy::RustFloatLower);
+        let mut float_cast = false;
+        crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+            float_cast |= matches!(expr, Expr::Unary { op, .. } if op == "float-saturate-usize");
+            if let Expr::Ident(name) = expr {
+                assert_ne!(crate::core_ir::receiver_name(name), Some("round"));
+            }
+        });
+        assert!(
+            float_cast && !type_proofs::present(&module.decls),
+            "{module:#?}"
+        );
+    }
+
     fn call(kind: Kind, to_bits: bool, arg: Expr) -> Expr {
         Expr::Call {
             callee: Box::new(Expr::Ident(format!(
@@ -2427,10 +2443,10 @@ mod ieee_source_tests {
                 },
             );
             assert_eq!(
-                bit_call_type(&TypeChecker, &value, &facts, &env),
+                call_type(&TypeChecker, &value, &facts, &env),
                 Some(floats::typ(kind))
             );
-            assert!(finish_bit_call(
+            assert!(finish_call(
                 &TypeChecker,
                 &mut value,
                 &facts,
@@ -2445,11 +2461,8 @@ mod ieee_source_tests {
                 true,
                 floats::value(Expr::FloatLit(FloatVal(-0.0)), kind),
             );
-            assert_eq!(
-                bit_call_type(&TypeChecker, &bits, &facts, &env),
-                Some(expected)
-            );
-            finish_bit_call(
+            assert_eq!(call_type(&TypeChecker, &bits, &facts, &env), Some(expected));
+            finish_call(
                 &TypeChecker,
                 &mut bits,
                 &facts,
@@ -2474,7 +2487,7 @@ mod ieee_source_tests {
                         expr: Box::new(Expr::IntLit(0)),
                     },
                 );
-                let typ = bit_call_type(&TypeChecker, &value, &facts, &env).unwrap();
+                let typ = call_type(&TypeChecker, &value, &facts, &env).unwrap();
                 assert!(
                     type_proofs::failure_in_type(&typ).is_some_and(|proof| proof.is_invalid()),
                     "{kind:?} {wrong}: {typ:?}"
@@ -2590,10 +2603,10 @@ mod ieee_source_tests {
             args: vec![Expr::Ident("r".into())],
         };
         assert_eq!(
-            bit_call_type(&TypeChecker, &dot, &facts, &env),
+            call_type(&TypeChecker, &dot, &facts, &env),
             Some(Typ::Named("#rust-integer-u32".into()))
         );
-        finish_bit_call(
+        finish_call(
             &TypeChecker,
             &mut dot,
             &facts,
@@ -2602,11 +2615,9 @@ mod ieee_source_tests {
         );
         let ufcs = call(Kind::F32, true, Expr::Ident("r".into()));
         assert!(
-            type_proofs::failure_in_type(
-                &bit_call_type(&TypeChecker, &ufcs, &facts, &env).unwrap()
-            )
-            .unwrap()
-            .is_invalid()
+            type_proofs::failure_in_type(&call_type(&TypeChecker, &ufcs, &facts, &env).unwrap())
+                .unwrap()
+                .is_invalid()
         );
     }
     #[test]
@@ -2623,7 +2634,7 @@ mod ieee_source_tests {
                 result: Some(Box::new(Expr::Ident("unknown".into()))),
             },
         );
-        finish_bit_call(
+        finish_call(
             &TypeChecker,
             &mut value,
             &facts,

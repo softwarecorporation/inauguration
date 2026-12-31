@@ -1,6 +1,6 @@
 use super::{Facts, TypeChecker, closure_inference, resolved_closure_type};
 use crate::core_ir::{Expr, Stmt, Typ};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(super) fn infer(
     checker: &TypeChecker,
@@ -10,7 +10,8 @@ pub(super) fn infer(
     return_type: Option<&Typ>,
 ) {
     while has_candidates(body) {
-        let mut candidates = HashSet::new();
+        // A move into an unannotated local keeps the source literal's constraints.
+        let mut candidates = HashMap::new();
         let mut constraints = HashMap::new();
         collect(
             checker,
@@ -88,21 +89,55 @@ fn has_candidates(body: &[Stmt]) -> bool {
 fn constrain(
     name: &str,
     typ: Typ,
-    candidates: &HashSet<String>,
+    candidates: &HashMap<String, String>,
     constraints: &mut HashMap<String, Option<Typ>>,
 ) {
-    if !candidates.contains(name) || !resolved_closure_type(&typ) {
+    let Some(source) = candidates.get(name) else {
+        return;
+    };
+    if typ == Typ::Void || !resolved_closure_type(&typ) {
         return;
     }
     let typ = typ.inference_type();
     constraints
-        .entry(name.into())
+        .entry(source.clone())
         .and_modify(|existing| {
-            if existing.as_ref() != Some(&typ) {
-                *existing = None;
+            if let Some(previous) = existing {
+                *existing = super::rust_arrays::merge_element(previous, &typ, 1).ok();
             }
         })
         .or_insert(Some(typ));
+}
+
+fn constrain_result(
+    value: &Expr,
+    item: &Typ,
+    candidates: &HashMap<String, String>,
+    constraints: &mut HashMap<String, Option<Typ>>,
+) {
+    match value {
+        Expr::Ident(name) => constrain(name, item.clone(), candidates, constraints),
+        Expr::Block {
+            result: Some(result),
+            ..
+        } => {
+            constrain_result(result, item, candidates, constraints);
+        }
+        Expr::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            constrain_result(then_expr, item, candidates, constraints);
+            constrain_result(else_expr, item, candidates, constraints);
+        }
+        Expr::MatchValue { arms, .. } => {
+            for arm in arms {
+                constrain_result(&arm.value, item, candidates, constraints);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn expression(
@@ -110,7 +145,7 @@ fn expression(
     expr: &Expr,
     facts: &Facts,
     env: &HashMap<String, Typ>,
-    candidates: &HashSet<String>,
+    candidates: &HashMap<String, String>,
     constraints: &mut HashMap<String, Option<Typ>>,
     return_type: Option<&Typ>,
 ) {
@@ -199,15 +234,14 @@ fn expression(
     };
     if let Some((params, _)) = facts.functions.get(callee) {
         for ((_, expected), arg) in params.iter().zip(args) {
-            if let (Typ::Vector(item), Expr::Ident(name)) = (expected, arg) {
-                constrain(name, (**item).clone(), candidates, constraints);
+            if let Typ::Vector(item) = expected {
+                constrain_result(arg, item, candidates, constraints);
             }
         }
     }
-    if matches!(
-        callee.as_str(),
-        "#receiver-method:extend" | "Vec::extend" | "vector-extend"
-    ) && let [destination, source] = args.as_slice()
+    let method = crate::core_ir::receiver_name(callee);
+    if (method == Some("extend") || matches!(callee.as_str(), "Vec::extend" | "vector-extend"))
+        && let [destination, source] = args.as_slice()
     {
         let source_type = closure_inference::argument_type(checker, source, facts, env);
         let destination_type = closure_inference::argument_type(checker, destination, facts, env);
@@ -232,10 +266,8 @@ fn expression(
             constrain(name, *item, candidates, constraints);
         }
     }
-    if matches!(
-        callee.as_str(),
-        "#receiver-method:push" | "Vec::push" | "vector-push"
-    ) && let [Expr::Ident(name), value] = args.as_slice()
+    if (method == Some("push") || matches!(callee.as_str(), "Vec::push" | "vector-push"))
+        && let [Expr::Ident(name), value] = args.as_slice()
         && matches!(env.get(name), Some(Typ::Vector(_)))
         && let Some(typ) = closure_inference::argument_type(checker, value, facts, env)
     {
@@ -256,7 +288,7 @@ fn collect(
     body: &[Stmt],
     facts: &Facts,
     env: &mut HashMap<String, Typ>,
-    candidates: &mut HashSet<String>,
+    candidates: &mut HashMap<String, String>,
     constraints: &mut HashMap<String, Option<Typ>>,
     return_type: Option<&Typ>,
 ) {
@@ -277,12 +309,19 @@ fn collect(
                 );
                 if matches!(typ, Some(Typ::Vector(item)) if matches!(item.as_ref(), Typ::Generic(name) if name == "_"))
                 {
-                    candidates.insert(name.clone());
+                    candidates.insert(name.clone(), name.clone());
                     if let Some(Typ::Array(item) | Typ::Vector(item)) =
                         closure_inference::argument_type(checker, value, facts, env)
                     {
                         constrain(name, *item, candidates, constraints);
                     }
+                } else if let Some(Typ::Vector(item)) = typ {
+                    constrain_result(value, item, candidates, constraints);
+                } else if typ.is_none()
+                    && let Expr::Ident(other) = value
+                    && let Some(source) = candidates.get(other)
+                {
+                    candidates.insert(name.clone(), source.clone());
                 }
                 if let Some(typ) = typ
                     .clone()
@@ -317,8 +356,15 @@ fn collect(
                     constraints,
                     return_type,
                 );
-                if let (Some(Typ::Vector(item)), Expr::Ident(name)) = (return_type, value) {
-                    constrain(name, (**item).clone(), candidates, constraints);
+                if let Some(Typ::Vector(item)) = return_type {
+                    constrain_result(value, item, candidates, constraints);
+                } else if let Some(Typ::Named(name)) = return_type
+                    && let Some(Typ::Vector(item)) = crate::core_ir::rust_options::payload(name)
+                    && let Expr::Call { callee, args } = value
+                    && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::rust_options::SOME)
+                    && let [payload] = args.as_slice()
+                {
+                    constrain_result(payload, &item, candidates, constraints);
                 }
             }
             Stmt::Expr(value) | Stmt::Throw(value) => expression(

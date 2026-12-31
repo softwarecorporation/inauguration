@@ -221,7 +221,7 @@ pub(crate) fn cmd_compile(
         }
     }
 
-    if !report.success && !json {
+    if !report.success {
         return Err(InError::Message(
             report
                 .reason
@@ -350,10 +350,6 @@ fn cmd_emit_boot(
         inauguration::target::integer_semantics(target_triple),
     );
 
-    let (_mir, mut code, kernel_exports, mut data) =
-        inauguration::compiler::mir_lower::lower_boot_image(&module, entry_name, target_triple)
-            .map_err(|e| InError::Message(format!("lower: {e}")))?;
-
     let tramp_size = trampoline_bytes.len();
     if tramp_size != 0x1000 {
         return Err(InError::Message(format!(
@@ -411,7 +407,31 @@ fn cmd_emit_boot(
     //   u64 count;
     //   count × { u64 name_off (table-relative), u64 fn_off (code-relative) };
     //   NUL-terminated names.
-    let mut table_bytes = build_boot_export_table(&kernel_exports);
+    let package = if target_triple == Some("x86_64-unknown-none") {
+        inauguration::package_rust::RustPackage::resolve_boot(source_path)
+            .map_err(InError::Message)?
+    } else {
+        None
+    };
+    let (mut code, mut table_bytes, mut data) = if let Some(package) = &package {
+        let kernel = inauguration::compiler::mir_lower::lower_x86_boot_module(
+            &module,
+            entry_name,
+            "x86_64-unknown-none",
+            DEFAULT_BOOT_DATA_BASE,
+        )
+        .map_err(|e| InError::Message(format!("lower: {e}")))?;
+        let table = build_boot_export_table(&kernel.exports);
+        let (code, data) = package
+            .link_boot(&kernel, table.len())
+            .map_err(InError::Message)?;
+        (code, table, data)
+    } else {
+        let (_, code, exports, data) =
+            inauguration::compiler::mir_lower::lower_boot_image(&module, entry_name, target_triple)
+                .map_err(|e| InError::Message(format!("lower: {e}")))?;
+        (code, build_boot_export_table(&exports), data)
+    };
     let mut data_base = DEFAULT_BOOT_DATA_BASE;
     if !data.is_empty() && !target_is_aarch64 {
         for _ in 0..2 {
@@ -425,6 +445,10 @@ fn cmd_emit_boot(
                 break;
             }
             data_base = needed;
+            // The package linker already relocated both sections for this layout.
+            if package.is_some() {
+                break;
+            }
             let (_mir, new_code, new_exports, new_data) =
                 inauguration::compiler::mir_lower::lower_boot_image_with_data_base(
                     &module,
@@ -644,15 +668,14 @@ pub(crate) fn compile_and_run_jit_report(
 }
 
 pub(crate) fn cmd_execute(
-    cwd: &Path,
-    path: &str,
+    source_path: &Path,
     module_id: &str,
+    parser: ParserCli,
     verbose: bool,
     debug: bool,
     result_channel: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    let source_path = resolve_invocation_path(cwd, path);
 
     if !source_path.exists() {
         return Err(InError::Message(format!(
@@ -671,14 +694,9 @@ pub(crate) fn cmd_execute(
         ));
     }
 
-    let (report, result) = compile_and_run_jit_report(
-        &source_path,
-        module_id,
-        ParserCli::Auto,
-        debug,
-        result_channel,
-    )
-    .map_err(|failure| failure.error)?;
+    let (report, result) =
+        compile_and_run_jit_report(source_path, module_id, parser, debug, result_channel)
+            .map_err(|failure| failure.error)?;
 
     if !report.execution_started {
         return Err(InError::Message(

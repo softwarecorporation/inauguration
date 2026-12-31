@@ -1,7 +1,8 @@
 //! Source-owned enum constructors and discriminant patterns.
 use super::*;
+use type_aliases::VariantUse;
 
-fn zero(typ: &Typ) -> Option<Expr> {
+pub(super) fn zero(typ: &Typ) -> Option<Expr> {
     if let Typ::Named(name) = typ
         && let Some(kind) = crate::core_ir::rust_integer_type_name(name)
     {
@@ -20,10 +21,89 @@ fn zero(typ: &Typ) -> Option<Expr> {
     }
 }
 
+// Resolve the owner at the use site and its fields in the declaring module.
+// Only scalar leaves can pad this inner record; never follow a recursive edge.
+fn enum_padding(field: &syn::Field, typ: &Typ) -> Option<Expr> {
+    let Typ::Named(name) = typ else { return None };
+    let (frame, declared) = type_aliases::enum_declaration(name)?;
+    let identity = name.strip_prefix("crate::").unwrap_or(name);
+    if type_aliases::source_signature_type(&field.ty).ok()?
+        != crate::core_ir::source_types::nominal(identity)
+        || type_aliases::attrs_presence(&field.attrs) != type_aliases::Presence::Active
+        || !frame.source_is_active()
+        || type_aliases::attrs_presence(&declared.item.attrs) != type_aliases::Presence::Active
+        || !declared.item.generics.params.is_empty()
+        || declared.item.generics.where_clause.is_some()
+    {
+        return None;
+    }
+    let _scope = frame.enter();
+    let mut variants = HashSet::new();
+    let mut fields = vec![("__discriminant".into(), Expr::IntLit(0))];
+    for variant in &declared.item.variants {
+        match type_aliases::attrs_presence(&variant.attrs) {
+            type_aliases::Presence::Inactive => continue,
+            type_aliases::Presence::Conditional => return None,
+            type_aliases::Presence::Active => {}
+        }
+        if variant.discriminant.is_some() || !variants.insert(&variant.ident) {
+            return None;
+        }
+        // The sibling catalog indexes enum names but omits imports and aliases.
+        if frame.in_library() && !matches!(variant.fields, syn::Fields::Unit) {
+            return None;
+        }
+        for (source, (slot, typ)) in variant.fields.iter().zip(variant_fields(variant)) {
+            let exact = type_aliases::source_signature_type(&source.ty).ok()?;
+            if type_aliases::attrs_presence(&source.attrs) != type_aliases::Presence::Active
+                || typ == Typ::Void
+                || (exact != typ && collections::storage(&exact).as_ref() != Some(&typ))
+            {
+                return None;
+            }
+            fields.push((format!("{}_{slot}", variant.ident), zero(&typ)?));
+        }
+    }
+    (!variants.is_empty()).then(|| Expr::StructInit {
+        name: name.clone(),
+        fields,
+    })
+}
+
+pub(super) fn variant_fields(variant: &syn::Variant) -> impl Iterator<Item = (String, Typ)> {
+    variant.fields.iter().enumerate().map(|(index, field)| {
+        let name = field
+            .ident
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| index.to_string());
+        let mut typ = map_type(&field.ty);
+        // map_type also retains unknown spellings. Never use one as proof
+        // that a nested module imported a same-named root enum.
+        if let Typ::Named(identity) = &typ
+            && !identity.contains("::")
+            && let syn::Type::Path(path) = &field.ty
+            && type_aliases::enum_declaration(identity).is_some()
+        {
+            if !matches!(type_aliases::resolve(&path.path), Ok(Some(ref owned)) if owned == &typ) {
+                typ = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                    "unresolved enum payload `{identity}`"
+                ))
+                .typ();
+            } else if type_aliases::nested_in_linked_crate() {
+                // Keep the root explicit until the linker assigns its namespace.
+                typ = Typ::Named(format!("crate::{identity}"));
+            }
+        }
+        (name, typ)
+    })
+}
+
 pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
     let name = item.ident.to_string();
     let mut fields = vec![("__discriminant".into(), Typ::Int)];
     let mut variants = Vec::new();
+    let mut tags = HashSet::new();
     for variant in &item.variants {
         match type_aliases::attrs_presence(&variant.attrs) {
             type_aliases::Presence::Inactive => continue,
@@ -34,21 +114,14 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
         let member = &variant.ident;
         let path = syn::parse_quote!(#enum_name::#member);
         let (_, _, tag) = type_aliases::enum_variant(&path)?;
-        let payload = variant
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let field_name = field
-                    .ident
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| index.to_string());
-                (format!("{member}_{field_name}"), map_type(&field.ty))
-            })
+        if !tags.insert(tag) {
+            return None;
+        }
+        let payload = variant_fields(variant)
+            .map(|(field, typ)| (format!("{member}_{field}"), typ))
             .collect::<Vec<_>>();
         fields.extend(payload.clone());
-        variants.push((variant.ident.to_string(), tag, payload));
+        variants.push((variant, tag, payload));
     }
     let mut declarations = vec![Decl::Struct {
         name: name.clone(),
@@ -58,13 +131,15 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
     // Inactive variant slots are padding. Only materialize a constructor when
     // every slot has an owned representation; recursive/opaque payloads must
     // not be replaced by guessed integer storage.
-    let Some(defaults) = fields
-        .iter()
-        .map(|(_, typ)| zero(typ))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Some(declarations);
-    };
+    let mut defaults = vec![Expr::IntLit(0)];
+    for (variant, _, payload) in &variants {
+        for (field, (_, typ)) in variant.fields.iter().zip(payload) {
+            let Some(value) = zero(typ).or_else(|| enum_padding(field, typ)) else {
+                return Some(declarations);
+            };
+            defaults.push(value);
+        }
+    }
     for (variant, tag, payload) in variants {
         let params = payload
             .iter()
@@ -83,7 +158,7 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
             }
         }
         declarations.push(Decl::Function {
-            name: format!("{name}::{variant}"),
+            name: format!("{name}::{}", variant.ident),
             params,
             ret: Typ::Named(name.clone()),
             body: vec![Stmt::Return(Some(Expr::StructInit {
@@ -97,16 +172,112 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
 }
 
 pub(super) fn pattern(pattern: &syn::Pat) -> String {
+    lower_pattern(pattern, None)
+        .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()))
+}
+
+pub(super) fn match_arms(arms: &[syn::Arm]) -> impl Iterator<Item = (&syn::Arm, String)> {
+    let mut covered = HashMap::new();
+    let mut result = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let presence = type_aliases::attrs_presence(&arm.attrs);
+        if presence == type_aliases::Presence::Inactive {
+            continue;
+        }
+        // A failed guard tries the next alternative, even if the same value
+        // matched both. Expanding in order keeps the original single scrutinee.
+        let mut push = |pat| {
+            let pattern = lower_pattern(pat, arm.guard.is_none().then_some(&mut covered))
+                .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()));
+            result.push((arm, pattern));
+        };
+        if presence == type_aliases::Presence::Conditional {
+            result.push((arm, "#unowned-enum-pattern:conditional match arm".into()));
+        } else if let syn::Pat::Or(or) = &arm.pat
+            && let Some(bindings) = or.cases.first().and_then(alternative_bindings)
+            && or
+                .cases
+                .iter()
+                .skip(1)
+                .all(|pat| alternative_bindings(pat).as_ref() == Some(&bindings))
+        {
+            or.cases.iter().for_each(push);
+        } else {
+            push(&arm.pat);
+        }
+    }
+    result.into_iter()
+}
+
+// Splitting an or-pattern must not turn inconsistent bindings into separate
+// legal arms. Resolve field types in their declaration's module, not the caller.
+fn alternative_bindings(pattern: &syn::Pat) -> Option<HashMap<String, (bool, Typ)>> {
+    let mut bindings = HashMap::new();
+    match pattern {
+        syn::Pat::Lit(_) | syn::Pat::Wild(_) => {}
+        syn::Pat::Path(path) if path.qself.is_none() => {
+            type_aliases::enum_variant(&path.path)?;
+        }
+        syn::Pat::Ident(value)
+            if value.by_ref.is_none() && value.mutability.is_none() && value.subpat.is_none() =>
+        {
+            type_aliases::enum_variant(&syn::Path::from(value.ident.clone()))?;
+        }
+        syn::Pat::TupleStruct(value) if value.qself.is_none() => {
+            let (owner, variant, _) = type_aliases::enum_variant(&value.path)?;
+            let (frame, _) = type_aliases::enum_declaration(&owner)?;
+            if variant.fields.len() != value.elems.len() {
+                return None;
+            }
+            let _scope = frame.enter();
+            for (pat, (_, typ)) in value.elems.iter().zip(variant_fields(&variant)) {
+                match pat {
+                    syn::Pat::Wild(_) => {}
+                    syn::Pat::Ident(id) if id.by_ref.is_none() && id.subpat.is_none() => {
+                        if bindings
+                            .insert(id.ident.to_string(), (id.mutability.is_some(), typ))
+                            .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(bindings)
+}
+
+fn lower_pattern(
+    pattern: &syn::Pat,
+    covered: Option<&mut HashMap<String, HashSet<String>>>,
+) -> Result<String, crate::core_ir::type_proofs::ResolutionFailure> {
     let identifier_path;
     let (path, payload) = match pattern {
+        syn::Pat::Paren(value) => return lower_pattern(&value.pat, covered),
+        syn::Pat::Lit(value) if matches!(value.lit, syn::Lit::Int(_)) => {
+            return Ok(compact_rust_tokens(value));
+        }
+        syn::Pat::Tuple(value) => {
+            let items = value
+                .elems
+                .iter()
+                .map(|child| lower_pattern(child, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("({})", items.join(", ")));
+        }
         syn::Pat::TupleStruct(value) => (
             &value.path,
             value
                 .elems
                 .iter()
                 .enumerate()
-                .map(|(index, pattern)| (index.to_string(), self::pattern(pattern)))
-                .collect::<Vec<_>>(),
+                .map(|(index, pattern)| {
+                    lower_pattern(pattern, None).map(|value| (index.to_string(), value))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         syn::Pat::Struct(value) => (
             &value.path,
@@ -114,24 +285,43 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
                 .fields
                 .iter()
                 .map(|field| {
-                    (
-                        compact_rust_tokens(&field.member),
-                        self::pattern(&field.pat),
-                    )
+                    lower_pattern(&field.pat, None)
+                        .map(|value| (compact_rust_tokens(&field.member), value))
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         syn::Pat::Path(value) => (&value.path, vec![]),
         syn::Pat::Ident(value) if value.by_ref.is_none() && value.subpat.is_none() => {
             identifier_path = syn::Path::from(value.ident.clone());
             (&identifier_path, vec![])
         }
-        _ => return pattern.to_token_stream().to_string(),
+        _ => return Ok(pattern.to_token_stream().to_string()),
     };
-    let (owner, variant, tag) = match type_aliases::enum_pattern_variant(path) {
-        Ok(Some(value)) => value,
-        Ok(None) => return pattern.to_token_stream().to_string(),
-        Err(failure) => return format!("#unowned-enum-pattern:{}", failure.symbol()),
+    let usage = if matches!(pattern, syn::Pat::Struct(_)) {
+        VariantUse::StructPattern
+    } else {
+        VariantUse::ValuePattern
+    };
+    let Some((owner, variant, tag)) = type_aliases::resolve_enum_variant(path, usage)? else {
+        if let syn::Pat::Ident(binding) = pattern {
+            // `mut` belongs to the lexical binding, not its match name.
+            return Ok(binding.ident.to_string());
+        }
+        if let syn::Pat::Struct(value) = pattern {
+            let mut fields = payload
+                .into_iter()
+                .map(|(field, child)| format!("{field}:{child}"))
+                .collect::<Vec<_>>();
+            if value.rest.is_some() {
+                fields.push("..".into());
+            }
+            return Ok(format!(
+                "{}{{{}}}",
+                compact_rust_tokens(path),
+                fields.join(",")
+            ));
+        }
+        return Ok(pattern.to_token_stream().to_string());
     };
     let valid_shape = match (pattern, &variant.fields) {
         (syn::Pat::TupleStruct(pattern), syn::Fields::Unnamed(fields)) => {
@@ -156,7 +346,7 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         _ => false,
     };
     if !valid_shape {
-        return pattern.to_token_stream().to_string();
+        return Ok(pattern.to_token_stream().to_string());
     }
     if owner == crate::core_ir::rust_options::OWNER {
         let marker = if variant.ident == "Some" {
@@ -164,14 +354,40 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         } else {
             crate::core_ir::rust_options::NONE_PATTERN
         };
-        return format!(
+        return Ok(format!(
             "{marker}{{{}}}",
             payload
                 .into_iter()
                 .map(|(field, value)| format!("_{field}:{value}"))
                 .collect::<Vec<_>>()
                 .join(",")
-        );
+        ));
+    }
+    // Only the source catalog knows the closed set of variants. Keep the last
+    // arm's owner and bindings but omit its redundant discriminant test.
+    let mut tag = tag.to_string();
+    if let Some(covered) = covered
+        && payload.iter().all(|(_, value)| {
+            crate::core_ir::MatchPattern::parse(value)
+                .is_ok_and(|pat| pat.irrefutable_after_shape_check())
+        })
+        && let Some((_, declared)) = type_aliases::enum_declaration(&owner)
+        && type_aliases::attrs_presence(&declared.item.attrs) == type_aliases::Presence::Active
+    {
+        let seen = covered.entry(owner.clone()).or_default();
+        if seen.insert(variant.ident.to_string())
+            && declared
+                .item
+                .variants
+                .iter()
+                .all(|v| match type_aliases::attrs_presence(&v.attrs) {
+                    type_aliases::Presence::Inactive => true,
+                    type_aliases::Presence::Conditional => false,
+                    type_aliases::Presence::Active => seen.contains(&v.ident.to_string()),
+                })
+        {
+            tag = "_".into();
+        }
     }
     let mut fields = vec![format!("__discriminant:{tag}")];
     fields.extend(
@@ -179,11 +395,12 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
             .into_iter()
             .map(|(field, value)| format!("{}_{field}:{value}", variant.ident)),
     );
-    format!("{owner}{{{}}}", fields.join(","))
+    Ok(format!("{owner}{{{}}}", fields.join(",")))
 }
 
 pub(super) fn path_value(path: &syn::Path, call_target: bool) -> Option<Expr> {
-    let (owner, variant, _) = match type_aliases::enum_pattern_variant(path) {
+    let (owner, variant, _) = match type_aliases::resolve_enum_variant(path, VariantUse::Expression)
+    {
         Ok(Some(variant)) => variant,
         Ok(None) => return None,
         Err(failure) => return Some(Expr::Ident(failure.symbol())),

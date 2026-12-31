@@ -48,8 +48,10 @@ pub enum CompileTarget {
 pub enum OwnedEmit {
     /// Emit a raw SCI component binary loaded at the given virtual base address.
     Sci { base: u64 },
-    /// Emit a Linux executable that writes its typed result to descriptor 3.
+    /// Write the executed entry's typed result to descriptor 3.
     ResultChannel,
+    /// Emit the program object that supplies `main` to the package linker.
+    PackageProgram,
 }
 
 /// Value an executed entry point produced, in the shape the source declared.
@@ -106,6 +108,14 @@ pub struct OwnedCompileReport {
     pub module_id: String,
     #[serde(default)]
     pub package_name: Option<String>,
+    /// Whether a static-library input declares a Rust dependency. The linker
+    /// compares this with the package it prepared, even on a cache hit.
+    #[serde(skip)]
+    pub rust_crate: bool,
+    /// Bodyless declarations over eight parameters, before link resolution.
+    /// Neither a reference nor a provider is implied by a declaration.
+    #[serde(skip)]
+    pub wide_externs: Vec<(String, usize)>,
     pub module_identity: Option<ModuleIdentityReport>,
     pub target: String,
     #[serde(default)]
@@ -159,13 +169,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
 
     let mut multi_sources: Vec<(String, String)> = Vec::new(); // (path, source)
     if is_multi {
-        // Scan for .in, .c, .cpp, .rs files in directory
         if let Ok(dir) = std::fs::read_dir(&request.path) {
             for entry in dir.flatten() {
                 let path = entry.path();
                 if path.is_file() {
                     if let Some(ext) = path.extension() {
-                        if ext == "in" || ext == "c" || ext == "cpp" || ext == "rs" {
+                        if crate::package_rust::is_package_source(&path)
+                            || ext == "c"
+                            || ext == "cpp"
+                            || ext == "rs"
+                        {
                             if let Ok(src) = fs::read_to_string(&path) {
                                 multi_sources.push((path.to_string_lossy().to_string(), src));
                             }
@@ -174,30 +187,53 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 }
             }
         }
-        if multi_sources.is_empty() {
+    }
+
+    let mut report = base_report(request, jobs, started);
+    // Resolve dependencies before parsing. A failed frontend and a cache hit
+    // both need the current manifest, which can change independently of source.
+    if (request.target == CompileTarget::Jit || request.linkage == NativeLinkage::StaticLib)
+        && std::iter::once(request.path.as_path())
+            .chain(multi_sources.iter().map(|(path, _)| Path::new(path)))
+            .any(crate::package_rust::depends_on_rust)
+    {
+        if request.target == CompileTarget::Jit {
+            let reason = format!(
+                "the hosted JIT cannot link the Rust crates this package depends on. Run `in build --path {}`.",
+                request.path.display()
+            );
+            return OwnedCompileReport {
+                reason_code: Some("jit-rust-package-unsupported".into()),
+                reason: Some(reason.clone()),
+                error: Some(reason),
+                ..report
+            };
+        }
+        report.rust_crate = true;
+    }
+
+    let source = if is_multi {
+        let Some((_, source)) = multi_sources.first() else {
             return OwnedCompileReport {
                 reason_code: Some("frontend-parse-failed".to_string()),
                 reason: Some(format!(
                     "no source files found in {}",
                     request.path.display()
                 )),
-                error: Some("no .in, .c, .cpp, or .rs files found".to_string()),
-                ..base_report(request, jobs, started)
+                error: Some("no .in, .inx, .c, .cpp, or .rs files found".to_string()),
+                ..report
             };
-        }
-    }
-
-    let source = if is_multi {
-        multi_sources[0].1.clone()
+        };
+        source.clone()
     } else {
-        match fs::read_to_string(&request.path) {
+        match crate::compiler::read_source_text(&request.path) {
             Ok(content) => content,
             Err(err) => {
                 return OwnedCompileReport {
                     reason_code: Some("frontend-read-failed".to_string()),
                     reason: Some(err.to_string()),
-                    error: Some(err.to_string()),
-                    ..base_report(request, jobs, started)
+                    error: Some(format!("{}: {err}", request.path.display())),
+                    ..report
                 };
             }
         }
@@ -207,7 +243,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         request.target != CompileTarget::Jit && request.profile == EmitProfile::Default;
     let _guard = ExternalInvocationGuard::enter();
 
-    let mut report = base_report(request, jobs, started);
     report.timing_micros = 0;
     report.frontend_hash = Some(frontend_hash.clone());
 
@@ -285,9 +320,14 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         let target = (request.target == CompileTarget::Native)
             .then_some(request.target_triple.as_deref())
             .flatten();
-        crate::cargo_linker::parse_crate_root_artifact(primary_path, &project, target)
-            .map(Some)
-            .map_err(parser_registry::ParserRegistryError::Msg)
+        crate::cargo_linker::parse_crate_root_artifact(
+            primary_path,
+            &project,
+            target,
+            crate::cargo_linker::CrateRoot::Primary,
+        )
+        .map(Some)
+        .map_err(parser_registry::ParserRegistryError::Msg)
     } else {
         parser_registry::parse_artifact_with_resolved(resolved, primary_path)
     };
@@ -425,10 +465,11 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 return finalize_report(report, started, &cwd, &frontend_hash);
             }
         }
-        // Also compile the crate's library root (lib.rs) to make crate-local
-        // functions available (e.g. inauguration::agent_mode::analyze_path)
-        let crate_root = crate::cargo_linker::find_crate_root(&project_dir);
-        if let Ok(ref root) = crate_root {
+        // Source lookup and linking must agree on the library target, even
+        // when its Cargo name and path differ from the package defaults.
+        if let Some((crate_name, ref root)) =
+            crate::cargo_linker::crate_library_target(&project_dir)
+        {
             // Directory inputs already schedule each listed source for its normal
             // parse stage. Do not reload the exact same crate root as a dependency.
             let canonical_root = root.canonicalize().ok();
@@ -457,20 +498,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                             &root_path,
                             &root_project,
                             target.as_deref(),
+                            crate::cargo_linker::CrateRoot::Linked,
                         )
                     })
                     .and_then(|h| h.join().map_err(|_| std::io::Error::other("join")))
                     .ok();
                 match parsed {
                     Some(Ok(mut crate_module)) => {
-                        let crate_name = crate::cargo_linker::crate_package_name(&project_dir)
-                            .or_else(|| {
-                                project_dir
-                                    .file_stem()
-                                    .map(|s| s.to_string_lossy().into_owned())
-                            })
-                            .unwrap_or_default()
-                            .replace('-', "_");
                         if let Err(error) = crate::core_bindings::qualify_module_artifact(
                             &mut crate_module,
                             &crate_name,
@@ -579,17 +613,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         }
     }
 
+    let effective_entry = request.entry.clone().or(pkg_entry);
     if crate::dep_resolver::requires_source_resolution(&module) {
-        let dependency_entry = request
-            .entry
-            .as_deref()
-            .or(pkg_entry.as_deref())
-            .or_else(|| {
-                ((request.target == CompileTarget::Jit
-                    || request.linkage == NativeLinkage::Executable)
-                    && module_has_function(&module, "main"))
-                .then_some("main")
-            });
+        let dependency_entry = effective_entry.as_deref().or_else(|| {
+            ((request.target == CompileTarget::Jit || request.linkage == NativeLinkage::Executable)
+                && module_has_function(&module, "main"))
+            .then_some("main")
+        });
         match jit::resolve_module_dependencies_with_bindings(
             &module,
             &unary_methods,
@@ -627,9 +657,11 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         |triple| triple.starts_with("aarch64") || triple.starts_with("arm64"),
     );
     if let parser_registry::ResolvedBuildParser::CoreIr(
-        parser_registry::ParserId::In | parser_registry::ParserId::Icore,
+        parser @ (parser_registry::ParserId::In
+        | parser_registry::ParserId::Inx
+        | parser_registry::ParserId::Icore),
     ) = resolved
-        && let Err(error) = crate::core_ir::float32::lower_module(&mut module, quiet_nan)
+        && let Err(error) = crate::core_ir::float32::lower_module(&mut module, parser, quiet_nan)
             .map(|signatures| float_signatures = signatures)
     {
         report.reason_code = Some("frontend-parse-failed".into());
@@ -637,6 +669,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.error = Some(error);
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
+    // A byte store needs matching initializers, callers and returns even for
+    // native libraries. Detect it before desugaring expands the operation.
+    let verify_byte_stores = is_rust_source && request.target == CompileTarget::Native && {
+        let mut found = false;
+        crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+            found |= matches!(expr, crate::core_ir::Expr::Ident(name)
+                if crate::core_ir::rust_arrays::is_byte_copy(name));
+        });
+        found
+    };
     // Desugaring and optimization must evaluate constants in the same target word.
     crate::lower_core::desugar_module_with_semantics(&mut module, integer_semantics);
     if let parser_registry::ResolvedBuildParser::CoreIr(parser_id) = resolved
@@ -669,10 +711,8 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
 
-    let proof_entry = request
-        .entry
+    let proof_entry = effective_entry
         .as_deref()
-        .or(pkg_entry.as_deref())
         .or_else(|| module_has_function(&module, "main").then_some("main"));
     let proof_entry = proof_entry.map(|entry| jit::resolve_jit_entry(&module, entry));
     let proof_roots = if request.linkage == crate::native_emit::NativeLinkage::StaticLib {
@@ -694,7 +734,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     }
     if request.target != CompileTarget::Jit {
         let context = format!(
-            "{frontend_hash}:{:?}:{:?}:{:?}",
+            "{frontend_hash}:{:?}:{:?}:{:?}:{effective_entry:?}",
             request.profile, request.emit, request.base
         );
         frontend_hash = compile_cache::resolved_artifact_hash(&context, &module, &unary_methods);
@@ -708,16 +748,27 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
     // Validate invocable Rust entries before optimizations can erase invalid conditions.
     // Complex Rust programs keep their compile-only path; unrelated unsupported functions
     // do not prevent verification of a supported entry's reachable functions.
-    let effective_entry = request.entry.clone().or(pkg_entry);
     let requested_entry = effective_entry.as_deref().unwrap_or("main");
-    let rust_entry = if is_rust_source && matches!(request.target, CompileTarget::Jit) {
+    let rust_entry = if verify_byte_stores {
+        proof_roots
+            .filter(|_| !matches!(request.emit, Some(OwnedEmit::Sci { .. })))
+            .map(str::to_owned)
+    } else if is_rust_source
+        && (request.target == CompileTarget::Jit || request.linkage == NativeLinkage::Executable)
+    {
         let entry = jit::resolve_jit_entry(&module, requested_entry);
-        jit::rust_entry_can_execute(&module, &entry, requested_entry).then_some(entry)
+        jit::rust_entry_can_execute_for_target(
+            &module,
+            &entry,
+            requested_entry,
+            jit::ExecutionAbiTarget::for_request(request),
+        )
+        .then_some(entry)
     } else {
         None
     };
     let skip_verify = is_rust_source || crate::config::env_config().skip_verify;
-    if !skip_verify || rust_entry.is_some() {
+    if !skip_verify || rust_entry.is_some() || verify_byte_stores {
         let reachable;
         let (verified_module, entry) = if let Some(entry) = rust_entry {
             reachable = native::native_entry_module(&module, &entry);
@@ -725,6 +776,14 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         } else {
             (&module, effective_entry.clone())
         };
+        // Keep an unsupported range's source diagnostic rather than reporting
+        // its private proof marker as an unresolved verifier symbol.
+        if verify_byte_stores && let Err(error) = native::check_callable_proofs(verified_module) {
+            report.reason_code = Some("native-lowering-failed".into());
+            report.reason = Some(error.clone());
+            report.error = Some(error);
+            return finalize_report(report, started, &cwd, &frontend_hash);
+        }
         let verify_opts = core_ir_verifier::VerifyOptions {
             require_entry: entry.is_some(),
             entry,
@@ -743,7 +802,21 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         report.call_edge_count = verify_report.call_edges.len();
     }
 
-    if reuse_cache && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+    if request.target == CompileTarget::Native && request.linkage == NativeLinkage::StaticLib {
+        for decl in &module.decls {
+            if let Decl::Function {
+                name, params, body, ..
+            } = decl
+                && body.is_empty()
+                && params.len() > 8
+            {
+                report.wide_externs.push((name.clone(), params.len()));
+            }
+        }
+    }
+    if reuse_cache
+        && let Some(mut cached) = compile_cache::read_cached_report(&cwd, &frontend_hash)
+        && cached.success
     {
         let requested_out = request.out.as_ref().map(|path| path.display().to_string());
         let cached_out = cached
@@ -766,6 +839,8 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 .unwrap_or(true);
             if artifact_present {
                 cached.cache_hit = true;
+                cached.rust_crate = report.rust_crate;
+                cached.wide_externs = report.wide_externs;
                 cached.jobs = jobs;
                 cached.timing_micros = started.elapsed().as_micros();
                 cached.timing_waves_us = Some(timing_waves_for_jobs(jobs, cached.timing_micros));
@@ -777,7 +852,6 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
 
     report.semantic_level = "typed-subset".to_string();
     report.typed_function_count = report.parsed_function_count;
-    report.call_edge_count = count_call_edges(&module, &request.module_id);
 
     // Profile-aware IR optimize before lowering (default/lean/harden).
     // Static-lib objects keep every function: assembly capsules and sibling
@@ -817,8 +891,11 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             report.reason_code = Some("rust-unary-resolution-failed".into());
             report.reason = Some(error.clone());
             report.error = Some(error);
+            report.call_edge_count = count_call_edges(&module, &request.module_id);
             return finalize_report(report, started, &cwd, &frontend_hash);
         }
+        // Counting edges lowers the full module. Only the retained graph is
+        // reported, so never lower a second graph just to overwrite its count.
         report.typed_function_count = count_functions(&module);
         report.call_edge_count = count_call_edges(&module, &request.module_id);
     }
@@ -847,16 +924,21 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             }
         };
         crate::native_emit::x86_64::set_32bit(false);
-        match crate::native_emit::sci::emit_sci_binary(&module, entry_name, base) {
-            Ok(bytes) => {
-                if let Err(err) = std::fs::write(out_path, &bytes) {
+        match crate::native_emit::sci::emit_sci_image(&module, entry_name, base) {
+            Ok(image) => {
+                if let Err(err) = std::fs::write(out_path, &image.bytes) {
                     let err = format!("write SCI binary `{}`: {err}", out_path.display());
                     report.reason_code = Some("sci-write-failed".to_string());
                     report.reason = Some(err.clone());
                     report.error = Some(err);
                     return finalize_report(report, started, &cwd, &frontend_hash);
                 }
-                metadata::emit_component_metadata_sidecar(&module, entry_name, out_path);
+                metadata::emit_component_metadata_with_layout(
+                    &module,
+                    entry_name,
+                    out_path,
+                    Some(&image.layout),
+                );
                 report.success = true;
                 report.backend_level = "owned-native-subset-freestanding".to_string();
                 report.runtime_level = "sci-component".to_string();
@@ -881,6 +963,10 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         return finalize_report(report, started, &cwd, &frontend_hash);
     }
 
+    let request = &OwnedCompileRequest {
+        entry: effective_entry,
+        ..request.clone()
+    };
     // Native code passes a float as the convention of C says, which needs the
     // width that a signature no longer carries.
     let _float_signatures = crate::core_ir::float32::SignatureGuard::lend(float_signatures);

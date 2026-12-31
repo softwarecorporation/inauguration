@@ -28,6 +28,8 @@ use std::path::Path;
 pub enum ParserId {
     /// `.in` v0 — implemented.
     In,
+    /// Explicit Rust regions embedded in `.in`, only in `.inx` files.
+    Inx,
     /// JSON **icore** interchange — implemented ([`crate::compiler::icore`]).
     Icore,
     // C family
@@ -56,6 +58,7 @@ pub enum ParserId {
     Rust,
     Swift,
     Zig,
+    Blood,
     Dart,
     Lua,
     // More OO / FP fronts (stubs)
@@ -83,6 +86,7 @@ impl ParserId {
     pub const fn as_str(self) -> &'static str {
         match self {
             ParserId::In => "in",
+            ParserId::Inx => "inx",
             ParserId::Icore => "icore",
             ParserId::C => "c",
             ParserId::Cpp => "cpp",
@@ -105,6 +109,7 @@ impl ParserId {
             ParserId::Rust => "rust",
             ParserId::Swift => "swift",
             ParserId::Zig => "zig",
+            ParserId::Blood => "blood",
             ParserId::Dart => "dart",
             ParserId::Lua => "lua",
             ParserId::Clojure => "clojure",
@@ -131,6 +136,7 @@ impl ParserId {
     pub const fn family_label(self) -> &'static str {
         match self {
             ParserId::In => "inauguration .in",
+            ParserId::Inx => "inauguration mixed .inx",
             ParserId::Icore => "JSON Core IR (icore)",
             ParserId::C | ParserId::Cpp | ParserId::ObjC | ParserId::ObjCpp => "C-like",
             ParserId::Java | ParserId::Kotlin | ParserId::Scala => "JVM / class-based",
@@ -139,9 +145,12 @@ impl ParserId {
                 "dynamic OO / scripting"
             }
             ParserId::JavaScript | ParserId::TypeScript => "ECMAScript-shaped",
-            ParserId::Go | ParserId::V | ParserId::Rust | ParserId::Swift | ParserId::Zig => {
-                "systems / curly-brace"
-            }
+            ParserId::Go
+            | ParserId::V
+            | ParserId::Rust
+            | ParserId::Swift
+            | ParserId::Zig
+            | ParserId::Blood => "systems / curly-brace",
             ParserId::Dart | ParserId::Lua => "OO / embeddable",
             ParserId::Clojure
             | ParserId::Elixir
@@ -161,6 +170,7 @@ impl ParserId {
     pub const fn default_extension(self) -> &'static str {
         match self {
             ParserId::In => "in",
+            ParserId::Inx => "inx",
             ParserId::Icore => "icore",
             ParserId::C => "c",
             ParserId::Cpp => "cpp",
@@ -183,6 +193,7 @@ impl ParserId {
             ParserId::Rust => "rs",
             ParserId::Swift => "swift",
             ParserId::Zig => "zig",
+            ParserId::Blood => "blood",
             ParserId::Dart => "dart",
             ParserId::Lua => "lua",
             ParserId::Clojure => "clj",
@@ -212,6 +223,7 @@ pub fn parser_id_from_extension(ext: &str) -> Option<ParserId> {
     match ext {
         "swift" => Some(ParserId::Swift),
         "in" => Some(ParserId::In),
+        "inx" => Some(ParserId::Inx),
         "icore" => Some(ParserId::Icore),
         "c" | "h" => Some(ParserId::C),
         "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "h++" | "ipp" => Some(ParserId::Cpp),
@@ -233,6 +245,7 @@ pub fn parser_id_from_extension(ext: &str) -> Option<ParserId> {
         "v" => Some(ParserId::V),
         "rs" => Some(ParserId::Rust),
         "zig" => Some(ParserId::Zig),
+        "blood" => Some(ParserId::Blood),
         "dart" => Some(ParserId::Dart),
         "lua" => Some(ParserId::Lua),
         "clj" | "cljs" | "cljc" => Some(ParserId::Clojure),
@@ -314,6 +327,7 @@ pub fn parser_id_from_cli_token(token: &str) -> Option<ParserId> {
             "rust" | "rs" => Some(ParserId::Rust),
             "swift" => Some(ParserId::Swift),
             "zig" => Some(ParserId::Zig),
+            "blood" => Some(ParserId::Blood),
             "dart" => Some(ParserId::Dart),
             "lua" => Some(ParserId::Lua),
             "clojure" | "clj" => Some(ParserId::Clojure),
@@ -495,6 +509,9 @@ pub fn parse_with_resolved(
     match resolved {
         ResolvedBuildParser::Swift => Ok(None),
         ResolvedBuildParser::CoreIr(ParserId::In) => in_lang_parse::parse_in_file(path)
+            .map_err(ParserRegistryError::Msg)
+            .map(Some),
+        ResolvedBuildParser::CoreIr(ParserId::Inx) => crate::compiler::inx::parse_inx_file(path)
             .map_err(ParserRegistryError::Msg)
             .map(Some),
         ResolvedBuildParser::CoreIr(ParserId::Icore) => {

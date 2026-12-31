@@ -1,7 +1,7 @@
 mod definite_initialization;
 pub(crate) use definite_initialization::{
     check_definite_initialization, check_definite_initialization_of,
-    initialization_errors_by_function, initialization_errors_by_global,
+    initialization_errors_by_function, initialization_errors_by_global, retain_rust_move_proofs,
 };
 
 use crate::core_ir::{Decl, UnifiedModule};
@@ -92,15 +92,17 @@ pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Resu
 }
 
 /// The functions and globals an entry can reach, by the same closure of calls
-/// the JIT verifies. A call matches a declaration by its exact name or by a `::`
-/// suffix of it. A global is reachable when a reachable declaration names it.
+/// the JIT verifies. Follow both source and normalized calls, including `::`
+/// suffixes. A global is reachable when a reachable declaration names it.
 /// None when the module declares no such entry.
 fn entry_reachable(module: &UnifiedModule, entry: &str) -> Option<HashSet<String>> {
-    let bodies: HashMap<&str, &[Stmt]> = module
+    let bodies: HashMap<_, _> = module
         .decls
         .iter()
         .filter_map(|decl| match decl {
-            Decl::Function { name, body, .. } => Some((name.as_str(), body.as_slice())),
+            Decl::Function {
+                name, params, body, ..
+            } => Some((name.as_str(), (params, body))),
             _ => None,
         })
         .collect();
@@ -118,12 +120,28 @@ fn entry_reachable(module: &UnifiedModule, entry: &str) -> Option<HashSet<String
             .copied()
             .find(|name| name.ends_with(&format!(".{entry}")))
     })?;
+    let references = crate::core_bindings::function_references(&module.decls);
+    let names = crate::core_bindings::module_names(&module.decls);
     let mut reachable = HashSet::from([start.to_string()]);
     let mut pending = vec![start.to_string()];
     while let Some(name) = pending.pop() {
         let mut calls = HashSet::new();
-        for statement in bodies[name.as_str()] {
+        let (params, body) = bodies[name.as_str()];
+        for statement in body {
             crate::core_opt::collect_calls_in_stmt(statement, &mut calls);
+        }
+        if calls.iter().any(|call| references.contains_key(call)) {
+            // A local binding can shadow an alias. Resolve it as the emitter does.
+            let mut normalized = body.clone();
+            crate::core_bindings::normalize_function_with_references(
+                &mut params.clone(),
+                &mut normalized,
+                &names,
+                &references,
+            );
+            for statement in &normalized {
+                crate::core_opt::collect_calls_in_stmt(statement, &mut calls);
+            }
         }
         for call in calls {
             let mut candidate = call.as_str();
@@ -201,6 +219,41 @@ mod entry_contract_tests {
         ]);
         check_entry_contracts(&module, "main").unwrap();
         assert!(check_execution_contracts(&module).is_err());
+    }
+
+    #[test]
+    fn jit_checks_contracts_through_an_underscore_alias() {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "fn read-value()->Int{let x:Int=7;return x;}\nfn main()->Int{return read_value();}",
+        )
+        .unwrap();
+        let Decl::Function { body, .. } = &mut module.decls[0] else {
+            panic!("expected read-value")
+        };
+        body[0] = Stmt::Declare("x".into(), Typ::Int);
+        let error = crate::native_emit::x86_64_lower::lower_jit_module(&module, "main")
+            .err()
+            .expect("unassigned read");
+        assert!(
+            error.starts_with(
+                "definite-initialization: read of `x` before assignment in `read-value`"
+            ),
+            "{error}"
+        );
+        // Errors also propagate to main. The report must include the callee itself.
+        let Decl::Function { body, .. } = &mut module.decls[0] else {
+            unreachable!()
+        };
+        body[0] = Stmt::Let(
+            "x".into(),
+            Some(Typ::Int),
+            Expr::Ident(ResolutionFailure::Unsupported("missing contract".into()).symbol()),
+        );
+        let report = check_entry_contracts(&module, "main").unwrap_err();
+        assert!(
+            report.contains("\n  read-value: missing contract"),
+            "{report}"
+        );
     }
 
     #[test]
@@ -672,7 +725,10 @@ fn intrinsic_ret(name: &str) -> Option<IntrinsicRet> {
         crate::inrt::INRT_STR_CONCAT | crate::inrt::INRT_INT_TO_STRING | "__inrt_str_substr" => {
             Some(IntrinsicRet::String)
         }
-        crate::inrt::INRT_STR_EQ | crate::inrt::INRT_STR_CONTAINS => Some(IntrinsicRet::Bool),
+        crate::inrt::INRT_STR_EQ
+        | crate::inrt::INRT_STR_CONTAINS
+        | crate::inrt::INRT_STR_STARTS_WITH
+        | crate::inrt::INRT_STR_ENDS_WITH => Some(IntrinsicRet::Bool),
         crate::inrt::INRT_PRINT | crate::inrt::INRT_PRINT_INT | crate::inrt::INRT_TRAP_BUILTIN => {
             Some(IntrinsicRet::Void)
         }
@@ -2455,6 +2511,61 @@ fn check_expr_with_array_borrow(
         }
         Expr::Call { callee, args, .. } => {
             if let Expr::Ident(name) = callee.as_ref() {
+                let shadowed = || {
+                    facts.declared_functions.contains(name.as_str())
+                        || facts.globals.contains_key(name.as_str())
+                        || env.contains_key(name)
+                };
+                if name == crate::core_ir::rust_arrays::JOIN_STRINGS {
+                    if shadowed() || args.len() != 2 {
+                        return Err((
+                            "invalid-slice".into(),
+                            "invalid private Rust slice join".into(),
+                        ));
+                    }
+                    check_expr_with_array_borrow(
+                        fn_name, &args[0], facts, env, call_edges, true, loop_depth,
+                    )?;
+                    check_expr_in_loop(fn_name, &args[1], facts, env, call_edges, loop_depth)?;
+                    if expr_type(&args[0], facts, env).map(|t| t.canonical())
+                        != Some(Typ::Array(Box::new(Typ::String)))
+                        || expr_type(&args[1], facts, env).map(|t| t.canonical())
+                            != Some(Typ::String)
+                    {
+                        return Err((
+                            "type-mismatch".into(),
+                            format!(
+                                "Rust slice join in `{fn_name}` requires strings and a string separator"
+                            ),
+                        ));
+                    }
+                    return Ok(());
+                }
+                if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(name) {
+                    if shadowed() || args.len() != arity {
+                        return Err((
+                            "invalid-slice".into(),
+                            "invalid private Rust slice operation".into(),
+                        ));
+                    }
+                    check_expr_with_array_borrow(
+                        fn_name, &args[0], facts, env, call_edges, true, loop_depth,
+                    )?;
+                    if expr_type(&args[0], facts, env)
+                        .and_then(|base| crate::core_ir::rust_arrays::slice_type(name, base))
+                        .is_none()
+                    {
+                        return Err((
+                            "type-mismatch".into(),
+                            format!("unsupported Rust slice receiver in `{fn_name}`"),
+                        ));
+                    }
+                    for bound in &args[1..] {
+                        check_expr_in_loop(fn_name, bound, facts, env, call_edges, loop_depth)?;
+                        require_type(fn_name, "slice bound", &Typ::Int, bound, facts, env)?;
+                    }
+                    return Ok(());
+                }
                 if let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name) {
                     if facts.declared_functions.contains(name.as_str())
                         || env.contains_key(name)
@@ -2686,6 +2797,7 @@ fn check_struct_init(
         "unknown-struct".to_string(),
         format!("unknown struct `{struct_name}` in `{fn_name}`"),
     ))?;
+    let padding = crate::core_ir::rust_options::inactive_borrow(struct_name, fields);
     let mut seen = HashSet::new();
     for (field, expr) in fields {
         if !seen.insert(field.as_str()) {
@@ -2706,6 +2818,7 @@ fn check_struct_init(
             .find(|(schema_field, _)| schema_field == field)
             && let Some(actual) = expr_type(expr, facts, env)
             && !expected.compatible_with(&actual)
+            && !(field == "value" && padding.as_ref() == Some(&actual))
             && !expected.accepts_sequence_literal(expr, &actual)
             && !crate::core_ir::expr_diverges(expr)
         {
@@ -2813,18 +2926,10 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
                 .unwrap_or(Typ::Void);
             Some(Typ::Array(Box::new(item_typ)))
         }
-        Expr::Index { base, .. } => {
-            if let Some(Typ::Array(item) | Typ::Vector(item)) =
-                expr_type(base, facts, env).map(|typ| typ.canonical())
-            {
-                Some(*item)
-            } else if expr_type(base, facts, env) == Some(Typ::Int) {
-                // Indexing an Int pointer returns Int
-                Some(Typ::Int)
-            } else {
-                None
-            }
-        }
+        Expr::Index { base, .. } => match expr_type(base, facts, env)? {
+            Typ::Int => Some(Typ::Int), // Raw Int pointer.
+            sequence => crate::core_ir::rust_arrays::indexed_element(sequence),
+        },
         Expr::Unary { op, expr, .. }
             if crate::core_ir::rust_references::value_kind(op).is_some() =>
         {
@@ -2834,6 +2939,11 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             if crate::core_ir::rust_references::iteration_reference(op).is_some() =>
         {
             crate::core_ir::rust_references::iteration_type(op, expr_type(expr, facts, env)?)
+        }
+        Expr::Unary { op, expr } if op == crate::core_ir::rust_references::VIEW_READ => {
+            let source = expr_type(expr, facts, env)?;
+            crate::core_ir::rust_references::view_read_type(&source)
+                .or_else(|| crate::core_ir::rust_references::aggregate_referent(&source))
         }
         Expr::Unary { op, expr }
             if matches!(
@@ -2890,6 +3000,19 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             }
         }
         Expr::Call { callee, args } => {
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::rust_arrays::JOIN_STRINGS
+            {
+                return Some(Typ::String);
+            }
+            if let Expr::Ident(name) = callee.as_ref()
+                && crate::core_ir::rust_arrays::slice_arity(name).is_some()
+            {
+                return crate::core_ir::rust_arrays::slice_type(
+                    name,
+                    expr_type(args.first()?, facts, env)?,
+                );
+            }
             if let Expr::Ident(name) = callee.as_ref()
                 && let Some(payload) = crate::core_ir::rust_boxes::allocation_payload(name)
                 && args.len() == 1
@@ -3058,18 +3181,27 @@ mod tests {
 
     #[test]
     fn private_unreachable_is_a_reserved_zero_argument_terminator() {
-        let module = crate::in_lang_parse::parse_in_source(
+        let valid = crate::in_lang_parse::parse_in_source(
             "fn __inrt_unsupported_trap()->Void{return;}fn main()->Int{#unreachable();}",
         )
         .unwrap();
-        assert!(verify_for_entry(&module, "main").ok);
-        for source in [
-            "fn main()->Int{#unreachable(42);}",
-            "fn #unreachable()->Void{return;}fn main()->Int{return 42;}",
-        ] {
-            let module = crate::in_lang_parse::parse_in_source(source).unwrap();
-            assert!(!verify_for_entry(&module, "main").ok, "{source}");
-        }
+        assert!(verify_for_entry(&valid, "main").ok);
+        let wrong_arity =
+            crate::in_lang_parse::parse_in_source("fn main()->Int{#unreachable(42);}").unwrap();
+        assert!(!verify_for_entry(&wrong_arity, "main").ok);
+
+        // The source parser rejects private names. Imported IR still needs this check.
+        let shadow = module(vec![
+            function(
+                crate::core_ir::COMPILER_UNREACHABLE,
+                vec![Stmt::Return(None)],
+            ),
+            function("main", vec![Stmt::Return(None)]),
+        ]);
+        assert_eq!(
+            verify_for_entry(&shadow, "main").reason_code.as_deref(),
+            Some("reserved-intrinsic-name")
+        );
     }
 
     #[test]

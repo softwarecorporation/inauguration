@@ -78,13 +78,14 @@ mod lower_stmt;
 mod lower_util;
 pub(crate) use lower_util::{ensure_unit_sequence_layout, field_path};
 
+pub(crate) use lower_compile::compile_native_artifact_with_options;
 pub use lower_compile::{
     NativeArtifactOutcome, compile_native_artifact, compile_native_artifact_for_host,
     compile_native_artifact_for_host_with_report, compile_native_artifact_with_report,
     compile_native_executable, compile_native_executable_for_host, host_supports_native_subset,
 };
 
-pub(crate) use lower_boundary::boundary_from_module;
+pub(crate) use lower_boundary::{boundary_from_module, boundary_symbols};
 pub(crate) use lower_collect::{
     collect_functions, collect_strings, collect_structs, entry_return_kind,
 };
@@ -801,15 +802,13 @@ pub fn lower_module_with_jobs(
             crate::core_opt::collect_calls_in_stmt(stmt, &mut called);
         }
     }
+    // Declarations supply signatures, not executable bodies. Native calls
+    // link externally; the JIT must report any call a builtin did not handle.
     names.retain(|name| {
-        !name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry
+        !functions[name].body.is_empty()
+            && (!name.starts_with("__closure_") || called.contains(name) || name == &resolved_entry)
     });
     names.sort();
-    // A function without a body is a declaration. Native code does not define
-    // it: a call refers to the library that defines it.
-    if TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
-        names.retain(|name| !functions[name].body.is_empty());
-    }
     // The convention of C has eight registers of floats for arguments. A
     // ninth would reach a register that a caller in C does not use, so such a
     // function stops the lowering here, before its body would be skipped.
@@ -1136,8 +1135,13 @@ fn lower_function(
 
     if noalias.is_empty()
         && TL_NATIVE_MODE.with(|mode| *mode.borrow())
-        && let Some(code) = lower_f32::leaf(func)
+        && let Some((code, calls)) = lower_f32::lower(func, functions)
     {
+        let start = emitter.len();
+        for mut call in calls {
+            call.site += start;
+            pending_calls.push(call);
+        }
         emitter.bytes.extend(code.bytes);
         return Ok(());
     }
@@ -1163,6 +1167,9 @@ fn lower_function(
         ctx.float_result = func.float_result;
     }
     alloc_declared_locals(&mut ctx, &func.body, &func.name, functions)?;
+    if noalias.is_empty() {
+        ctx.plan_loop_registers(&func.body);
+    }
     for name in crate::core_effects::error_bindings(&func.body) {
         if ctx.locals.contains_key(&name) {
             let offset = ctx.alloc_slot();
@@ -1257,7 +1264,7 @@ fn lower_function(
     }
     ctx.prologue_stack_reserve = ctx.stack_reserve();
     for (reg, offset) in &ctx.param_stores {
-        emitter.emit_u32(aarch64::str64(*reg, aarch64::REG_SP, *offset));
+        emitter.emit_u32(ctx.store_word(*reg, *offset));
     }
     // A float parameter arrives in a register of floats and is stored as the carrier.
     for (register, offset, bits) in &ctx.float_params {

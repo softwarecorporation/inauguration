@@ -7,7 +7,12 @@ use serde::{Deserialize, Serialize};
 const TYPE_PREFIX: &str = "#rust-reference-type:";
 const ADDRESS_PREFIX: &str = "#rust-reference-address:";
 pub(crate) const NEGATE_VALUE: &str = "#rust-negate";
+pub(crate) const COPY_ENUM: &str = "#rust-copy-enum";
 pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
+// A direct Result call uses an error slot. Its text carrier is not an owned
+// String until `?` propagates the error or a handler selects the success arm.
+pub(crate) const STRING_RESULT: &str = "#rust-string-result";
+pub(crate) const STRING_SUCCESS: &str = "#rust-string-success";
 pub(crate) const SHARED_VALUE: &str = "#rust-reference-shared";
 pub(crate) const MUTABLE_VALUE: &str = "#rust-reference-mutable";
 pub(crate) const ITER_SHARED: &str = "#rust-iterate-shared";
@@ -70,6 +75,70 @@ pub(crate) fn dereferenced(value: &Typ) -> Typ {
     aggregate_referent(value).unwrap_or_else(|| value.canonical())
 }
 
+pub(crate) fn shared_str() -> Typ {
+    typ(ReferenceType {
+        mutable: false,
+        referent: Typ::Named(super::source_types::STR.into()),
+        runtime: Typ::String,
+    })
+}
+
+pub(crate) fn shared_view(value: &Typ) -> bool {
+    matches!(value, Typ::Named(name) if decode(name).is_some_and(|view| !view.mutable))
+}
+
+// Equality borrows both places. A dereference here reads the text carrier,
+// without moving a String out of its owner or loading through its first word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextPlace {
+    String,
+    StringRef,
+    Str,
+    StrRef,
+    InvalidDeref,
+}
+
+impl TextPlace {
+    pub(crate) fn operand<'a>(
+        expr: &'a Expr,
+        resolved: Option<&Typ>,
+        infer: &impl Fn(&Expr) -> Option<Typ>,
+    ) -> Option<(Self, &'a Expr)> {
+        if let Expr::Unary { op, expr } = expr
+            && op == "*"
+        {
+            let (place, carrier) = Self::operand(expr, infer(expr).as_ref(), infer)?;
+            return Some((
+                match place {
+                    Self::StringRef => Self::String,
+                    Self::StrRef | Self::String => Self::Str,
+                    Self::Str | Self::InvalidDeref => Self::InvalidDeref,
+                },
+                carrier,
+            ));
+        }
+        if let Expr::Call { callee, args } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if super::receiver_name(name) == Some("as_str"))
+            && let [receiver] = args.as_slice()
+            && let Some((Self::String | Self::StringRef, carrier)) =
+                Self::operand(receiver, infer(receiver).as_ref(), infer)
+        {
+            return Some((Self::StrRef, carrier));
+        }
+        let place = match resolved? {
+            Typ::String if matches!(expr, Expr::StringLit(_)) => Self::StrRef,
+            Typ::String => Self::String,
+            Typ::Named(name) => match decode(name)?.referent {
+                Typ::String => Self::StringRef,
+                Typ::Named(name) if name == super::source_types::STR => Self::StrRef,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((place, expr))
+    }
+}
+
 /// Scalar views carry their value; Box views already address the Box record.
 /// Read one source reference, without loading or consuming the Box allocation.
 pub(crate) fn view_read_type(value: &Typ) -> Option<Typ> {
@@ -77,6 +146,9 @@ pub(crate) fn view_read_type(value: &Typ) -> Option<Typ> {
     let reference = decode(name)?;
     let runtime = reference.runtime.canonical();
     (matches!(runtime, Typ::Int | Typ::Bool | Typ::Float)
+        // A borrowed shared reference already carries the pointee's address.
+        // A machine load here would read the first field instead of the pointer.
+        || shared_view(&reference.referent)
         || matches!(&runtime, Typ::Named(name) if super::rust_boxes::payload(name).is_some()))
     .then_some(reference.referent)
 }
@@ -223,9 +295,20 @@ pub(crate) fn has_reference_proof(typ: &Typ) -> bool {
     matches!(typ, Typ::Named(name) if decode(name).is_some())
 }
 
+pub(crate) fn uses_string_storage(name: &str) -> bool {
+    name == STRING_RESULT || super::source_types::uses_string_storage(name)
+}
+
+pub(crate) fn preserves_view_identity(typ: &Typ) -> bool {
+    matches!(typ, Typ::Named(name) if uses_string_storage(name) || decode(name).is_some())
+}
+
 pub(crate) fn erase_type(value: Typ) -> Typ {
     match value {
         Typ::Named(name) => {
+            if uses_string_storage(&name) {
+                return Typ::String;
+            }
             if let Some(reference) = decode(&name) {
                 if aggregate_referent(&Typ::Named(name.clone())).is_some() {
                     return address_type(ReferenceType {
@@ -235,6 +318,9 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
                     });
                 }
                 return erase_type(reference.runtime);
+            }
+            if let Some(payload) = super::rust_options::payload(&name) {
+                return super::rust_options::typ(erase_type(payload));
             }
             if let Some(fields) = super::tuples::fields(&name) {
                 return super::tuples::typ(
@@ -254,7 +340,7 @@ pub(crate) fn erase_type(value: Typ) -> Typ {
 
 pub(crate) fn erase_value(value: &mut Expr) {
     if let Expr::Unary { op, expr } = value {
-        if op == VIEW_READ {
+        if matches!(op.as_str(), VIEW_READ | STRING_SUCCESS) {
             *value = std::mem::replace(expr.as_mut(), Expr::UnitLit);
             return;
         }
@@ -305,7 +391,8 @@ pub(crate) fn qualify_receiver_identity(
 pub(crate) fn erase_declarations(decls: &mut Vec<super::Decl>) {
     super::tuples::project_declarations(decls, |decls| {
         crate::core_bindings::rewrite_named_types(decls, &|name| {
-            decode(name).map(|_| erase_type(Typ::Named(name.into())))
+            (uses_string_storage(name) || decode(name).is_some())
+                .then(|| erase_type(Typ::Named(name.into())))
         });
         crate::core_opt::map_decl_exprs_mut(decls, &mut erase_value);
     });

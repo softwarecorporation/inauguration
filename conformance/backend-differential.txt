@@ -31,6 +31,7 @@ agree conformance/errors/throw-from-function.in
 agree conformance/errors/throw.in
 agree conformance/errors/try-catch.in
 agree conformance/functions/expressions.in
+agree conformance/functions/mixed.inx
 agree conformance/functions/multiple-params.in
 agree conformance/functions/nested-calls.in
 agree conformance/functions/params.in

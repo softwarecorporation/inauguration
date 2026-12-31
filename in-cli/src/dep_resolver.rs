@@ -21,15 +21,15 @@ pub struct ResolveResult {
 
 /// Collect unbound function names used as callees or address values.
 fn collect_externals(module: &UnifiedModule) -> Vec<String> {
-    let locals: HashSet<_> = module
-        .decls
-        .iter()
-        .map(|decl| declaration_name(decl).to_string())
-        .collect();
+    // Nested scopes clone their lexical bindings. Module names never change
+    // between scopes, so exclude them once after walking the declarations.
+    let declared: HashSet<_> = module.decls.iter().map(declaration_name).collect();
+    let locals = HashSet::new();
     let mut out = Vec::new();
     for decl in &module.decls {
         walk_decl(decl, &locals, &mut out);
     }
+    out.retain(|name| !declared.contains(name.as_str()));
     out.sort();
     out.dedup();
     out

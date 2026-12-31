@@ -17,6 +17,48 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# SysV requires rsp % 16 == 8 at entry, including calls made with a spilled
+# left operand. Read rsp before any C compiler prologue can change it.
+cat > "$TMP/alignment.in" <<'SRC'
+extern C fn entry_offset() -> Int
+extern C fn register_offset(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int
+fn standalone() -> Int { return entry_offset(); }
+fn nested() -> Int { return 1 + entry_offset(); }
+fn registers() -> Int { return 1 + register_offset(1, 2, 3, 4, 5, 6); }
+fn main() -> void { return; }
+SRC
+cat > "$TMP/alignment.S" <<'SRC'
+.text
+.globl entry_offset, register_offset
+entry_offset:
+    mov %rsp, %rax
+    and $15, %rax
+    ret
+register_offset:
+    mov %rsp, %rax
+    and $15, %rax
+    add %rdi, %rax
+    add %rsi, %rax
+    add %rdx, %rax
+    add %rcx, %rax
+    add %r8, %rax
+    add %r9, %rax
+    ret
+.section .note.GNU-stack,"",@progbits
+SRC
+cat > "$TMP/alignment.c" <<'SRC'
+#include <stdio.h>
+extern long standalone(void), nested(void), registers(void);
+int main(void) {
+    long a = standalone(), b = nested(), c = registers();
+    printf("SysV alignment: standalone=%ld nested=%ld registers=%ld\n", a, b, c);
+    return a != 8 || b != 9 || c != 30;
+}
+SRC
+"${IN_BIN:-in}" compile --path "$TMP/alignment.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry standalone --out "$TMP/alignment.o" --json > "$TMP/alignment.json"
+cc -no-pie "$TMP/alignment.c" "$TMP/alignment.S" "$TMP/alignment.o" -o "$TMP/alignment"
+"$TMP/alignment"
+
 cat > "$TMP/answer.in" <<'SRC'
 fn answer() -> Int { return 42; }
 fn main() -> void { return; }
@@ -27,7 +69,7 @@ extern long answer(void);
 int main(void) { return (int)answer(); }
 SRC
 
-env in compile --path "$TMP/answer.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --out "$TMP/answer.o" --json > "$TMP/answer.json"
+"${IN_BIN:-in}" compile --path "$TMP/answer.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --out "$TMP/answer.o" --json > "$TMP/answer.json"
 
 python3 - "$TMP" <<'PY'
 from pathlib import Path
@@ -72,12 +114,13 @@ long host_adjust(long value) { return value + 1; }
 int main(void) { return (int)answer(); }
 SRC
 for profile in default lean harden; do
-  env in compile --path "$TMP/global.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --profile "$profile" --out "$TMP/global.o" --json > "$TMP/global.json"
+  "${IN_BIN:-in}" compile --path "$TMP/global.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --profile "$profile" --out "$TMP/global.o" --json > "$TMP/global.json"
   python3 - "$TMP/global.json" <<'PYREPORT'
 import json
 import sys
 report = json.load(open(sys.argv[1]))
-assert report.get("success") and not report.get("degradations"), report
+if report.get("success") is not True or report.get("degradations"):
+    raise SystemExit(str(report))
 PYREPORT
   # These owned object bodies use absolute references rather than PIC.
   cc -no-pie "$TMP/global-harness.c" "$TMP/global.o" -o "$TMP/global-harness"
@@ -169,13 +212,14 @@ int main(void) {
 }
 SRC
 
-env in compile --path "$TMP/floats.in" --target native --target-triple x86_64-unknown-none \
+"${IN_BIN:-in}" compile --path "$TMP/floats.in" --target native --target-triple x86_64-unknown-none \
   --linkage static-lib --profile lean --out "$TMP/floats.o" --json > "$TMP/floats.json"
 python3 - "$TMP/floats.json" <<'PYREPORT'
 import json
 import sys
 report = json.load(open(sys.argv[1]))
-assert report.get("success") and not report.get("degradations"), report
+if report.get("success") is not True or report.get("degradations"):
+    raise SystemExit(str(report))
 PYREPORT
 cc -O1 -ffp-contract=off -static "$TMP/floats-harness.c" "$TMP/floats.o" -o "$TMP/floats-harness"
 "$TMP/floats-harness"
@@ -269,17 +313,19 @@ int main(void) {
 }
 SRC
 
-env in compile --path "$TMP/lends.in" --target native --target-triple x86_64-unknown-none \
+"${IN_BIN:-in}" compile --path "$TMP/lends.in" --target native --target-triple x86_64-unknown-none \
   --linkage static-lib --profile lean --out "$TMP/lends.o" --json > "$TMP/lends.json"
 python3 - "$TMP/lends.json" "$TMP/lends.o" <<'PYREPORT'
 import json
 import subprocess
 import sys
 report = json.load(open(sys.argv[1]))
-assert report.get("success") and not report.get("degradations"), report
+if report.get("success") is not True or report.get("degradations"):
+    raise SystemExit(str(report))
 # Nothing is allocated: the code calls no function outside itself.
-undefined = [line for line in subprocess.run(["nm", sys.argv[2]], capture_output=True, text=True).stdout.splitlines() if line.startswith("                 U ")]
-assert not undefined, undefined
+undefined = subprocess.check_output(["nm", "-u", sys.argv[2]], text=True).strip()
+if undefined:
+    raise SystemExit(f"lends.o has undefined symbols:\n{undefined}")
 PYREPORT
 cc -O1 -ffp-contract=off -static "$TMP/lends-harness.c" "$TMP/lends.o" -o "$TMP/lends-harness"
 "$TMP/lends-harness"

@@ -9,6 +9,7 @@ struct Context {
     declaring: Frame,
     owner: Option<Typ>,
     allow_parameters: bool,
+    copy_pattern: bool,
     associated: RefCell<HashSet<String>>,
 }
 thread_local! { static CONTEXT: RefCell<Option<Rc<Context>>> = const { RefCell::new(None) }; }
@@ -59,6 +60,7 @@ pub(super) fn resolve(
         declaring: declaring.clone(),
         owner: Some(crate::core_ir::source_types::nominal(&owner.join("::"))),
         allow_parameters: false,
+        copy_pattern: false,
         associated: RefCell::new(HashSet::new()),
     });
     let _guard = Guard(CONTEXT.with(|state| state.replace(Some(context))));
@@ -181,6 +183,12 @@ pub(super) fn builtin(
         ["Option"] | ["std" | "core", "option", "Option"] => ("std:option:Option", 1),
         ["Vec"] | ["std" | "alloc", "vec", "Vec"] => ("std:vec:Vec", 1),
         ["Box"] | ["std" | "alloc", "boxed", "Box"] => ("std:boxed:Box", 1),
+        // A constructor lookup proves the collection owner, not its layout or ABI.
+        ["std", "collections", "HashMap"] | ["std", "collections", "hash_map", "HashMap"]
+            if context.ordinary_value_owner && context.arguments.is_none() =>
+        {
+            ("std:collections:HashMap", 2)
+        }
         ["std" | "alloc", "collections", "BTreeMap"]
         | ["std" | "alloc", "collections", "btree_map", "BTreeMap"] => {
             ("std:collections:BTreeMap", 2)
@@ -337,14 +345,24 @@ pub(super) fn rhs_type(
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         syn::Type::Reference(value) => {
-            if value.lifetime.is_some() {
+            if let Some(lifetime) = &value.lifetime
+                && (!context()?.copy_pattern || !frame.owns_reference_lifetime(lifetime))
+            {
                 return Err(unsupported(
                     "explicit signature reference lifetimes require source proof",
                 ));
             }
+            // Impl-bound lifetimes can cover elided references. A fixed lifetime
+            // only covers that lifetime, never an arbitrary elided one.
             constructor(
                 if value.mutability.is_some() {
                     "ref-mut"
+                } else if value
+                    .lifetime
+                    .as_ref()
+                    .is_some_and(|lt| lt.ident == "static")
+                {
+                    "ref-static"
                 } else {
                     "ref"
                 },
@@ -448,14 +466,15 @@ fn next_id() -> usize {
     static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-fn source_guard(frame: &Frame) -> Guard {
+fn source_guard(frame: &Frame, owner: Option<Typ>, copy_pattern: bool) -> Guard {
     let context = Rc::new(Context {
         id: next_id(),
         implementation: None,
         trait_declaration: None,
         declaring: frame.clone(),
-        owner: None,
+        owner,
         allow_parameters: true,
+        copy_pattern,
         associated: RefCell::new(HashSet::new()),
     });
     Guard(CONTEXT.with(|state| state.replace(Some(context))))
@@ -463,20 +482,28 @@ fn source_guard(frame: &Frame) -> Guard {
 /// Bare callable aliases require source identities even in an ordinary alias query.
 /// Preserve an existing trait/source context and the caller's query/recursion state.
 pub(super) fn ensure_source_context(frame: &Frame) -> Option<Guard> {
-    (!active()).then(|| source_guard(frame))
+    (!active()).then(|| source_guard(frame, None, false))
 }
 /// General source query; never reconstruct source identity from map_type output.
 pub(super) fn source_type(source: &syn::Type, frame: &Frame) -> Result<Typ, Failure> {
-    let _context = source_guard(frame);
+    let _context = source_guard(frame, None, false);
     let _query = generic_aliases::query()?;
     exact(rhs_type(source, frame, &mut HashSet::new())?)
+}
+pub(in crate::compiler::rust_front) fn copy_pattern(source: &syn::Type) -> Result<Typ, Failure> {
+    let frame = current().ok_or_else(|| unsupported("missing Copy declaration scope"))?;
+    let _context = source_guard(&frame, None, true);
+    let _query = generic_aliases::query()?;
+    exact(rhs_type(source, &frame, &mut HashSet::new())?)
 }
 /// Function items share the same source child collector as bare function types.
 pub(super) fn declaration(
     signature: &syn::Signature,
     frame: &Frame,
+    owner: Option<&syn::Type>,
 ) -> Result<crate::core_ir::rust_callables::Signature, Failure> {
-    let _context = source_guard(frame);
+    let owner = owner.map(|ty| source_type(ty, frame)).transpose()?;
+    let _context = source_guard(frame, owner, false);
     let _query = generic_aliases::query()?;
     if signature.inputs.iter().any(|input| match input {
         syn::FnArg::Typed(input) => attrs_presence(&input.attrs) != Presence::Active,
@@ -532,7 +559,7 @@ mod standalone_source_tests {
         let frame = Frame::root(Catalog::new(&file));
         let function: syn::ItemFn =
             syn::parse_str("fn value(input:i64)->Result<i64,Error>{unreachable!()}").unwrap();
-        let item = declaration(&function.sig, &frame).unwrap();
+        let item = declaration(&function.sig, &frame, None).unwrap();
         assert_eq!(
             crate::core_ir::rust_callables::typ(item),
             source_type(

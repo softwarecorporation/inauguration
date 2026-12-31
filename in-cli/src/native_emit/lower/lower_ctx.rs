@@ -489,8 +489,9 @@ pub(crate) struct LoopBranches {
 }
 
 pub(crate) struct LowerCtx<'a> {
-    /// Parameter name → stack offset (params fully spilled, no register residency)
+    /// Logical word offsets also identify register-resident parameters and locals.
     pub(crate) params: HashMap<String, u32>,
+    register_words: bool,
     pub(crate) receiver_pointers: HashMap<String, u32>,
     pub(crate) param_types: HashMap<String, Typ>,
     pub(crate) param_stores: Vec<(u8, u32)>,
@@ -749,6 +750,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Self, String> {
         let mut ctx = Self {
             params: HashMap::new(),
+            register_words: false,
             receiver_pointers: HashMap::new(),
             param_types: HashMap::new(),
             param_stores: Vec::new(),
@@ -1120,9 +1122,9 @@ impl<'a> LowerCtx<'a> {
         if let Some(typ) = &resolved {
             super::lower_util::ensure_unit_sequence_layout(typ)?;
         }
-        if let Some(Typ::Array(elem)) = resolved.as_ref() {
-            ensure_native_array_element(elem, fn_name, "local")?;
-            let record = super::lower_util::record_array_fields(elem, self.structs)?;
+        if let Some(Typ::Array(elem)) = resolved.as_ref().map(Typ::canonical) {
+            ensure_native_array_element(&elem, fn_name, "local")?;
+            let record = super::lower_util::record_array_fields(&elem, self.structs)?;
 
             // Local aliases share inline array metadata rather than pretending
             // an inline array is a returned pointer/length pair.
@@ -1164,7 +1166,7 @@ impl<'a> LowerCtx<'a> {
             let mut offsets = Vec::with_capacity(items.len());
             for item in items {
                 if let Some(item_ty) = expr_type(item)
-                    && !array_item_matches(elem, &item_ty)
+                    && !array_item_matches(&elem, &item_ty)
                 {
                     return Err(format!(
                         "native-lower: array item type mismatch in `{fn_name}`"
@@ -1427,6 +1429,74 @@ impl<'a> LowerCtx<'a> {
             .or_else(|| self.scalar_types.get(name))
             .or_else(|| self.global_types.get(name))
             .cloned()
+    }
+
+    /// Integer expressions use x0–x4 for operands and quotient scratch. Only
+    /// keep words in caller-saved x9–x15 when the whole function is a leaf
+    /// and no expression can take a slot's address or require a runtime call.
+    pub(super) fn plan_loop_registers(&mut self, body: &[Stmt]) {
+        fn word(ctx: &LowerCtx<'_>, expr: &Expr) -> bool {
+            match expr {
+                Expr::IntLit(_) | Expr::BoolLit(_) => true,
+                Expr::Ident(name) => ctx.params.contains_key(name) || ctx.locals.contains_key(name),
+                Expr::Binary { lhs, rhs, .. } => word(ctx, lhs) && word(ctx, rhs),
+                _ => false,
+            }
+        }
+        fn block(ctx: &LowerCtx<'_>, body: &[Stmt]) -> bool {
+            body.iter().all(|stmt| match stmt {
+                Stmt::Let(_, _, value) | Stmt::Return(Some(value)) => word(ctx, value),
+                Stmt::Assign(name, value) => {
+                    (ctx.params.contains_key(name) || ctx.locals.contains_key(name))
+                        && word(ctx, value)
+                }
+                // Rust compound assignments evaluate the RHS in a scoped block.
+                Stmt::Expr(Expr::Block { body, result }) => {
+                    matches!(result.as_deref(), None | Some(Expr::UnitLit)) && block(ctx, body)
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => word(ctx, cond) && block(ctx, then_body) && block(ctx, else_body),
+                Stmt::Loop {
+                    kind: LoopKind::While | LoopKind::Infinite,
+                    cond,
+                    body,
+                } => cond.as_ref().is_none_or(|expr| word(ctx, expr)) && block(ctx, body),
+                Stmt::Break | Stmt::Continue => true,
+                _ => false,
+            })
+        }
+        self.register_words = body.iter().any(|stmt| matches!(stmt, Stmt::Loop { .. }))
+            && self.stack_size <= 7 * 8
+            && matches!(self.ret_typ, Typ::Int | Typ::Bool)
+            && self
+                .locals
+                .values()
+                .all(|slot| matches!(slot, LocalSlot::Scalar(_)))
+            && self
+                .param_types
+                .values()
+                .chain(self.scalar_types.values())
+                .all(|typ| matches!(typ, Typ::Int | Typ::Bool))
+            && block(self, body);
+    }
+
+    pub(super) fn load_word(&self, rd: u8, offset: u32) -> u32 {
+        if self.register_words {
+            aarch64::mov_reg64(rd, 9 + (offset / 8) as u8)
+        } else {
+            aarch64::ldr64(rd, aarch64::REG_SP, offset)
+        }
+    }
+
+    pub(super) fn store_word(&self, src: u8, offset: u32) -> u32 {
+        if self.register_words {
+            aarch64::mov_reg64(9 + (offset / 8) as u8, src)
+        } else {
+            aarch64::str64(src, aarch64::REG_SP, offset)
+        }
     }
 
     pub(crate) fn string_id(&self, value: &str) -> Result<i64, String> {

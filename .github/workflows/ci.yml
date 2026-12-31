@@ -22,9 +22,12 @@ jobs:
           persist-credentials: false
       - name: Test backend differential oracle
         run: bash scripts/test-backend-differential.sh
+      - name: Test native target gates
+        run: bash scripts/test-native-target-gates.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: x86_64-unknown-none
       - name: Format
         run: cargo fmt --check
         working-directory: in-cli
@@ -36,8 +39,12 @@ jobs:
         working-directory: in-cli
       - name: Link and execute native ELF objects
         run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-native-linkable-objects.sh
+      - name: Link a crate of Rust into a native package
+        run: PATH="$PWD/in-cli/target/debug:$PATH" bash scripts/check-rust-package.sh --online
       - name: Install boot test tools
         run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86
+      - name: Boot Rust and C++ package dependencies
+        run: IN_BIN="$PWD/in-cli/target/debug/in" bash scripts/check-boot-package.sh
       - name: Render the Inuit fixture through the hosted JIT
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/in-cli/target
@@ -101,6 +108,15 @@ jobs:
         run: ./scripts/check-icore-sample.sh
       - name: in build (Swift sample)
         run: ./scripts/check-native-subset-sample.sh
+      - name: Link a crate of Rust into a native package
+        run: PATH="$PWD/in-cli/target/release:$PATH" bash scripts/check-rust-package.sh
+      - name: Compare native Inuit output with inuit render
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pixels"
+          "$RUNNER_TEMP/pixels/bin/python" -m pip install Pillow==12.1.1
+          PATH="$RUNNER_TEMP/pixels/bin:$PATH" bash scripts/check-rust-package-inuit.sh
+      - name: Rebuild the native .in compiler and compare generations
+        run: bash scripts/check-native-bootstrap.sh
 
   jit-conformance:
     name: JIT conformance
@@ -147,6 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install rust-src
@@ -156,6 +173,27 @@ jobs:
         working-directory: in-cli
       - name: Add to PATH
         run: echo "$PWD/in-cli/target/release" >> "$GITHUB_PATH"
+      - name: Check language matrix exit status
+        run: bash scripts/test-self-hosted-language-matrix.sh
+      - name: Prevent new known matrix failures
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          baseline=scripts/self-hosted-language-matrix-known-failures.txt
+          base="refs/remotes/origin/$BASE_REF"
+          git rev-parse --verify "$base"
+          if git cat-file -e "$base:$baseline" 2>/dev/null; then
+            added=$(comm -13 <(git show "$base:$baseline" | LC_ALL=C sort) <(LC_ALL=C sort "$baseline"))
+            if [ -n "$added" ]; then
+              printf 'New known matrix failures are not allowed:\n%s\n' "$added" >&2
+              exit 1
+            fi
+          fi
+      - name: Run self-hosted language matrix
+        env:
+          IN_MATRIX_KNOWN_FAILURES: scripts/self-hosted-language-matrix-known-failures.txt
+        run: bash scripts/check-self-hosted-language-matrix.sh
       - name: Self-host compile
         run: |
           IN=./in-cli/target/release/in

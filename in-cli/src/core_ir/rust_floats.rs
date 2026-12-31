@@ -17,6 +17,12 @@ pub(crate) enum Kind {
     F32,
     F64,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Method {
+    ToBits,
+    FromBits,
+    Round,
+}
 impl Kind {
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
@@ -29,6 +35,14 @@ impl Kind {
         match self {
             Self::F32 => "f32",
             Self::F64 => "f64",
+        }
+    }
+    pub(crate) fn method(self, name: &str) -> Option<Method> {
+        match name {
+            "to_bits" => Some(Method::ToBits),
+            "from_bits" => Some(Method::FromBits),
+            "round" if self == Self::F64 => Some(Method::Round),
+            _ => None,
         }
     }
 }
@@ -121,18 +135,14 @@ pub(crate) fn from_bits_kind(op: &str) -> Option<Kind> {
         _ => None,
     }
 }
-pub(crate) fn bit_method(name: &str) -> Option<(Kind, bool)> {
+pub(crate) fn associated_method(name: &str) -> Option<(Kind, Method)> {
     let (owner, method) = name.rsplit_once("::")?;
     let kind = match owner {
         F32 => Kind::F32,
         F64 => Kind::F64,
         _ => return None,
     };
-    match method {
-        "to_bits" => Some((kind, true)),
-        "from_bits" => Some((kind, false)),
-        _ => None,
-    }
+    Some((kind, kind.method(method)?))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LiteralInfo<'a> {

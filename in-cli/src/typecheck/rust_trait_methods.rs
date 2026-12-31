@@ -62,6 +62,31 @@ pub(super) fn bind_templates(module: &mut UnifiedModule) {
     }
 }
 
+/// Look up the receiver itself, then its shared and mutable borrows, before
+/// repeating that order at the next dereference. Viability comes after lookup.
+pub(super) fn receiver_rank(receiver: &Typ, parameter: &Typ) -> Option<usize> {
+    let borrow = match parameter {
+        Typ::Named(name) => rust_references::decode(name),
+        _ => None,
+    };
+    let mut current = std::borrow::Cow::Borrowed(receiver);
+    for depth in 0.. {
+        if rust_references::same_source_type(parameter, &current) {
+            return Some(3 * depth);
+        }
+        if let Some(parameter) = &borrow
+            && rust_references::same_source_type(&parameter.referent, &current)
+        {
+            return Some(3 * depth + 1 + usize::from(parameter.mutable));
+        }
+        let Typ::Named(name) = current.as_ref() else {
+            return None;
+        };
+        current = std::borrow::Cow::Owned(rust_references::decode(name)?.referent);
+    }
+    None
+}
+
 pub(super) fn bind_call(
     expression: &mut Expr,
     arguments: Option<&[Option<Typ>]>,
@@ -74,7 +99,7 @@ pub(super) fn bind_call(
     let Expr::Ident(name) = callee.as_ref() else {
         return None;
     };
-    let name = name.strip_prefix(crate::core_ir::METHOD_PREFIX)?;
+    let name = crate::core_ir::receiver_name(name)?;
     let arguments = arguments?;
     let receiver = arguments.first()?.as_ref()?;
     let reference = match receiver {
@@ -97,7 +122,7 @@ pub(super) fn bind_call(
                 .filter(|method| method.name == name)
                 .map(|method| (&bound.receiver, method))
         });
-    let mut selected: Option<(u8, &Typ, &rust_generics::TraitMethod)> = None;
+    let mut selected: Option<(usize, &Typ, &rust_generics::TraitMethod)> = None;
     let mut ambiguous = false;
     for (owner, method) in candidates {
         let Some(parameter) = &method.receiver else {
@@ -107,26 +132,7 @@ pub(super) fn bind_call(
             **callee = Expr::Ident(failure.symbol());
             return Some(failure.typ());
         };
-        let parameter_reference = match parameter {
-            Typ::Named(name) => rust_references::decode(name),
-            _ => None,
-        };
-        // Search the actual receiver, its shared/mutable borrows, then its
-        // referent and that referent's borrows. Invocation constraints cannot
-        // remove a higher-priority or ambiguous lookup candidate.
-        let priority = if rust_references::same_source_type(parameter, receiver) {
-            0
-        } else if let Some(parameter) = &parameter_reference
-            && rust_references::same_source_type(&parameter.referent, receiver)
-        {
-            1 + u8::from(parameter.mutable)
-        } else if reference.as_ref().is_some_and(|reference| {
-            rust_references::same_source_type(parameter, &reference.referent)
-        }) {
-            3
-        } else {
-            4 + u8::from(parameter_reference.is_some_and(|parameter| parameter.mutable))
-        };
+        let priority = receiver_rank(receiver, parameter).unwrap_or(usize::MAX);
         match selected {
             Some((best, _, _)) if priority > best => {}
             Some((best, _, _)) if priority == best => ambiguous = true,

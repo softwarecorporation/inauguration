@@ -743,15 +743,7 @@ pub fn lower_boot_image_with_data_base(
             Vec::new(),
         )
     } else {
-        let is_32bit = triple.starts_with("i386-") || triple.starts_with("i686-");
-        crate::native_emit::x86_64::set_32bit(is_32bit);
-        let result = crate::native_emit::x86_64_lower::lower_module_with_bases_layout(
-            module,
-            entry,
-            0x101100,
-            data_base,
-            crate::native_emit::x86_64_lower::X86StringLayout::Cstring,
-        )?;
+        let result = lower_x86_boot_module(module, entry, triple, data_base)?;
         result.require_resolved_imports()?;
         // References and payload pointers are already fixed to data_base by
         // the lowerer. The boot packager must load this data at that address.
@@ -759,6 +751,25 @@ pub fn lower_boot_image_with_data_base(
     };
     let mir_module = MirModule::new();
     Ok((mir_module, code, exports, data))
+}
+
+/// Preserve relocation records until the boot packager either rejects imports
+/// (plain images) or resolves them against the declared libraries (packages).
+pub fn lower_x86_boot_module(
+    module: &UnifiedModule,
+    entry: &str,
+    triple: &str,
+    data_base: u64,
+) -> Result<crate::native_emit::x86_64_lower::X86_64CompileResult, String> {
+    let is_32bit = triple.starts_with("i386-") || triple.starts_with("i686-");
+    crate::native_emit::x86_64::set_32bit(is_32bit);
+    crate::native_emit::x86_64_lower::lower_module_with_bases_layout(
+        module,
+        entry,
+        0x101100,
+        data_base,
+        crate::native_emit::x86_64_lower::X86StringLayout::Cstring,
+    )
 }
 
 #[cfg(test)]

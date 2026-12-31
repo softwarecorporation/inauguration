@@ -3,7 +3,8 @@ use super::Typ;
 const PREFIX: &str = "#rust-associated-type-proof:";
 const STEM: &str = "#rust-associated-type-proof";
 const LEGACY: &str = "#unsupported-rust-associated-type";
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The smallest failure wins: invalid before unsupported, then lexical message order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ResolutionFailure {
     Invalid(String),
     Unsupported(String),
@@ -13,11 +14,13 @@ impl ResolutionFailure {
         Typ::Named(self.symbol())
     }
     pub(crate) fn symbol(&self) -> String {
-        let (kind, message) = match self {
-            Self::Invalid(message) => ("invalid:", message),
-            Self::Unsupported(message) => ("unsupported:", message),
-        };
-        format!("{PREFIX}{kind}{message}")
+        match self {
+            Self::Invalid(message) => format!("{PREFIX}invalid:{message}"),
+            Self::Unsupported(message) => Self::unsupported_symbol(message),
+        }
+    }
+    pub(crate) fn unsupported_symbol(message: &str) -> String {
+        format!("{PREFIX}unsupported:{message}")
     }
     pub(crate) fn is_invalid(&self) -> bool {
         matches!(self, Self::Invalid(_))
@@ -60,15 +63,7 @@ pub(crate) fn prefer_failure(
 ) -> Option<ResolutionFailure> {
     match (left, right) {
         (None, value) | (value, None) => value,
-        (Some(left), Some(right)) => {
-            if right.is_invalid() && !left.is_invalid()
-                || right.is_invalid() == left.is_invalid() && right.message() < left.message()
-            {
-                Some(right)
-            } else {
-                Some(left)
-            }
-        }
+        (Some(left), Some(right)) => Some(left.min(right)),
     }
 }
 
@@ -205,13 +200,20 @@ pub(crate) fn metadata_present(decls: &[super::Decl], mode: MetadataKind) -> boo
         match value {
             Expr::Ident(name)
                 if mode == MetadataKind::RustFloats
-                    && super::rust_floats::bit_method(name).is_some() =>
+                    && super::rust_floats::associated_method(name).is_some() =>
             {
                 return true;
             }
             Expr::Unary { op, .. }
                 if mode == MetadataKind::RustFloats
                     && super::rust_floats::inferred_type(op).is_some() =>
+            {
+                return true;
+            }
+            Expr::Ident(name)
+                if mode == MetadataKind::RustFixedArrays
+                    && (super::rust_arrays::is_byte_copy(name)
+                        || super::receiver_name(name) == Some("to_le_bytes")) =>
             {
                 return true;
             }

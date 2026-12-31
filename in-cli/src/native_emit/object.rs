@@ -41,12 +41,13 @@ pub struct NativeObjectArtifact {
 }
 
 pub fn emit_native_object(request: &NativeObjectRequest<'_>) -> Option<NativeObjectArtifact> {
-    try_emit_native_object(request).ok().flatten()
+    try_emit_native_object(request, false).ok().flatten()
 }
 
 /// Distinguish unsupported target selection from a selected backend's failure.
 pub(crate) fn try_emit_native_object(
     request: &NativeObjectRequest<'_>,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     struct WidthGuard(bool);
     impl Drop for WidthGuard {
@@ -56,7 +57,9 @@ pub(crate) fn try_emit_native_object(
     }
     let _width = WidthGuard(crate::native_emit::x86_64::is_32bit());
     match (request.target_triple, request.linkage) {
-        (ELF_LINUX_TRIPLE, NativeLinkage::StaticLib) => emit_x86_64_elf_object(request),
+        (ELF_LINUX_TRIPLE, NativeLinkage::StaticLib) => {
+            emit_x86_64_elf_object(request, package_program)
+        }
         (ELF_LINUX_TRIPLE, NativeLinkage::Executable) => {
             emit_x86_64_elf_executable(request).map(Some)
         }
@@ -112,7 +115,7 @@ fn emit_thumbv8m_freestanding_object(
         runtime_level: "freestanding-none",
         reason_code: "native-thumbv8m-main-none-eabi-freestanding",
         reason: "inauguration owns ELF32 Thumb-2 freestanding object emission with real Core IR lowering for the owned scalar subset on thumbv8m.main-none-eabi",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     })
 }
 
@@ -130,7 +133,7 @@ fn emit_x86_64_pe_executable(request: &NativeObjectRequest<'_>) -> NativeObjectA
     }
 }
 
-fn x86_object_bytes(
+pub(crate) fn x86_object_bytes(
     result: &crate::native_emit::x86_64_lower::X86_64CompileResult,
     exports: &[(String, u32)],
     is_64: bool,
@@ -171,18 +174,21 @@ fn x86_object_bytes(
 
 fn emit_x86_64_elf_object(
     request: &NativeObjectRequest<'_>,
+    package_program: bool,
 ) -> Result<Option<NativeObjectArtifact>, String> {
     crate::native_emit::x86_64::set_32bit(false);
     let result = lower_native_module(request.module, request.entry)?;
-    // A program links a library by the names of its functions, so every
-    // function is exported, as the other writers of static libraries do.
-    // A program has a `main` of its own, and the linker refuses a second.
-    let exports: Vec<(String, u32)> = result
-        .exports
-        .iter()
-        .filter(|(name, _)| name != "main")
-        .cloned()
-        .collect();
+    // A library leaves main to its caller. The program object is that caller.
+    let exports = if package_program {
+        vec![(request.entry.to_string(), result.entry_offset)]
+    } else {
+        result
+            .exports
+            .iter()
+            .filter(|(name, _)| name != "main")
+            .cloned()
+            .collect()
+    };
     let bytes = x86_object_bytes(&result, &exports, true)?;
     Ok(Some(NativeObjectArtifact {
         bytes,
@@ -191,7 +197,10 @@ fn emit_x86_64_elf_object(
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration lowers x86_64 ELF objects with writable data, section-relative absolute references and external call relocations",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            exports.iter().map(|(name, _)| name.as_str()),
+        )),
     }))
 }
 
@@ -254,7 +263,7 @@ fn emit_aarch64_elf_object(
             NATIVE_OBJECT_SUBSET
         },
         reason: "inauguration emits ELF64 AArch64 relocatable objects with real Core IR function bodies and every function exported",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     }))
 }
 
@@ -301,7 +310,7 @@ fn emit_arm32_elf_object(request: &NativeObjectRequest<'_>) -> Option<NativeObje
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration owns ELF32 ARM relocatable object emission for const-evaluable scalar entry functions on this target",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(request, elf_exports(&object))),
     })
 }
 
@@ -355,9 +364,26 @@ fn emit_aarch64_macho_archive(
         runtime_level: "none",
         reason_code: NATIVE_OBJECT_SUBSET,
         reason: "inauguration emits Mach-O static archives containing real AArch64 Core IR function bodies and external call relocations",
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            image.exports.iter().map(|e| e.name.as_str()),
+        )),
     }))
 }
+
+pub(crate) struct NativeArtifactStatus {
+    pub backend_level: &'static str,
+    pub runtime_level: &'static str,
+    pub reason_code: &'static str,
+    pub reason: &'static str,
+}
+
+pub(crate) const X86_64_LINUX_EXECUTABLE: NativeArtifactStatus = NativeArtifactStatus {
+    backend_level: "owned-native-subset-x86_64",
+    runtime_level: "linux-syscall-exit",
+    reason_code: "native-x86_64-linux-exit-subset",
+    reason: "inauguration lowers x86_64 Linux executable bodies with writable data, error storage and owned runtime imports",
+};
 
 fn emit_x86_64_elf_executable(
     request: &NativeObjectRequest<'_>,
@@ -366,10 +392,10 @@ fn emit_x86_64_elf_executable(
     Ok(NativeObjectArtifact {
         bytes,
         artifact_kind: "elf-executable",
-        backend_level: "owned-native-subset-x86_64",
-        runtime_level: "linux-syscall-exit",
-        reason_code: "native-x86_64-linux-exit-subset",
-        reason: "inauguration lowers x86_64 Linux executable bodies with writable data, error storage and owned runtime imports",
+        backend_level: X86_64_LINUX_EXECUTABLE.backend_level,
+        runtime_level: X86_64_LINUX_EXECUTABLE.runtime_level,
+        reason_code: X86_64_LINUX_EXECUTABLE.reason_code,
+        reason: X86_64_LINUX_EXECUTABLE.reason,
         abi_manifest: None,
     })
 }
@@ -404,7 +430,10 @@ fn emit_x86_64_freestanding_object(
         } else {
             "inauguration owns ELF64 x86_64 relocatable function bodies, writable data and code/data relocations"
         },
-        abi_manifest: Some(object_abi_manifest(request)),
+        abi_manifest: Some(object_abi_manifest(
+            request,
+            result.exports.iter().map(|(name, _)| name.as_str()),
+        )),
     }))
 }
 
@@ -432,7 +461,15 @@ fn emit_wasm32_module(request: &NativeObjectRequest<'_>) -> Option<NativeObjectA
     })
 }
 
-fn object_abi_manifest(request: &NativeObjectRequest<'_>) -> String {
+fn elf_exports(object: &ElfObject) -> impl Iterator<Item = &str> {
+    std::iter::once(object.export_name.as_str())
+        .chain(object.exports.iter().map(|(name, _)| name.as_str()))
+}
+
+fn object_abi_manifest<'a>(
+    request: &NativeObjectRequest<'_>,
+    exports: impl IntoIterator<Item = &'a str>,
+) -> String {
     boundary_emit::emit_abi_manifest_with_package(
         &BoundaryModule {
             abi_version: IN_ABI_VERSION,
@@ -441,7 +478,7 @@ fn object_abi_manifest(request: &NativeObjectRequest<'_>) -> String {
                 .effective_module_id(request.module_id)
                 .to_string(),
             layouts: Vec::new(),
-            symbols: Vec::new(),
+            symbols: crate::native_emit::lower::boundary_symbols(request.module, exports),
             allocators: Vec::new(),
             layout_hash: String::new(),
         }
@@ -565,7 +602,10 @@ mod tests {
 
     #[test]
     fn dispatches_x86_64_staticlib_object() {
-        let module = scalar_answer_module();
+        let module = crate::in_lang_parse::parse_in_source(
+            "fn answer() -> Int { return 42; }\nfn main() -> Int { return answer(); }",
+        )
+        .unwrap();
         let request = NativeObjectRequest {
             target_triple: ELF_LINUX_TRIPLE,
             linkage: NativeLinkage::StaticLib,
@@ -586,7 +626,9 @@ mod tests {
                 .windows(8)
                 .any(|w| w == [0x48, 0xB8, 42, 0, 0, 0, 0, 0])
         );
-        assert!(artifact.abi_manifest.is_some());
+        let abi: BoundaryModule = serde_json::from_str(&artifact.abi_manifest.unwrap()).unwrap();
+        assert_eq!(abi.layout_hash, abi.compute_layout_hash());
+        assert!(matches!(abi.symbols.as_slice(), [symbol] if symbol.name == "answer"));
     }
 
     #[test]
@@ -1093,7 +1135,7 @@ mod detailed_object_failure_tests {
                 module_id: "diagnostics",
                 base: None,
             };
-            let error = match try_emit_native_object(&request) {
+            let error = match try_emit_native_object(&request, false) {
                 Err(error) => error,
                 _ => panic!("selected backend must retain its Float ABI failure"),
             };
@@ -1124,7 +1166,7 @@ mod detailed_object_failure_tests {
                 module_id: "diagnostics",
                 base: None,
             };
-            let artifact = try_emit_native_object(&request).unwrap();
+            let artifact = try_emit_native_object(&request, false).unwrap();
             assert_eq!(artifact.is_some(), supported, "{target}");
             if let Some(artifact) = artifact {
                 assert_eq!(&artifact.bytes[..4], b"\x7fELF");

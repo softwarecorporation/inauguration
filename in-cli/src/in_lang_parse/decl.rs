@@ -1,6 +1,6 @@
 use super::stmt::parse_function_body;
 use super::surface::InExternBinding;
-use super::types::{parse_fn_header, parse_in_type};
+use super::types::{HumanHeader, parse_fn_header, parse_in_type, parse_signature};
 use super::util::*;
 use crate::core_ir::{
     ComponentCapability, ComponentExport, ComponentImport, Decl, MethodSig, Stmt, Typ, Visibility,
@@ -343,13 +343,22 @@ pub(crate) fn parse_fn_block(
     block: &str,
     fn_line: u32,
 ) -> Result<(String, Vec<(String, Typ)>, Typ, Vec<Stmt>), String> {
+    parse_definition(block, fn_line, None)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn parse_definition(
+    block: &str,
+    fn_line: u32,
+    human: Option<&mut HumanHeader>,
+) -> Result<(String, Vec<(String, Typ)>, Typ, Vec<Stmt>), String> {
     let t = trim(block);
     let rest = t
         .strip_prefix("fn ")
         .ok_or_else(|| format!(".in at line {fn_line}: expected `fn`"))?;
     if let Some(brace_idx) = find_fn_body_open_brace(rest) {
         let header = trim(&rest[..brace_idx]);
-        let (name, params, ret) = parse_fn_header(header)?;
+        let (name, params, ret) = parse_signature(header, human)?;
         let body_inner = brace_content_after_open(rest, brace_idx)
             .ok_or_else(|| format!(".in at line {fn_line}: unclosed `{{` in function body"))?;
         let mut body =

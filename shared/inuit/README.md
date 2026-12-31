@@ -191,6 +191,20 @@ Retry the call. Each size is a lower bound, so a later allocation may need more.
 | 4 | A buffer was too small (`NO_ROOM`) |
 | 5 | The font could not be read |
 
+## A package that depends on the crate
+
+A program in a package with an `inauguration.package` can depend on `inuit-abi`
+as a crate of Rust. `in build` has Cargo fetch the crate at the revision the
+package pins, compile it, and link it with the program. That route needs no
+feature of `in` and no archive built by hand, and it is not limited to Inuit:
+[Rust crates in native packages](../../docs/in-language.md#rust-crates-in-native-packages)
+describes it. The fixture `fixtures/rust-package` draws a field survey
+this way.
+
+The package links `inuit-abi` into the program itself. The CLI's `inuit`
+feature enables the hosted JIT bindings. The `in inuit` command is available
+with or without that feature, as described below.
+
 ## The command and the plugin
 
 The command-line tool has a command for Inuit:

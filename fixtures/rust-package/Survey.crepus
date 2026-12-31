@@ -1,0 +1,28 @@
+div w-full h-full bg-[#132d34] p-5 gap-5
+  div w-full gap-1
+    span text-[13px] text-[#8bd3bf]
+      "{linkStatus}"
+    span text-[32px] text-[#fff5dd]
+      "{title}"
+    span text-[16px] text-[#cadede]
+      "{subtitle}"
+  div w-full bg-[#f6efdb] p-4 gap-3
+    span text-[19px] text-[#184348]
+      "{itemsTitle}"
+    for sample in {items}
+      hstack w-full gap-4
+        span text-[24px] text-[#ae4b28]
+          "{sample.id}"
+        div gap-1
+          span text-[17px] text-[#132d34]
+            "{sample.label}"
+          span text-[13px] text-[#426563]
+            "{sample.tag}"
+  span text-[20px] text-[#fff5dd]
+    "Transmitted readings"
+  for packet in {log}
+    div w-full p-3 gap-1 bg-[#21454c]
+      span text-[14px] text-[#8bd3bf]
+        "{packet.caption}"
+      span text-[16px] text-[#ffffff]
+        "{packet.json}"

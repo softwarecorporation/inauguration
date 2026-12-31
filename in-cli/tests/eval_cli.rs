@@ -4,6 +4,292 @@
 ))]
 
 use std::process::Command;
+
+#[test]
+fn invalid_source_utf8_seed_build_reports_path_and_byte() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-seed-utf8-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("seed.in");
+    let out = root.join("program");
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_in"))
+            .env_remove("IN_PARSER")
+            .args(["build", "--path"])
+            .arg(&path)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    fs::write(&path, b"// \xce\xbb\xff").unwrap();
+    let invalid = build();
+    assert!(!invalid.status.success() && !out.exists());
+    let error = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        error.contains(path.to_str().unwrap()) && error.contains("byte 5: invalid UTF-8"),
+        "{invalid:?}"
+    );
+    fs::write(&path, "// λ界\nfn main() -> Int { return 42; }").unwrap();
+    let valid = build();
+    assert!(valid.status.success(), "{valid:?}");
+    assert_eq!(Command::new(&out).status().unwrap().code(), Some(42));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn human_and_canonical_sources_share_imports_types_and_results() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-human-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .env_remove("IN_PARSER")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(
+        root.join("typed.in"),
+        "fn add(a: Int, b: Int) -> Int { return a + b; }",
+    )
+    .unwrap();
+    for (human, signature, expected) in [
+        (
+            include_str!("../../apps/in-sample/add.in"),
+            "fn add(a: Int, b: Int) -> Int",
+            5,
+        ),
+        (
+            "add(a,b):\n  return a + b\nmain:\n  let total = if (add(7, 3.5) - 1) * 4 / 2 == 19.0 { 42 } else { 0 }\n  return total",
+            "fn add(a: Int, b: Float) -> Float",
+            42,
+        ),
+        (
+            "import \"./typed.in\"\nmain:\n  let total = add(13, 29)\n  return total",
+            "import \"./typed.in\";",
+            42,
+        ),
+    ] {
+        fs::write(root.join("human.in"), human).unwrap();
+        let output = run(&["canonicalize", "--path", "human.in"]);
+        assert!(output.status.success(), "{output:?}");
+        let agent = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            agent.contains(signature)
+                && agent.contains("let total: Int")
+                && agent.contains("fn main() -> Int"),
+            "{agent}"
+        );
+        assert_eq!(agent.contains("fn add("), !human.starts_with("import"));
+        fs::write(root.join("agent.in"), agent).unwrap();
+        let check = run(&["canonicalize", "--path", "agent.in", "--check"]);
+        assert!(check.status.success(), "{check:?}");
+        for path in ["human.in", "agent.in"] {
+            let jit = run(&[
+                "compile",
+                "--path",
+                path,
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ]);
+            assert!(jit.status.success(), "{jit:?}");
+            let report: serde_json::Value = serde_json::from_slice(&jit.stdout).unwrap();
+            assert_eq!(report["execution_started"], true, "{report}");
+            assert_eq!(report["eval_result"]["Int"], expected, "{report}");
+            let build = run(&["build", "--path", path, "--out", "program"]);
+            assert!(build.status.success(), "{build:?}");
+            assert_eq!(
+                Command::new(root.join("program")).status().unwrap().code(),
+                Some(expected)
+            );
+            fs::remove_file(root.join("program")).unwrap();
+        }
+    }
+    fs::write(
+        root.join("human.in"),
+        "import \"./typed.in\"\nmain:\n  let result: Int = add(true, 2)\n  return result",
+    )
+    .unwrap();
+    let refused = run(&["canonicalize", "--path", "human.in"]);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("argument 1 of `add`"),
+        "{refused:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn indexed_float_bits_emit_linkable_words_and_report_invalid_input() {
+    let root = std::env::temp_dir().join(format!("in-word-bits-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("probe.in"),
+        "fn probe(q: Int) -> f32 { return f32_from_bits(q[0]); }
+         fn second(q: Int) -> f32 { return f32_from_bits(q[1]); }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("invalid.in"),
+        "fn probe(q: Int) -> f32 { return f32_from_bits(q > 0); }",
+    )
+    .unwrap();
+    for (target, artifact, magic) in [
+        ("aarch64-apple-darwin", "probe.a", b"!<arch>\n".as_slice()),
+        ("x86_64-unknown-none", "probe.o", b"\x7fELF".as_slice()),
+    ] {
+        let compile = |source: &str, out: &str| {
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .current_dir(&root)
+                .args([
+                    "compile",
+                    "--path",
+                    source,
+                    "--target",
+                    "native",
+                    "--target-triple",
+                    target,
+                    "--linkage",
+                    "static-lib",
+                    "--profile",
+                    "lean",
+                    "--out",
+                    out,
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["success"], output.status.success(), "{output:?}");
+            report
+        };
+        let report = compile("probe.in", artifact);
+        assert_eq!(report["success"], true, "{report}");
+        assert!(
+            std::fs::read(root.join(artifact))
+                .unwrap()
+                .starts_with(magic)
+        );
+        let refused = compile("invalid.in", "invalid.out");
+        assert_eq!(refused["reason_code"], "verify-type-mismatch", "{refused}");
+        assert_eq!(refused["success"], false);
+        assert!(!root.join("invalid.out").exists());
+    }
+    // The guest returns software doubles in integer registers. Apple uses C floats.
+    std::fs::write(
+        root.join("caller.c"),
+        r#"
+        #ifdef __APPLE__
+        typedef float result;
+        #else
+        typedef unsigned long result;
+        #endif
+        extern result probe(long *), second(long *);
+        int main(void) {
+            long words[] = {0x404000003f800000L, 0x40800000c0200000L};
+            #ifdef __APPLE__
+            return probe(words) != 1.0f || second(words) != -2.5f;
+            #else
+            return probe(words) != 0x3ff0000000000000UL || second(words) != 0xc004000000000000UL;
+            #endif
+        }
+    "#,
+    )
+    .unwrap();
+    let input = if cfg!(target_os = "macos") {
+        "probe.a"
+    } else {
+        "probe.o"
+    };
+    assert!(
+        Command::new("cc")
+            .current_dir(&root)
+            .args(["caller.c", input, "-o", "caller"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(root.join("caller"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn selected_conformance_recovers_from_rejected_edits_without_stale_success() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-recovery-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for dir in ["in-cli", "scripts", "conformance"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("in-cli/Cargo.toml"), "").unwrap();
+    fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/run-conformance.sh"),
+        root.join("scripts/run-conformance.sh"),
+    )
+    .unwrap();
+    let fixture = "conformance/main.in";
+    let source = root.join(fixture);
+    let skipped = root.join("conformance/skipped.txt");
+    let program = root.join("program");
+    let run = |args: &[&str], success: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .env("IN_BIN", env!("CARGO_BIN_EXE_in"))
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    let test = ["test", fixture];
+    let build = ["build", "--path", fixture, "--out", "program"];
+    let check = |value| {
+        fs::write(
+            &source,
+            format!("// @expect result: {value}\nfn main() -> Int {{ return {value}; }}"),
+        )
+        .unwrap();
+        let report = run(&test, true);
+        assert!(
+            report.contains(&format!("PASS result: {value}")),
+            "{report}"
+        );
+        assert!(report.contains("TOTAL: 1"));
+        run(&build, true);
+        assert_eq!(Command::new(&program).status().unwrap().code(), Some(value));
+    };
+    check(37);
+    let accepted = fs::read(&program).unwrap();
+    fs::write(
+        &source,
+        "// @expect result: 37\nfn main() -> Int { return 19; }",
+    )
+    .unwrap();
+    let failure = run(&test, false);
+    assert!(failure.contains("expected 37, got Int(19)"), "{failure}");
+    fs::write(&skipped, fixture).unwrap();
+    let empty = run(&test, false);
+    assert!(empty.contains("TOTAL: 0") && empty.contains("No conformance fixtures selected"));
+    fs::remove_file(skipped).unwrap();
+    fs::write(&source, "fn main() -> Int { return 37;").unwrap();
+    assert!(run(&test, false).contains("FAIL parse"));
+    assert!(run(&build, false).contains("incomplete declaration"));
+    assert_eq!(fs::read(&program).unwrap(), accepted);
+    check(73);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn self_host_gate_rejects_ir_only_success() {
     let stamp = std::time::SystemTime::now()
@@ -82,6 +368,45 @@ fn self_host_gate_rejects_ir_only_success() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_in_runs_without_an_external_toolchain() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-standalone-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance");
+    // Both programs must work independently of which operations --emit c supports.
+    for (fixture, expected) in [
+        ("types/float32-arithmetic.in", 7),
+        ("classes/class-array-repeat.in", 42),
+    ] {
+        fs::copy(fixtures.join(fixture), root.join("main.in")).unwrap();
+        let cli = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .current_dir(&root)
+                .env("PATH", &root)
+                .args(args)
+                .args(["--path", "main.in"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{fixture}: {output:?}");
+            output.stdout
+        };
+        let jit = cli(&["compile", "--target", "jit", "--out", "/dev/null", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&jit).unwrap();
+        assert_eq!(report["execution_started"], true, "{fixture}: {report}");
+        assert_eq!(
+            report["eval_result"]["Int"], expected,
+            "{fixture}: {report}"
+        );
+        cli(&["build", "--out", "program"]);
+        let native = root.join("program");
+        let status = Command::new(&native).env("PATH", &root).status().unwrap();
+        assert_eq!(status.code(), Some(expected), "{fixture}");
+        fs::remove_file(native).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn result_channel_captures_void_and_float() {
     let root = std::env::temp_dir().join(format!("in-result-types-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -133,7 +458,6 @@ fn result_channel_captures_void_and_float() {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn result_channel_captures_executed_native_and_jit_values() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -236,7 +560,6 @@ fn result_channel_captures_executed_native_and_jit_values() {
 
 /// Run a command with descriptor 3 captured to `frame`, as the backend
 /// differential does.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn with_result_channel(command: &Command, frame: &std::path::Path) -> std::process::Output {
     let mut shell = Command::new("sh");
     shell.args(["-c", "exec \"$@\" 3>\"$FRAME\"", "sh"]);
@@ -250,7 +573,78 @@ fn with_result_channel(command: &Command, frame: &std::path::Path) -> std::proce
     shell.env("FRAME", frame).output().unwrap()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn rust_option_branches_infer_only_matching_payloads() {
+    let root = std::env::temp_dir().join(format!("in-option-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("main.rs");
+    let native = root.join("native");
+    let frame = root.join("result");
+    let bin = env!("CARGO_BIN_EXE_in");
+    std::fs::write(
+        &source,
+        r#"
+        fn relay(p: bool, v: Option<u16>) -> Option<u16> {
+            let x = if p { v } else { None };
+            x
+        }
+        fn select(p: bool, v: Option<u16>) -> Option<u16> {
+            let x = match p { true => None, false => v };
+            x
+        }
+        fn read(v: Option<u16>) -> i64 {
+            match v { Some(n) => n as i64, None => 17 }
+        }
+        fn main() -> i64 {
+            read(relay(true, Some(56789u16))) + 100000 * read(relay(false, Some(123u16)))
+                + 10000000 * read(select(true, Some(456u16)))
+                + 1000000000 * read(select(false, Some(43210u16)))
+        }
+    "#,
+    )
+    .unwrap();
+    let build = Command::new(bin)
+        .args(["build", "--path"])
+        .arg(&source)
+        .arg("--out")
+        .arg(&native)
+        .arg("--result-channel")
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut expected = b"INR1\x01".to_vec();
+    expected.extend_from_slice(&43_210_171_756_789i64.to_le_bytes());
+    for command in [
+        Command::new(bin)
+            .arg("execute")
+            .arg(&source)
+            .arg("--result-channel"),
+        &mut Command::new(&native),
+    ] {
+        let output = with_result_channel(command, &frame);
+        assert_eq!(std::fs::read(&frame).unwrap(), expected, "{output:?}");
+    }
+    for value in [
+        "if p { a } else { b }",
+        "match p { true => b, false => a }",
+        "if p { None } else { None }",
+    ] {
+        std::fs::write(&source, format!("fn probe(p:bool,a:Option<u16>,b:Option<u8>)->i64{{let x={value};match x{{Some(_)=>1,None=>0}}}} fn main()->i64{{probe(true,None,None)}}")).unwrap();
+        let output = with_result_channel(
+            Command::new(bin)
+                .arg("execute")
+                .arg(&source)
+                .arg("--result-channel"),
+            &frame,
+        );
+        assert!(
+            !output.status.success() && std::fs::read(&frame).unwrap().is_empty(),
+            "{value}: {output:?}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn string_record(text: &str) -> Vec<u8> {
     let mut record = b"INR1".to_vec();
     record.push(5);
@@ -260,7 +654,6 @@ fn string_record(text: &str) -> Vec<u8> {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn result_channel_captures_string_results() {
     let root = std::env::temp_dir().join(format!("in-result-string-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -326,7 +719,6 @@ fn result_channel_captures_string_results() {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn backend_differential_agrees_on_previously_refused_fixtures() {
     let root = std::env::temp_dir().join(format!("in-refused-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -982,5 +1374,39 @@ fn c_projection_rejects_invalid_complement_operands_before_writing_source() {
             "{result:?}"
         );
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn build_uses_foreign_manifest_entry() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("in-foreign-entry-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("entry.rs"),
+        "pub fn answer()->i64{42} fn main()->i64{7}",
+    )
+    .unwrap();
+    let manifest = root.join("inauguration.foreign.toml");
+    std::fs::write(
+        &manifest,
+        "[project]\nname=\"entry-test\"\nentry=\"answer\"\n[[sources]]\npath=\"entry.rs\"\n",
+    )
+    .unwrap();
+    let binary = root.join("result");
+    let build = Command::new(env!("CARGO_BIN_EXE_in"))
+        .arg("build")
+        .arg("--path")
+        .arg(&manifest)
+        .arg("--out")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(Command::new(&binary).status().unwrap().code(), Some(42));
     std::fs::remove_dir_all(root).unwrap();
 }

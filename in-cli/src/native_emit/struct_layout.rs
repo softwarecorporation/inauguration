@@ -29,6 +29,26 @@ pub(crate) fn flat_record_fields(
         .collect()
 }
 
+fn is_tagged_record(fields: &[(String, Typ)]) -> bool {
+    matches!(fields.first(), Some((field, Typ::Int)) if field == "__discriminant")
+}
+
+/// Local fixed-array record payloads: flat scalar records plus proven finite
+/// tagged records whose nested tagged children terminate in scalar leaves.
+pub(crate) fn local_record_array_fields(
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    name: &str,
+) -> Result<Vec<(String, Typ)>, String> {
+    if structs
+        .get(name)
+        .is_some_and(|schema| is_tagged_record(schema))
+    {
+        fields(structs, name, FieldLayout::Tagged)
+    } else {
+        flat_record_fields(structs, name)
+    }
+}
+
 pub(crate) fn scalar_fields(
     structs: &HashMap<String, Vec<(String, Typ)>>,
     name: &str,
@@ -56,6 +76,7 @@ pub(crate) fn arm_fields(
 #[derive(Clone, Copy)]
 enum FieldLayout {
     Scalar,
+    Tagged,
     Arm,
     X86,
 }
@@ -79,8 +100,28 @@ fn fields(
         let fields = structs
             .get(name)
             .ok_or_else(|| format!("unknown scalar-field layout `{name}`"))?;
+        if matches!(layout, FieldLayout::Tagged) {
+            if !is_tagged_record(fields) || fields.len() > 4096 - out.len() {
+                return Err(format!("unsupported tagged record layout `{name}`"));
+            }
+            let mut names = std::collections::HashSet::with_capacity(fields.len());
+            for (field, typ) in fields {
+                if field.contains('.') || !names.insert(field) {
+                    return Err(format!("ambiguous record field `{name}.{field}`"));
+                }
+                if let Typ::Named(key) = typ
+                    && (crate::core_ir::rust_references::decode(key).is_some()
+                        || crate::core_ir::rust_boxes::address_payload(key).is_some())
+                {
+                    return Err(format!("indirect tagged record field `{name}.{field}`"));
+                }
+            }
+        }
         visiting.push(name.into());
         for (field, typ) in fields {
+            if matches!(layout, FieldLayout::Tagged) && out.len() >= 4096 {
+                return Err(format!("oversized tagged record layout `{name}`"));
+            }
             let field = if prefix.is_empty() {
                 field.clone()
             } else {
@@ -236,6 +277,172 @@ mod flat_record_admission_tests {
         );
         for name in ["Outer", "Empty", "Duplicate", "Array", "Vector", "Unknown"] {
             assert!(flat_record_fields(&schemas, name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn local_record_array_layout_permits_finite_tagged_children_and_refuses_others() {
+        let shared_e2 = crate::core_ir::rust_references::value_type(
+            crate::core_ir::rust_references::SHARED_VALUE,
+            Typ::Named("E2".into()),
+        )
+        .unwrap();
+        let boxed_e2 = crate::core_ir::rust_boxes::address(Typ::Named("E2".into()));
+        let boxed_int = crate::core_ir::rust_boxes::address(Typ::Int);
+        let schemas = HashMap::from([
+            (
+                "E2".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("V_0".into(), Typ::String),
+                ],
+            ),
+            ("UnitEnum".into(), vec![("__discriminant".into(), Typ::Int)]),
+            (
+                "E".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("U_0".into(), Typ::String),
+                    ("F_0".into(), Typ::Named("E2".into())),
+                ],
+            ),
+            (
+                "Diamond".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("Left_0".into(), Typ::Named("E2".into())),
+                    ("Right_0".into(), Typ::Named("E2".into())),
+                    ("Flag_0".into(), Typ::Named("UnitEnum".into())),
+                ],
+            ),
+            (
+                "Deep".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("Outer_0".into(), Typ::Named("E".into())),
+                ],
+            ),
+            ("Plain".into(), vec![("x".into(), Typ::Int)]),
+            (
+                "PlainWithEnum".into(),
+                vec![("inner".into(), Typ::Named("E2".into()))],
+            ),
+            (
+                "EnumWithPlain".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("P_0".into(), Typ::Named("Plain".into())),
+                ],
+            ),
+            (
+                "EnumWithRef".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("R_0".into(), shared_e2),
+                    ("F_0".into(), Typ::Named("E2".into())),
+                ],
+            ),
+            (
+                "EnumWithBoxedChild".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("B_0".into(), boxed_e2),
+                    ("F_0".into(), Typ::Named("E2".into())),
+                ],
+            ),
+            (
+                "EnumWithBoxedInt".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("B_0".into(), boxed_int),
+                    ("F_0".into(), Typ::Named("E2".into())),
+                ],
+            ),
+            (
+                "EnumWithArray".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("A_0".into(), Typ::Array(Box::new(Typ::Int))),
+                ],
+            ),
+            (
+                "EnumWithVec".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("V_0".into(), Typ::Vector(Box::new(Typ::Int))),
+                ],
+            ),
+            (
+                "SelfRec".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("Next_0".into(), Typ::Named("SelfRec".into())),
+                ],
+            ),
+            (
+                "MutA".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("B_0".into(), Typ::Named("MutB".into())),
+                ],
+            ),
+            (
+                "MutB".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("A_0".into(), Typ::Named("MutA".into())),
+                ],
+            ),
+            (
+                "EnumWithUnknown".into(),
+                vec![
+                    ("__discriminant".into(), Typ::Int),
+                    ("M_0".into(), Typ::Named("Missing".into())),
+                ],
+            ),
+        ]);
+
+        let expected_e = vec![
+            ("__discriminant".into(), Typ::Int),
+            ("U_0".into(), Typ::String),
+            ("F_0.__discriminant".into(), Typ::Int),
+            ("F_0.V_0".into(), Typ::String),
+        ];
+        assert_eq!(
+            local_record_array_fields(&schemas, "E").unwrap(),
+            expected_e
+        );
+        assert_eq!(scalar_fields(&schemas, "E").unwrap(), expected_e);
+        assert_eq!(arm_fields(&schemas, "E").unwrap(), expected_e);
+        assert_eq!(x86_fields(&schemas, "E").unwrap(), expected_e);
+        assert!(flat_record_fields(&schemas, "E").is_err());
+
+        for valid in ["Plain", "E2", "UnitEnum", "Diamond", "Deep"] {
+            assert_eq!(
+                local_record_array_fields(&schemas, valid).unwrap(),
+                scalar_fields(&schemas, valid).unwrap(),
+                "{valid}"
+            );
+        }
+
+        for rejected in [
+            "PlainWithEnum",
+            "EnumWithPlain",
+            "EnumWithRef",
+            "EnumWithBoxedChild",
+            "EnumWithBoxedInt",
+            "EnumWithArray",
+            "EnumWithVec",
+            "SelfRec",
+            "MutA",
+            "MutB",
+            "EnumWithUnknown",
+            "Missing",
+        ] {
+            assert!(
+                local_record_array_fields(&schemas, rejected).is_err(),
+                "{rejected}"
+            );
         }
     }
 }

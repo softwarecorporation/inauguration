@@ -4,6 +4,8 @@ use crate::core_ir::{self, Decl, Expr, Stmt, Typ, UnifiedModule};
 use crate::integer_semantics::IntegerSemantics;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const COPY_SHARED_ITEM: &str = "#rust-copy-shared-item";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Kind {
     bits: u8,
@@ -18,6 +20,18 @@ impl Kind {
     fn source_compatible(self, other: Self) -> bool {
         self.same_width(other)
             && (!(self.source && other.source) || self.pointer_sized == other.pointer_sized)
+    }
+    fn implements_from(self, source: Self) -> bool {
+        if !source.source || source.pointer_sized {
+            return self == source;
+        }
+        // Rust only provides portable conversions to pointer-sized integers.
+        let bits = if self.pointer_sized { 16 } else { self.bits };
+        if self.signed == source.signed {
+            source.bits <= bits
+        } else {
+            self.signed && source.bits < bits
+        }
     }
     fn source_name(self) -> String {
         if self.pointer_sized {
@@ -97,6 +111,47 @@ impl Kind {
             (0..(1i64 << self.bits)).contains(&value)
         }
     }
+
+    // Compare the original staged value before casting it. Unsigned words with
+    // the high bit set look negative in the native signed carrier.
+    fn fits(self, source: Self, value: &Expr, semantics: IntegerSemantics) -> Option<Expr> {
+        if !source.source || !source.supported(semantics) || !self.supported(semantics) {
+            return None;
+        }
+        let magnitude = self.bits - u8::from(self.signed);
+        let narrower = magnitude < source.bits - u8::from(source.signed);
+        let max = (u64::MAX >> (64 - magnitude)) as i64;
+        let compare = |op: &str, bound| Expr::Binary {
+            op: op.into(),
+            lhs: Box::new(value.clone()),
+            rhs: Box::new(Expr::IntLit(bound)),
+        };
+        if !source.signed {
+            return if narrower {
+                core_ir::unsigned_compare_expr(
+                    "<=",
+                    value.clone(),
+                    Expr::IntLit(max),
+                    u32::from(source.bits),
+                    semantics,
+                )
+            } else {
+                Some(Expr::BoolLit(true))
+            };
+        }
+        if !narrower {
+            return Some(if self.signed {
+                Expr::BoolLit(true)
+            } else {
+                compare(">=", 0)
+            });
+        }
+        Some(Expr::Binary {
+            op: "&&".into(),
+            lhs: Box::new(compare(">=", if self.signed { -max - 1 } else { 0 })),
+            rhs: Box::new(compare("<=", max)),
+        })
+    }
 }
 fn same_kinds(left: Option<Kind>, right: Option<Kind>) -> bool {
     left.zip(right)
@@ -134,11 +189,21 @@ fn wrapping_target(
     name: &str,
     semantics: IntegerSemantics,
 ) -> Option<(Option<Kind>, &'static str)> {
-    if let Some(member) = name.strip_prefix(core_ir::METHOD_PREFIX) {
+    if let Some(member) = core_ir::receiver_name(name) {
         return Some((None, wrapping_operator(member)?));
     }
     let (kind, member) = primitive_member(name, semantics)?;
     Some((Some(kind), wrapping_operator(member)?))
+}
+
+fn from_target(callee: &Expr, semantics: IntegerSemantics) -> Option<Kind> {
+    let Expr::Ident(name) = callee else {
+        return None;
+    };
+    let (kind, "from") = primitive_member(name, semantics)? else {
+        return None;
+    };
+    Some(kind)
 }
 
 /// Only private, already-resolved primitive owners carry integer constants.
@@ -420,6 +485,13 @@ fn source_place(expr: &Expr) -> Option<SourcePlace> {
             place.path.push(Projection::Field(name.clone()));
             Some(place)
         }
+        // Copying changes the storage, not the source type of its elements.
+        Expr::Unary { op, expr } if core_ir::array_copy::count(op).is_some() => {
+            sequence_place(expr)
+        }
+        Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if core_ir::rust_arrays::slice_arity(name).is_some()) => {
+            sequence_place(args.first()?)
+        }
         Expr::Call { callee, args } if matches!(callee.as_ref(),Expr::Ident(name)if name==core_ir::tuples::LET_FIELD) =>
         {
             let [base, Expr::IntLit(index), Expr::BoolLit(from_end)] = args.as_slice() else {
@@ -441,9 +513,19 @@ fn source_place(expr: &Expr) -> Option<SourcePlace> {
         _ => None,
     }
 }
+fn sequence_place(mut value: &Expr) -> Option<SourcePlace> {
+    while let Expr::Unary { op, expr } = value
+        && op == core_ir::rust_references::SHARED_VALUE
+    {
+        value = expr;
+    }
+    source_place(value)
+}
 fn aggregate_value(expr: &Expr) -> bool {
     matches!(expr, Expr::ArrayLit(_) | Expr::StructInit { .. })
-        || matches!(expr,Expr::Call{callee,..}if matches!(callee.as_ref(),Expr::Ident(name)if name==core_ir::tuples::VALUE))
+        || matches!(expr, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name)
+            if name == core_ir::tuples::VALUE || core_ir::rust_arrays::slice_arity(name).is_some()))
+        || matches!(expr, Expr::Unary { op, expr } if (op == core_ir::rust_references::SHARED_VALUE || core_ir::array_copy::count(op).is_some()) && aggregate_value(expr))
 }
 
 // Raw private Rust literals establish source origin; canonical literals and
@@ -493,6 +575,7 @@ struct Pass<'a> {
     // Missing call/peer source signatures are not evidence of Rust's i32 default.
     unresolved_width: bool,
     unresolved_bindings: HashSet<String>,
+    float_inputs: HashSet<String>,
     source_places: HashMap<String, SourcePlace>,
     aggregate_sources: HashSet<String>,
     unresolved_projections: HashMap<String, HashSet<Vec<Projection>>>,
@@ -811,6 +894,9 @@ impl Pass<'_> {
         }
         match expr {
             Expr::Call { callee, .. } => {
+                if let Some(kind) = from_target(callee, self.semantics) {
+                    return Some(kind);
+                }
                 if let Expr::Ident(name) = callee.as_ref()
                     && let Some((Some(kind), _)) = wrapping_target(name, self.semantics)
                 {
@@ -882,8 +968,42 @@ impl Pass<'_> {
         }
         if let Some(typ @ (Typ::Array(item) | Typ::Vector(item))) = expected {
             match expr {
-                Expr::Unary { op, expr } if crate::core_ir::array_copy::count(op).is_some() => {
+                Expr::Unary { op, expr }
+                    if crate::core_ir::array_copy::count(op).is_some()
+                        || op == core_ir::rust_references::SHARED_VALUE =>
+                {
                     self.value(expr, Some(typ), env, ret);
+                    return None;
+                }
+                // A copy constrains the whole source element column, even if a
+                // preceding range excludes some of its literals. Bounds are usize.
+                Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if core_ir::rust_arrays::slice_arity(name).is_some()) =>
+                {
+                    let (source, bounds) = args.split_first_mut()?;
+                    if let Some(kind) = self.expected(Some(item))
+                        && let Some(mut place) =
+                            sequence_place(source).and_then(|p| self.resolve_place(p))
+                        && self.aggregate_sources.contains(&place.root)
+                    {
+                        place.path.push(Projection::Element);
+                        if self.rewrite
+                            && let Some(actual) = self.projection_kind(place.clone())
+                            && !kind.source_compatible(actual)
+                        {
+                            *source = Expr::Ident(kind_mismatch(actual, kind).symbol());
+                        } else {
+                            self.bind_projection_kind(place, kind);
+                        }
+                    }
+                    self.value(source, expected, env, ret);
+                    for bound in bounds {
+                        self.value(
+                            bound,
+                            Some(&Typ::Named("#rust-integer-usize".into())),
+                            env,
+                            ret,
+                        );
+                    }
                     return None;
                 }
                 Expr::Call { callee, args } if matches!(callee.as_ref(),Expr::Ident(name) if name == core_ir::INLINE_CONST) =>
@@ -1004,6 +1124,64 @@ impl Pass<'_> {
         }
     }
 
+    // Length intrinsics also serve legacy word arithmetic. Restore Rust's
+    // usize proof only along the value edges that feed a floating cast.
+    fn retain_length_kind(&mut self, value: &mut Expr) {
+        match value {
+            Expr::Call { callee, args }
+                if args.len() == 1
+                    && matches!(callee.as_ref(), Expr::Ident(name)
+                    if matches!(name.as_str(), "array-len" | "str-len")
+                        && !self.facts.functions.contains_key(name)) =>
+            {
+                *value = Expr::Unary {
+                    op: "rust-integer-value-usize".into(),
+                    expr: Box::new(std::mem::replace(value, Expr::UnitLit)),
+                };
+            }
+            Expr::Ident(name) => {
+                self.float_inputs.insert(name.clone());
+            }
+            Expr::Block {
+                result: Some(result),
+                ..
+            } => self.retain_length_kind(result),
+            Expr::Unary { op, expr }
+                if matches!(
+                    op.as_str(),
+                    "~" | "bitnot" | "complement" | "-" | core_ir::rust_references::NEGATE_VALUE
+                ) =>
+            {
+                self.retain_length_kind(expr)
+            }
+            Expr::Binary { op, lhs, rhs }
+                if matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "%" | "|" | "&" | "^" | "xor" | "<<" | ">>"
+                ) =>
+            {
+                self.retain_length_kind(lhs);
+                if !matches!(op.as_str(), "<<" | ">>") {
+                    self.retain_length_kind(rhs);
+                }
+            }
+            Expr::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.retain_length_kind(then_expr);
+                self.retain_length_kind(else_expr);
+            }
+            Expr::MatchValue { arms, .. } => {
+                for arm in arms {
+                    self.retain_length_kind(&mut arm.value);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn expression(
         &mut self,
         expr: &mut Expr,
@@ -1021,15 +1199,14 @@ impl Pass<'_> {
         // Column ownership belongs to the result, not arbitrary operands.
         // Only aggregate/result edges retain it; scalar operators pass their
         // selected width through the ordinary explicit expected-kind API.
-        if matches!(
-            expr,
-            Expr::Ident(_)
-                | Expr::ArrayLit(_)
-                | Expr::StructInit { .. }
-                | Expr::Block { .. }
-                | Expr::Conditional { .. }
-                | Expr::MatchValue { .. }
-        ) || matches!(expr,Expr::Call{callee,..}if matches!(callee.as_ref(),Expr::Ident(name)if name==core_ir::tuples::VALUE))
+        if aggregate_value(expr)
+            || matches!(
+                expr,
+                Expr::Ident(_)
+                    | Expr::Block { .. }
+                    | Expr::Conditional { .. }
+                    | Expr::MatchValue { .. }
+            )
         {
             self.active_place = owner.clone();
         }
@@ -1128,6 +1305,45 @@ impl Pass<'_> {
                     }
                     self.inferred.get(name).copied().or(known)
                 }
+            }
+            Expr::Unary { op, expr: value } if op.starts_with("rust-integer-fits-") => {
+                let source = self.expression(value, None, env, ret);
+                if self.rewrite {
+                    let target = Kind::parse(&op["rust-integer-fits-".len()..], self.semantics);
+                    if let Some(test) = target
+                        .zip(source)
+                        .and_then(|(target, source)| target.fits(source, value, self.semantics))
+                    {
+                        *expr = test;
+                    } else {
+                        mismatch = Some(core_ir::type_proofs::ResolutionFailure::Unsupported(
+                            "primitive TryFrom requires proven integer widths supported by the target".into(),
+                        ));
+                    }
+                }
+                None
+            }
+            Expr::Unary { op, expr: value } if op == COPY_SHARED_ITEM => {
+                let element = self.checker.expr_type(value, self.facts, env);
+                let copied = element
+                    .as_ref()
+                    .and_then(core_ir::rust_references::view_read_type);
+                let kind = copied
+                    .as_ref()
+                    .and_then(|typ| typ_kind(typ, self.semantics));
+                if kind.is_none()
+                    && copied != Some(Typ::Bool)
+                    && !copied
+                        .as_ref()
+                        .is_some_and(core_ir::rust_references::shared_view)
+                {
+                    mismatch = Some(core_ir::type_proofs::ResolutionFailure::Unsupported(
+                        "shared iteration pattern requires a proven Copy item".into(),
+                    ));
+                } else if self.rewrite {
+                    *op = core_ir::rust_references::VIEW_READ.into();
+                }
+                kind
             }
             Expr::Unary { op, expr: value } if op.starts_with("rust-integer-value-") => {
                 let kind = op
@@ -1247,6 +1463,9 @@ impl Pass<'_> {
                 let target = core_ir::rust_floats::cast_kind(op);
                 // Infer/default the source independently of the float destination.
                 // The fixed point has retained local source kinds at this point.
+                if !self.rewrite {
+                    self.retain_length_kind(value);
+                }
                 let outer_place = self.active_place.take();
                 let outer_unresolved = std::mem::replace(&mut self.unresolved_width, false);
                 let source_paths = std::mem::take(&mut self.active_projections);
@@ -1492,6 +1711,54 @@ impl Pass<'_> {
                     kind
                 }
             }
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(name) if core_ir::receiver_name(name) == Some("is_multiple_of"))
+                    && matches!(args.as_slice(), [value, _] if self.hint(value, env).is_some_and(|k| k.source && !k.signed)) =>
+            {
+                let kind = self.expression(&mut args[0], None, env, ret);
+                let divisor = self.expression(&mut args[1], kind, env, ret);
+                if !kind.is_some_and(|k| k.source && !k.signed && k.supported(self.semantics))
+                    || !divisor.is_some_and(|k| k.source)
+                    || !same_kinds(kind, divisor)
+                {
+                    bad = true;
+                } else if self.rewrite {
+                    // Both operands run once, in source order. Rust defines only
+                    // zero as a multiple of zero, without executing a remainder.
+                    let value = "#multiple-value";
+                    let by = "#multiple-divisor";
+                    let zero = |input| Expr::Binary {
+                        op: "==".into(),
+                        lhs: Box::new(input),
+                        rhs: Box::new(Expr::IntLit(0)),
+                    };
+                    let id = |name: &str| Expr::Ident(name.into());
+                    *expr = Expr::Block {
+                        body: vec![
+                            Stmt::Let(
+                                value.into(),
+                                Some(Typ::Int),
+                                std::mem::replace(&mut args[0], Expr::UnitLit),
+                            ),
+                            Stmt::Let(
+                                by.into(),
+                                Some(Typ::Int),
+                                std::mem::replace(&mut args[1], Expr::UnitLit),
+                            ),
+                        ],
+                        result: Some(Box::new(Expr::Conditional {
+                            cond: Box::new(zero(id(by))),
+                            then_expr: Box::new(zero(id(value))),
+                            else_expr: Box::new(zero(Expr::Binary {
+                                op: "urem".into(),
+                                lhs: Box::new(id(value)),
+                                rhs: Box::new(id(by)),
+                            })),
+                        })),
+                    };
+                }
+                None
+            }
             Expr::Call { callee, args } if matches!(callee.as_ref(),Expr::Ident(name) if name == core_ir::INLINE_CONST) => {
                 if let [value] = args.as_mut_slice() {
                     let outer = self.const_env.replace(HashMap::new());
@@ -1502,6 +1769,41 @@ impl Pass<'_> {
                 } else {
                     None
                 }
+            }
+            Expr::Call { callee, args } if from_target(callee, self.semantics).is_some() => {
+                let target = from_target(callee, self.semantics).unwrap();
+                if let [value] = args.as_mut_slice() {
+                    // The destination never constrains the source of a From call.
+                    let source = self.expression(value, None, env, ret);
+                    if self.rewrite {
+                        if self.checker.expr_type(value, self.facts, env) == Some(Typ::Bool) {
+                            *expr = Expr::Conditional {
+                                cond: Box::new(value.clone()),
+                                then_expr: Box::new(Expr::IntLit(1)),
+                                else_expr: Box::new(Expr::IntLit(0)),
+                            };
+                        } else if source.is_some_and(|kind| target.implements_from(kind)) {
+                            *expr = value.clone();
+                        } else {
+                            mismatch = Some(match source.filter(|kind| kind.source) {
+                                Some(kind) => {
+                                    core_ir::type_proofs::ResolutionFailure::Invalid(format!(
+                                        "{} does not implement From<{}>",
+                                        target.source_name(),
+                                        kind.source_name()
+                                    ))
+                                }
+                                None => core_ir::type_proofs::ResolutionFailure::Unsupported(
+                                    "primitive From requires a proven bool or integer source"
+                                        .into(),
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    bad = true;
+                }
+                Some(target)
             }
             Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if wrapping_target(name, self.semantics).is_some()) =>
             {
@@ -1754,6 +2056,17 @@ impl Pass<'_> {
                 let tuple_projection = matches!(callee.as_ref(),Expr::Ident(name) if matches!(name.as_str(),core_ir::tuples::LET_FIELD|core_ir::tuples::LET_CHECK));
                 let argument_count = args.len();
                 for (index, arg) in args.iter_mut().enumerate() {
+                    if index > 0
+                        && matches!(callee.as_ref(), Expr::Ident(name) if core_ir::rust_arrays::slice_arity(name).is_some())
+                    {
+                        self.value(
+                            arg,
+                            Some(&Typ::Named("#rust-integer-usize".into())),
+                            env,
+                            ret,
+                        );
+                        continue;
+                    }
                     let projected = tuple_value.then(|| {
                         self.enter_projection(
                             Projection::Field(format!("_{index}")),
@@ -2066,6 +2379,12 @@ impl Pass<'_> {
     }
     fn body(&mut self, body: &mut [Stmt], env: &mut HashMap<String, Typ>, ret: Option<Kind>) {
         for stmt in body {
+            if !self.rewrite
+                && let Stmt::Let(name, _, value) | Stmt::Assign(name, value) = stmt
+                && self.float_inputs.contains(name)
+            {
+                self.retain_length_kind(value);
+            }
             match stmt {
                 Stmt::Declare(name, typ) => {
                     self.flexible.remove(name);
@@ -2087,7 +2406,19 @@ impl Pass<'_> {
                         root: name.clone(),
                         path: vec![],
                     });
-                    if let Some(place) = source_place(value) {
+                    let place = if let Expr::Unary { op, expr } = value
+                        && op == core_ir::rust_references::SHARED_VALUE
+                        && self
+                            .checker
+                            .expr_type(expr, self.facts, env)
+                            .is_some_and(|typ| {
+                                matches!(typ.canonical(), Typ::Array(_) | Typ::Vector(_))
+                            }) {
+                        sequence_place(expr)
+                    } else {
+                        source_place(value)
+                    };
+                    if let Some(place) = place {
                         self.source_places.insert(name.clone(), place);
                     }
                     if aggregate_value(value) {
@@ -2171,10 +2502,21 @@ impl Pass<'_> {
                         }
                         self.inferred.insert(name.clone(), kind);
                         env.insert(name.clone(), kind.typ());
-                    } else if let Some(typ) = annotation
+                    } else if let Some(mut typ) = annotation
                         .clone()
                         .or_else(|| self.checker.expr_type(value, self.facts, env))
                     {
+                        // Index stores and push read their item type from this
+                        // environment, including for spilled sequence aliases.
+                        if let Typ::Array(item) | Typ::Vector(item) = &mut typ
+                            && **item == Typ::Int
+                            && let Some(kind) = self.projection_kind(SourcePlace {
+                                root: name.clone(),
+                                path: vec![Projection::Element],
+                            })
+                        {
+                            **item = kind.typ();
+                        }
                         env.insert(name.clone(), typ);
                     }
                     self.unresolved_width = outer_unresolved;
@@ -2567,6 +2909,7 @@ pub(crate) fn normalize(
             rewrite: false,
             unresolved_width: false,
             unresolved_bindings: HashSet::new(),
+            float_inputs: HashSet::new(),
             source_places: HashMap::new(),
             aggregate_sources: HashSet::new(),
             unresolved_projections: HashMap::new(),
@@ -2592,6 +2935,7 @@ pub(crate) fn normalize(
                         pass.unresolved_bindings.clone(),
                         pass.unresolved_projections.clone(),
                         pass.projection_kinds.clone(),
+                        pass.float_inputs.len(),
                     );
                     pass.body(body, &mut initial.clone(), typ_kind(ret, semantics));
                     if pass.projection_failure.get()
@@ -2599,6 +2943,7 @@ pub(crate) fn normalize(
                             && before.1 == pass.unresolved_bindings
                             && before.2 == pass.unresolved_projections
                             && before.3 == pass.projection_kinds
+                            && before.4 == pass.float_inputs.len()
                     {
                         break;
                     }
@@ -2628,6 +2973,7 @@ pub(crate) fn normalize(
                         pass.unresolved_bindings.clone(),
                         pass.unresolved_projections.clone(),
                         pass.projection_kinds.clone(),
+                        pass.float_inputs.len(),
                     );
                     pass.value(value, Some(typ), &mut globals.clone(), None);
                     if pass.projection_failure.get()
@@ -2635,6 +2981,7 @@ pub(crate) fn normalize(
                             && before.1 == pass.unresolved_bindings
                             && before.2 == pass.unresolved_projections
                             && before.3 == pass.projection_kinds
+                            && before.4 == pass.float_inputs.len()
                     {
                         break;
                     }
@@ -2730,6 +3077,53 @@ mod tests {
             proofs.values().all(|proof| !proof.is_invalid()),
             "{proofs:?}"
         );
+    }
+
+    #[test]
+    fn direct_primitive_try_from_uses_target_word_size_in_both_directions() {
+        for (source, word32, word64) in [
+            (
+                "fn main()->isize{isize::try_from(2147483648u32).unwrap_or(42)}",
+                42,
+                2147483648,
+            ),
+            (
+                "fn main()->i32{i32::try_from(isize::MIN).unwrap_or(41)}",
+                -2147483648,
+                41,
+            ),
+        ] {
+            let raw = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+            for (semantics, expected) in [
+                (IntegerSemantics::Word32, word32),
+                (IntegerSemantics::Word64, word64),
+            ] {
+                let module = super::super::normalize_module_with_semantics(
+                    crate::parser_registry::ParserId::Rust,
+                    &raw,
+                    semantics,
+                );
+                assert_eq!(
+                    crate::lower_core::evaluate_pure_constant(return_value(&module), semantics),
+                    Ok(Some(Expr::IntLit(expected))),
+                    "{source} on {semantics:?}: {module:?}",
+                );
+            }
+        }
+        for source in [
+            "fn main()->u32{u32::try_from(42u64).unwrap_or(27)}",
+            "fn main()->u32{u64::try_from(42u32).unwrap_or(27) as u32}",
+        ] {
+            let module = resolved(source, IntegerSemantics::Word32);
+            let proofs = TypeChecker.typed_proof_nodes(&module.decls);
+            assert!(
+                matches!(
+                    proofs.get("main"),
+                    Some(core_ir::type_proofs::ResolutionFailure::Unsupported(_))
+                ),
+                "{source}: {module:?}"
+            );
+        }
     }
 
     #[test]

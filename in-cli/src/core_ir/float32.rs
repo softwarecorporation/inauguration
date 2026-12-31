@@ -15,6 +15,7 @@
 //! every backend lowers it with operations it already has.
 
 use super::{Decl, Expr, FloatVal, LoopKind, Stmt, Typ, UnifiedModule};
+use crate::parser_registry::ParserId;
 use std::collections::HashMap;
 
 /// How every front spells the type.
@@ -122,7 +123,8 @@ pub(crate) fn call_result(name: &str) -> Option<Typ> {
 pub(crate) fn unary_result(op: &str) -> Option<Typ> {
     match op {
         ROUND | FROM_BITS | FROM_INT | "uint-to-float-f32" => Some(typ()),
-        BITS => Some(Typ::Int),
+        "int-to-float" | "bits-to-float-f64" => Some(Typ::Float),
+        BITS | "float-to-bits-f64" => Some(Typ::Int),
         op if op.starts_with("float-saturate-") => Some(Typ::Int),
         _ => None,
     }
@@ -134,9 +136,9 @@ pub(crate) fn unary_result(op: &str) -> Option<Typ> {
 /// literal takes the width of the type it is given to, and an integer becomes
 /// the nearest float where the type asks for one. A caller gives a parameter
 /// of the type an exact value, because the lowering rounds the argument at the
-/// call. After it, storage of every kind takes the built-in `Float`. A module
-/// without the type is left as it is, and lowering a module again changes
-/// nothing.
+/// call. After it, storage of every kind takes the built-in `Float`. In `.in`
+/// arithmetic, an integer beside a `Float` also needs an explicit conversion
+/// before the Core IR verifier checks the operands. Lowering is idempotent.
 ///
 /// The result names each function that has a float in its signature, with the
 /// width of each. A signature has lost the type by then, and the one who calls
@@ -215,9 +217,10 @@ pub(crate) fn lent_signatures() -> FloatSignatures {
 
 pub(crate) fn lower_module(
     module: &mut UnifiedModule,
+    parser: ParserId,
     quiet_nan: bool,
 ) -> Result<FloatSignatures, String> {
-    let pass = Pass::new(&module.decls, quiet_nan);
+    let pass = Pass::new(&module.decls, parser, quiet_nan);
     let mut signatures = FloatSignatures::default();
     for decl in &mut module.decls {
         match decl {
@@ -439,19 +442,43 @@ fn whole_number(kind: Whole, original: Expr, id: u32, quiet_nan: bool) -> Expr {
     } else {
         ident(value)
     };
-    let result = conditional(limited(value), result, unchanged);
+    let result = conditional(limited(value, WHOLE_LIMIT), result, unchanged);
     block(
         vec![Stmt::Let(value.to_string(), Some(typ()), original)],
         result,
     )
 }
 
+/// Rust f64 uses the same exact fraction test as f32, but never narrows the
+/// receiver or its truncation. At 2^52 and above every finite f64 is integral.
+pub(crate) fn round_f64(original: Expr, id: u32) -> Expr {
+    let value = temp("#float64-value-", id);
+    let whole = temp("#float64-whole-", id);
+    let rounded = block(
+        vec![Stmt::Let(
+            whole.clone(),
+            Some(Typ::Float),
+            unary("int-to-float", unary("float-to-int", ident(&value))),
+        )],
+        round_of(&ident(&value), &whole),
+    );
+    // Only a signaling NaN changes in this arm: addition quiets it as round does.
+    let unchanged = conditional(
+        binary("!=", ident(&value), ident(&value)),
+        binary("+", ident(&value), ident(&value)),
+        ident(&value),
+    );
+    let limit = (1_u64 << (f64::MANTISSA_DIGITS - 1)) as f64;
+    let result = conditional(limited(&value, limit), rounded, unchanged);
+    block(vec![Stmt::Let(value, Some(Typ::Float), original)], result)
+}
+
 /// Whether a float can be rounded as a whole number.
-fn limited(value: &str) -> Expr {
+fn limited(value: &str, limit: f64) -> Expr {
     binary(
         "&&",
-        binary(">=", ident(value), float_literal(-WHOLE_LIMIT)),
-        binary("<", ident(value), float_literal(WHOLE_LIMIT)),
+        binary(">=", ident(value), Expr::FloatLit(FloatVal(-limit))),
+        binary("<", ident(value), Expr::FloatLit(FloatVal(limit))),
     )
 }
 
@@ -471,12 +498,13 @@ fn floor_of(source: &Expr, whole: &str) -> Expr {
 /// negative zero keeps its sign, and a float below one that is not whole gives
 /// a zero with its sign.
 fn trunc_of(source: &Expr, whole: &str) -> Expr {
+    let zero = Expr::FloatLit(FloatVal(0.0));
     conditional(
         binary("!=", ident(whole), source.clone()),
         conditional(
-            binary("==", ident(whole), float_literal(0.0)),
+            binary("==", ident(whole), zero.clone()),
             conditional(
-                binary("<", source.clone(), float_literal(0.0)),
+                binary("<", source.clone(), zero),
                 unary("-", ident(whole)),
                 ident(whole),
             ),
@@ -486,22 +514,18 @@ fn trunc_of(source: &Expr, whole: &str) -> Expr {
     )
 }
 
-/// Halfway goes away from zero. The fraction `source - WHOLE` is exact.
+/// Halfway goes away from zero. The difference and adjustments are exact at
+/// either width; adding 0.5 before truncation would round the predecessor of
+/// 0.5 up to 1.0. The f32 pass gives these operations their receiver's width.
 fn round_of(source: &Expr, whole: &str) -> Expr {
+    let fraction = binary("-", source.clone(), ident(whole));
+    let one = Expr::FloatLit(FloatVal(1.0));
     conditional(
-        binary(
-            ">=",
-            step("-", source.clone(), ident(whole)),
-            float_literal(0.5),
-        ),
-        step("+", ident(whole), float_literal(1.0)),
+        binary(">=", fraction.clone(), Expr::FloatLit(FloatVal(0.5))),
+        binary("+", ident(whole), one.clone()),
         conditional(
-            binary(
-                "<=",
-                step("-", source.clone(), ident(whole)),
-                float_literal(-0.5),
-            ),
-            step("-", ident(whole), float_literal(1.0)),
+            binary("<=", fraction, Expr::FloatLit(FloatVal(-0.5))),
+            binary("-", ident(whole), one),
             trunc_of(source, whole),
         ),
     )
@@ -674,6 +698,8 @@ struct Pass {
     /// The fields of each struct and class, by name.
     fields: HashMap<String, HashMap<String, Typ>>,
     globals: HashMap<String, Typ>,
+    /// JSON Core IR already specifies conversions for 64-bit arithmetic.
+    promote_integers: bool,
     /// Tells the temporaries of one expansion from those of the next.
     expansions: std::cell::Cell<u32>,
     /// Whether a rounding leaves a float that is not a number quiet, as on
@@ -682,7 +708,7 @@ struct Pass {
 }
 
 impl Pass {
-    fn new(decls: &[Decl], quiet_nan: bool) -> Self {
+    fn new(decls: &[Decl], parser: ParserId, quiet_nan: bool) -> Self {
         let mut signatures = HashMap::new();
         let mut fields = HashMap::new();
         let mut globals = HashMap::new();
@@ -727,6 +753,7 @@ impl Pass {
             signatures,
             fields,
             globals,
+            promote_integers: matches!(parser, ParserId::In | ParserId::Inx),
             expansions: std::cell::Cell::new(0),
             quiet_nan,
         }
@@ -1119,8 +1146,12 @@ impl Pass {
         ] {
             if literal {
                 self.expr(operand, Some(&width), env, ret)?;
-            } else if is_narrow && typ == Some(&Typ::Int) {
-                **operand = unary(FROM_INT, take(operand));
+            } else if typ == Some(&Typ::Int) {
+                if is_narrow {
+                    **operand = unary(FROM_INT, take(operand));
+                } else if self.promote_integers && matches!(op.as_str(), "+" | "-" | "*" | "/") {
+                    **operand = unary("int-to-float", take(operand));
+                }
             }
         }
         if !is_narrow || !arithmetic {
@@ -1239,7 +1270,7 @@ fn literal_value(expr: &Expr) -> bool {
 /// An expression that is a literal or a choice between literals. It has no
 /// width of its own and takes the width of the other operand. The `.in` front
 /// writes a branch in parentheses as a block with no statement.
-fn literal_operand(expr: &Expr) -> bool {
+pub(crate) fn literal_operand(expr: &Expr) -> bool {
     match unpacked(expr) {
         Expr::Conditional {
             then_expr,
@@ -1292,7 +1323,7 @@ mod tests {
 
     fn lowered(source: &str) -> UnifiedModule {
         let mut module = crate::in_lang_parse::parse_in_library_source(source).unwrap();
-        lower_module(&mut module, QUIET).unwrap();
+        lower_module(&mut module, ParserId::In, QUIET).unwrap();
         module
     }
 
@@ -1410,7 +1441,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            lower_module(&mut module, QUIET)
+            lower_module(&mut module, ParserId::In, QUIET)
                 .unwrap_err()
                 .contains("out of range")
         );
@@ -1418,7 +1449,7 @@ mod tests {
             "fn main() -> Float { let big: Float = 1e39; return big; }",
         )
         .unwrap();
-        assert!(lower_module(&mut module, QUIET).is_ok());
+        assert!(lower_module(&mut module, ParserId::In, QUIET).is_ok());
     }
 
     #[test]
@@ -1541,12 +1572,12 @@ mod tests {
         let source = "fn main(a: Float) -> Float { let sum = a + 1.0; return sum; }";
         let mut plain = crate::in_lang_parse::parse_in_source(source).unwrap();
         let before = plain.clone();
-        lower_module(&mut plain, QUIET).unwrap();
+        lower_module(&mut plain, ParserId::In, QUIET).unwrap();
         assert_eq!(plain.decls, before.decls);
 
         let mut once = lowered("fn main(a: f32) -> f32 { return a + 1.0; }");
         let first = once.clone();
-        lower_module(&mut once, QUIET).unwrap();
+        lower_module(&mut once, ParserId::In, QUIET).unwrap();
         assert_eq!(once.decls, first.decls);
     }
 

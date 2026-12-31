@@ -180,6 +180,10 @@ Conditional applicability, unrepresented generic implementations, local ownershi
 
 An unrelated nested `impl`, an unexpanded item macro or an unloaded module makes the local catalog incomplete. Imported and standard-library bounds that defer to method lookup do not enumerate that catalog, so these bounds can still specialize. A function that also requires a local catalog proof stays unresolved.
 
+In `if let Some(x) = &value`, the compiler checks the variant against the underlying `Option<T>` and binds `x` as `&T`. A call to `f(x)` for `fn f<U>(x: &U)` can then specialize with `U = T`. This requires a known payload type and an unambiguous `Some`. If the compiler cannot parse a pattern, it leaves generic calls in that arm unresolved rather than using a same-named outer binding.
+
+Nested tuple and struct patterns retain their `Some` and `None` tests. In `S { f: x }`, the Rust front looks up `S` as a type, so a constant named `S` does not hide the struct. If `x` names a constant, the front refuses the pattern because it cannot yet compare the field with that constant. Names that do not resolve to constants can still bind values regardless of capitalization.
+
 A generic function or `impl Trait` parameter specializes once a call's argument types determine its type parameters. A bound that the declaring file's catalog can prove keeps its rule of exactly one listed implementation. A bound on a bare trait path that the catalog cannot see, such as a trait from another file or crate, is proved where a specialization uses it. Each method call on the parameter resolves through the functions whose `self` parameter has the concrete type, and exactly one of them may provide the method. The same resolution serves a method call on any concrete receiver whose type the module declares. A use that finds no implementation, or more than one, fails with the type and the method. A bound that the body never uses is accepted without a check, which is a deliberate difference from rustc.
 
 When Cargo linking is enabled, implicit argument inference can look up `&local.field` if the parameter contains a type variable, the local has a known `dependency::Owner` type and the module has no layout for it. A concrete parameter may require a coercion, so the field type alone cannot prove a mismatch there. The lookup follows one unconditional direct library dependency and an explicit public re-export from a first-level module. It accepts a public field of a nongeneric struct whose type is explicitly imported and re-exported, optionally wrapped in an explicitly imported standard `Box`. For example, `&item.self_ty` on `&syn::ItemImpl` supplies `&Box<syn::Type>`. A shadowed `std` or `alloc` root or a child module that may override the declaring macro prevents that inference.
@@ -187,6 +191,8 @@ When Cargo linking is enabled, implicit argument inference can look up `&local.f
 The lookup reads at most 256 KiB per file and 2 MiB per normalization. It uses the existing source item macro expander, never runs dependency code, and creates no layout. Missing, ambiguous or unsupported evidence leaves the argument unresolved. Dependency compilation limits and runtime field checks still apply.
 
 Lifetimes, const parameters, type-parameter defaults, associated-type bindings on a bound, `?Sized` and bounds on types other than the function's own type parameters still require constraint resolution and are refused. So are bounds on auto traits and on `Copy`, which act without a method call that could prove them.
+
+For a standard `Result<T, E>` return, a direct parameter of type `dep::Item` or `&dep::Item` can supply the same opaque `dep::Item` identity for `T`. The source path and lowered type must agree. A wrapper that lowers to `dep::Item` cannot supply this evidence. The front excludes paths with type arguments, local owners, competing imports or a crate-root module named `dep` whose schema could collide. It checks `E` separately. Success returns the payload and failure uses the error slot. The identity alone supplies neither a field layout nor a tagged `Ok` record for pattern matching.
 
 ## Integer-to-floating casts
 
@@ -349,3 +355,34 @@ Catch patterns and `for` iterator headers locate their bodies with the shared qu
 ## Component metadata
 
 Native objects and SCI images emit the same canonical `.component-metadata.json` sidecar when the source declares a component. It preserves named capabilities and operations, imports, exports, target, and checkpoint metadata. Replacing a component artifact with a component-free module through these emission paths removes the old generated sidecar. SCI header capability bits retain their existing ordinal encoding; platform packagers apply their own policy to the named declarations.
+
+Raw x86-64 SCI v2 emission also records truthful lowered `.text` (`rx`) and
+initialized `.data` (`rw`) ranges in that sidecar. Offsets are relative to the
+start of the artifact, rather than the entry address. Text includes read-only
+string literals; global slots and their initialized payloads belong to data.
+`memory.static_data` is the actual initialized data size. With no global data,
+the data section list is empty. These SCI sizes do not describe other artifact
+kinds, whose backend metadata remains separate.
+
+The optional `sci_layout` object has layout version 1 and the fields
+`image_size`, `load_base`, `page_size`, `text_offset`, `text_size`, `data_offset`,
+`data_size`, `binding_offset`, `binding_size`, and `artifact_sha256`. The hash is
+lowercase SHA-256 of the exact whole artifact, and `image_size` is its exact byte
+length, including the manifest, padding, binding tables, and symbol names.
+The entry remains `load_base + 64`; the SCI v2 manifest and import/export record
+formats are unchanged. Text begins at offset 64. Zero padding follows text,
+and the data **virtual address** (`load_base + data_offset`) is aligned to 4096
+bytes, even for a load base that is not page aligned. Zero padding follows data
+to another 4096-byte-aligned virtual address at `binding_offset`; binding tables
+and names end at `image_size`. An empty data
+range does not require a writable mapping. The compiler rejects overflowing
+load layouts rather than wrapping addresses.
+
+These descriptors describe bytes, not authority or authenticated provenance.
+A consumer must validate the exact hash, size, ranges, load address, imports,
+and its own policy before mapping an artifact. Import calls are patched before
+final executable permissions are applied. A consumer can map manifest/text
+pages read/execute, data pages read/write without execute, and bindings pages
+read-only without execute; no mutable data shares a text or bindings page.
+Padding alone is not an additional section or
+a permission grant. Emission does not itself install or enforce page permissions.
