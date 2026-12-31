@@ -346,12 +346,40 @@ fn clone_type_mismatch(owner: &syn::Type, actual: &syn::Type) -> bool {
 #[derive(Default)]
 pub(super) struct CopyObligations<'a> {
     declarations: HashMap<String, CopyDeclaration<'a>>,
-    copies: Vec<String>,
-    clones: HashSet<String>,
+    copies: Vec<CopyOwner>,
+    clones: HashSet<CopyOwner>,
+    generic_impls: HashSet<(String, &'static str)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CopyOwner {
+    identity: String,
+    arguments: Vec<Typ>,
+}
+
+impl CopyOwner {
+    fn from_signature(name: &str) -> Option<Self> {
+        use crate::core_ir::source_types::nominal_identity;
+        if let Some(identity) = nominal_identity(name) {
+            return Some(Self {
+                identity: identity.to_owned(),
+                arguments: vec![],
+            });
+        }
+        let mut fields = crate::core_ir::tuples::fields(name)?.into_iter();
+        let (_, Typ::Named(constructor)) = fields.next()? else {
+            return None;
+        };
+        Some(Self {
+            identity: nominal_identity(&constructor)?.to_owned(),
+            arguments: fields.map(|(_, ty)| ty).collect(),
+        })
+    }
 }
 
 struct CopyDeclaration<'a> {
     scope: type_aliases::Frame,
+    generics: &'a syn::Generics,
     attrs: &'a [syn::Attribute],
     fields: Vec<&'a syn::Field>,
 }
@@ -387,6 +415,7 @@ impl<'a> CopyObligations<'a> {
         &mut self,
         scope: &type_aliases::Frame,
         name: &syn::Ident,
+        generics: &'a syn::Generics,
         attrs: &'a [syn::Attribute],
         fields: impl Iterator<Item = &'a syn::Field>,
     ) {
@@ -395,6 +424,7 @@ impl<'a> CopyObligations<'a> {
                 path.join("::"),
                 CopyDeclaration {
                     scope: scope.clone(),
+                    generics,
                     attrs,
                     fields: fields.collect(),
                 },
@@ -406,44 +436,70 @@ impl<'a> CopyObligations<'a> {
         use type_aliases::Presence;
         // Visit a nominal field only once, including mutually recursive types.
         let explicit: HashSet<_> = self.copies.iter().cloned().collect();
-        let mut pending = self.copies;
+        let mut pending: Vec<_> = self.copies.into_iter().map(|ty| (ty, Vec::new())).collect();
         let mut seen = HashSet::new();
-        while let Some(owner) = pending.pop() {
-            if !seen.insert(owner.clone()) {
+        while let Some((ty, mut ancestors)) = pending.pop() {
+            if !seen.insert(ty.clone()) {
                 continue;
             }
-            let Some(item) = self.declarations.get(&owner) else {
+            let owner = &ty.identity;
+            let Some(item) = self.declarations.get(owner) else {
                 continue;
             };
-            let _scope = item.scope.enter();
-            if !explicit.contains(&owner) && !may_derive(item.attrs, "Copy") {
+            if !explicit.contains(&ty)
+                && !self.generic_impls.contains(&(owner.clone(), "Copy"))
+                && !may_derive(item.attrs, "Copy")
+            {
                 return Err(format!(
                     "standard Copy requires Copy fields: `{owner}` is not Copy"
                 ));
             }
-            if !self.clones.contains(&owner) && !may_derive(item.attrs, "Clone") {
+            if !self.clones.contains(&ty)
+                && !self.generic_impls.contains(&(owner.clone(), "Clone"))
+                && !may_derive(item.attrs, "Clone")
+            {
                 return Err(format!("standard Copy requires Clone for `{owner}`"));
             }
+            // A recursive declaration can grow its arguments on every substitution.
+            // Nested finite uses such as Wrapper<Wrapper<i64>> shrink instead.
+            let size: usize = ty
+                .arguments
+                .iter()
+                .map(|t| match t {
+                    Typ::Named(n) => n.len(),
+                    _ => 1,
+                })
+                .sum();
+            if ancestors.iter().any(|(id, n)| id == owner && *n <= size) {
+                continue;
+            }
+            ancestors.push((owner.clone(), size));
+            let _scope = item
+                .scope
+                .with_type_arguments(item.generics, &ty.arguments)
+                .enter();
+            let mut children = Vec::new();
             for field in &item.fields {
                 if type_aliases::attrs_presence(&field.attrs) != Presence::Active {
                     continue;
                 }
                 if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
                     || type_aliases::source_signature_type(&field.ty)
-                        .is_ok_and(|ty| non_copy_field(&ty, &mut pending))
+                        .is_ok_and(|ty| non_copy_field(&ty, &mut children))
                 {
                     return Err(format!("standard Copy requires Copy fields in `{owner}`"));
                 }
             }
+            pending.extend(children.into_iter().map(|child| (child, ancestors.clone())));
         }
         Ok(())
     }
 }
 
-fn non_copy_field(ty: &Typ, pending: &mut Vec<String>) -> bool {
+fn non_copy_field(ty: &Typ, pending: &mut Vec<CopyOwner>) -> bool {
     let Typ::Named(name) = ty else { return false };
-    if let Some(owner) = crate::core_ir::source_types::nominal_identity(name) {
-        pending.push(owner.to_owned());
+    if let Some(owner) = CopyOwner::from_signature(name) {
+        pending.push(owner);
         return false;
     }
     if matches!(
@@ -558,12 +614,16 @@ pub(super) fn validate_copy_clone_impl(
             return Err("standard Clone requires a clone method".into());
         }
         if let Ok(Typ::Named(ty)) = type_aliases::source_signature_type(&implementation.self_ty)
-            && let Some(owner) = crate::core_ir::source_types::nominal_identity(&ty)
+            && let Some(owner) = CopyOwner::from_signature(&ty)
         {
-            if name == "Copy" {
-                obligations.copies.push(owner.to_owned());
+            if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
+            {
+                // Bounds on generic impls can defer a diagnostic, never prove a copy.
+                obligations.generic_impls.insert((owner.identity, name));
+            } else if name == "Copy" {
+                obligations.copies.push(owner);
             } else {
-                obligations.clones.insert(owner.to_owned());
+                obligations.clones.insert(owner);
             }
         }
     }

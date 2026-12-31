@@ -678,6 +678,23 @@ pub(super) struct Frame {
     locals: Vec<Rc<Scope>>,
 }
 impl Frame {
+    pub(super) fn with_type_arguments(&self, generics: &syn::Generics, arguments: &[Typ]) -> Self {
+        let mut frame = self.clone();
+        let mut scope = Scope::default();
+        for (param, argument) in generics
+            .type_params()
+            .filter(|p| attrs_presence(&p.attrs) == Presence::Active)
+            .zip(arguments)
+        {
+            scope.insert(
+                param.ident.to_string(),
+                Binding::Parameter(Rc::new(Resolved::Type(argument.clone()))),
+            );
+        }
+        frame.locals.push(Rc::new(scope));
+        frame
+    }
+
     pub(super) fn declaration_path(&self, name: &str) -> Option<Vec<String>> {
         let mut path = self.module.clone();
         if let Some(local) = self.locals.last() {

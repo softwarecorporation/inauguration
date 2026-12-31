@@ -366,8 +366,13 @@ impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
     }
     generic_visitor!(visit_item_trait, syn::ItemTrait, generics);
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        self.obligations
-            .declare(&self.frame, &item.ident, &item.attrs, item.fields.iter());
+        self.obligations.declare(
+            &self.frame,
+            &item.ident,
+            &item.generics,
+            &item.attrs,
+            item.fields.iter(),
+        );
         self.scoped(self.frame.generics(&item.generics), |v| {
             visit::visit_item_struct(v, item)
         });
@@ -378,8 +383,13 @@ impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
             .iter()
             .filter(|v| active(&v.attrs))
             .flat_map(|v| v.fields.iter());
-        self.obligations
-            .declare(&self.frame, &item.ident, &item.attrs, fields);
+        self.obligations.declare(
+            &self.frame,
+            &item.ident,
+            &item.generics,
+            &item.attrs,
+            fields,
+        );
         self.scoped(self.frame.generics(&item.generics), |v| {
             visit::visit_item_enum(v, item)
         });
@@ -388,6 +398,7 @@ impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
         self.obligations.declare(
             &self.frame,
             &item.ident,
+            &item.generics,
             &item.attrs,
             item.fields.named.iter(),
         );
