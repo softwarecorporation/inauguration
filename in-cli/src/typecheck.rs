@@ -4963,7 +4963,7 @@ impl TypeChecker {
                     // A text match reads borrowed text, whatever the storage
                     // it borrows. Its bindings have that type, so one of them
                     // can be the scrutinee of a nested text match.
-                    let text = matches!(&**scrutinee, Expr::Call { callee, .. } if matches!(callee.as_ref(),
+                    let text = matches!(scrutinee, Expr::Call { callee, .. } if matches!(callee.as_ref(),
                         Expr::Ident(name) if name == crate::compiler::rust_front::MATCH_TEXT));
                     self.resolve_typed_expr(scrutinee, facts, env, policy, return_type);
                     let typ = if text {
