@@ -1106,13 +1106,15 @@ impl TypeChecker {
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
         )?;
-        if inferred_snapshot {
+        let typ = returns.first()?;
+        if inferred_snapshot || crate::core_ir::rust_references::shared_view(typ) {
             // Canonical carriers erase both borrowed results and integer widths.
-            let typ = returns.first()?;
-            return returns
-                .iter()
-                .all(|other| other == typ)
-                .then(|| typ.clone());
+            if returns.iter().all(|other| other == typ) {
+                return Some(typ.clone());
+            }
+            if inferred_snapshot {
+                return None;
+            }
         }
         Self::join_return_types(&returns)
     }
