@@ -399,27 +399,41 @@ fn copy_declaration<'a>(file: &'a syn::File, owner: &str) -> Option<CopyDeclarat
     None
 }
 
+fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg_attr")
+            || attr.path().is_ident("derive")
+                && attr
+                    .parse_args_with(DeriveList::parse_terminated)
+                    .is_ok_and(|paths| {
+                        paths
+                            .iter()
+                            .any(|path| path.segments.last().is_some_and(|s| s.ident == name))
+                    })
+    })
+}
+
 impl CopyObligations {
     pub(super) fn check(self, file: &syn::File) -> Result<(), String> {
         use type_aliases::Presence;
-        for owner in self.copies {
+        // Visit a nominal field only once, including mutually recursive types.
+        let explicit: HashSet<_> = self.copies.iter().cloned().collect();
+        let mut pending = self.copies;
+        let mut seen = HashSet::new();
+        while let Some(owner) = pending.pop() {
+            if !seen.insert(owner.clone()) {
+                continue;
+            }
             let Some(item) = copy_declaration(file, &owner) else {
                 continue;
             };
             let _scope = item.scope.enter();
-            // A conditional derive may supply Clone, but never proves a copy use.
-            let derives_clone = item.attrs.iter().any(|attr| {
-                attr.path().is_ident("cfg_attr")
-                    || attr.path().is_ident("derive")
-                        && attr
-                            .parse_args_with(DeriveList::parse_terminated)
-                            .is_ok_and(|paths| {
-                                paths.iter().any(|path| {
-                                    path.segments.last().is_some_and(|s| s.ident == "Clone")
-                                })
-                            })
-            });
-            if !derives_clone && !self.clones.contains(&owner) {
+            if !explicit.contains(&owner) && !may_derive(item.attrs, "Copy") {
+                return Err(format!(
+                    "standard Copy requires Copy fields: `{owner}` is not Copy"
+                ));
+            }
+            if !self.clones.contains(&owner) && !may_derive(item.attrs, "Clone") {
                 return Err(format!("standard Copy requires Clone for `{owner}`"));
             }
             for field in item.fields {
@@ -428,7 +442,7 @@ impl CopyObligations {
                 }
                 if matches!(&field.ty, syn::Type::Reference(r) if r.mutability.is_some())
                     || type_aliases::source_signature_type(&field.ty)
-                        .is_ok_and(|ty| non_copy_field(&ty))
+                        .is_ok_and(|ty| non_copy_field(&ty, &mut pending))
                 {
                     return Err(format!("standard Copy requires Copy fields in `{owner}`"));
                 }
@@ -438,8 +452,12 @@ impl CopyObligations {
     }
 }
 
-fn non_copy_field(ty: &Typ) -> bool {
+fn non_copy_field(ty: &Typ, pending: &mut Vec<String>) -> bool {
     let Typ::Named(name) = ty else { return false };
+    if let Some(owner) = crate::core_ir::source_types::nominal_identity(name) {
+        pending.push(owner.to_owned());
+        return false;
+    }
     if matches!(
         name.as_str(),
         "#rust-source-signature:std:string:String" | crate::core_ir::source_types::PATH_BUF
@@ -456,9 +474,18 @@ fn non_copy_field(ty: &Typ) -> bool {
         "#rust-source-signature:std:vec:Vec"
         | "#rust-source-signature:std:boxed:Box"
         | "#rust-source-signature:ref-mut" => true,
-        "#rust-source-signature:std:option:Option"
-        | "#rust-source-signature:std:result:Result"
-        | "#rust-source-signature:tuple" => fields[1..].iter().any(|(_, ty)| non_copy_field(ty)),
+        kind if kind.starts_with("#rust-source-signature:array:")
+            || matches!(
+                kind,
+                "#rust-source-signature:std:option:Option"
+                    | "#rust-source-signature:std:result:Result"
+                    | "#rust-source-signature:tuple"
+            ) =>
+        {
+            fields[1..]
+                .iter()
+                .any(|(_, ty)| non_copy_field(ty, pending))
+        }
         _ => false,
     }
 }
