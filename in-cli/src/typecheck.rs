@@ -2702,7 +2702,22 @@ impl TypeChecker {
             let shared_text =
                 |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
-            if name == crate::compiler::rust_front::FORMAT_VALUE {
+            if name == rust_options::CLONE_PAYLOAD {
+                // Option<T>::clone calls the trait implementation, even if T
+                // has an unrelated inherent method with the same name.
+                if let Some([Some(receiver)]) = resolved_arguments.as_deref()
+                    && let Some(Typ::Named(owner)) = rust_references::aggregate_referent(receiver)
+                    && let [provider] = facts.implementations_of(&owner, "clone")
+                    && provider.ends_with("::#derive-Clone::clone")
+                {
+                    *name = provider.clone();
+                } else {
+                    *name = ResolutionFailure::Unsupported(
+                        "Option payload requires a proven Clone implementation".into(),
+                    )
+                    .symbol();
+                }
+            } else if name == crate::compiler::rust_front::FORMAT_VALUE {
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.
                 if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))

@@ -10,6 +10,7 @@ pub(crate) const OWNER: &str = "in-rust-option";
 pub(crate) const SOME_PATTERN: &str = "in-rust-option-some";
 pub(crate) const NONE_PATTERN: &str = "in-rust-option-none";
 pub(crate) const REBORROW: &str = "#rust-option-reborrow";
+pub(crate) const CLONE_PAYLOAD: &str = "#rust-option-clone-payload";
 pub(crate) const PERMITTED: &str = "#rust-option-consumed";
 pub(crate) const I64: &str = "#rust-integer-i64";
 const PREFIX: &str = "in-rust-option-";

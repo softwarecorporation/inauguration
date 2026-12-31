@@ -760,9 +760,6 @@ impl Lowering<'_> {
         else {
             return None;
         };
-        let [Stmt::Return(Some(value))] = body.as_slice() else {
-            return None;
-        };
         fn expression_only(expr: &Expr) -> bool {
             if matches!(
                 expr,
@@ -774,11 +771,39 @@ impl Lowering<'_> {
             crate::core_ir::for_each_expr_child(expr, &mut |child| valid &= expression_only(child));
             valid
         }
-        if !expression_only(value) {
-            return None;
-        }
         let option = rust_options::typ(payload.clone());
         let inferred = Typ::Generic("_".into());
+        let invocation;
+        let value = match body.as_slice() {
+            [Stmt::Return(Some(value))] if expression_only(value) => value,
+            _ if method == "or_else" && params.is_empty() && (ret == &inferred || ret == &option) => {
+                // `?` returns from the callback, not the caller. Keep an actual
+                // closure call on the None branch and give it its own result.
+                let mut body = body.clone();
+                Lowering {
+                    signatures: self.signatures,
+                    constants: self.constants,
+                    receiver_fields: self.receiver_fields.clone(),
+                    shared_fields: self.shared_fields.clone(),
+                    self_i64_sources: self.self_i64_sources.clone(),
+                    result: &Carrier::Owned(Some(payload.clone())),
+                    source_ok: None,
+                    source_error: None,
+                    result_error: None,
+                    check_error: false,
+                    in_try_body: false,
+                    propagated: None,
+                }.statements(&mut body, &mut locals.clone());
+                invocation = Expr::Call {
+                    callee: Box::new(Expr::Closure {
+                        params: vec![], ret: option.clone(), body, captures: vec![],
+                    }),
+                    args: vec![],
+                };
+                &invocation
+            }
+            _ => return None,
+        };
         let local = "#lazy-option";
         let field = |name: &str| Expr::Field {
             base: Box::new(Expr::Ident(local.into())),
@@ -1446,11 +1471,42 @@ impl Lowering<'_> {
             };
             match &mut stmt {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
+                    let mut borrowed = None;
                     let mut carrier = if matches!(statements.as_slice(), [Stmt::Propagate, ..])
                         && let Some(payload) = self.option_result(value, locals, body, true)
                     {
                         statements.next();
                         payload
+                    } else if returns_option
+                        && matches!(statements.as_slice(), [Stmt::Propagate, ..])
+                        && let Expr::Call { callee, args } = value
+                        && let Expr::Ident(name) = callee.as_ref()
+                        && let Some(method @ ("as_ref" | "clone")) =
+                            crate::core_ir::receiver_name(name)
+                        && let [receiver] = args.as_mut_slice()
+                    {
+                        // first()? yields &Option<T>. Evaluate the lookup once and
+                        // inspect the inner tag before borrowing or cloning T.
+                        match self.expression(receiver, locals) {
+                            Carrier::Borrowed(item) => {
+                                let temp = format!("#borrowed-option-{}", body.len());
+                                body.push(Stmt::Let(
+                                    temp.clone(),
+                                    None,
+                                    std::mem::replace(receiver, Expr::UnitLit),
+                                ));
+                                borrowed = Some(Expr::Ident(temp));
+                                if method == "as_ref" {
+                                    Carrier::Owned(rust_references::value_type(
+                                        rust_references::SHARED_VALUE,
+                                        item,
+                                    ))
+                                } else {
+                                    Carrier::Owned(Some(item))
+                                }
+                            }
+                            _ => Carrier::Other,
+                        }
                     } else if index_destination
                         && let Some(index) = self.parse_index(value, locals, true)
                     {
@@ -1495,7 +1551,7 @@ impl Lowering<'_> {
                         statements.next();
                         // Only a stable shared place can be projected twice.
                         // Test its tag before taking the payload's address.
-                        let mut view = None;
+                        let mut view = borrowed;
                         if let Expr::Call { callee, args } = value
                             && matches!(callee.as_ref(), Expr::Ident(id) if crate::core_ir::receiver_name(id) == Some("as_ref"))
                             && let [place @ Expr::Field { base, name }] = args.as_slice()
@@ -1521,8 +1577,11 @@ impl Lowering<'_> {
                                 ),
                                 name: name.into(),
                             };
-                            if view.is_some() {
-                                *value = Expr::Unary {
+                            let clone = view.is_some() && method_args(value, "clone").is_some();
+                            if clone && payload.as_ref().is_some_and(rust_options::copy_scalar) {
+                                *value = field("value");
+                            } else if view.is_some() {
+                                let reference = Expr::Unary {
                                     op: rust_references::SHARED_VALUE.into(),
                                     expr: Box::new(Expr::Call {
                                         callee: Box::new(Expr::Ident(
@@ -1530,6 +1589,16 @@ impl Lowering<'_> {
                                         )),
                                         args: vec![field("value")],
                                     }),
+                                };
+                                *value = if clone {
+                                    Expr::Call {
+                                        callee: Box::new(Expr::Ident(
+                                            rust_options::CLONE_PAYLOAD.into(),
+                                        )),
+                                        args: vec![reference],
+                                    }
+                                } else {
+                                    reference
                                 };
                             } else {
                                 // Method lookup runs after source argument checks. Keep the
@@ -1755,12 +1824,14 @@ impl Lowering<'_> {
                     self.statements(else_body, &mut locals.clone());
                 }
                 Stmt::Loop { kind, cond, body } => {
-                    if let Some(cond) = cond {
-                        self.expression(cond, locals);
-                    }
+                    let source = cond.as_mut().map(|expr| self.expression(expr, locals));
                     let mut scope = locals.clone();
                     if let LoopKind::For { binding } = kind {
-                        scope.insert(binding.clone(), Carrier::Other);
+                        let item = match source {
+                            Some(Carrier::SharedSlice(item)) => Carrier::from_type(&item),
+                            _ => Carrier::Other,
+                        };
+                        scope.insert(binding.clone(), item);
                     }
                     self.statements(body, &mut scope);
                 }
