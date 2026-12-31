@@ -4383,19 +4383,18 @@ fn rust_optional_record_borrows_require_live_owners() {
     if !native_backend::native_subset_host_available() {
         return;
     }
-    for source in [
-        "struct Control<'a> { source: &'a i64, n: i64 }
+    let saved = "struct Control<'a> { source: &'a i64, n: i64 }
          fn apply(input: Option<&mut Control<'_>>) -> i64 {
              match input { Some(c) => c.n, None => 9 }
          }
          fn main() -> i64 {
              let value = 7i64;
              let mut c = Control { source: &value, n: 19 };
-             let saved = Some(&mut c);
-             c = Control { source: &value, n: 42 };
-             apply(saved)
-         }",
-        "struct Row { n: i64 }
+             let saved = Some(&mut c);";
+    let replace = "c = Control { source: &value, n: 23 };";
+    // The elided input proof cannot distinguish static from local storage.
+    // Even an actual static array stays unsupported until calls retain provenance.
+    let static_slice = "struct Row { n: i64 }
          type Item = Row;
          fn score(input: Option<&'static [Item]>) -> i64 {
              match input { Some(rows) => rows[0].n, None => 9 }
@@ -4403,11 +4402,20 @@ fn rust_optional_record_borrows_require_live_owners() {
          fn main() -> i64 {
              let rows = [Row { n: 42 }];
              score(Some(&rows))
-         }",
+         }";
+    for (source, reason) in [
+        (
+            format!("{saved} {replace} apply(saved) }}"),
+            "use of moved or uninitialized `saved",
+        ),
+        (
+            static_slice.to_owned(),
+            "alias borrow lacks an exact native representation",
+        ),
     ] {
         let path = temp_path("record-borrow.rs");
         let out = temp_path("record-borrow-native");
-        fs::write(&path, source).unwrap();
+        fs::write(&path, &source).unwrap();
         let report = compile_owned(&default_request(
             path.clone(),
             CompileTarget::Native,
@@ -4415,11 +4423,25 @@ fn rust_optional_record_borrows_require_live_owners() {
             Some(out.clone()),
         ));
         fs::remove_file(path).unwrap();
+        let emitted = out.exists();
+        if emitted {
+            fs::remove_file(out).unwrap();
+        }
         assert!(
-            !report.success && !report.execution_started && !out.exists(),
+            !report.success
+                && !report.execution_started
+                && !emitted
+                && report
+                    .reason
+                    .as_deref()
+                    .is_some_and(|message| message.contains(reason)),
             "{source}: {report:?}"
         );
     }
+    let valid = format!(
+        "{saved} let forwarded = saved; let old = apply(forwarded); {replace} old + c.n }}"
+    );
+    check_rust_execution_cases(&[(true, &valid)]);
 }
 
 #[test]
