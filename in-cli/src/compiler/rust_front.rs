@@ -5729,6 +5729,11 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
     let mut rest = template.as_str();
     let mut text = String::new();
     let mut parts = Vec::new();
+    let mut body = Vec::new();
+    let format_value = |value| Expr::Call {
+        callee: Box::new(Expr::Ident(FORMAT_VALUE.into())),
+        args: vec![value],
+    };
     while let Some(at) = rest.find(['{', '}']) {
         text.push_str(&rest[..at]);
         rest = &rest[at..];
@@ -5744,7 +5749,12 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if matches!(arg, syn::Expr::Assign(_)) {
                 return None;
             }
-            lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace)
+            // Explicit arguments run once in source order, before any implicit
+            // capture, even when the capture appears first in the template.
+            let name = format!("#format-arg-{}", body.len());
+            let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
+            body.push(Stmt::Let(name.clone(), None, format_value(arg)));
+            Expr::Ident(name)
         } else {
             // Do not turn a format specifier, malformed brace, or expression
             // into literal output. A capture names one lexical binding.
@@ -5752,16 +5762,13 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if ident != field || field.starts_with("r#") {
                 return None;
             }
-            Expr::Ident(field.into())
+            format_value(Expr::Ident(field.into()))
         };
         // Even a single capture must produce fresh owned text.
         if parts.is_empty() || !text.is_empty() {
             parts.push(Expr::StringLit(std::mem::take(&mut text)));
         }
-        parts.push(Expr::Call {
-            callee: Box::new(Expr::Ident(FORMAT_VALUE.into())),
-            args: vec![value],
-        });
+        parts.push(value);
     }
     if args.next().is_some() {
         return None;
@@ -5770,9 +5777,17 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
     if parts.is_empty() || !text.is_empty() {
         parts.push(Expr::StringLit(text));
     }
-    parts.into_iter().reduce(|lhs, rhs| Expr::Call {
+    let result = parts.into_iter().reduce(|lhs, rhs| Expr::Call {
         callee: Box::new(Expr::Ident("str-concat".into())),
         args: vec![lhs, rhs],
+    })?;
+    Some(if body.is_empty() {
+        result
+    } else {
+        Expr::Block {
+            body,
+            result: Some(Box::new(result)),
+        }
     })
 }
 

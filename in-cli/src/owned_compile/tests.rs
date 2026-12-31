@@ -4001,6 +4001,14 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn main()->i64{
+                   let mut text="old";
+                   let out=format!("{text}{}", { text="new"; "!" });
+                   if out=="new!" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
             r#"const PREFIX:&str="array-copy:";
                fn operation(count:usize)->String{format!("{PREFIX}{count}")}
                fn main()->i64{
