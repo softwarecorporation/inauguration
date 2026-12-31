@@ -1,7 +1,8 @@
 //! Kotlin integer identity is lost once Core normalizes the native carrier.
 //! Check the source bindings and call signatures before that conversion.
 use super::super::extract::{collect_kinds, first_named, last_named, node_txt};
-use super::{int_literal, ungroup};
+use super::{int_literal, integer_magnitude, ungroup};
+use crate::core_ir::Typ;
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -39,7 +40,27 @@ impl Integer {
     }
 }
 
+pub(super) fn field_literal(raw: &str, written: Option<&str>) -> Result<(Typ, i64), String> {
+    let value = integer_magnitude(raw.strip_suffix('L').unwrap_or(raw))
+        .ok_or("invalid Kotlin integer field initializer")?;
+    let expected = written.and_then(Integer::named);
+    let actual = Integer::literal(raw, false, expected);
+    if let Some(name) = written
+        && expected != Some(actual)
+    {
+        return Err(format!("invalid Kotlin {name} field initializer"));
+    }
+    let ty = match actual {
+        Integer::Int => Typ::Int,
+        Integer::Long => Typ::Named("Long".into()),
+        Integer::Byte => Typ::Named("Byte".into()),
+        Integer::Short => Typ::Named("Short".into()),
+    };
+    Ok((ty, value))
+}
+
 struct Signature {
+    local: Option<usize>,
     params: Vec<Option<Integer>>,
     result: Option<Integer>,
 }
@@ -59,6 +80,7 @@ struct Symbols<'s> {
 
 struct Scope<'s, 'f> {
     src: &'s [u8],
+    prefixes: &'f mut Vec<(usize, usize)>,
     symbols: &'f Symbols<'s>,
     owner: Option<usize>,
     bindings: Vec<Binding<'s>>,
@@ -69,7 +91,8 @@ fn annotation(src: &[u8], node: Node<'_>) -> Option<Integer> {
     Integer::named(node_txt(src, first_named(node, "user_type")?))
 }
 
-pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
+pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<(usize, usize)>, String> {
+    let mut prefixes = Vec::new();
     let mut symbols = Symbols::default();
     let mut nodes = Vec::new();
     collect_kinds(root, &["class_declaration"], &mut nodes);
@@ -124,13 +147,27 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
             }
         }
         let result = annotation(src, fun);
-        symbols.functions.insert(
-            (parent.id(), node_txt(src, name)),
-            Signature {
-                params: bindings.iter().map(|b| b.integer).collect(),
-                result,
-            },
-        );
+        let local = (parent.kind() == "block").then_some(name.start_byte());
+        if let Some(id) = local {
+            prefixes.push((name.start_byte(), id));
+        }
+        if symbols
+            .functions
+            .insert(
+                (parent.id(), node_txt(src, name)),
+                Signature {
+                    local,
+                    params: bindings.iter().map(|b| b.integer).collect(),
+                    result,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "ambiguous Kotlin function: {}",
+                node_txt(src, name)
+            ));
+        }
         if let Some(body) = first_named(fun, "function_body") {
             let owner = std::iter::successors(Some(parent), |n| n.parent())
                 .find(|n| n.kind() == "class_body")
@@ -141,6 +178,7 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
     for (body, bindings, result, owner) in bodies {
         let mut scope = Scope {
             src,
+            prefixes: &mut prefixes,
             symbols: &symbols,
             owner,
             bindings,
@@ -148,7 +186,7 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<(), String> {
         };
         scope.visit(body, result)?;
     }
-    Ok(())
+    Ok(prefixes)
 }
 
 impl Scope<'_, '_> {
@@ -264,6 +302,9 @@ impl Scope<'_, '_> {
                     std::iter::successors(node.parent(), |n| n.parent())
                         .find_map(|scope| functions.get(&(scope.id(), text(callee))))
                 };
+                if let Some(id) = function.and_then(|f| f.local) {
+                    self.prefixes.push((callee.start_byte(), id));
+                }
                 if let Some(args) = first_named(node, "value_arguments") {
                     for (i, arg) in args
                         .named_children(&mut cursor)
@@ -320,7 +361,7 @@ mod tests {
             .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(source, None).unwrap();
-        super::check(source.as_bytes(), tree.root_node())
+        super::check(source.as_bytes(), tree.root_node()).map(|_| ())
     }
 
     #[test]

@@ -70,6 +70,32 @@ fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_call_identity() {
+    // Kotlin 2.1.21: top-level pick returns 41 in either order, member 42, local 43.
+    let top = "fun pick(n: Int): Int { return n }";
+    let member = "class Box { fun pick(n: Int): Int { return n + 1 } }";
+    let local = "fun other(): Int { fun pick(n: Int): Int { return n + 2 }; return pick(41) }";
+    for nested in [member, local] {
+        for (a, b) in [(nested, top), (top, nested)] {
+            let source = format!("{a}\n{b}\nfun answer(): Int {{ return pick(41) }}");
+            let (ok, report) = polyglot_report("pick.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], 41, "{source}");
+        }
+    }
+    for (nested, body, expected) in [
+        (local, "return other()", 43),
+        (member, "val b = Box(); return b.pick(41)", 42),
+    ] {
+        let source = format!("{top}\n{nested}\nfun answer(): Int {{ {body} }}");
+        let (ok, report) = polyglot_report("pick.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_integer_boundaries() {
     for ty in ["Byte", "Short"] {
         for body in [

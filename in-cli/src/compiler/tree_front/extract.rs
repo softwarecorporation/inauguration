@@ -2064,6 +2064,10 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
             .and_then(|n| ast_expr(src, n, shape))?
     } else {
         call.child_by_field_name("function")
+            .or_else(|| {
+                first_named(call, "navigation_expression")
+                    .filter(|_| try_lang_for(ParserId::Kotlin).as_ref() == Some(&*call.language()))
+            })
             .and_then(|n| ast_expr(src, n, shape))
             .or_else(|| {
                 call.child_by_field_name("callee")

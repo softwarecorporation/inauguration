@@ -2,7 +2,8 @@ use super::extract::{
     AstShape, ast_defined_body, extract_fn_nodes, first_named, named_descendant, node_txt,
     normalize_entry,
 };
-use crate::core_ir::{Decl, Stmt, Typ};
+use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 mod types;
@@ -38,28 +39,183 @@ const KOTLIN_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
-    types::check(src, root)?;
-    extract_fn_nodes(src, root, &["function_declaration"], |src, n| {
-        let name_n = n.child_by_field_name("name")?;
-        let name = normalize_entry(node_txt(src, name_n).trim());
-        let params = kotlin_params(src, n);
-        let ret = n
-            .child_by_field_name("type")
-            .map(|t| Typ::Named(node_txt(src, t).trim().to_string()))
-            .or_else(|| kotlin_return_type(src, n))
-            .unwrap_or(Typ::Void);
-        let body = n
-            .child_by_field_name("body")
-            .or_else(|| first_named(n, "function_body"))
-            .map(|b| kotlin_body(src, b))
-            .unwrap_or_default();
-        Some(Decl::Function {
-            name,
-            params,
-            ret,
-            body,
+    // Only scoped names need rewriting. Use the checker's exact token offsets,
+    // never textual substitution in comments, literals or unrelated scopes.
+    let mut prefixes = types::check(src, root)?;
+    if prefixes.is_empty() {
+        return declarations(src, root);
+    }
+    prefixes.sort_unstable();
+    let mut prefix = "__kt_".to_owned();
+    while src.windows(prefix.len()).any(|s| s == prefix.as_bytes()) {
+        prefix.push('_');
+    }
+    let mut renamed = Vec::with_capacity(src.len());
+    let mut start = 0;
+    for (at, id) in prefixes {
+        renamed.extend_from_slice(&src[start..at]);
+        renamed.extend_from_slice(format!("{prefix}{id}_").as_bytes());
+        start = at;
+    }
+    renamed.extend_from_slice(&src[start..]);
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
+        .map_err(|e| e.to_string())?;
+    let tree = parser
+        .parse(&renamed, None)
+        .ok_or("cannot parse scoped Kotlin names")?;
+    declarations(&renamed, tree.root_node())
+}
+
+fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    let mut decls = Vec::new();
+    let mut method_names = HashSet::new();
+    let mut constructors = HashMap::new();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        let Some(class_body) = first_named(node, "class_body").filter(|body| {
+            node.kind() == "class_declaration"
+                && (first_named(*body, "property_declaration").is_some()
+                    || body
+                        .named_children(&mut body.walk())
+                        .any(|m| first_named(m, "function_body").is_some()))
+        }) else {
+            // Bodyless abstract signatures retain their external representation.
+            decls.extend(extract_fn_nodes(
+                src,
+                node,
+                &["function_declaration"],
+                kotlin_function,
+            )?);
+            continue;
+        };
+        let name = node_txt(
+            src,
+            node.child_by_field_name("name")
+                .ok_or("missing class name")?,
+        );
+        let is_abstract = first_named(node, "modifiers")
+            .and_then(|mods| first_named(mods, "inheritance_modifier"))
+            .is_some_and(|modifier| node_txt(src, modifier) == "abstract");
+        if first_named(node, "primary_constructor").is_some_and(|ctor| {
+            !is_abstract
+                || ctor.child_count() != 1
+                || ctor.has_error()
+                || first_named(ctor, "class_parameters")
+                    .is_none_or(|params| params.named_child_count() != 0)
+        }) || first_named(node, "delegation_specifiers").is_some()
+        {
+            return Err(format!(
+                "unsupported Kotlin constructor or inheritance: {name}"
+            ));
+        }
+        let mut fields = Vec::new();
+        let mut initializers = Vec::new();
+        let mut methods = Vec::new();
+        let mut members = class_body.walk();
+        for member in class_body
+            .named_children(&mut members)
+            .filter(|m| !m.is_extra())
+        {
+            match member.kind() {
+                "property_declaration" => {
+                    let var = first_named(member, "variable_declaration")
+                        .ok_or("expected Kotlin field")?;
+                    let id = first_named(var, "identifier").ok_or("expected Kotlin field name")?;
+                    let literal = first_named(member, "number_literal")
+                        .ok_or("expected integer initializer")?;
+                    if member.child(0).is_none_or(|token| token.kind() != "var")
+                        || member.named_child_count() != 2
+                        || node_txt(src, id) == "self"
+                        || (var.named_child_count() > 1 && first_named(var, "user_type").is_none())
+                    {
+                        return Err(format!("unsupported Kotlin property in {name}"));
+                    }
+                    let written = first_named(var, "user_type").map(|ty| node_txt(src, ty));
+                    let (ty, value) = types::field_literal(node_txt(src, literal), written)?;
+                    let id = node_txt(src, id).to_string();
+                    fields.push((id.clone(), ty));
+                    initializers.push((id, Expr::IntLit(value)));
+                }
+                "function_declaration" => {
+                    let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
+                    if let Decl::Function { name, .. } = &method
+                        && !method_names.insert(name.clone())
+                    {
+                        return Err(format!("ambiguous Kotlin method: {name}"));
+                    }
+                    methods.push(method);
+                }
+                _ => return Err(format!("unsupported Kotlin member of {name}")),
+            }
+        }
+        // Rename lexical bindings that shadow fields before class desugaring
+        // qualifies the remaining bare names as receiver accesses.
+        let mut reserved: HashSet<_> = initializers.iter().map(|(id, _)| id.clone()).collect();
+        reserved.insert("self".into());
+        let receiver = HashMap::from([("this".into(), "self".into())]);
+        for method in &mut methods {
+            if let Decl::Function { params, body, .. } = method {
+                crate::core_bindings::normalize_function_with_references(
+                    params, body, &reserved, &receiver,
+                );
+            }
+        }
+        decls.push(Decl::Class {
+            name: name.into(),
+            fields,
+            methods,
+            visibility: Visibility::Pub,
+            extends: None,
+            implements: vec![],
             type_params: vec![],
-        })
+        });
+        constructors.insert(name, (!is_abstract).then_some(initializers));
+    }
+    for decl in &mut decls {
+        if let Decl::Function { body, .. } = decl {
+            for stmt in body {
+                if let Stmt::Let(_, _, value) = stmt
+                    && let Expr::Call { callee, args } = value
+                    && let Expr::Ident(name) = callee.as_ref()
+                    && let Some(fields) = constructors.get(name.as_str())
+                    && args.is_empty()
+                {
+                    let Some(fields) = fields else {
+                        return Err(format!("cannot construct abstract Kotlin class: {name}"));
+                    };
+                    *value = Expr::StructInit {
+                        name: name.clone(),
+                        fields: fields.clone(),
+                    };
+                }
+            }
+        }
+    }
+    Ok(decls)
+}
+
+fn kotlin_function(src: &[u8], n: Node<'_>) -> Option<Decl> {
+    let name_n = n.child_by_field_name("name")?;
+    let name = normalize_entry(node_txt(src, name_n).trim());
+    let params = kotlin_params(src, n);
+    let ret = n
+        .child_by_field_name("type")
+        .map(|t| Typ::Named(node_txt(src, t).trim().to_string()))
+        .or_else(|| kotlin_return_type(src, n))
+        .unwrap_or(Typ::Void);
+    let body = n
+        .child_by_field_name("body")
+        .or_else(|| first_named(n, "function_body"))
+        .map(|b| kotlin_body(src, b))
+        .unwrap_or_default();
+    Some(Decl::Function {
+        name,
+        params,
+        ret,
+        body,
+        type_params: vec![],
     })
 }
 
@@ -165,8 +321,7 @@ fn ungroup(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
-fn int_literal(raw: &str, negative: bool) -> Option<i32> {
-    // The grammar checks separators. Keep suffixes so Long and UInt fail parsing.
+fn integer_magnitude(raw: &str) -> Option<i64> {
     let digits = raw.replace('_', "");
     let (digits, radix) = match digits.as_bytes() {
         [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
@@ -174,7 +329,12 @@ fn int_literal(raw: &str, negative: bool) -> Option<i32> {
         [b'0', _, ..] => return None,
         _ => (digits.as_str(), 10),
     };
-    let value = i64::from_str_radix(digits, radix).ok()?;
+    i64::from_str_radix(digits, radix).ok()
+}
+
+fn int_literal(raw: &str, negative: bool) -> Option<i32> {
+    // Keep suffixes so Long and UInt fail parsing in an Int context.
+    let value = integer_magnitude(raw)?;
     i32::try_from(if negative { -value } else { value }).ok()
 }
 
