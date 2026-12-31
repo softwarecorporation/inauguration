@@ -4912,10 +4912,57 @@ fn rust_format_reads_only_standard_path_display_views() {
         ),
         (
             false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{}",p.display(1));42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{:x}",p.display());42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::Path::new("a");let s=format!("{:?}",p.display());42}"#,
+        ),
+        (
+            false,
             r#"struct Path{n:usize} impl Path{fn display(&self)->&Self{self}}
                fn main()->i64{let p=Path{n:1};let s=format!("{}",p.display());42}"#,
         ),
     ]);
+}
+
+#[test]
+fn rust_format_borrows_path_buffers_only_for_standard_display() {
+    // Use parameters so this checks display independently of PathBuf construction.
+    for (source, accepted) in [
+        (
+            r#"use std::path::PathBuf;
+            fn borrowed(p:&PathBuf)->String{format!("{}",p.display())}
+            fn owned(p:PathBuf)->bool{let text=format!("{}",p.display());text==borrowed(&p)}"#,
+            true,
+        ),
+        (
+            r#"use std::path::PathBuf;
+            trait Other{fn display(&self)->&Self;}
+            impl Other for PathBuf{fn display(&self)->&Self{self}}
+            fn owned(p:PathBuf)->String{format!("{}",p.display())}"#,
+            false,
+        ),
+    ] {
+        let parsed =
+            crate::compiler::rust_front::parse_rust_artifact_source(source, "paths").unwrap();
+        let module = crate::typecheck::normalize_module(
+            crate::parser_registry::ParserId::Rust,
+            &parsed.semantic,
+        );
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_functions(&module.decls);
+        if accepted {
+            assert!(proofs.is_empty(), "{proofs:?}");
+            let report = crate::core_ir_verifier::verify_for_entry(&module, "owned");
+            assert!(report.ok, "{report:?}");
+        } else {
+            assert!(proofs.contains_key("owned"), "{:?}", module.decls);
+        }
+    }
 }
 
 #[test]
