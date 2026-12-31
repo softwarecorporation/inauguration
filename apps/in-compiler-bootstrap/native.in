@@ -99,6 +99,38 @@ fn following(p: Int) -> Int {
   return p + 24 + ((load64(p) + 7) / 8) * 8;
 }
 
+// Check even the bytes the lexer skips in comments. The first continuation
+// excludes overlong encodings, surrogates and values above U+10FFFF.
+fn validate-utf8(input: Int, size: Int) -> void {
+  let i = 0;
+  while i < size {
+    let lead = load8(input + i);
+    position = i;
+    i = i + 1;
+    if lead >= 128 {
+      if lead < 194 || lead > 244 { fail("invalid UTF-8"); }
+      let remaining = 1;
+      if lead >= 224 { remaining = 2; }
+      if lead >= 240 { remaining = 3; }
+      if i + remaining > size { fail("invalid UTF-8"); }
+      let low = 128;
+      let high = 191;
+      if lead == 224 { low = 160; }
+      if lead == 237 { high = 159; }
+      if lead == 240 { low = 144; }
+      if lead == 244 { high = 143; }
+      while remaining > 0 {
+        let c = load8(input + i);
+        if c < low || c > high { fail("invalid UTF-8"); }
+        low = 128;
+        high = 191;
+        i = i + 1;
+        remaining = remaining - 1;
+      }
+    }
+  }
+}
+
 fn lex(input: Int, size: Int) -> Int {
   let first = allocate((size + 1) * 32) + 16;
   let p = first;
@@ -1123,6 +1155,7 @@ fn main() -> Int {
     count = read(0, input + size, 262145 - size);
   }
   if count < 0 { fail("read failed"); }
+  validate-utf8(input, size);
   token = lex(input, size);
   position = load64(token - 16);
   declarations = allocate(168 * 512);
