@@ -561,6 +561,22 @@ fn rust_copy_uncertain_fixed_lifetime() {
 }
 
 #[test]
+fn rust_copy_uncertain_empty_glob() {
+    crate::compiler::rust_front::parse_rust_source(
+        "use ::std::clone::Clone; mod empty{} struct S; impl Copy for S{} fn main(){use crate::empty::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_uncertain_shadow_glob() {
+    check_rust_refusal(
+        "use ::std::clone::Clone; mod local{pub trait Clone{fn clone(&self)->Self;}} struct S; impl Copy for S{} fn main(){use crate::local::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_lexical_nearest_trait() {
     crate::compiler::rust_front::parse_rust_source(
         "use std::clone::Clone; enum E { A } fn main() { trait Clone {} impl Clone for E {} }",
