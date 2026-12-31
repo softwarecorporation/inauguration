@@ -7569,6 +7569,8 @@ fn main() -> Result<i64, i64> {
 
     #[test]
     fn lowers_simple_format_macro() {
+        // The existing format contract binds explicit arguments in source order
+        // before reading captures. Check the entire block, not just its final call.
         let module = parse_rust_source(
             r#"fn main(prefix: &str) -> String { format!("{prefix}{}:{}", "a", "b") }"#,
         )
