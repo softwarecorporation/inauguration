@@ -124,6 +124,40 @@ EOF
 check_sci_binding sci_ambiguous_provider shared 'defines `shared` twice' || failed=1
 mv "$tmp/one-provider" "$tmp/inauguration.package"
 test "$failed" = 0
+
+# A warm SCI build reads the archive after its last Cargo run. A manifest
+# that gains a packed wrapper links that wrapper instead of leaving it to
+# the loader as an import.
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+#[no_mangle]
+pub extern "C" fn rust_add(x: i64, y: i64) -> i64 { x + y }
+pub fn answer(bytes: &[u8]) -> u32 { if bytes == [0xF7] { 14 } else { 42 } }
+EOF
+cat >> "$tmp/inauguration.package" <<'EOF'
+    build:
+      bytes-u32: answer
+EOF
+cat > "$tmp/packed.inx" <<'EOF'
+extern c fn in_bytes_adder_answer(word: Int, count: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return in_bytes_adder_answer(x, 1); }
+EOF
+"$IN" compile --path "$tmp/packed.inx" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/packed.sci"
+python3 - "$tmp/packed.sci" "$tmp/trampoline" <<'PY'
+import struct, subprocess, sys
+image = open(sys.argv[1], 'rb').read()
+magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+# The wrapper is linked into the image, not left for the loader to import.
+assert ni == 0, imports
+open(sys.argv[1] + '.elf', 'wb').write(open(sys.argv[2], 'rb').read() + image[64:])
+guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1] + '.elf', '-m', '32M',
+    '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
+    '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
+assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
+print('QEMU: a packed wrapper added to a warm build is linked')
+PY
 cat >> "$tmp/inauguration.package" <<'EOF'
   adjust:
     kind: cpp
