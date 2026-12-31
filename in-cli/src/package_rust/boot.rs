@@ -28,19 +28,21 @@ impl RustPackage {
         module: &UnifiedModule,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let declarations = extern_declarations(module);
-        self.link_freestanding(kernel, None, table_size, &declarations)
+        let names = program_names(module);
+        self.link_freestanding(kernel, None, table_size, &declarations, &names)
     }
 
     pub(crate) fn link_sci(
         &self,
         image: &mut X86_64CompileResult,
         declarations: &[ExternDeclaration],
+        names: &BTreeSet<String>,
     ) -> Result<(), String> {
         let base = image.codegen_base;
         if !base.is_multiple_of(16) {
             return Err("SCI package code requires a 16-byte aligned base".into());
         }
-        let (code, data) = self.link_freestanding(image, Some(base), 0, declarations)?;
+        let (code, data) = self.link_freestanding(image, Some(base), 0, declarations, names)?;
         image.code = code;
         image.data = data;
         Ok(())
@@ -49,7 +51,8 @@ impl RustPackage {
     /// Link the program in `image` with the crates of the package. A call to
     /// an export that rustc checked is named after its bridge, so that the
     /// linker binds it to the item rustc checked and not to whichever item
-    /// owns the raw name. A boot image reserves `table_size` bytes after its
+    /// owns the raw name. `names` are those of the program, which a bridge
+    /// must not take. A boot image reserves `table_size` bytes after its
     /// text for its export table. An SCI image is linked to load at
     /// `sci_base`. Its calls that the archive does not satisfy are no
     /// references of its object, so that the linker leaves them as
@@ -60,6 +63,7 @@ impl RustPackage {
         sci_base: Option<u64>,
         table_size: usize,
         declarations: &[ExternDeclaration],
+        names: &BTreeSet<String>,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let requested = requested(image);
         let dir = self.location.root.join(if sci_base.is_some() {
@@ -112,26 +116,38 @@ impl RustPackage {
         .arg(format!("--defsym=table_size={table_size}"))
         .args(["kernel.o", "--start-group"]);
         let mut symbols = std::collections::HashSet::new();
+        let mut definitions: HashMap<String, usize> = HashMap::new();
+        let mut bridges: BTreeMap<String, String> = BTreeMap::new();
         if !self.crates.is_empty() {
-            let library = self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations)?;
+            let library =
+                self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations, names)?;
+            let LinkedLibrary {
+                archive,
+                messages: _,
+                bridges: named,
+                providers,
+            } = library;
             // GNU binutils reads the ELF archive on every host. It lists the
-            // library as the last Cargo run left it, bridges included.
+            // library as the last Cargo run left it, bridges included, once
+            // for each member that defines a symbol.
             let listed = run(binutils("nm")
                 .args(["-g", "--defined-only", "-P"])
-                .arg(&library.archive))?;
-            symbols = symbols_of(&String::from_utf8_lossy(&listed));
-            ld.arg(library.archive);
+                .arg(&archive))?;
+            definitions = symbols_of(&String::from_utf8_lossy(&listed));
+            symbols = definitions.keys().cloned().collect();
+            ld.arg(archive);
+            bridges = named;
             for name in image
                 .extern_calls
                 .iter_mut()
                 .map(|(name, _)| name)
                 .chain(image.externs.iter_mut())
             {
-                if let Some(bridge) = library.bridges.get(name) {
+                if let Some(bridge) = bridges.get(name) {
                     *name = bridge.clone();
                 }
             }
-            for bridge in library.bridges.values() {
+            for bridge in bridges.values() {
                 if !symbols.contains(bridge) {
                     return Err(format!(
                         "the Rust library of `{}` defines no `{bridge}`, the bridge to an export it checked",
@@ -151,6 +167,25 @@ impl RustPackage {
                 return Err(format!(
                     "Rust export `{name}` is called without a declaration that states its parameters and return"
                 ));
+            }
+            // A raw name that two members define matches no declaration that
+            // can be checked, and the linker would choose between the two.
+            if definitions.get(name).is_some_and(|count| *count > 1) && !bridges.contains_key(name)
+            {
+                return Err(format!(
+                    "Rust export `{name}` is defined {} times in the archive and no dependency states it at its root; a binding cannot choose between them",
+                    definitions[name]
+                ));
+            }
+        }
+        // A call to a symbol that no bridge serves goes to its raw name. Two
+        // packages that define it are refused, and one is reported.
+        for name in &requested {
+            if declarations
+                .iter()
+                .any(|declaration| declaration.name == *name)
+            {
+                self.unchecked(name, &bridges, &providers, Some(&symbols))?;
             }
         }
         let object = if sci_base.is_some() {
@@ -257,16 +292,20 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
         .collect()
 }
 
-/// The names that `nm -P -g --defined-only` lists for an archive.
-pub(super) fn symbols_of(listed: &str) -> std::collections::HashSet<String> {
-    listed
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?;
-            matches!(fields.next(), Some("T" | "W")).then(|| name.to_owned())
-        })
-        .collect()
+/// The names that `nm -P -g --defined-only` lists for an archive, each with
+/// the number of members that define it.
+pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
+    let mut defined = HashMap::new();
+    for line in listed.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if matches!(fields.next(), Some("T" | "W")) {
+            *defined.entry(name.to_owned()).or_default() += 1;
+        }
+    }
+    defined
 }
 
 /// The code on the first line of a diagnostic block, as `[E0425]`. Only
@@ -339,7 +378,9 @@ impl RustPackage {
     /// links a cached archive; ask rustc which dependency exports each name
     /// the program declares; then leave a library with a bridge to each export
     /// and return its archive, the messages of the last Cargo run and the
-    /// bridge of each binding, by the name the program declares.
+    /// bridge of each binding, by the name the program declares. A bridge
+    /// takes no name of the program, in `names`, and none that the archive
+    /// defines, apart from a bridge of the library as it stands.
     pub(super) fn checked_library(
         &self,
         lock: &File,
@@ -347,7 +388,9 @@ impl RustPackage {
         target: &str,
         release: bool,
         declarations: &[ExternDeclaration],
+        names: &BTreeSet<String>,
     ) -> Result<LinkedLibrary, String> {
+        self.check_wrappers(declarations)?;
         let standing = fs::read_to_string(dir.join("lib.rs")).ok();
         let (archive, messages) = match self.build_crates(lock, dir, target, release, None) {
             Ok(built) => built,
@@ -358,14 +401,27 @@ impl RustPackage {
             Err(error) => return Err(error),
         };
         let exports = self.exports(lock, dir, target, release, declarations)?;
+        let mut taken = names.clone();
+        if let Some(defined) = fs::File::open(&archive)
+            .ok()
+            .and_then(|mut file| archive_symbols(&mut file))
+        {
+            // A bridge of the library as it stands may take its name again.
+            for name in defined {
+                if standing
+                    .as_deref()
+                    .is_none_or(|lib| !lib.contains(&format!("fn {name}(")))
+                {
+                    taken.insert(name);
+                }
+            }
+        }
         let stated = declarations
             .iter()
             .zip(&exports)
             .filter_map(|(declaration, export)| {
-                export.map(|export| Stated {
-                    dependency: export.dependency,
-                    abi: export.abi,
-                    declaration,
+                export.map(|export| {
+                    Stated::new(export.dependency, export.abi, declaration, &mut taken)
                 })
             })
             .collect::<Vec<_>>();
@@ -385,8 +441,14 @@ impl RustPackage {
             messages,
             bridges: stated
                 .iter()
-                .map(|statement| (statement.declaration.name.clone(), statement.bridge()))
+                .map(|statement| {
+                    (
+                        statement.declaration.name.clone(),
+                        statement.bridge().to_owned(),
+                    )
+                })
                 .collect(),
+            providers: artifact_symbols(&messages),
         })
     }
 
@@ -425,12 +487,7 @@ impl RustPackage {
                 writeln!(
                     probes,
                     "{}",
-                    Stated {
-                        dependency,
-                        abi: "C",
-                        declaration
-                    }
-                    .text()
+                    Stated::assumed(dependency, declaration).text()
                 )
                 .unwrap();
                 pairs.push((position, dependency));
@@ -465,12 +522,7 @@ impl RustPackage {
                     writeln!(
                         existing,
                         "{}",
-                        Stated {
-                            dependency,
-                            abi: "C",
-                            declaration: &declarations[declaration]
-                        }
-                        .text()
+                        Stated::assumed(dependency, &declarations[declaration]).text()
                     )
                     .unwrap();
                     stated.push((declaration, dependency));
@@ -523,7 +575,12 @@ impl RustPackage {
                 None if code(block) == "[E0603]" => complaints.push(format!(
                     "export `{name}` of dependency `{export}` is private, so its binding cannot be checked"
                 )),
-                None => {}
+                // A statement that rustc refuses for a reason that names no
+                // signature leaves the export unchecked.
+                None => complaints.push(format!(
+                    "export `{name}` of dependency `{export}` cannot be checked: {}",
+                    complaint(block)
+                )),
             }
         }
         for (declaration, providers) in providers.into_iter().enumerate() {
