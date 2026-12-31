@@ -1506,6 +1506,20 @@ impl Lowering<'_> {
             };
             match &mut stmt {
                 Stmt::Let(_, _, value) | Stmt::Expr(value) => {
+                    // In `xs.first()?.as_ref()?` the inner try is a block.
+                    // Resolve it once, before projecting the shared Option.
+                    if returns_option
+                        && matches!(statements.as_slice(), [Stmt::Propagate, ..])
+                        && let Expr::Call { callee, args } = value
+                        && matches!(callee.as_ref(), Expr::Ident(name) if crate::core_ir::receiver_name(name) == Some("as_ref"))
+                        && let [place] = args.as_mut_slice()
+                        && matches!(place, Expr::Block { body, .. } if matches!(body.as_slice(), [Stmt::Let(..), Stmt::Propagate]))
+                    {
+                        let temp = format!("#option-view-{}", body.len());
+                        locals.insert(temp.clone(), self.expression(place, locals));
+                        let lookup = std::mem::replace(place, Expr::Ident(temp.clone()));
+                        body.push(Stmt::Let(temp, None, lookup));
+                    }
                     let mut carrier = if matches!(statements.as_slice(), [Stmt::Propagate, ..])
                         && let Some(payload) = self.option_result(value, locals, body, true)
                     {
@@ -1860,12 +1874,14 @@ impl Lowering<'_> {
                     self.statements(else_body, &mut locals.clone());
                 }
                 Stmt::Loop { kind, cond, body } => {
-                    if let Some(cond) = cond {
-                        self.expression(cond, locals);
-                    }
+                    let source = cond.as_mut().map(|cond| self.expression(cond, locals));
                     let mut scope = locals.clone();
                     if let LoopKind::For { binding } = kind {
-                        scope.insert(binding.clone(), Carrier::Other);
+                        let item = match source {
+                            Some(Carrier::SharedSlice(item)) => Carrier::from_type(&item),
+                            _ => Carrier::Other,
+                        };
+                        scope.insert(binding.clone(), item);
                     }
                     self.statements(body, &mut scope);
                 }
