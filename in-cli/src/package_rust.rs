@@ -13,7 +13,7 @@
 
 use crate::core_ir::{Decl, Typ, UnifiedModule};
 use crate::native_emit::NativeLinkage;
-use crate::owned_compile::{OwnedCompileRequest, OwnedEmit};
+use crate::owned_compile::{OwnedCompileReport, OwnedCompileRequest, OwnedEmit};
 use crate::package_manifest::{
     PackageDependency, PackageManifest, PackageRoot, discover_package_root, load_package_manifest,
 };
@@ -112,6 +112,24 @@ pub(crate) fn extern_declarations(module: &UnifiedModule) -> Vec<ExternDeclarati
         }
     }
     declarations
+}
+
+/// Every name that the program declares or defines: of a function, with or
+/// without a body, of a global, of a class, of a struct, of an interface or
+/// of a component. A bridge must take none of them.
+pub(crate) fn program_names(module: &UnifiedModule) -> BTreeSet<String> {
+    module
+        .decls
+        .iter()
+        .map(|decl| match decl {
+            Decl::Function { name, .. }
+            | Decl::Global { name, .. }
+            | Decl::Struct { name, .. }
+            | Decl::Class { name, .. }
+            | Decl::Interface { name, .. }
+            | Decl::Component { name, .. } => name.clone(),
+        })
+        .collect()
 }
 
 impl ExternDeclaration {
@@ -276,6 +294,8 @@ pub(crate) struct Stated<'a> {
     pub dependency: usize,
     pub abi: &'static str,
     pub declaration: &'a ExternDeclaration,
+    /// The symbol of the bridge, which takes no name in `taken`.
+    bridge: String,
 }
 
 /// Cargo's output without the escape sequences that color it. A diagnostic
@@ -304,15 +324,112 @@ fn plain(text: &str) -> String {
 }
 
 /// The signature rustc reports for a function it could not coerce, as
-/// `extern "C" fn(i64) -> i64 {name}`, with its name. A type of `_` repeats
-/// the expected one.
+/// `extern "C" fn(i64) -> i64 {name}`: its calling convention, which is
+/// empty for a function of the Rust convention, its parameters, its result
+/// and its name. A function that returns nothing is reported without a
+/// result, and a type of `_` repeats the expected one.
 fn reported(text: &str) -> Option<(&str, &str, &str, &str)> {
     let rest = text.strip_prefix("unsafe ").unwrap_or(text);
-    let rest = rest.strip_prefix("extern \"")?;
-    let (abi, rest) = rest.split_once("\" fn(")?;
+    let (abi, rest) = match rest.strip_prefix("extern \"") {
+        Some(rest) => {
+            let (abi, rest) = rest.split_once("\" fn(")?;
+            (abi, rest)
+        }
+        None => ("", rest.strip_prefix("fn(")?),
+    };
     let (signature, name) = rest.rsplit_once(" {")?;
-    let (params, ret) = signature.rsplit_once(") -> ")?;
+    let (params, ret) = match signature.rsplit_once(") -> ") {
+        Some((params, ret)) => (params, ret),
+        None => (signature.strip_suffix(')')?, "()"),
+    };
     Some((abi, params, ret, name.strip_suffix('}')?))
+}
+
+/// The names that `ar` lists for the linker at the start of an archive,
+/// where each defined symbol appears once. An archive of GNU `ar` keeps them
+/// in a member `/` with big-endian offsets and a table of strings in `//`. An
+/// archive of BSD `ar`, as on macOS, keeps them in a member `__.SYMDEF`,
+/// with the numbers in the order of the machine that wrote it. Reading the
+/// index needs no tool, so it works where the tools of the host cannot read
+/// the objects that rustc wrote for another machine.
+pub(crate) fn archive_symbols(file: &mut std::fs::File) -> Option<BTreeSet<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut start = [0u8; 8];
+    file.read_exact(&mut start).ok()?;
+    if start != *b"!<arch>\n" {
+        return None;
+    }
+    loop {
+        let mut header = [0u8; 60];
+        file.read_exact(&mut header).ok()?;
+        let size = std::str::from_utf8(&header[48..58])
+            .ok()?
+            .trim_ascii()
+            .parse::<usize>()
+            .ok()?;
+        // A name that does not fit its header follows the header, with its
+        // length in place of the name. The size of the member counts the
+        // name as well.
+        let name = std::str::from_utf8(&header[..16]).ok()?.trim_ascii_end();
+        let (stored, following) = match name.strip_prefix("#1/") {
+            Some(length) => {
+                let length = length.trim_ascii().parse::<usize>().ok()?;
+                let mut stored = vec![0u8; length];
+                file.read_exact(&mut stored).ok()?;
+                (
+                    String::from_utf8(stored).ok()?.trim_ascii_end().to_owned(),
+                    length,
+                )
+            }
+            None => (name.to_owned(), 0),
+        };
+        let data = size.checked_sub(following)?;
+        if stored == "/" || stored == "/SYM64/" || stored.starts_with("__.SYMDEF") {
+            let mut text = vec![0u8; data];
+            file.read_exact(&mut text).ok()?;
+            return match stored.as_str() {
+                "/" => gnu_symbols(&text, 4),
+                "/SYM64/" => gnu_symbols(&text, 8),
+                _ => bsd_symbols(&text),
+            };
+        }
+        // A member ends on an even byte.
+        file.seek(SeekFrom::Current((data + data % 2) as i64))
+            .ok()?;
+    }
+}
+
+/// The index of GNU `ar`: a count and that many offsets to the members that
+/// define the symbols, of `stride` bytes each and both in the reverse order,
+/// followed by the names. The offsets lead to members, not to the names.
+fn gnu_symbols(text: &[u8], stride: usize) -> Option<BTreeSet<String>> {
+    let count = u32::from_be_bytes(text.get(..4)?.try_into().ok()?) as usize;
+    let names = text.get(4 + stride * count..)?;
+    Some(
+        names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect(),
+    )
+}
+
+/// The index of BSD `ar`: the number of bytes of its entries, the entries,
+/// each a place in the table of names and an offset to a member, the number
+/// of bytes of that table, and the table. Every number has four bytes in the
+/// order of the machine that wrote the archive.
+fn bsd_symbols(text: &[u8]) -> Option<BTreeSet<String>> {
+    let entries = u32::from_ne_bytes(text.get(..4)?.try_into().ok()?) as usize;
+    let table = &text[8 + entries..];
+    let mut names = BTreeSet::new();
+    // Entries that are cut short by the end of the index lead nowhere.
+    for entry in text.get(4..4 + entries)?.as_chunks::<8>().0 {
+        let place = u32::from_ne_bytes(entry[..4].try_into().ok()?) as usize;
+        let name = table.get(place..)?;
+        let end = name.iter().position(|byte| *byte == 0)?;
+        names.insert(String::from_utf8_lossy(&name[..end]).into_owned());
+    }
+    Some(names)
 }
 
 /// Every export whose signature rustc named in a diagnostic.
@@ -335,10 +452,30 @@ impl<'a> Stated<'a> {
     /// The statement of a binding with the calling convention that lets no
     /// panic cross it.
     fn assumed(dependency: usize, declaration: &'a ExternDeclaration) -> Self {
+        Self::new(dependency, "C", declaration, &mut BTreeSet::new())
+    }
+
+    /// A binding that `dependency` exports with a calling convention. The
+    /// bridge takes the first of its names that neither the program nor the
+    /// archive holds, and keeps that name from the ones after it.
+    pub(super) fn new(
+        dependency: usize,
+        abi: &'static str,
+        declaration: &'a ExternDeclaration,
+        taken: &mut BTreeSet<String>,
+    ) -> Self {
+        let first = format!("in_bridge{dependency}_{}", declaration.name);
+        let mut bridge = first.clone();
+        let mut taken_index = 0;
+        while !taken.insert(bridge.clone()) {
+            taken_index += 1;
+            bridge = format!("{first}_{taken_index}");
+        }
         Self {
             dependency,
-            abi: "C",
+            abi,
             declaration,
+            bridge,
         }
     }
 
@@ -392,8 +529,8 @@ impl<'a> Stated<'a> {
 
     /// The symbol of the bridge to this export. The program calls it in place
     /// of the raw name, which another item of a dependency may own.
-    pub(crate) fn bridge(&self) -> String {
-        format!("in_bridge{}_{}", self.dependency, self.declaration.name)
+    pub(crate) fn bridge(&self) -> &str {
+        &self.bridge
     }
 
     /// The bridge: a function with that symbol which calls the item rustc
@@ -461,6 +598,47 @@ pub(super) struct LinkedLibrary {
     pub archive: PathBuf,
     pub messages: Vec<u8>,
     pub bridges: BTreeMap<String, String>,
+    /// The symbols that each package of the last Cargo run defines, by the
+    /// name and version of the package.
+    pub providers: Vec<(String, BTreeSet<String>)>,
+}
+
+/// The symbols that each package of a Cargo run defines, read from the index
+/// of the library that Cargo names for it in its messages. Cargo identifies
+/// the package there. The objects of a C library that a build script adds
+/// belong to no package, so their symbols are not among these.
+fn artifact_symbols(messages: &[u8]) -> Vec<(String, BTreeSet<String>)> {
+    let mut providers = Vec::new();
+    for line in String::from_utf8_lossy(messages).lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(id) = message["package_id"].as_str() else {
+            continue;
+        };
+        // The library generated for the package bundles every dependency.
+        if id.ends_with("#in-package-deps@0.0.0") {
+            continue;
+        }
+        let mut symbols = BTreeSet::new();
+        for file in message["filenames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file.as_str())
+        {
+            if let Ok(mut library) = fs::File::open(file)
+                && let Some(index) = archive_symbols(&mut library)
+            {
+                symbols.extend(index);
+            }
+        }
+        if !symbols.is_empty() {
+            let name = id.rsplit('#').next().unwrap_or(id);
+            providers.push((name.to_owned(), symbols));
+        }
+    }
+    providers
 }
 
 /// The Rust dependencies of one package.
@@ -942,40 +1120,148 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         Ok((profile.join("libin_package_deps.a"), output.stdout))
     }
 
+    /// The number of arguments of the wrapper that the package generates
+    /// under a name, when it generates one.
+    fn wrapper_arguments(&self, name: &str) -> Option<usize> {
+        self.crates.iter().find_map(|dependency| {
+            let function = dependency.bytes_u32.as_deref()?;
+            let crate_name = crate::package_discover::sanitize_symbol_component(&dependency.name);
+            [("in_bytes_", 2), ("in_bytes16_", 3), ("in_buffer_", 3)]
+                .into_iter()
+                .find(|(prefix, _)| name == format!("{prefix}{crate_name}_{function}"))
+                .map(|(_, arguments)| arguments)
+        })
+    }
+
+    /// A declaration that names a wrapper of the package states the signature
+    /// of that wrapper: its Int parameters and its Int result.
+    fn check_wrappers(&self, declarations: &[ExternDeclaration]) -> Result<(), String> {
+        for declaration in declarations {
+            let Some(arguments) = self.wrapper_arguments(&declaration.name) else {
+                continue;
+            };
+            if !declaration.supported || declaration.void || declaration.arguments != arguments {
+                return Err(format!(
+                    "binding `{}` does not match the wrapper the package generates under that name, which takes {arguments} Int parameters and returns Int",
+                    declaration.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Report a declared name that no bridge serves and no wrapper of the
+    /// package generates. Its call goes to the raw symbol, which is not
+    /// checked. The call is refused when two packages of the build define
+    /// that symbol, since the linker would choose between them, and it is
+    /// reported when one package defines it or the archive holds it.
+    fn unchecked(
+        &self,
+        name: &str,
+        bridges: &BTreeMap<String, String>,
+        providers: &[(String, BTreeSet<String>)],
+        defined: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(), String> {
+        if bridges.contains_key(name) || self.wrapper_arguments(name).is_some() {
+            return Ok(());
+        }
+        let owners = providers
+            .iter()
+            .filter(|(_, symbols)| symbols.contains(name))
+            .map(|(package, _)| package.as_str())
+            .collect::<Vec<_>>();
+        if owners.len() > 1 {
+            return Err(format!(
+                "Rust export `{name}` is defined by {} and no dependency states it at its root; a binding cannot choose between them",
+                owners.join(" and ")
+            ));
+        }
+        let unchecked = format!(
+            "binding `{name}` of `{}` is not checked",
+            self.manifest.name
+        );
+        if let [only] = owners.as_slice() {
+            eprintln!(
+                "warning: {unchecked}: the Rust package `{only}` defines it and no dependency states it at its root"
+            );
+        } else if defined.is_some_and(|defined| defined.contains(name)) {
+            eprintln!(
+                "warning: {unchecked}: the Rust archive defines it and no dependency states it at its root"
+            );
+        }
+        Ok(())
+    }
+
     /// Compile the crates with Cargo and link the hosted executable.
     ///
-    /// `request` compiled the program object that this links. The object names
-    /// each export by its raw symbol, so a program with a bridge to an export
-    /// is lowered once more, with each of those calls named after its bridge.
+    /// `request` compiled the program object that this links, and `report`
+    /// describes that compile. The object names each export by its raw
+    /// symbol, so a program with a bridge to an export is lowered once more,
+    /// with each of those calls named after its bridge.
     pub fn link(
         &self,
         request: &OwnedCompileRequest,
         lock: &File,
         out: &Path,
         release: bool,
-        wide_externs: &[(String, usize)],
-        declarations: &[ExternDeclaration],
+        report: &OwnedCompileReport,
     ) -> Result<(), String> {
         self.check_manifest()?;
+        let declarations = &report.extern_declarations;
         let dir = self.location.root.join(BUILD_DIR);
         // The hosted linker takes each member that an object still needs, so
         // a symbol of two dependencies is as ambiguous as in a freestanding
         // image. Every declaration counts as a request here.
-        let library = self.checked_library(lock, &dir, host_target()?, release, declarations)?;
+        let library = self.checked_library(
+            lock,
+            &dir,
+            host_target()?,
+            release,
+            declarations,
+            &report.program_names,
+        )?;
         let LinkedLibrary {
             archive,
             messages,
             bridges,
+            providers,
         } = library;
         let io = |err: std::io::Error| format!("link package `{}`: {err}", self.manifest.name);
-        // The linker would bind a call to the raw name. Lower the program
-        // again, so that a call names the bridge to the export rustc checked.
-        // The compile cache keeps a fingerprint of the object it wrote, so an
-        // object that names bridges matches no entry of it: the next build
-        // writes the object again, and a package without bridges links that.
+        // A bridge that took the name of a function of the program would
+        // lead the call to that function.
+        if let Some(bridge) = bridges
+            .values()
+            .find(|bridge| report.program_names.contains(bridge.as_str()))
+        {
+            return Err(format!(
+                "bridge `{bridge}` to an export of the Rust dependencies of `{}` takes the name of the program",
+                self.manifest.name
+            ));
+        }
+        let defined = fs::File::open(&archive)
+            .ok()
+            .and_then(|mut file| archive_symbols(&mut file))
+            .map(|defined| {
+                defined
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>()
+            });
+        if let Some(defined) = &defined
+            && let Some(bridge) = bridges
+                .values()
+                .find(|bridge| !defined.contains(bridge.as_str()))
+        {
+            return Err(format!(
+                "the Rust library of `{}` defines no `{bridge}`, the bridge to an export it checked",
+                self.manifest.name
+            ));
+        }
+        for declaration in declarations {
+            self.unchecked(&declaration.name, &bridges, &providers, defined.as_ref())?;
+        }
         let lowered;
         let wide_externs = if bridges.is_empty() {
-            wide_externs
+            &report.wide_externs
         } else {
             lowered = crate::owned_compile::compile_with_extern_names(request, &bridges);
             if !lowered.success {
@@ -1226,13 +1512,9 @@ mod tests {
             Stated::assumed(0, &add).text(),
             "const _: () = { in_c2(dep0::fixture_add); };"
         );
+        let release_unwinding = Stated::new(0, "C-unwind", &release, &mut BTreeSet::new());
         assert_eq!(
-            Stated {
-                dependency: 0,
-                abi: "C-unwind",
-                declaration: &release
-            }
-            .text(),
+            release_unwinding.text(),
             "const _: () = { in_un1(dep0::fixture_release); };"
         );
         // The library states a binding only with the number of arguments it declares.
@@ -1329,19 +1611,221 @@ mod tests {
 
     #[test]
     fn the_symbol_table_names_what_an_archive_defines() {
-        let listed = "rust_add T 0 5\nshared W 0 5\nin_bytes_adder_sum T 0 5\nvector T 0 2f\n";
+        let listed = "rust_add T 0 5\nshared W 0 5\nshared T 0 10\nin_bytes_adder_sum T 0 5\nvector T 0 2f\nundefined U 0 5\n";
+        let counts = super::boot::symbols_of(listed);
+        let mut names = counts.keys().cloned().collect::<Vec<_>>();
+        names.sort();
         assert_eq!(
-            super::boot::symbols_of(listed),
+            names,
             [
+                "in_bytes_adder_sum".to_owned(),
                 "rust_add".to_owned(),
                 "shared".to_owned(),
-                "in_bytes_adder_sum".to_owned(),
-                "vector".to_owned(),
+                "vector".to_owned()
             ]
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>()
         );
+        // A name that two members define counts twice.
+        assert_eq!(counts["shared"], 2);
+        assert_eq!(counts["rust_add"], 1);
         assert!(super::boot::symbols_of("").is_empty());
+    }
+
+    /// An archive with one member, as `ar` writes it: a header of 60 bytes
+    /// with a name, a modification time, an owner, a group, a mode, a size and
+    /// an ending, then the bytes of the member, padded to an even place.
+    fn archive_member(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut member =
+            format!("{name:<16}{:<12}{:<6}{:<6}{:<8}", "0", "0", "0", "100644").into_bytes();
+        member.extend_from_slice(format!("{:<10}", data.len()).as_bytes());
+        member.extend_from_slice(b"`\n");
+        debug_assert_eq!(member.len(), 60);
+        member.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            member.push(b'\n');
+        }
+        member
+    }
+
+    #[test]
+    fn an_archive_index_names_its_symbols_without_a_tool() {
+        let mut gnu = b"!<arch>\n".to_vec();
+        // The index of GNU `ar`: a count and the places of the members, from
+        // the far end of the number to the near one, then the names.
+        let mut index = 3u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 12]);
+        index.extend_from_slice(b"rust_add\0shared\0in_bridge0_shared\0");
+        gnu.extend(archive_member("/", &index));
+        gnu.extend(archive_member("adder.o", &[0; 8]));
+        // The index of BSD `ar`: the number of bytes of the entries, the
+        // entries, each a place in the table of names and an offset to a
+        // member, the number of bytes of that table, and the table, all in
+        // the order of the machine.
+        let mut table = Vec::new();
+        let mut entries = 2u32.to_ne_bytes().to_vec();
+        for name in ["shared", "total"] {
+            entries.extend_from_slice(&u32::try_from(table.len()).unwrap().to_ne_bytes());
+            entries.extend_from_slice(&[0; 4]);
+            table.extend_from_slice(name.as_bytes());
+            table.push(0);
+        }
+        let mut data = (entries.len() as u32).to_ne_bytes().to_vec();
+        data.extend_from_slice(&entries);
+        data.extend_from_slice(&u32::try_from(table.len()).unwrap().to_ne_bytes());
+        data.extend_from_slice(&table);
+        let mut bsd = b"!<arch>\n".to_vec();
+        // The name field of the header holds the length of a name that
+        // follows the header, and that name follows the header.
+        let mut named = b"#1/12           ".to_vec();
+        assert_eq!(named.len(), 16);
+        named.extend_from_slice(b"__.SYMDEF\0\0\0");
+        assert_eq!(named.len(), 28);
+        let mut header = named;
+        header.extend_from_slice(format!("{:<32}", 0).as_bytes());
+        // The size of a member with a name after its header counts the name.
+        header.extend_from_slice(format!("{:<10}", data.len() + 12).as_bytes());
+        header.extend_from_slice(b"`\n");
+        assert_eq!(header.len(), 60);
+        bsd.extend(header);
+        bsd.extend_from_slice(&data);
+        for (index, (bytes, expected)) in [
+            (gnu, vec!["in_bridge0_shared", "rust_add", "shared"]),
+            (bsd, vec!["shared", "total"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = std::env::temp_dir().join(format!("in-archive-index-{index}"));
+            fs::write(&path, &bytes).unwrap();
+            let names = fs::File::open(&path)
+                .ok()
+                .and_then(|mut file| archive_symbols(&mut file))
+                .expect("an index that can be read");
+            fs::remove_file(&path).unwrap();
+            assert_eq!(names.into_iter().collect::<Vec<_>>(), expected);
+        }
+        for (index, bytes) in [
+            b"!<arch>\nnot an archive".as_slice(),
+            b"not an archive".as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = std::env::temp_dir().join(format!("in-archive-index-{index}"));
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                fs::File::open(&path)
+                    .ok()
+                    .and_then(|mut file| archive_symbols(&mut file)),
+                None
+            );
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reported_signature_has_no_result_when_a_function_returns_nothing() {
+        // rustc names a function that returns nothing without a result, and a
+        // function of the Rust convention without a convention.
+        for (text, expected) in [
+            (
+                "extern \"C-unwind\" fn(i64) {answer}",
+                ("C-unwind", "i64", "()", "answer"),
+            ),
+            (
+                "unsafe extern \"C\" fn(u64, *mut Request) {release}",
+                ("C", "u64, *mut Request", "()", "release"),
+            ),
+            ("fn(u64) -> u64 {shared}", ("", "u64", "u64", "shared")),
+            ("fn(i64) {other}", ("", "i64", "()", "other")),
+        ] {
+            assert_eq!(reported(text), Some(expected), "{text}");
+        }
+        assert_eq!(reported("i32"), None);
+    }
+
+    #[test]
+    fn a_bridge_takes_no_name_that_is_taken() {
+        let declaration = |name: &str| ExternDeclaration {
+            name: name.to_owned(),
+            arguments: 1,
+            supported: true,
+            void: false,
+        };
+        let total = declaration("total");
+        let mut taken = BTreeSet::from(["in_bridge0_total".to_owned(), "main".to_owned()]);
+        let first = Stated::new(0, "C", &total, &mut taken);
+        assert_eq!(first.bridge(), "in_bridge0_total_1");
+        let second = Stated::new(0, "C", &total, &mut taken);
+        assert_eq!(second.bridge(), "in_bridge0_total_2");
+        let other = Stated::new(1, "C", &total, &mut taken);
+        assert_eq!(other.bridge(), "in_bridge1_total");
+    }
+
+    #[test]
+    fn the_names_of_a_program_cover_what_it_declares_and_what_it_defines() {
+        use crate::core_ir::Decl;
+        let module = UnifiedModule {
+            identity: Default::default(),
+            regions: Vec::new(),
+            decls: vec![
+                // A declaration has no body.
+                Decl::Function {
+                    name: "main".into(),
+                    params: Vec::new(),
+                    ret: Typ::Int,
+                    body: Vec::new(),
+                    type_params: Vec::new(),
+                },
+                Decl::Function {
+                    name: "total".into(),
+                    params: Vec::new(),
+                    ret: Typ::Int,
+                    body: vec![crate::core_ir::Stmt::Return(None)],
+                    type_params: Vec::new(),
+                },
+                Decl::Global {
+                    name: "bias".into(),
+                    typ: Typ::Int,
+                    init: None,
+                    mutable: false,
+                    constant_value: false,
+                },
+            ],
+        };
+        assert_eq!(
+            program_names(&module),
+            ["bias", "main", "total"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn a_raw_symbol_that_three_packages_define_is_refused_for_each_of_them() {
+        let (_folder, found) = package(ADDER);
+        let package = found.unwrap();
+        let providers = [("first@0.1.0", "shared"), ("second@0.2.0", "shared")]
+            .map(|(package, name)| (package.to_owned(), BTreeSet::from([name.to_owned()])));
+        let third = (
+            "third@0.3.0".to_owned(),
+            BTreeSet::from(["shared".to_owned()]),
+        );
+        let providers = providers.into_iter().chain([third]).collect::<Vec<_>>();
+        let error = package
+            .unchecked("shared", &BTreeMap::new(), &providers, None)
+            .expect_err("a binding cannot choose between three packages");
+        assert!(
+            error.contains("`shared` is defined by first@0.1.0 and second@0.2.0 and third@0.3.0"),
+            "{error}"
+        );
+        // A bridge to the symbol keeps the call away from its raw name.
+        let bridges = BTreeMap::from([("shared".to_owned(), "in_bridge0_shared".to_owned())]);
+        assert!(
+            package
+                .unchecked("shared", &bridges, &providers, None)
+                .is_ok()
+        );
     }
 
     #[test]

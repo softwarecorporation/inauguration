@@ -66,6 +66,7 @@ pub(crate) fn emit_package_image(
         package.link_sci(
             &mut result,
             &crate::package_rust::extern_declarations(module),
+            &crate::package_rust::program_names(module),
         )?;
     }
     let code_size = result.code.len();
