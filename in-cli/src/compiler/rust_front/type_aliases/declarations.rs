@@ -8,7 +8,7 @@ fn node<T>(value: &T) -> usize {
 fn active(attrs: &[syn::Attribute]) -> bool {
     attrs_presence(attrs) == Presence::Active
 }
-fn expression_active(expr: &syn::Expr) -> bool {
+fn expression_presence(expr: &syn::Expr) -> Presence {
     let attrs = match expr {
         syn::Expr::Array(expr) => &expr.attrs,
         syn::Expr::Assign(expr) => &expr.attrs,
@@ -49,26 +49,26 @@ fn expression_active(expr: &syn::Expr) -> bool {
         syn::Expr::Unsafe(expr) => &expr.attrs,
         syn::Expr::While(expr) => &expr.attrs,
         syn::Expr::Yield(expr) => &expr.attrs,
-        _ => return true,
+        _ => return Presence::Active,
     };
-    active(attrs)
+    attrs_presence(attrs)
 }
-fn impl_item_active(item: &syn::ImplItem) -> bool {
+fn impl_item_presence(item: &syn::ImplItem) -> Presence {
     match item {
-        syn::ImplItem::Const(item) => active(&item.attrs),
-        syn::ImplItem::Fn(item) => active(&item.attrs),
-        syn::ImplItem::Type(item) => active(&item.attrs),
-        syn::ImplItem::Macro(item) => active(&item.attrs),
-        _ => true,
+        syn::ImplItem::Const(item) => attrs_presence(&item.attrs),
+        syn::ImplItem::Fn(item) => attrs_presence(&item.attrs),
+        syn::ImplItem::Type(item) => attrs_presence(&item.attrs),
+        syn::ImplItem::Macro(item) => attrs_presence(&item.attrs),
+        _ => Presence::Active,
     }
 }
-fn trait_item_active(item: &syn::TraitItem) -> bool {
+fn trait_item_presence(item: &syn::TraitItem) -> Presence {
     match item {
-        syn::TraitItem::Const(item) => active(&item.attrs),
-        syn::TraitItem::Fn(item) => active(&item.attrs),
-        syn::TraitItem::Type(item) => active(&item.attrs),
-        syn::TraitItem::Macro(item) => active(&item.attrs),
-        _ => true,
+        syn::TraitItem::Const(item) => attrs_presence(&item.attrs),
+        syn::TraitItem::Fn(item) => attrs_presence(&item.attrs),
+        syn::TraitItem::Type(item) => attrs_presence(&item.attrs),
+        syn::TraitItem::Macro(item) => attrs_presence(&item.attrs),
+        _ => Presence::Active,
     }
 }
 
@@ -94,29 +94,35 @@ fn pattern_active(pattern: &syn::Pat) -> bool {
     };
     active(attrs)
 }
-// Both phases traverse precisely the same active parsed syntax; macro tokens remain opaque.
+// Only active syntax owns declarations. An unknown cfg can still supply an impl.
+macro_rules! cfg_visitors {
+    ($mode:ident) => {
+        cfg_visitors!($mode, visit_item, item: syn::Item, item_presence(item));
+        cfg_visitors!($mode, visit_expr, expr: syn::Expr, expression_presence(expr));
+        cfg_visitors!($mode, visit_local, local: syn::Local, attrs_presence(&local.attrs));
+        cfg_visitors!($mode, visit_impl_item, item: syn::ImplItem, impl_item_presence(item));
+        cfg_visitors!($mode, visit_trait_item, item: syn::TraitItem, trait_item_presence(item));
+        cfg_visitors!($mode, visit_arm, arm: syn::Arm, attrs_presence(&arm.attrs));
+    };
+    ($mode:ident, $method:ident, $node:ident: $ty:ty, $presence:expr) => {
+        fn $method(&mut self, $node: &'ast $ty) {
+            match $presence {
+                Presence::Active => visit::$method(self, $node),
+                Presence::Inactive => (),
+                Presence::Conditional => cfg_visitors!(@conditional $mode, self, $method, $node),
+            }
+        }
+    };
+    (@conditional prepare, $this:ident, $method:ident, $node:ident) => { () };
+    (@conditional validate, $this:ident, $method:ident, $node:ident) => {
+        visit::$method(&mut ConditionalImpls {
+            frame: $this.frame.clone(),
+            obligations: &mut $this.obligations,
+        }, $node)
+    };
+}
 macro_rules! presence_visitors {
     () => {
-        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-            if expression_active(expr) {
-                visit::visit_expr(self, expr);
-            }
-        }
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if active(&local.attrs) {
-                visit::visit_local(self, local);
-            }
-        }
-        fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-            if impl_item_active(item) {
-                visit::visit_impl_item(self, item);
-            }
-        }
-        fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
-            if trait_item_active(item) {
-                visit::visit_trait_item(self, item);
-            }
-        }
         fn visit_pat(&mut self, pattern: &'ast syn::Pat) {
             if pattern_active(pattern) {
                 visit::visit_pat(self, pattern);
@@ -171,11 +177,6 @@ macro_rules! presence_visitors {
             };
             if active(attrs) {
                 visit::visit_foreign_item(self, item);
-            }
-        }
-        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            if active(&arm.attrs) {
-                visit::visit_arm(self, arm);
             }
         }
     };
@@ -234,11 +235,7 @@ impl Prepared {
 }
 impl<'ast> Visit<'ast> for Prepared {
     presence_visitors!();
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if item_presence(item) == Presence::Active {
-            visit::visit_item(self, item);
-        }
-    }
+    cfg_visitors!(prepare);
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some((_, items)) = &module.content else {
             return;
@@ -330,17 +327,7 @@ macro_rules! generic_visitor {
 }
 impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
     presence_visitors!();
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        match item_presence(item) {
-            Presence::Active => visit::visit_item(self, item),
-            Presence::Inactive => (),
-            Presence::Conditional => ConditionalImpls {
-                frame: self.frame.clone(),
-                obligations: &mut self.obligations,
-            }
-            .visit_item(item),
-        }
-    }
+    cfg_visitors!(validate);
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some(path) = self.modules.get(&node(module)) else {
             return;

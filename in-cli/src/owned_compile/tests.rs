@@ -560,6 +560,31 @@ fn rust_copy_cfg_raw_extern_copy() {
 }
 
 #[test]
+fn rust_copy_cfg_block() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_local() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] let _ = { impl Clone for S { fn clone(&self)->Self { S } } }; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} impl S { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_default_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} trait A { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_arm() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f(){match true { #[cfg(not(flag))] true=>{impl Clone for S{fn clone(&self)->Self{S}}} _=>{} }}").unwrap();
+}
+
+#[test]
 fn rust_copy_last_conditional() {
     for source in [
         "struct S; #[cfg(flag)] impl Clone for S{fn clone(&self)->Self{S}} #[cfg(not(flag))] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
