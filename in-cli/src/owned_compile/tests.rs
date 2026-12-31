@@ -2588,7 +2588,8 @@ range_probe!(
     rust_aggregate_vector_direct_result_after_growth,
     fn rows() -> Result<Vec<(i64, i64)>, String> {
         let mut v: Vec<(i64, i64)> = Vec::with_capacity(1);
-        v.push((19i64, 5i64));
+        let first = 19i64;
+        v.push((first, 5i64));
         v.push((11i64, 23i64));
         Ok(v)
     },
@@ -2597,10 +2598,8 @@ range_probe!(
         Ok(v[0].0 + v[1].1)
     },
     fn main() -> i64 {
-        match read() {
-            Ok(value) => value,
-            Err(_) => 7,
-        }
+        let Ok(value) = read() else { return 7 };
+        value
     }
 );
 
