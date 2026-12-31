@@ -2143,6 +2143,50 @@ fn rust_option_text_only_requires_borrows_on_live_payloads() {
 }
 
 #[test]
+fn rust_aggregate_vector_tuple_growth() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main()->i64 { let mut v:Vec<(i64,i64)>=Vec::with_capacity(1);
+         v.push((19i64,7i64)); v.push((11i64,23i64));
+         if v.len()==2 {v[0].0+v[1].1} else {0} }",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_record_argument() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row { tag:i64, value:i64 }
+         fn read(v:Vec<Row>)->i64 {v[0].tag+v[1].value}
+         fn main()->i64 {let mut v=vec![Row{tag:17,value:3}];
+         v.push(Row{tag:9,value:25});read(v)}",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_record_iteration() {
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row { tag:i64, value:i64 }
+         fn main()->i64 {let v=vec![Row{tag:1,value:13},Row{tag:2,value:29}];
+         let mut total=0i64; for row in v {total+=row.value;} total}",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_option_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Kind { code:i64 }
+           fn fields()->Option<Vec<(String,Kind)>> {
+               Some(vec![(String::from("tag"),Kind{code:41})])
+           }
+           fn read()->Option<i64> {let v=fields()?;Some(v[0].1.code+v.len() as i64)}
+           fn main()->i64 {match read(){Some(n)=>n,None=>0}}"#,
+    )]);
+}
+
+#[test]
 fn rust_option_vector_propagation_preserves_the_element_type() {
     check_rust_execution_cases(&[
         (
