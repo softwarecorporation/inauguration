@@ -253,16 +253,22 @@ pub(super) fn check_bindings(id: ParserId, decls: Vec<Decl>) -> Result<Vec<Decl>
 
 // PHP promotes overflowing integers to floats and Elixir grows them to bignums.
 // Check module methods in their own scope, before any entry-point aliases.
-pub(super) fn check_wide_bindings(id: ParserId, decls: &[Decl]) -> Result<(), String> {
+pub(super) fn check_wide_bindings(id: ParserId, decls: &mut [Decl]) -> Result<(), String> {
     let mut needs_check = false;
-    for decl in decls {
+    for decl in decls.iter_mut() {
         match decl {
             Decl::Class { methods, .. } => check_wide_bindings(id, methods)?,
             Decl::Function { body, .. } => {
                 needs_check |= body.iter().any(|s| {
                     matches!(
                         s,
-                        Stmt::Let(..)
+                        // The straight-line proof must refuse control flow rather
+                        // than silently overlooking a nested return or update.
+                        Stmt::If { .. }
+                            | Stmt::Loop { .. }
+                            | Stmt::Match { .. }
+                            | Stmt::Try { .. }
+                            | Stmt::Let(..)
                             | Stmt::Return(Some(
                                 Expr::Binary { .. } | Expr::Unary { .. } | Expr::Call { .. }
                             ))
@@ -272,12 +278,24 @@ pub(super) fn check_wide_bindings(id: ParserId, decls: &[Decl]) -> Result<(), St
             _ => (),
         }
     }
-    if needs_check && prove_integer_functions(decls, true).is_none() {
+    if !needs_check {
+        return Ok(());
+    }
+    if prove_integer_functions(decls, true).is_none() {
         return Err(format!(
             "{}: cannot prove bindings and arithmetic stay in signed 64-bit integer range",
             id.as_str()
         ));
     }
+    // Unary plus is an identity only after ruling out coercions. Native
+    // backends have no unary plus instruction.
+    crate::core_opt::map_decl_exprs_mut(decls, &mut |e| {
+        if let Expr::Unary { op, expr } = e
+            && op == "+"
+        {
+            *e = std::mem::replace(expr.as_mut(), Expr::IntLit(0));
+        }
+    });
     Ok(())
 }
 
@@ -288,12 +306,17 @@ pub(super) fn checked_integer_functions(decls: Vec<Decl>) -> Option<Vec<Decl>> {
 
 // Check every operation at its actual arguments, keeping the calls and lets in IR.
 fn prove_integer_functions(decls: &[Decl], wide: bool) -> Option<()> {
+    struct Proof<'a> {
+        functions: HashMap<&'a str, &'a Decl>,
+        visited: HashSet<&'a str>,
+        remaining: usize,
+        wide: bool,
+    }
     fn value(
         expr: &Expr,
         locals: &HashMap<&str, i64>,
-        functions: &mut HashMap<&str, &Decl>,
+        proof: &mut Proof<'_>,
         depth: usize,
-        wide: bool,
     ) -> Option<i64> {
         if depth > 64 {
             return None;
@@ -301,9 +324,17 @@ fn prove_integer_functions(decls: &[Decl], wide: bool) -> Option<()> {
         let n = match expr {
             Expr::IntLit(n) => Some(*n),
             Expr::Ident(name) => locals.get(name.as_str()).copied(),
+            Expr::Unary { op, expr } => {
+                let n = value(expr, locals, proof, depth + 1)?;
+                match op.as_str() {
+                    "-" => n.checked_neg(),
+                    "+" => Some(n),
+                    _ => None,
+                }
+            }
             Expr::Binary { op, lhs, rhs } => {
-                let a = value(lhs, locals, functions, depth + 1, wide)?;
-                let b = value(rhs, locals, functions, depth + 1, wide)?;
+                let a = value(lhs, locals, proof, depth + 1)?;
+                let b = value(rhs, locals, proof, depth + 1)?;
                 match op.as_str() {
                     "+" => a.checked_add(b),
                     "-" => a.checked_sub(b),
@@ -320,24 +351,20 @@ fn prove_integer_functions(decls: &[Decl], wide: bool) -> Option<()> {
                 }
                 let argument = match args.as_slice() {
                     [] => None,
-                    [arg] => Some(value(arg, locals, functions, depth + 1, wide)?),
+                    [arg] => Some(value(arg, locals, proof, depth + 1)?),
                     _ => return None,
                 };
-                // A single use per helper bounds the proof and excludes recursion.
-                let function = functions.remove(name.as_str())?;
-                run(function, argument, functions, depth + 1, wide)
+                run(name, argument, proof, depth + 1)
             }
             _ => None,
         }?;
-        (wide || i32::try_from(n).is_ok()).then_some(n)
+        (proof.wide || i32::try_from(n).is_ok()).then_some(n)
     }
-    fn run(
-        function: &Decl,
-        argument: Option<i64>,
-        functions: &mut HashMap<&str, &Decl>,
-        depth: usize,
-        wide: bool,
-    ) -> Option<i64> {
+    fn run(name: &str, argument: Option<i64>, proof: &mut Proof<'_>, depth: usize) -> Option<i64> {
+        // Only active calls are unavailable. Bound total work as well as depth
+        // so a tree of repeated calls cannot grow exponentially.
+        proof.remaining = proof.remaining.checked_sub(1)?;
+        let (key, function) = proof.functions.remove_entry(name)?;
         let Decl::Function { params, body, .. } = function else {
             return None;
         };
@@ -356,12 +383,15 @@ fn prove_integer_functions(decls: &[Decl], wide: bool) -> Option<()> {
             let Stmt::Let(name, _, expr) = binding else {
                 return None;
             };
-            let n = value(expr, &locals, functions, depth, wide)?;
+            let n = value(expr, &locals, proof, depth)?;
             if locals.insert(name, n).is_some() {
                 return None;
             }
         }
-        value(result, &locals, functions, depth, wide)
+        let n = value(result, &locals, proof, depth)?;
+        proof.functions.insert(key, function);
+        proof.visited.insert(key);
+        Some(n)
     }
     let mut functions = HashMap::new();
     for decl in decls {
@@ -375,14 +405,19 @@ fn prove_integer_functions(decls: &[Decl], wide: bool) -> Option<()> {
             return None;
         }
     }
-    // Visit callers first so a nullary helper isn't mistaken for an entry point.
+    let mut proof = Proof {
+        remaining: functions.len().saturating_mul(64),
+        functions,
+        visited: HashSet::new(),
+        wide,
+    };
     for decl in decls.iter().rev() {
         if let Decl::Function { name, params, .. } = decl
             && params.is_empty()
-            && functions.remove(name.as_str()).is_some()
+            && !proof.visited.contains(name.as_str())
         {
-            run(decl, None, &mut functions, 0, wide)?;
+            run(name, None, &mut proof, 0)?;
         }
     }
-    functions.is_empty().then_some(())
+    (proof.visited.len() == proof.functions.len()).then_some(())
 }
