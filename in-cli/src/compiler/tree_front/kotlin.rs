@@ -1,5 +1,5 @@
 use super::extract::{
-    AstShape, ast_defined_body, extract_fn_nodes, first_named, named_descendant, node_txt,
+    AstShape, ast_defined_body, collect_kinds, first_named, named_descendant, node_txt,
     normalize_entry,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
@@ -79,22 +79,33 @@ pub(super) fn extract_kotlin(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
 fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
     let mut constructors = HashMap::new();
-    let mut cursor = root.walk();
-    for node in root.named_children(&mut cursor) {
+    let mut nodes = Vec::new();
+    collect_kinds(
+        root,
+        &["class_declaration", "function_declaration"],
+        &mut nodes,
+    );
+    for node in nodes {
+        if node.kind() == "function_declaration" {
+            if node.parent().is_none_or(|p| p.kind() != "class_body") {
+                decls.extend(kotlin_function(src, node));
+            }
+            continue;
+        }
         let Some(class_body) = first_named(node, "class_body").filter(|body| {
-            node.kind() == "class_declaration"
-                && (first_named(*body, "property_declaration").is_some()
-                    || body
-                        .named_children(&mut body.walk())
-                        .any(|m| first_named(m, "function_body").is_some()))
+            first_named(*body, "property_declaration").is_some()
+                || body
+                    .named_children(&mut body.walk())
+                    .any(|m| first_named(m, "function_body").is_some())
         }) else {
             // Bodyless abstract signatures retain their external representation.
-            decls.extend(extract_fn_nodes(
-                src,
-                node,
-                &["function_declaration"],
-                kotlin_function,
-            )?);
+            if let Some(body) = first_named(node, "class_body") {
+                decls.extend(
+                    body.named_children(&mut body.walk())
+                        .filter(|m| m.kind() == "function_declaration")
+                        .filter_map(|m| kotlin_function(src, m)),
+                );
+            }
             continue;
         };
         let name = node_txt(
@@ -177,7 +188,10 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
         });
         constructors.insert(name, (!is_abstract).then_some(initializers));
     }
-    for decl in &mut decls {
+    for decl in decls.iter_mut().flat_map(|decl| match decl {
+        Decl::Class { methods, .. } => methods.as_mut_slice(),
+        other => std::slice::from_mut(other),
+    }) {
         if let Decl::Function { body, .. } = decl {
             for stmt in body {
                 if let Stmt::Let(_, _, value) = stmt

@@ -109,6 +109,7 @@ fn annotation(src: &[u8], node: Node<'_>) -> Option<Integer> {
 pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<Prefix>, String> {
     let mut prefixes = Vec::new();
     let mut symbols = Symbols::default();
+    let mut local_classes = HashMap::new();
     let mut nodes = Vec::new();
     collect_kinds(root, &["class_declaration"], &mut nodes);
     for class in nodes.drain(..) {
@@ -119,6 +120,14 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<Prefix>, String> {
             continue;
         };
         let parent = class.parent().ok_or("missing Kotlin class scope")?;
+        if parent.kind() == "block" {
+            local_classes.insert(body.id(), name.start_byte());
+            prefixes.push(Prefix {
+                at: name.start_byte(),
+                declaration: name.start_byte(),
+                implicit_receiver: false,
+            });
+        }
         if symbols
             .classes
             .insert((parent.id(), node_txt(src, name)), body.id())
@@ -142,6 +151,25 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<Prefix>, String> {
                     .map(|n| Integer::literal(node_txt(src, n), false, None))
             }) {
                 symbols.fields.insert((body.id(), node_txt(src, id)), ty);
+            }
+        }
+    }
+    if !local_classes.is_empty() {
+        collect_kinds(root, &["user_type", "call_expression"], &mut nodes);
+        for node in nodes.drain(..) {
+            let name = if node.kind() == "call_expression" {
+                node.named_child(0).ok_or("missing Kotlin callee")?
+            } else {
+                node
+            };
+            if let Some(class) = symbols.class(src, name)
+                && let Some(&declaration) = local_classes.get(&class)
+            {
+                prefixes.push(Prefix {
+                    at: name.start_byte(),
+                    declaration,
+                    implicit_receiver: false,
+                });
             }
         }
     }

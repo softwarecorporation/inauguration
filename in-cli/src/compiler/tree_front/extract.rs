@@ -1005,6 +1005,13 @@ pub(super) fn ast_stmt(
     locals: &mut HashSet<String>,
 ) -> Option<Stmt> {
     let stmt = ast_body_node(stmt, shape).unwrap_or(stmt);
+    #[cfg(feature = "parse-extended")]
+    if matches!(stmt.kind(), "class_declaration" | "function_declaration")
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        // Kotlin hoists these declarations. Their names are not expressions.
+        return None;
+    }
     if kind_in(stmt, shape.return_kinds) {
         return ast_return_expr(src, stmt, shape).map(Stmt::Return);
     }

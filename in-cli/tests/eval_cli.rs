@@ -149,6 +149,26 @@ fn polyglot_kotlin_receiver_dispatch() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_local_classes() {
+    // Kotlin 2.1.21 prints 2 for the local field and 5 for the distinct boxes.
+    for (source, expected) in [
+        (
+            "fun answer(): Byte { class Box { var value: Byte = 2 }; val b = Box(); return b.value }",
+            2,
+        ),
+        (
+            "class Box { var value: Int = 2 }\nfun read(b: Box): Int { return b.value }\nfun other(): Byte { class Box { var value: Byte = 3 }; val b: Box = Box(); return b.value }\nfun answer(): Int { val b = Box(); return read(b) + other() }",
+            5,
+        ),
+    ] {
+        let (ok, report) = polyglot_report("local-class.kt", source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_integer_boundaries() {
     for ty in ["Byte", "Short"] {
         for body in [
