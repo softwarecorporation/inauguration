@@ -430,6 +430,8 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         let skip_deps = std::env::var_os("IN_CARGO_LINK")
             .map(|v| v == "0")
             .unwrap_or(false);
+        let mut captures =
+            crate::compiler::rust_front::stored_results::library_captures(&mut module);
         let deps = if skip_deps {
             Vec::new()
         } else {
@@ -438,6 +440,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                 .stack_size(64 * 1024 * 1024)
                 .spawn({
                     let project_dir = project_dir.clone();
+                    let captures = captures.clone();
                     let target = (request.target == CompileTarget::Native)
                         .then(|| request.target_triple.clone())
                         .flatten();
@@ -445,6 +448,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                         crate::cargo_linker::compile_cargo_dependency_artifacts_for_target(
                             &project_dir,
                             target.as_deref(),
+                            &captures,
                         )
                     }
                 })
@@ -487,6 +491,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             if !root_in_inputs {
                 let root_path = root.clone();
                 let root_project = project_dir.clone();
+                let captures = captures.remove(&crate_name).unwrap_or_default();
                 let target = (request.target == CompileTarget::Native)
                     .then(|| request.target_triple.clone())
                     .flatten();
@@ -498,7 +503,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                             &root_path,
                             &root_project,
                             target.as_deref(),
-                            crate::cargo_linker::CrateRoot::Linked,
+                            crate::cargo_linker::CrateRoot::Sibling(captures),
                         )
                     })
                     .and_then(|h| h.join().map_err(|_| std::io::Error::other("join")))

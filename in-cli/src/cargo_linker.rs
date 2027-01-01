@@ -117,12 +117,13 @@ pub fn compile_cargo_dependencies(project_dir: &Path) -> Vec<(String, UnifiedMod
 }
 
 pub fn compile_cargo_dependency_artifacts(project_dir: &Path) -> Vec<(String, CompileArtifact)> {
-    compile_cargo_dependency_artifacts_for_target(project_dir, None)
+    compile_cargo_dependency_artifacts_for_target(project_dir, None, &HashMap::new())
 }
 
 pub(crate) fn compile_cargo_dependency_artifacts_for_target(
     project_dir: &Path,
     target: Option<&str>,
+    captures: &HashMap<String, std::collections::HashSet<String>>,
 ) -> Vec<(String, CompileArtifact)> {
     let mut modules = Vec::new();
 
@@ -154,6 +155,7 @@ pub(crate) fn compile_cargo_dependency_artifacts_for_target(
         &pkg_manifest,
         &pkg_by_id,
         target_cfg.as_deref(),
+        captures,
         &mut modules,
     );
 
@@ -204,10 +206,11 @@ pub(crate) fn crate_library_target(project_dir: &Path) -> Option<(String, PathBu
     Some((name, path))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CrateRoot {
     Primary,
     Linked,
+    Sibling(std::collections::HashSet<String>),
 }
 
 pub(crate) fn parse_crate_root_artifact(
@@ -237,15 +240,14 @@ pub(crate) fn parse_crate_root_artifact(
         .next()
         .and_then(|target| target["edition"].as_str())
         .filter(|_| targets.next().is_none());
+    let primary_binary = role == CrateRoot::Primary && binary;
     rust_front::parse_rust_artifact_with_cargo_cfg(
         path,
         &resolved_features(nodes, root),
         rust_target_cfg(target).as_deref(),
         role,
         edition,
-        (role == CrateRoot::Primary && binary)
-            .then(|| library_target(&metadata))
-            .flatten(),
+        primary_binary.then(|| library_target(&metadata)).flatten(),
     )
 }
 
@@ -337,6 +339,7 @@ fn compile_resolved_dependencies(
     pkg_manifest: &HashMap<&str, PathBuf>,
     pkg_by_id: &HashMap<&str, &serde_json::Value>,
     target_cfg: Option<&[String]>,
+    captures: &HashMap<String, std::collections::HashSet<String>>,
     modules: &mut Vec<(String, CompileArtifact)>,
 ) {
     let mut already_compiled: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -414,7 +417,10 @@ fn compile_resolved_dependencies(
                                 &lib_rs,
                                 &features,
                                 target_cfg,
-                                CrateRoot::Linked,
+                                captures
+                                    .get(&namespace)
+                                    .cloned()
+                                    .map_or(CrateRoot::Linked, CrateRoot::Sibling),
                                 None,
                                 None,
                             )?;
@@ -843,8 +849,11 @@ path = "entry.rs"
                 ("x86_64-unknown-linux-gnu", true),
                 ("x86_64-pc-windows-msvc", false),
             ] {
-                let dependencies =
-                    compile_cargo_dependency_artifacts_for_target(&temp.path, Some(target));
+                let dependencies = compile_cargo_dependency_artifacts_for_target(
+                    &temp.path,
+                    Some(target),
+                    &HashMap::new(),
+                );
                 let (_, artifact) = dependencies
                     .iter()
                     .find(|(name, _)| name == "cfg_dep")

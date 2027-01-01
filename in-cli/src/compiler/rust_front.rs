@@ -27,7 +27,7 @@ mod integer_try;
 mod item_macros;
 mod option_try;
 mod scalar_borrows;
-mod stored_results;
+pub(crate) mod stored_results;
 mod type_aliases;
 mod unary_methods;
 mod vector_borrows;
@@ -330,7 +330,9 @@ fn lower_file_items_at(
     rewrite_global_references(&mut module.decls, &references, file);
     let function_names = crate::core_bindings::module_names(&module.decls);
     let mut result_patterns = HashSet::new();
-    let mut captured = HashSet::new();
+    let mut mapped = type_aliases::linked_result_captures();
+    mapped.retain(|target| stored_results::public_target(file, target));
+    let mut captured = mapped.clone();
     let mut checked_callers = HashMap::new();
     for declaration in &mut module.decls {
         let caller = match declaration {
@@ -390,16 +392,35 @@ fn lower_file_items_at(
             {
                 result_patterns.insert(target.clone());
             }
+            // Block imports rewrite the inner call, not a compiler marker.
+            // Check the error paths of the same resolved function we catch.
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(marker) = callee.as_ref()
+                && matches!(
+                    marker.as_str(),
+                    stored_results::CAPTURE_DISCARD_ERR
+                        | stored_results::MAP_ERR
+                        | stored_results::MAP_ERR_CAPTURE
+                )
+                && let [Expr::Call { callee, .. }, ..] = args.as_slice()
+                && let Expr::Ident(target) = callee.as_ref()
+            {
+                captured.insert(target.clone());
+                if marker != stored_results::CAPTURE_DISCARD_ERR
+                    && (access.contains_function(target)
+                        || stored_results::public_target(file, target))
+                {
+                    mapped.insert(target.clone());
+                }
+                result_patterns.insert(target.clone());
+            }
             if let Expr::Ident(name) = expr {
                 if let Some(target) = name
                     .strip_prefix(LET_OK)
                     .or_else(|| name.strip_prefix(RESULT_OK))
                     .or_else(|| name.strip_prefix(stored_results::CAPTURE))
-                    .or_else(|| name.strip_prefix(stored_results::CAPTURE_DISCARD_ERR))
                 {
-                    if name.starts_with(stored_results::CAPTURE)
-                        || name.starts_with(stored_results::CAPTURE_DISCARD_ERR)
-                    {
+                    if name.starts_with(stored_results::CAPTURE) {
                         captured.insert(target.to_owned());
                     }
                     result_patterns.insert(target.to_owned());
@@ -440,6 +461,7 @@ fn lower_file_items_at(
         resolve_result_patterns(module, &access, &result_patterns);
     }
     option_try::lower(file, &mut module.decls, &mut checked_callers, &captured);
+    stored_results::certify_mappings(&mut module.decls, &mapped);
     if !checked_callers.is_empty() {
         integer_try::resolve(
             file,
@@ -2549,6 +2571,12 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 }
             };
             let mut local_types = signature_locals;
+            if let syn::ReturnType::Type(_, output) = &f.sig.output
+                && let Ok(source) = type_aliases::source_signature_type(output)
+                && let Some((_, error)) = source_result(&source)
+            {
+                local_types.insert(RESULT_RETURN.into(), type_to_string(&error));
+            }
             // Add self type to local types for method dispatch
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
@@ -2774,7 +2802,7 @@ fn source_signature(body: &[Stmt]) -> Option<crate::core_ir::rust_callables::Sig
     crate::core_ir::rust_callables::decode_declaration(op)
 }
 
-fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
+pub(crate) fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     let Typ::Named(name) = source else {
         return None;
     };
@@ -2785,7 +2813,7 @@ fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
 }
 
-fn source_owned_string(source: &Typ) -> bool {
+pub(crate) fn source_owned_string(source: &Typ) -> bool {
     matches!(source, Typ::Named(name) if name == SOURCE_STRING)
 }
 
@@ -4516,9 +4544,16 @@ fn resolve_result_patterns(
                 .map(|((_, typ), source)| collections::storage(source).filter(|storage| storage == typ))
                 .collect::<Vec<_>>();
             parameters.insert(name.clone(), destinations);
-            let (payload, _) = source_result(&signature.result)?;
+            let (payload, error) = source_result(&signature.result)?;
             let success = collections::storage(&payload)?;
-            let discard_err = source_scalar_result(&signature.result).is_some() && success == *ret;
+            // A wildcard never stores or exposes E. Captured callees still
+            // check each throw against E before writing the error slot.
+            let discard_err = success == *ret
+                && (stored_results::scalar_payload(&payload)
+                    || matches!(&payload, Typ::Named(name) if name == crate::core_ir::source_types::PATH_BUF))
+                && (stored_results::scalar_payload(&error)
+                    || source_owned_string(&error)
+                    || matches!(&error, Typ::Named(name) if crate::core_ir::source_types::nominal_identity(name).is_some()));
             (success == *ret
                 || (success == Typ::String
                     && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
@@ -4581,10 +4616,10 @@ fn resolve_result_patterns(
             }
             return;
         }
-        if let Some(target) = marker.strip_prefix(stored_results::CAPTURE_DISCARD_ERR) {
-            if let Some((success, _, true)) = payloads.get(target)
-                && let [call] = args.as_slice()
-                && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+        if marker == stored_results::CAPTURE_DISCARD_ERR {
+            if let [call @ Expr::Call { callee, .. }] = args.as_slice()
+                && let Expr::Ident(target) = callee.as_ref()
+                && let Some((success, _, true)) = payloads.get(target)
             {
                 *expr =
                     catch_result_call(call.clone(), destinations(target), success.clone(), None);
@@ -4854,17 +4889,17 @@ fn lower_block_inner_with_types_go(
                             continue;
                         }
                         let name = format!("#tuple-let-{}", out.len());
-                        let value = if let syn::Expr::Try(value) = init.expr.as_ref() {
-                            lower_expr_with_types(&value.expr, local_types)
+                        let (value, propagate) = if let syn::Expr::Try(value) = init.expr.as_ref() {
+                            lower_try_operand(value, local_types, out.last_mut())
                         } else {
-                            lower_expr_with_types(&init.expr, local_types)
+                            (lower_expr_with_types(&init.expr, local_types), false)
                         };
                         out.push(Stmt::Let(
                             name.clone(),
                             local_decl_type(&local.pat, local_types),
                             value,
                         ));
-                        if matches!(init.expr.as_ref(), syn::Expr::Try(_)) {
+                        if propagate {
                             out.push(Stmt::Propagate);
                         }
                         // A new binding must not inherit an earlier receiver type hint.
@@ -4919,11 +4954,14 @@ fn lower_block_inner_with_types_go(
                     }
                     if let syn::Expr::Try(try_expr) = init.expr.as_ref() {
                         let typ = local_decl_type(&local.pat, local_types);
-                        let value = lower_fallible_expr(&try_expr.expr, local_types);
+                        let (value, propagate) =
+                            lower_try_operand(try_expr, local_types, out.last_mut());
                         local_types
                             .insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
                         out.push(Stmt::Let(name, typ, value));
-                        out.push(Stmt::Propagate);
+                        if propagate {
+                            out.push(Stmt::Propagate);
+                        }
                         continue;
                     }
                     let declared = local_decl_type(&local.pat, local_types);
@@ -5434,8 +5472,11 @@ fn lower_expr_stmt(
         syn::Expr::Break(_) => out.push(Stmt::Break),
         syn::Expr::Continue(_) => out.push(Stmt::Continue),
         syn::Expr::Try(try_expr) => {
-            out.push(Stmt::Expr(lower_fallible_expr(&try_expr.expr, local_types)));
-            out.push(Stmt::Propagate);
+            let (value, propagate) = lower_try_operand(try_expr, local_types, out.last_mut());
+            out.push(Stmt::Expr(value));
+            if propagate {
+                out.push(Stmt::Propagate);
+            }
         }
         syn::Expr::If(eif) => lower_if_with_types(eif, false, out, local_types),
         syn::Expr::ForLoop(f) => {
@@ -5710,6 +5751,18 @@ fn lower_expr_with_types(expr: &syn::Expr, local_types: &mut HashMap<String, Str
 
 fn lower_fallible_expr(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
     lower_expr_in_position(expr, local_types, ExprPosition::Fallible)
+}
+
+// A checked map_err already throws the converted error in its catch arm.
+fn lower_try_operand(
+    value: &syn::ExprTry,
+    locals: &mut HashMap<String, String>,
+    previous: Option<&mut Stmt>,
+) -> (Expr, bool) {
+    match stored_results::mapped_try(&value.expr, locals, previous) {
+        Some(mapped) => (mapped, false),
+        None => (lower_fallible_expr(&value.expr, locals), true),
+    }
 }
 
 fn lower_expr_in_position(
@@ -6640,18 +6693,15 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Try(t) => {
+            let (operand, propagate) = lower_try_operand(t, local_types, None);
+            if !propagate {
+                return operand;
+            }
             // A nested `?` must propagate before its enclosing expression can
             // consume the success payload, just like a statement-level `?`.
             let value = "#rust-result-value".to_string();
             Expr::Block {
-                body: vec![
-                    Stmt::Let(
-                        value.clone(),
-                        None,
-                        lower_fallible_expr(&t.expr, local_types),
-                    ),
-                    Stmt::Propagate,
-                ],
+                body: vec![Stmt::Let(value.clone(), None, operand), Stmt::Propagate],
                 result: Some(Box::new(Expr::Ident(value))),
             }
         }

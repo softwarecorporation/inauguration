@@ -1017,7 +1017,14 @@ pub(super) fn linked_crate() -> bool {
     SOURCE_CFG.with(|cfg| {
         cfg.borrow()
             .as_ref()
-            .is_some_and(|cfg| cfg.role == crate::cargo_linker::CrateRoot::Linked)
+            .is_some_and(|cfg| cfg.role != crate::cargo_linker::CrateRoot::Primary)
+    })
+}
+
+pub(super) fn linked_result_captures() -> HashSet<String> {
+    SOURCE_CFG.with(|cfg| match cfg.borrow().as_ref().map(|cfg| &cfg.role) {
+        Some(crate::cargo_linker::CrateRoot::Sibling(targets)) => targets.clone(),
+        _ => HashSet::new(),
     })
 }
 

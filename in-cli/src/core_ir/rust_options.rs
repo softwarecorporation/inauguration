@@ -206,7 +206,7 @@ fn vector_literal(typ: &Typ, literal: Expr) -> Expr {
     }
 }
 
-fn value(name: String, tag: bool, payload: Expr) -> Expr {
+pub(crate) fn value(name: String, tag: bool, payload: Expr) -> Expr {
     Expr::StructInit {
         name,
         fields: vec![

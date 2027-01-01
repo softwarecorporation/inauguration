@@ -262,6 +262,82 @@ fn rust_fieldless_matches_cover_only_active_unguarded_variants_of_one_enum() {
 }
 
 #[test]
+fn rust_enum_inactive_io_error_keeps_owned_variants_and_refuses_opaque_values() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Error { Message(String), Io(std::io::Error) }
+               fn plan(fail: bool) -> Result<i64, String> {
+                   if fail { return Err("missing".to_string()); }
+                   Ok(19)
+               }
+               fn execute(fail: bool) -> Result<i64, Error> {
+                   let n = plan(fail).map_err(Error::Message)?;
+                   Ok(n)
+               }
+               fn main() -> i64 {
+                   let a = match execute(true) { Ok(_) => 0, Err(_) => 23 };
+                   match execute(false) { Ok(n) => a + n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"enum Error { Empty, Io(std::io::Error), Message(String) }
+               fn score(e: Error) -> i64 {
+                   match e { Error::Io(_) => 0, Error::Message(s) => s.len() as i64, Error::Empty => 39 }
+               }
+               fn main() -> i64 { score(Error::Empty) + score(Error::Message("πx".to_string())) }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String), Io(std::io::Error) }
+               fn main() -> i64 { let e = Error::Io(42); 42 }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String), Io(std::io::Error) }
+               fn main() -> i64 {
+                   match Error::Message(String::new()) { Error::Io(n) => n, _ => 42 }
+               }"#,
+        ),
+        (
+            true,
+            r#"mod std { pub mod io { pub type Error = i64; } }
+               enum Error { Message(String), Io(std::io::Error) }
+               fn main() -> i64 { match Error::Io(42) { Error::Io(n) => n, _ => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_enum_option_fields_preserve_typed_none_and_inactive_slots() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Item { Text(Option<String>), Empty }
+               fn text(skip: bool) -> Option<String> {
+                   if skip { return None; }
+                   Some("ok".to_string())
+               }
+               fn score(item: Item) -> i64 {
+                   match item {
+                       Item::Text(s) => if s.is_none() { 17 } else { 20 },
+                       Item::Empty => 5,
+                   }
+               }
+               fn main() -> i64 {
+                   score(Item::Text(text(true))) + score(Item::Text(text(false))) + score(Item::Empty)
+               }"#,
+        ),
+        (
+            false,
+            r#"enum Item { Build { text: Option<String>, code: i64 } }
+               fn main() -> i64 { let item = Item::Build { code: None, text: None }; 42 }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
     for (pattern, value) in [
         ("E::U(op)", r#"E::U("two".to_string())"#),
@@ -3557,6 +3633,363 @@ fn rust_checked_i64_binary_methods_guard_bounds_and_divisors() {
 }
 
 #[test]
+fn rust_option_str_borrows_a_string_bound_by_an_enum_pattern() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Compile { out: String }, Skip }
+               fn read(s: Option<&str>) -> i64 {
+                   let Some(text) = s else { return 3; };
+                   36 + text.len() as i64
+               }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd {
+                       Command::Compile { out } => read(Some(out.as_str())) + out.len() as i64,
+                       Command::Skip => 0,
+                   }
+               }
+               fn main() -> i64 { execute(Command::Compile { out: "πx".to_string() }) }"#,
+        ),
+        (
+            false,
+            "fn read(s:Option<String>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&'static str>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>,t:String)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()),s)} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_as_deref_match_borrow_ends_before_the_final_move() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Build { out: Option<String> } }
+               fn plan(view: Option<&str>) -> i64 {
+                   let Some(s) = view else { return 0; };
+                   s.len() as i64
+               }
+               fn build(out: Option<String>, n: i64) -> i64 {
+                   if out.is_some() { 39 + n } else { 1 }
+               }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd { Command::Build { out } => {
+                       let n = plan(out.as_deref());
+                       build(out, n)
+                   } }
+               }
+               fn main() -> i64 { execute(Command::Build { out: Some("πx".to_string()) }) }"#,
+        ),
+        (
+            false,
+            r#"enum Command { Build { out: Option<String> } }
+               fn build(view: Option<&str>, out: Option<String>) -> i64 { 42 }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd { Command::Build { out } => build(out.as_deref(), out) }
+               }
+               fn main() -> i64 { execute(Command::Build { out: None }) }"#,
+        ),
+        (
+            false,
+            r#"enum Command { Build { out: Option<String> } }
+               fn build(out: Option<String>) -> i64 { 42 }
+               fn plan(view: Option<&str>) -> i64 { 42 }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd { Command::Build { out } => {
+                       let n = build(out);
+                       plan(out.as_deref())
+                   } }
+               }
+               fn main() -> i64 { execute(Command::Build { out: None }) }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_map_err_propagates_before_consuming_success() {
+    for (typ, value, body) in [
+        ("i64", "19", "plan(fail).map_err(Error::Message)?; Ok(19)"),
+        (
+            "i64",
+            "19",
+            "let result = plan(fail); let n = result.map_err(Error::Message)?; Ok(n)",
+        ),
+        (
+            "i64",
+            "19",
+            "let n: i64; n = plan(fail).map_err(Error::Message)?; Ok(n)",
+        ),
+        (
+            "(i64, i64)",
+            "(12, 7)",
+            "let (a, b) = plan(fail).map_err(Error::Message)?; Ok(a + b)",
+        ),
+        (
+            "i64",
+            "19",
+            "Ok(23 - plan(fail).map_err(Error::Message)? + 15)",
+        ),
+    ] {
+        let source = format!(
+            r#"enum Error {{ Message(String) }}
+            fn plan(fail: bool) -> Result<{typ}, String> {{
+                if fail {{ return Err("bad".to_string()); }}
+                Ok({value})
+            }}
+            fn execute(fail: bool) -> Result<i64, Error> {{ {body} }}
+            fn main() -> i64 {{
+                let a = match execute(true) {{ Ok(_) => 0, Err(_) => 23 }};
+                match execute(false) {{ Ok(n) => a + n, Err(_) => 0 }}
+            }}"#
+        );
+        check_rust_execution_cases(&[(true, &source)]);
+    }
+}
+
+#[test]
+fn rust_map_err_consumes_a_result_with_the_exact_error_type() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            r#"enum Error { Message(String) }
+            fn plan() -> Result<i64, u8> { Ok(42) }
+            fn execute() -> Result<i64, Error> {
+                let result = plan(); let n = result.map_err(Error::Message)?; Ok(n)
+            }
+            fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String) }
+            fn plan() -> Result<i64, String> { Ok(42) }
+            fn execute() -> Result<i64, Error> {
+                let result = plan(); let n = result.map_err(Error::Message)?;
+                let again = result; Ok(n)
+            }
+            fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_map_err_checks_public_functions_in_sibling_and_path_libraries() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for dependency in [false, true] {
+        let root = temp_path("map-err-library");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let library = if dependency {
+            fs::create_dir_all(root.join("planner/src")).unwrap();
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nplanner = { path = \"planner\" }\n").unwrap();
+            root.join("planner")
+        } else {
+            root.clone()
+        };
+        fs::write(
+            library.join("Cargo.toml"),
+            "[package]\nname = \"planner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let entry = root.join("src/main.rs");
+        fs::write(
+            &entry,
+            r#"enum Error { Message(String) }
+            fn execute(out: Option<String>) -> Result<i64, Error> {
+                let n = planner::api::plan(out.as_deref()).map_err(Error::Message)?;
+                Ok(n)
+            }
+            fn answer() -> i64 { match execute(Some("πx".to_string())) { Ok(n) => n, Err(_) => 0 } }
+            fn main() { assert_eq!(answer(), 42); }"#,
+        )
+        .unwrap();
+        let request = default_request(entry, CompileTarget::Jit, Some("answer"), None);
+        for (module, function, valid) in [
+            ("pub", "pub", true),
+            ("", "pub", false),
+            ("pub", "pub(crate)", false),
+        ] {
+            fs::write(
+                library.join("src/lib.rs"),
+                format!(
+                    r#"{module} mod api {{
+                {function} fn plan(out: Option<&str>) -> Result<i64, String> {{
+                    let Some(text) = out else {{ return Err(String::new()); }};
+                    Ok(39 + text.len() as i64)
+                }}
+            }}"#
+                ),
+            )
+            .unwrap();
+            let report = compile_owned(&request);
+            assert_eq!(report.success, valid, "dependency={dependency}: {report:?}");
+            if valid {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+            } else {
+                assert!(!report.execution_started);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn rust_map_err_constructor_checks_the_linked_library_before_catching() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("cargo-map-error");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"planner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let entry = src.join("main.rs");
+    fs::write(
+        &entry,
+        r#"enum Error { Message(String) }
+        fn execute(out: Option<String>) -> Result<i64, Error> {
+            let p = planner::api::Mode::plan(out.as_deref()).map_err(Error::Message)?;
+            match p { planner::api::Plan::Score(n) => Ok(n) }
+        }
+        fn answer() -> i64 {
+            match execute(Some("πx".to_string())) { Ok(n) => n, Err(_) => 0 }
+        }
+        fn main() { assert_eq!(answer(), 42); }"#,
+    )
+    .unwrap();
+    let request = default_request(entry, CompileTarget::Jit, Some("answer"), None);
+    for (valid, visibility, error) in [
+        (true, "pub", "String::new()"),
+        (false, "", "String::new()"),
+        (false, "pub", "3u8"),
+    ] {
+        fs::write(
+            src.join("lib.rs"),
+            format!(
+                r#"pub mod api {{
+            pub enum Mode {{ Auto }}
+            pub enum Plan {{ Score(i64) }}
+            impl Mode {{
+                {visibility} fn plan(out: Option<&str>) -> Result<Plan, String> {{
+                    let Some(text) = out else {{ return Err({error}); }};
+                    Ok(Plan::Score(39 + text.len() as i64))
+                }}
+            }}
+        }}"#
+            ),
+        )
+        .unwrap();
+        let report = compile_owned(&request);
+        assert_eq!(report.success, valid, "{visibility} {error}: {report:?}");
+        if valid {
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+        } else {
+            assert!(!report.execution_started);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rust_map_err_constructor_preserves_nominal_success_and_checks_error_types() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Error { Message(String) }
+               struct Plan { score: i64 }
+               fn plan(fail: bool) -> Result<Plan, String> {
+                   if fail { return Err("missing".to_string()); }
+                   Ok(Plan { score: 19 })
+               }
+               fn execute(fail: bool) -> Result<i64, Error> {
+                   let p = plan(fail).map_err(Error::Message)?;
+                   Ok(p.score)
+               }
+               fn main() -> i64 {
+                   let a = match execute(true) { Ok(_) => 0, Err(_) => 23 };
+                   match execute(false) { Ok(n) => a + n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String) }
+               fn plan() -> Result<i64, u8> { Ok(42) }
+               fn execute() -> Result<i64, Error> {
+                   let n = plan().map_err(Error::Message)?; Ok(n)
+               }
+               fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(u8) }
+               fn plan() -> Result<i64, String> { Ok(42) }
+               fn execute() -> Result<i64, Error> {
+                   let n = plan().map_err(Error::Message)?; Ok(n)
+               }
+               fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String) } enum Other { Message(String) }
+               fn plan() -> Result<i64, String> { Ok(42) }
+               fn execute() -> Result<i64, Other> {
+                   let n = plan().map_err(Error::Message)?; Ok(n)
+               }
+               fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_as_deref_borrows_match_fields_for_owned_result_calls() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Build { out: Option<String>, extra: Option<String> } }
+               struct Plan { score: i64 }
+               fn plan(out: Option<&str>, extra: Option<&str>) -> Result<Plan, String> {
+                   let Some(text) = out else { return Err("missing".to_string()); };
+                   if extra.is_some() { return Err("extra".to_string()); }
+                   Ok(Plan { score: 39 + text.len() as i64 })
+               }
+               fn execute(cmd: Command) -> Result<i64, String> {
+                   match cmd {
+                       Command::Build { out, extra } => {
+                           let p = plan(out.as_deref(), extra.as_deref())?;
+                           Ok(p.score)
+                       }
+                   }
+               }
+               fn main() -> i64 {
+                   let cmd = Command::Build { out: Some("πx".to_string()), extra: None };
+                   match execute(cmd) { Ok(n) => n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Plan { score: i64 }
+               fn plan(s: Option<&str>, owner: Option<String>) -> Result<Plan, String> {
+                   Ok(Plan { score: 42 })
+               }
+               fn run_plan(s: Option<String>) -> Result<i64, String> {
+                   let p = plan(s.as_deref(), s)?;
+                   Ok(p.score)
+               }
+               fn main() -> i64 { match run_plan(None) { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     check_rust_execution_cases(&[
         (
@@ -4562,6 +4995,78 @@ fn rust_borrowed_text_consumers_require_the_source_result_destination() {
              fn main()->i64{match pass(None){Ok(n)=>n,Err(_)=>1}}",
         ),
     ]);
+}
+
+#[test]
+fn rust_match_block_imported_result_discards_only_checked_errors() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod util { pub fn read() -> Result<i64, u8> { Ok(42) } }
+               fn main() -> i64 {
+                   use crate::util::read as load;
+                   match load() { Ok(n) => n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"enum Error { Message(String) }
+               type Result<T> = std::result::Result<T, Error>;
+               mod util {
+                   use crate::{Error, Result};
+                   use std::path::PathBuf;
+                   pub(crate) fn workspace_root(start: Option<PathBuf>) -> Result<PathBuf> {
+                       let Some(path) = start else { return Err(Error::Message("missing".to_string())); };
+                       Ok(path)
+                   }
+               }
+               fn main() -> i64 {
+                   use crate::util::workspace_root;
+                   let start: Option<std::path::PathBuf> = None;
+                   match workspace_root(start) { Ok(_root) => 0, Err(_) => 42 }
+               }"#,
+        ),
+        (
+            true,
+            r#"enum Error { Message(String) }
+               fn read(fail: bool) -> Result<i64, Error> {
+                   if fail { return Err(Error::Message("bad".to_string())); }
+                   Ok(19)
+               }
+               fn main() -> i64 {
+                   let a = match read(true) { Ok(_) => 0, Err(_) => 23 };
+                   match read(false) { Ok(n) => a + n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Missing }
+               fn read(fail: bool) -> Result<std::path::PathBuf, Error> {
+                   if fail { return Err(3u8); }
+                   Err(Error::Missing)
+               }
+               fn main() -> i64 { match read(false) { Ok(_) => 0, Err(_) => 42 } }"#,
+        ),
+        (
+            false,
+            r#"mod util { pub fn read() -> i64 { 42 } }
+               fn read() -> Result<i64, u8> { Ok(42) }
+               fn main() -> i64 {
+                   use crate::util::read;
+                   match read() { Ok(n) => n, Err(_) => 0 }
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_wildcard_catch_refuses_untagged_record_throws() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"struct Error { code: i64 }
+           fn read() -> Result<i64, Error> { Err(Error { code: 7 }) }
+           fn main() -> i64 { match read() { Ok(_) => 0, Err(_) => 42 } }"#,
+    )]);
 }
 
 #[test]

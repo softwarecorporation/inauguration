@@ -81,15 +81,104 @@ fn preserves_return(body: &[Stmt], input: Option<&str>) -> bool {
 }
 
 pub(super) fn consuming_result(typ: &Typ) -> bool {
+    use crate::compiler::rust_front::{source_owned_string, stored_results::scalar_payload};
+    use crate::core_ir::source_types::nominal_identity;
     match typ {
-        Typ::Void | Typ::Bool => true,
-        Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() => true,
+        typ if *typ == Typ::Void || scalar_payload(typ) => true,
         Typ::Named(name) => tuples::fields(name).is_some_and(|fields| {
-            matches!(&fields[..], [(_, Typ::Named(kind)), (_, Typ::Void), (_, Typ::Named(error))]
-                if kind == "#rust-source-signature:std:result:Result"
-                && crate::core_ir::source_types::nominal_identity(error).is_some())
+            let [(_, Typ::Named(kind)), (_, ok), (_, error)] = fields.as_slice() else {
+                return false;
+            };
+            // A scalar or non-generic nominal success and an owned String
+            // error cannot carry the view beyond the call.
+            kind == "#rust-source-signature:std:result:Result"
+                && match (ok, error) {
+                    (Typ::Void, Typ::Named(name)) => nominal_identity(name).is_some(),
+                    (ok, _) if scalar_payload(ok) => source_owned_string(error),
+                    (Typ::Named(name), _) => {
+                        nominal_identity(name).is_some() && source_owned_string(error)
+                    }
+                    _ => false,
+                }
         }),
         _ => false,
+    }
+}
+
+// At an Option<&str> argument, Some(s.as_str()) has the same coercion as
+// Some(&s). Keep the ordinary borrow marker so a moved owner stays invalid.
+pub(super) fn borrow_string_arguments(
+    target: &str,
+    args: &mut [Expr],
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) {
+    let arity = args.len();
+    for index in 0..arity {
+        let (prior, rest) = args.split_at_mut(index);
+        let (arg, later) = rest.split_first_mut().unwrap();
+        let Expr::Call {
+            callee,
+            args: payload,
+        } = arg
+        else {
+            continue;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::SOME) {
+            continue;
+        }
+        let [
+            Expr::Call {
+                callee,
+                args: receiver,
+            },
+        ] = payload.as_slice()
+        else {
+            continue;
+        };
+        let [Expr::Ident(owner)] = receiver.as_slice() else {
+            continue;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(name) if receiver_name(name) == Some("as_str"))
+            || env.get(owner) != Some(&Typ::String)
+            || env.contains_key(target)
+        {
+            continue;
+        }
+        let Some(signature) = facts.callable_signatures.get(target) else {
+            continue;
+        };
+        let Some((params, _)) = facts.function_signature(target) else {
+            continue;
+        };
+        if !signature.ordinary_rust_form()
+            || !facts
+                .generic_parameters
+                .get(target)
+                .is_some_and(Vec::is_empty)
+            || params.len() != arity
+            || signature.parameters.len() != arity
+            || !rust_options::accepts_view(&signature.parameters[index], &params[index].1)
+            || !rust_options::text_option(&params[index].1)
+        {
+            continue;
+        }
+        if !consuming_result(&signature.result) {
+            continue;
+        }
+        let mut other_uses = HashSet::new();
+        for arg in prior.iter().chain(later.iter()) {
+            crate::core_bindings::reserve_expr(arg, &mut other_uses);
+        }
+        if !other_uses.contains(owner) {
+            payload[0] = Expr::Unary {
+                op: rust_references::SHARED_VALUE.into(),
+                expr: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident(BORROW.into())),
+                    args: vec![Expr::Ident(owner.clone())],
+                }),
+            };
+        }
     }
 }
 
@@ -387,10 +476,35 @@ fn prepare_body(
                 if let Some(bindings) =
                     checker.pattern_environment(&arm.pattern, typ, facts, &HashMap::new())
                 {
+                    let tail = match arm.body.as_slice() {
+                        [Stmt::Expr(Expr::Block { body, result: None })] => body.last(),
+                        body => body.last(),
+                    };
+                    // An earlier borrow can end before a final move, but
+                    // a borrow in a sibling argument lasts through the call.
+                    let mut moves = HashSet::new();
+                    let mut siblings = HashSet::new();
+                    if let Some(Stmt::Return(Some(Expr::Call { callee, args }))) = tail
+                        && let Expr::Ident(target) = callee.as_ref()
+                        && let Some((params, _)) = facts.functions.get(target)
+                        && params.len() == args.len()
+                    {
+                        for (arg, (_, typ)) in args.iter().zip(params) {
+                            if let Expr::Ident(name) = arg
+                                && typ == &owned
+                                && moves.insert(name)
+                            {
+                                continue;
+                            }
+                            crate::core_bindings::reserve_expr(arg, &mut siblings);
+                        }
+                    }
                     for (binding, field) in bindings {
                         if field == owned {
+                            let final_move =
+                                moves.contains(&binding) && !siblings.contains(&binding);
                             env.insert(binding.clone(), field);
-                            matched.push((owner, binding));
+                            matched.push((owner, binding, final_move));
                         }
                     }
                 }
@@ -464,8 +578,15 @@ fn prepare_body(
         .chain(reads.keys().filter(|name| sources.contains(*name)))
         .cloned()
         .collect();
-    for (owner, binding) in matched {
-        if stable.contains(owner) && can_borrow(&binding) {
+    for (owner, binding, final_move) in matched {
+        if stable.contains(owner)
+            && (can_borrow(&binding)
+                || final_move
+                    && !assigned.contains(&binding)
+                    && reads
+                        .get(&binding)
+                        .is_some_and(|&(total, borrowed)| total == borrowed + 1))
+        {
             stable.insert(binding);
         }
     }
