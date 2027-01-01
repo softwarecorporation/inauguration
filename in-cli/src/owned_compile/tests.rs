@@ -1398,6 +1398,50 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
 }
 
 #[test]
+fn cargo_binary_preserves_float_payload_from_library_struct_method() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("cargo-float");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'reports'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    let library = src.join("lib.rs");
+    let source = "pub mod coverage {
+            pub struct Report { pub n: f64 }
+            impl Report { pub fn lowered_fraction(&self) -> Option<f64> { Some(self.n) } }
+        }";
+    fs::write(&library, source).unwrap();
+    let entry = src.join("main.rs");
+    fs::write(
+        &entry,
+        "mod tools {
+            use reports::coverage::Report;
+            pub fn render(report: &Report) -> i64 {
+                match report.lowered_fraction() {
+                    Some(fraction) => if fraction * 100.0 == 42.0 { 42 } else { 8 },
+                    None => 9
+                }
+            }
+        }
+        fn answer() -> i64 { tools::render(&reports::coverage::Report { n: 0.42 }) }
+        fn main() { let _ = answer(); }",
+    )
+    .unwrap();
+    let request = default_request(entry, CompileTarget::Jit, Some("answer"), None);
+    let report = compile_owned(&request);
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    fs::write(library, source.replace("pub struct", "pub(crate) struct")).unwrap();
+    let hidden = compile_owned(&request);
+    fs::remove_dir_all(root).unwrap();
+    assert!(!hidden.success && !hidden.execution_started, "{hidden:?}");
+}
+
+#[test]
 fn cargo_binary_uses_its_library_enum_in_signatures_patterns_and_clap() {
     if !super::jit::host_supports_jit() {
         return;
@@ -2446,6 +2490,188 @@ fn rust_box_as_ref_borrows_only_known_records() {
         }
     }
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_collect_copied_prefix_infers_vector_items_and_clamps_take() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main() -> i64 {
+            const SHOWN: usize = 2;
+            let items = vec![19i64, 23i64, 8i64];
+            let shown = items.iter().take(SHOWN).copied().collect::<Vec<_>>();
+            if shown.len() == 2 { shown[0] + shown[1] } else { 9 }
+        }",
+        ),
+        (
+            true,
+            "fn main() -> i64 {
+            let items = vec![19i64, 23i64];
+            let mut shown = items.iter().take(4).copied().collect::<Vec<_>>();
+            shown[0] = 5;
+            if shown.len() == 2 { items[0] + shown[1] } else { 9 }
+        }",
+        ),
+        (
+            false,
+            "fn main() -> i64 { let items = vec![42i64];
+                let shown = items.iter().take(1u8).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
+            "struct Vec<T> { value: T }
+            fn main() -> i64 { let items = [42i64];
+                let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
+            "fn main() -> i64 { let items = vec![String::from(\"text\")];
+            let shown = items.iter().take(1).copied().collect::<Vec<_>>(); 42 }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_collect_copied_prefix_requires_standard_iter() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    let numeric = "trait Local { fn iter(&self) -> i64; }
+        impl Local for Vec<i64> { fn iter(&self) -> i64 { 7 } }";
+    let tail = "trait Local { fn iter(&self) -> std::slice::Iter<'_, i64>; }
+        impl Local for Vec<i64> {
+            fn iter(&self) -> std::slice::Iter<'_, i64> { self[1..].iter() }
+        }";
+    let shadow = "macro_rules! vec { (0) => {
+        trait Local { fn iter(&self) -> i64; }
+        impl Local for [i64; 2] { fn iter(&self) -> i64 { 7 } }
+    }; }";
+    let prefix = "let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0]";
+    let mut unexpected = Vec::new();
+    for source in [
+        format!("fn main() -> i64 {{ {numeric} let items = vec![19i64, 42i64]; {prefix} }}"),
+        format!("fn main() -> i64 {{ {tail} let items = vec![19i64, 42i64]; {prefix} }}"),
+        format!("fn main() -> i64 {{ {shadow} vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
+        format!("{shadow} fn main() -> i64 {{ vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
+        format!(
+            "trait Outer {{ fn ignored() {{ println!(\"{{}}\", {{ {numeric} 7 }}); }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "macro_rules! format {{ (0) => {{ {numeric} }}; }}
+                 trait Outer {{ fn ignored() {{ format!(0); }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {numeric} 7 }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {{ {numeric} 7 }} }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ let f = || {{ {numeric} 7 }}; f() }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ const N: i64 = {{ {numeric} 7 }}; }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+    ] {
+        let path = temp_path("prefix.rs");
+        let out = temp_path("prefix-native");
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        fs::remove_file(path).unwrap();
+        if report.success
+            || report.execution_started
+            || out.exists()
+            || !report.reason.as_deref().is_some_and(|reason| {
+                reason.contains("explicit type argument requires a supported source type")
+            })
+        {
+            unexpected.push((source, report.reason));
+            if out.exists() {
+                fs::remove_file(out).unwrap();
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
+fn rust_collect_copied_prefix_accepts_negative_integer_literals() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main() -> i64 {
+        let items = vec![-1i64, 42i64];
+        let shown = items.iter().take(2).copied().collect::<Vec<_>>();
+        if shown[0] == -1i64 { shown[1] } else { 9 }
+    }",
+    )]);
+}
+
+#[test]
+fn rust_grouped_module_imports_preserve_integer_parameter_widths() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "mod native { pub mod arch {
+                 pub struct Emitter;
+                 pub fn load_i64(_rd: u8, value: i64) -> i64 { value }
+             } }
+             mod lower {
+                 use crate::native::arch::{self, Emitter};
+                 pub fn emit() -> i64 { arch::load_i64(1, 0xffff_ffff) - 4294967253i64 }
+             }
+             fn main() -> i64 { lower::emit() }",
+        ),
+        (
+            false,
+            "mod native { pub mod arch { pub fn load(value: u16) -> i64 { 42 } } }
+             mod lower { use crate::native::arch::{self as op};
+                 pub fn emit() -> i64 { op::load(65536) } }
+             fn main() -> i64 { lower::emit() }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_option_self_uses_the_inherent_impl_owner() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum Kind { U32, U64 }
+             impl Kind { fn from_type(ok: bool) -> Option<Self> {
+                 if ok { Some(Self::U32) } else { None }
+             } }
+             fn main() -> i64 {
+                 if Kind::from_type(true).is_some() && Kind::from_type(false).is_none() { 42 } else { 9 }
+             }",
+        ),
+        (
+            true,
+            "struct Row { n: i64 }
+             impl Row { fn relay(value: Option<Self>) -> Option<Self> { value } }
+             fn main() -> i64 {
+                 let Some(row) = Row::relay(Some(Row { n: 42 })) else { return 9; };
+                 row.n
+             }",
+        ),
+        (
+            false,
+            "struct Row { n: i64 } struct Other { n: i64 }
+             impl Row { fn make() -> Option<Self> { Some(Other { n: 42 }) } }
+             fn main() -> i64 { if Row::make().is_some() { 42 } else { 9 } }",
+        ),
+    ]);
 }
 
 #[test]
@@ -3533,6 +3759,39 @@ fn rust_checked_i64_binary_methods_guard_bounds_and_divisors() {
         (
             false,
             "fn read()->Result<i64,u8>{Ok(2)}fn f(x:i64)->Option<i64>{Some(x.checked_div(read())?)}fn main()->i64{let _=f(84);42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_option_str_borrows_a_string_bound_by_an_enum_pattern() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Compile { out: String }, Skip }
+               fn read(s: Option<&str>) -> i64 {
+                   let Some(text) = s else { return 3; };
+                   36 + text.len() as i64
+               }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd {
+                       Command::Compile { out } => read(Some(out.as_str())) + out.len() as i64,
+                       Command::Skip => 0,
+                   }
+               }
+               fn main() -> i64 { execute(Command::Compile { out: "πx".to_string() }) }"#,
+        ),
+        (
+            false,
+            "fn read(s:Option<String>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&'static str>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>,t:String)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()),s)} fn main()->i64{pass(\"x\".to_string())}",
         ),
     ]);
 }
@@ -5387,6 +5646,26 @@ fn rust_assert_checks_unsigned_multiples_without_duplicating_effects() {
             "macro_rules! assert {($e:expr)=>{}} mod child{pub fn run()->i64{assert!(true);42}}fn main()->i64{child::run()}",
         ),
     ]);
+}
+
+#[test]
+fn rust_format_index_keeps_qualified_str_callbacks() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"trait Labeled { fn label(&self) -> String { format!("x") } }
+           trait Alt { fn trim(&self)->&str; }
+           impl Alt for str { fn trim(&self)->&str { "wrong" } }
+           mod chosen {
+               pub trait Alt { fn trim(&self)->&str; }
+               impl Alt for str { fn trim(&self)->&str { "tag" } }
+           }
+           fn custom(x:Option<&str>)->i64 {
+               match x.map(<str as chosen::Alt>::trim) {
+                   Some(t)=>if t=="tag" {42} else {5}, None=>7
+               }
+           }
+           fn main()->i64 { custom(Some("  λπ\n")) }"#,
+    )]);
 }
 
 #[test]

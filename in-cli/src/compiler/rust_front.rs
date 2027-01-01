@@ -35,6 +35,7 @@ mod vector_borrows;
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
+pub(crate) const COPIED_PREFIX: &str = "#rust-copied-prefix";
 /// Prefix of the binding that holds one explicit `format!` argument from its
 /// evaluation until the call's result has been built.
 pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
@@ -2774,7 +2775,7 @@ fn source_signature(body: &[Stmt]) -> Option<crate::core_ir::rust_callables::Sig
     crate::core_ir::rust_callables::decode_declaration(op)
 }
 
-fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
+pub(crate) fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     let Typ::Named(name) = source else {
         return None;
     };
@@ -2785,7 +2786,7 @@ fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
 }
 
-fn source_owned_string(source: &Typ) -> bool {
+pub(crate) fn source_owned_string(source: &Typ) -> bool {
     matches!(source, Typ::Named(name) if name == SOURCE_STRING)
 }
 
@@ -2915,6 +2916,7 @@ fn ref_parameter_failure(sig: &syn::Signature) -> Option<Stmt> {
 
 fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
+    let _owner = implementation.and_then(type_aliases::inherent_scope);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
     let name = implementation.map_or_else(
         || f.sig.ident.to_string(),
@@ -5998,6 +6000,16 @@ fn lower_expr_with_types_inner(
                     target
                 } else if let Some(value) = enums::path_value(&scoped_path, call_target) {
                     return value;
+                } else if call_target
+                    && scoped_path.leading_colon.is_none()
+                    && scoped_path.segments.len() == 2
+                    && matches!(scoped_path.segments[0].arguments, syn::PathArguments::None)
+                    && let Some(module) =
+                        type_aliases::imported_module(&scoped_path.segments[0].ident)
+                {
+                    // Keep the crate anchor until all declarations are prefixed and
+                    // the normal function visibility check can validate the target.
+                    format!("crate::{module}::{}", scoped_path.segments[1].ident)
                 } else {
                     path
                 }
@@ -6265,6 +6277,11 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::MethodCall(m) => {
+            if m.method == "collect"
+                && let Some(prefix) = collections::copied_prefix(m, local_types)
+            {
+                return prefix;
+            }
             if let Some(value) = integer_try::consumer(m, local_types) {
                 return value;
             }
