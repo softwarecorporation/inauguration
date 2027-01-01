@@ -5886,6 +5886,37 @@ fn rust_pathbuf_static_results_do_not_borrow_the_argument() {
 }
 
 #[test]
+fn rust_pathbuf_projections_keep_only_the_selected_loan() {
+    for binding in [
+        "let t=(&p,1i64); let r=t.0;",
+        "let t=(&p,1i64); let (r,n)=t;",
+        "let h=Holder{path:&p}; let r=h.path;",
+    ] {
+        check_rust_refusal(
+            &format!(
+                r#"use std::path::PathBuf;
+                struct Holder<'a> {{ path: &'a PathBuf }}
+                fn main()->i64 {{
+                    let p=PathBuf::from("dir"); {binding} let moved=p;
+                    if format!("{{}}",r.display())=="dir" {{42}} else {{0}}
+                }}"#
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("first"); let q=PathBuf::from("second");
+               let pair=(&p,&q); let r=pair.1; let moved=p;
+               if format!("{}",r.display())=="second" {42} else {0}
+           }"#,
+    )]);
+}
+
+#[test]
 fn rust_format_path_buffer_moves_but_display_only_borrows() {
     if !native_backend::native_subset_host_available() {
         return;

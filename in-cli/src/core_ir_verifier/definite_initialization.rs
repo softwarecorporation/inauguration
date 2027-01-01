@@ -11,6 +11,7 @@ struct Loan {
     source: String,
     field: Option<String>,
     holder: String,
+    holder_field: Option<String>,
     exclusive: bool,
 }
 
@@ -152,7 +153,13 @@ impl State<'_> {
                 && (write || loan.exclusive)
                 && !matches!((field, loan.field.as_deref()), (Some(a), Some(b)) if a != b)
             {
-                self.flow.unreadable.insert(loan.holder.clone());
+                if let Some(field) = &loan.holder_field {
+                    self.flow
+                        .moved_fields
+                        .insert(vec![loan.holder.clone(), field.clone()]);
+                } else {
+                    self.flow.unreadable.insert(loan.holder.clone());
+                }
             }
         }
     }
@@ -206,8 +213,21 @@ impl State<'_> {
                         source: root.into(),
                         field: field.map(str::to_owned),
                         holder: dest.into(),
+                        holder_field: None,
                         exclusive: false,
                     });
+                }
+            }
+            Expr::StructInit { name, fields }
+                if let Some(dest) = dest
+                    && rust_options::payload(name).is_none() =>
+            {
+                for (field, value) in fields {
+                    if let Some(view) = expr_type(value, facts, &self.types)
+                        && rust_references::shared_view(&view)
+                    {
+                        self.bind_view(dest, Some(field), &view, value, false);
+                    }
                 }
             }
             Expr::Field { .. }
@@ -219,6 +239,12 @@ impl State<'_> {
                 self.access(&path[0], Some(&path[1]), true);
                 self.flow.moved_fields.insert(path);
             }
+            Expr::Field { base, name }
+                if let Some(dest) = dest
+                    && let Expr::Ident(alias) = base.as_ref() =>
+            {
+                self.project_loans(dest, alias, name);
+            }
             Expr::Ident(source)
                 if self.types.get(source).is_some_and(|t| {
                     (dest.is_some() || typ.is_none_or(|expected| expected == t))
@@ -227,19 +253,40 @@ impl State<'_> {
             {
                 self.access(source, None, true);
                 if let Some(dest) = dest {
-                    self.inherit_loans(dest, source, None);
+                    self.inherit_loans(dest, None, source, None);
                 }
                 self.flow.unreadable.insert(source.clone());
             }
             _ => {
                 if let (Some(dest), Some(typ)) = (dest, typ) {
-                    self.bind_view(dest, typ, value, inferred);
+                    self.bind_view(dest, None, typ, value, inferred);
                 }
             }
         }
     }
 
-    fn inherit_loans(&mut self, holder: &str, alias: &str, field: Option<&str>) {
+    fn project_loans(&mut self, holder: &str, alias: &str, field: &str) {
+        let copies: Vec<_> = self
+            .flow
+            .loans
+            .iter()
+            .filter(|loan| loan.holder == alias && loan.holder_field.as_deref() == Some(field))
+            .map(|loan| Loan {
+                holder: holder.into(),
+                holder_field: None,
+                ..loan.clone()
+            })
+            .collect();
+        self.flow.loans.extend(copies);
+    }
+
+    fn inherit_loans(
+        &mut self,
+        holder: &str,
+        holder_field: Option<&str>,
+        alias: &str,
+        field: Option<&str>,
+    ) {
         // Store original places at every hop, including all alternatives at a join.
         let copies: Vec<_> = self
             .flow
@@ -248,6 +295,9 @@ impl State<'_> {
             .filter(|loan| loan.holder == alias)
             .map(|loan| Loan {
                 holder: holder.into(),
+                holder_field: holder_field
+                    .map(str::to_owned)
+                    .or_else(|| loan.holder_field.clone()),
                 field: loan.field.clone().or_else(|| field.map(str::to_owned)),
                 ..loan.clone()
             })
@@ -255,8 +305,22 @@ impl State<'_> {
         self.flow.loans.extend(copies);
     }
 
-    fn bind_view(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
+    fn bind_view(
+        &mut self,
+        holder: &str,
+        holder_field: Option<&str>,
+        typ: &Typ,
+        value: &Expr,
+        inferred: bool,
+    ) {
         let Typ::Named(name) = typ else { return };
+        if let Expr::Ident(alias) = value {
+            self.inherit_loans(holder, holder_field, alias, None);
+            if array_borrow(typ) == Some(true) && inferred {
+                self.flow.unreadable.insert(alias.clone());
+            }
+            return;
+        }
         let array = array_borrow(typ);
         let direct = rust_references::decode(name);
         let mutable = if let Some(view) = &direct {
@@ -271,13 +335,6 @@ impl State<'_> {
             view.mutable
         };
         let source = match value {
-            Expr::Ident(alias) => {
-                self.inherit_loans(holder, alias, None);
-                if array == Some(true) && inferred {
-                    self.flow.unreadable.insert(alias.clone());
-                }
-                return;
-            }
             Expr::Unary { op, expr }
                 if direct.is_some() && rust_references::value_kind(op).is_some() =>
             {
@@ -296,7 +353,7 @@ impl State<'_> {
                     && mutable
                     && let Expr::Ident(id) = inner
                 {
-                    self.inherit_loans(holder, id, None);
+                    self.inherit_loans(holder, holder_field, id, None);
                     self.access(id, None, true);
                     self.flow.unreadable.insert(id.clone());
                     return;
@@ -323,7 +380,7 @@ impl State<'_> {
             .get(root)
             .is_some_and(rust_references::shared_view)
         {
-            self.inherit_loans(holder, root, field);
+            self.inherit_loans(holder, holder_field, root, field);
         }
         if array.is_none()
             && field.is_none()
@@ -338,6 +395,7 @@ impl State<'_> {
             source: root.into(),
             field: field.map(str::to_owned),
             holder: holder.into(),
+            holder_field: holder_field.map(str::to_owned),
             exclusive: mutable,
         });
     }
@@ -825,6 +883,20 @@ fn pattern_state<'a>(
     let mut result = state.clone();
     for (name, typ) in bindings {
         result.flow.unreadable.remove(&name);
+        if let Expr::Ident(alias) = scrutinee
+            && rust_references::shared_view(&typ)
+        {
+            if matches!(state.types.get(alias), Some(Typ::Named(ty)) if rust_options::payload(ty).is_some())
+            {
+                result.inherit_loans(&name, None, alias, None);
+            } else if let MatchPattern::StructPat { fields, .. } = &pattern {
+                for (field, binding) in fields {
+                    if matches!(binding, MatchPattern::IdentPat(id) if id == &name) {
+                        result.project_loans(&name, alias, field);
+                    }
+                }
+            }
+        }
         result.types.insert(name, typ);
     }
     Ok(result)
