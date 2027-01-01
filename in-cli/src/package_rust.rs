@@ -2066,6 +2066,39 @@ extern "C" {
                 function("both", Some(2)),
             ]
         );
+        // An attribute of the kind that follows another one after the
+        // condition gives its link name too, and the kind may nest.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(unix, doc = "d", link_name = "y")]
+    pub fn f(a: i64);
+    #[cfg_attr(unix, cfg_attr(all(), link_name = "z"))]
+    fn g(a: i64, b: i64);
+}
+"#
+            ),
+            [
+                function("y", Some(1)),
+                function("f", Some(1)),
+                function("z", Some(2)),
+                function("g", Some(2))
+            ]
+        );
+        // A comma inside the condition of libc lies inside a group.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(all(target_os = "freebsd", freebsd11), link_name = "statfs@FBSD_1.0")]
+    pub fn statfs(buf: *mut statfs_t) -> c_int;
+}
+"#
+            ),
+            [
+                function("statfs@FBSD_1.0", Some(1)),
+                function("statfs", Some(1))
+            ]
+        );
     }
 
     #[test]
@@ -2124,11 +2157,64 @@ extern "C" {
             ),
             [function("real", Some(1)), function("raw-name", Some(2))]
         );
-        // A literal of a C string is a link name too.
+        // The reader reads a literal of a C string like any other literal of a
+        // string, although rustc refuses it as a link name.
         assert_eq!(
             declared(r#"extern "C" { #[link_name = c"x"] fn y(); fn z(a: i32); }"#),
             [function("x", Some(0)), function("z", Some(1))]
         );
+        // A calling convention written as a raw string opens the block.
+        assert_eq!(
+            declared(r##"extern r#"C"# { fn raw_abi(a: i64, b: i64) -> i64; }"##),
+            [function("raw_abi", Some(2))]
+        );
+        // A raw string of two hashes keeps its backslashes, as no escape.
+        assert_eq!(
+            declared(
+                r###"extern "C" {
+    #[link_name = r##"a\nb"##]
+    fn two(a: i64);
+}
+"###
+            ),
+            [super::boot::Declared {
+                name: "a\\nb".to_owned(),
+                parameters: Some(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_nesting_of_cfg_attr_too_deep_states_no_count_and_costs_no_stack() {
+        // Each level of `cfg_attr` costs a frame of the stack, and a file of
+        // a crate could hold more levels than the stack holds frames. The
+        // reader stops after a few levels.
+        let text = |levels: usize| {
+            format!(
+                "extern \"C\" {{ #[{}link_name = \"deep\"{}] fn deep(a: i64, b: i64); }}",
+                "cfg_attr(all(), ".repeat(levels),
+                ")".repeat(levels)
+            )
+        };
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // The link name and the own name, since the link name is conditional.
+        assert_eq!(
+            super::boot::crate_declarations(&text(8)),
+            [function("deep", Some(2)), function("deep", Some(2))]
+        );
+        // Beyond the levels that the reader reads, the function states no
+        // declaration, whatever stack the reader runs on. A thread of 2 MiB
+        // overflowed on 5,000 levels before the reader stopped.
+        assert!(super::boot::crate_declarations(&text(1_000)).is_empty());
+        let deep = text(50_000);
+        let thread = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || super::boot::crate_declarations(&deep))
+            .unwrap();
+        assert!(thread.join().unwrap().is_empty());
     }
 
     #[test]

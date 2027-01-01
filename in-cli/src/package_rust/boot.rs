@@ -773,21 +773,44 @@ fn function(
         .collect()
 }
 
+/// How deep attributes of the kind `cfg_attr` may lie in one another for
+/// their link names to be read. Each level costs a frame of the stack, and a
+/// file of a crate could hold more levels than the stack holds frames.
+const CFG_ATTR_LEVELS: usize = 16;
+
 /// The link names that the body of an attribute gives to a function, and
 /// whether one of them holds only under a condition: `Ok` for the name of
-/// `#[link_name = "..."]` and for that of `#[cfg_attr(condition, link_name =
-/// "...")]`, and `Err` when an attribute of either kind gives a name that
-/// cannot be read. `None` for any other attribute.
+/// `#[link_name = "..."]` and for those of `#[cfg_attr(condition, ...)]`, and
+/// `Err` when an attribute of either kind gives a name that cannot be read
+/// or nests too deeply. `None` for any other attribute.
 fn link_names_of(body: &str) -> Option<Result<(Vec<String>, bool), ()>> {
+    link_names_below(body, 0)
+}
+
+/// `link_names_of` for a body that lies `level` attributes of the kind
+/// `cfg_attr` within.
+fn link_names_below(body: &str, level: usize) -> Option<Result<(Vec<String>, bool), ()>> {
     let head = body.trim_start();
     if let Some(tail) = head.strip_prefix("cfg_attr") {
         if tail.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
             return None;
         }
-        // The attribute that holds under the condition follows the first
-        // comma that lies outside every group.
-        let rest = attribute_under(tail, 0)?;
-        return link_names_of(rest).map(|given| given.map(|(names, _)| (names, true)));
+        // Every attribute that follows the condition may give a link name.
+        if level >= CFG_ATTR_LEVELS {
+            return Some(Err(()));
+        }
+        let (mut names, mut unreadable) = (Vec::new(), false);
+        for attribute in attributes_under(tail, 0)? {
+            match link_names_below(attribute, level + 1) {
+                Some(Ok((given, _))) => names.extend(given),
+                Some(Err(())) => unreadable = true,
+                None => {}
+            }
+        }
+        if unreadable {
+            return Some(Err(()));
+        }
+        return (!names.is_empty()).then_some(Ok((names, true)));
     }
     let head = head.strip_prefix("link_name")?;
     if head.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
@@ -802,10 +825,7 @@ fn link_names_of(body: &str) -> Option<Result<(Vec<String>, bool), ()>> {
         return Some(Err(()));
     };
     // The text of a raw literal is the name as it stands.
-    let raw = ["r\"", "r#\"", "br\"", "br#\"", "cr\"", "cr#\""]
-        .iter()
-        .any(|prefix| head[at..].starts_with(prefix));
-    let name = if raw {
+    let name = if raw_quote(&head[at..]).is_some() {
         literal.to_owned()
     } else {
         match unquote(literal) {
@@ -816,24 +836,31 @@ fn link_names_of(body: &str) -> Option<Result<(Vec<String>, bool), ()>> {
     Some(Ok((vec![name], false)))
 }
 
-/// The attribute that follows the first comma outside every group of the
-/// list that opens after `at`, which follows the word `cfg_attr`. `None`
-/// when the list holds no comma or never closes.
-fn attribute_under(source: &str, at: usize) -> Option<&str> {
+/// The attributes that follow the condition of the `cfg_attr` whose word
+/// ends before `at`: each lies between two commas outside every group of its
+/// list, or between the last of them and the closing parenthesis of the
+/// list. `None` when the list holds no comma or never closes.
+fn attributes_under(source: &str, at: usize) -> Option<Vec<&str>> {
     let open = past_noise(source, at);
     if !source.get(open..)?.starts_with('(') {
         return None;
     }
     let (mut depth, mut at) = (0usize, open + 1);
+    // Where each attribute after the condition starts.
+    let mut starts: Vec<usize> = Vec::new();
+    let end;
     loop {
         at = past_noise(source, at);
         let c = source.get(at..).and_then(|rest| rest.chars().next())?;
         at += c.len_utf8();
         match c {
             '(' | '[' | '{' => depth += 1,
-            ')' if depth == 0 => return None,
+            ')' if depth == 0 => {
+                end = at - 1;
+                break;
+            }
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => return Some(&source[at..]),
+            ',' if depth == 0 => starts.push(at),
             _ => {
                 if let Some((_, after)) = string_literal(source, at - c.len_utf8()) {
                     at = after;
@@ -841,6 +868,18 @@ fn attribute_under(source: &str, at: usize) -> Option<&str> {
             }
         }
     }
+    if starts.is_empty() {
+        return None;
+    }
+    let mut ends = starts[1..].to_vec();
+    ends.push(end);
+    Some(
+        starts
+            .into_iter()
+            .zip(ends)
+            .map(|(from, to)| &source[from..to])
+            .collect(),
+    )
 }
 
 /// The characters of the literal of a string that lies between its quotes.
@@ -891,12 +930,12 @@ fn unquote(literal: &str) -> Result<String, ()> {
 }
 
 /// Whether the brace that follows the word `extern` opens a block `extern`:
-/// names of calling conventions may lie between them.
+/// names of calling conventions may lie between them, as any literal of a
+/// string.
 fn opens_block(source: &str, at: usize) -> bool {
     let mut at = past_noise(source, at);
-    while source.get(at..).is_some_and(|rest| rest.starts_with('"')) {
-        at = past_string(source, at + 1);
-        at = past_noise(source, at);
+    while let Some((_, after)) = string_literal(source, at) {
+        at = past_noise(source, after);
     }
     source.get(at..).is_some_and(|rest| rest.starts_with('{'))
 }
@@ -1126,13 +1165,13 @@ fn past_noise(source: &str, at: usize) -> usize {
 /// raw. A literal that never ends runs to the end of the text.
 fn string_literal(source: &str, at: usize) -> Option<(&str, usize)> {
     let rest = source.get(at..)?;
-    if let Some(tail) = ["br", "cr", "r"]
-        .into_iter()
-        .find_map(|prefix| rest.strip_prefix(prefix))
-    {
-        let hashes = tail.bytes().take_while(|byte| *byte == b'#').count();
-        let tail = tail.get(hashes..).filter(|tail| tail.starts_with('"'))?;
-        let start = at + rest.len() - tail.len() + 1;
+    if let Some(quote) = raw_quote(rest) {
+        let hashes = rest[..quote]
+            .bytes()
+            .rev()
+            .take_while(|byte| *byte == b'#')
+            .count();
+        let start = at + quote + 1;
         let close = format!("\"{}", "#".repeat(hashes));
         let to = source[start..].find(&close)?;
         return Some((&source[start..start + to], start + to + close.len()));
@@ -1147,6 +1186,19 @@ fn string_literal(source: &str, at: usize) -> Option<(&str, usize)> {
     let start = at + rest.len() - tail.len() + 1;
     let end = past_string(source, start);
     Some((source.get(start..end.saturating_sub(1)).unwrap_or(""), end))
+}
+
+/// The place of the opening quote of the literal of a raw string that starts
+/// at `text`, when one does: `b`, `c` or nothing, then `r`, any number of
+/// hashes and a quote.
+fn raw_quote(text: &str) -> Option<usize> {
+    let tail = ["br", "cr", "r"]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))?;
+    let hashes = tail.bytes().take_while(|byte| *byte == b'#').count();
+    tail.get(hashes..)?
+        .starts_with('"')
+        .then_some(text.len() - tail.len() + hashes)
 }
 
 /// Whether an exclamation mark follows `at`, so that the word before it
