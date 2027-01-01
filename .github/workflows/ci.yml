@@ -34,6 +34,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --features extended --locked -- -D warnings
         working-directory: in-cli
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
       - name: Test
         run: cargo test --features extended --locked
         working-directory: in-cli

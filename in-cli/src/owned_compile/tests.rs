@@ -14396,9 +14396,28 @@ fn main() -> Int { return 1; }
     fs::remove_dir_all(workspace).unwrap();
 }
 
+#[cfg(unix)]
+fn node_available_for_adapter_tests() -> bool {
+    match std::process::Command::new("node").arg("--version").output() {
+        Ok(output) => {
+            assert!(output.status.success(), "node --version failed: {output:?}");
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            assert!(std::env::var_os("CI").is_none(), "node is required in CI");
+            eprintln!("skipping string adapter test: node not found on PATH");
+            false
+        }
+        Err(err) => panic!("failed to run node --version: {err}"),
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn installed_string_adapters_execute_through_jit_with_arguments_and_errors() {
+    if !node_available_for_adapter_tests() {
+        return;
+    }
     for (arity, program, arguments, expected) in [
         (
             1,
@@ -14527,6 +14546,9 @@ fn installed_string_adapters_execute_through_jit_with_arguments_and_errors() {
 #[test]
 #[cfg(unix)]
 fn installed_string_adapters_merge_imports_and_accept_string_metadata() {
+    if !node_available_for_adapter_tests() {
+        return;
+    }
     let root = temp_path("package-jit-imports");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("inauguration.package"), "name: package-imports\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n  npm:other:\n    version: path:vendor/other\n    kind: npm\n").unwrap();
@@ -14574,7 +14596,92 @@ fn installed_string_adapters_merge_imports_and_accept_string_metadata() {
 
 #[test]
 #[cfg(unix)]
+fn installed_string_adapter_rejects_only_unsupported_calls() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("package-jit-mixed-returns");
+    let vendor = root.join("vendor/demo");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::write(
+        root.join("inauguration.package"),
+        "name: mixed\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("inauguration.adapter.json"),
+        r#"{"exports":[
+            {"symbol":"demo_count","params":["string"],"returns":"int","invoke":{"program":"echo","args":["7"]}},
+            {"symbol":"demo_ready","returns":"bool","invoke":{"program":"echo","args":["true"]}},
+            {"symbol":"demo_missing","returns":"int","invoke":{"program":"echo","args":["3"]}},
+            {"symbol":"demo_name","returns":"string","invoke":{"program":"echo","args":["-n","demo"]}}
+        ]}"#,
+    )
+    .unwrap();
+    crate::package_install::install_dependencies(
+        &root,
+        crate::package_install::InstallOptions { offline: true },
+    )
+    .unwrap();
+    let mut metadata = crate::package_runtime::load_installed_metadata(&vendor).unwrap();
+    metadata
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.symbol == "demo_missing")
+        .unwrap()
+        .invoke = None;
+    fs::write(
+        vendor.join(crate::package_install::INSTALLED_PACKAGE_METADATA),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    let compile = |ret: &str, call: &str| {
+        let source = root.join("main.in");
+        fs::write(
+            &source,
+            format!("use npm:demo;\nfn main()->{ret}{{return {call};}}"),
+        )
+        .unwrap();
+        compile_owned(&default_request(
+            source,
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ))
+    };
+    let name = compile("String", "demo_name()");
+    assert_eq!(
+        name.eval_result,
+        Some(EvalValue::Str("demo".into())),
+        "{name:?}"
+    );
+    for (ret, call) in [
+        ("Int", "demo_count(\"Ada\")"),
+        ("Bool", "demo_ready()"),
+        ("Int", "demo_missing()"),
+    ] {
+        let report = compile(ret, call);
+        assert!(
+            !report.success && !report.execution_started,
+            "{call}: {report:?}"
+        );
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("unresolved function call")),
+            "{report:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
 fn installed_string_adapter_failure_stops_dependent_effects() {
+    if !node_available_for_adapter_tests() {
+        return;
+    }
     let root = temp_path("package-jit-failure-effects");
     let vendor = root.join("vendor/demo");
     fs::create_dir_all(&vendor).unwrap();

@@ -154,12 +154,13 @@ pub(crate) fn import_decls(
     else {
         return Ok(Vec::new());
     };
+    let is_adapter = install_path
+        .join(crate::package_discover::PACKAGE_ADAPTER_FILE)
+        .is_file();
     let package_ref = crate::package_ref::package_ref_for_dependency(&dependency_key, dependency);
     if let Some(package_ref) = package_ref
         && package_ref.ecosystem == "npm"
-        && !install_path
-            .join(crate::package_discover::PACKAGE_ADAPTER_FILE)
-            .is_file()
+        && !is_adapter
     {
         return crate::package_js::npm_package_functions(
             &install_path,
@@ -167,30 +168,35 @@ pub(crate) fn import_decls(
             caller_decls,
         );
     }
-    let mut decls: Vec<_> = bindings_for_install_path(&install_path, &dependency_key, dependency)
-        .iter()
-        .map(binding_decl)
-        .collect();
-    if install_path
-        .join(crate::package_discover::PACKAGE_ADAPTER_FILE)
-        .is_file()
-    {
-        let mut imported = manifest.clone();
-        imported
-            .dependencies
-            .retain(|key, _| key == &dependency_key);
-        let runtimes = crate::package_runtime::collect_package_exports_for_manifest(
-            package_root,
-            &imported,
-            lock,
-        );
-        for decl in &mut decls {
-            if let Decl::Function { name, .. } = decl
-                && let Some(runtime) = runtimes.get(name)
-            {
-                *string_adapter |= crate::package_runtime::lower_string_adapter(decl, runtime)?;
-            }
+    let bindings = bindings_for_install_path(&install_path, &dependency_key, dependency);
+    if !is_adapter {
+        return Ok(bindings.iter().map(binding_decl).collect());
+    }
+    let mut imported = manifest.clone();
+    imported
+        .dependencies
+        .retain(|key, _| key == &dependency_key);
+    let runtimes =
+        crate::package_runtime::collect_package_exports_for_manifest(package_root, &imported, lock);
+    let mut decls = Vec::with_capacity(bindings.len());
+    for binding in &bindings {
+        let Some(runtime) = runtimes.get(&binding.name) else {
+            eprintln!(
+                "[package-extern] warning: skipping adapter without an invocation for {import}::{}",
+                binding.name
+            );
+            continue;
+        };
+        let mut decl = binding_decl(binding);
+        if !crate::package_runtime::lower_string_adapter(&mut decl, runtime)? {
+            eprintln!(
+                "[package-extern] warning: skipping unsupported adapter signature for {import}::{}",
+                binding.name
+            );
+            continue;
         }
+        *string_adapter = true;
+        decls.push(decl);
     }
     Ok(decls)
 }

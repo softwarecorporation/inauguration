@@ -5,6 +5,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core_ir::Expr;
 use crate::native_runtime::Value;
 use crate::package_install::{
     INSTALLED_PACKAGE_METADATA, InstalledPackageMetadata, PackageExportBinding, PackageInvokeSpec,
@@ -181,11 +182,18 @@ pub fn binding_return_type(binding: &PackageExportBinding) -> Option<crate::core
     }
 }
 
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::Ident(name.into())),
+        args,
+    }
+}
+
 pub(crate) fn lower_string_adapter(
     declaration: &mut crate::core_ir::Decl,
     runtime: &PackageExportRuntime,
 ) -> Result<bool, String> {
-    use crate::core_ir::{Decl, Expr, Stmt, Typ};
+    use crate::core_ir::{Decl, Stmt, Typ};
     let Decl::Function {
         params, ret, body, ..
     } = declaration
@@ -195,10 +203,6 @@ pub(crate) fn lower_string_adapter(
     if *ret != Typ::String || params.iter().any(|(_, ty)| *ty != Typ::String) {
         return Ok(false);
     }
-    let call = |name: &str, args| Expr::Call {
-        callee: Box::new(Expr::Ident(name.into())),
-        args,
-    };
     let mut statements = Vec::with_capacity(params.len() + 3);
     let mut arguments = Expr::StringLit("[".into());
     for (index, (name, _)) in params.iter().enumerate() {
