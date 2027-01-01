@@ -304,6 +304,282 @@ fn invalid_source_utf8_seed_build_reports_path_and_byte() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "parse-extended")]
+#[test]
+fn methods_update_receiver_fields_without_capturing_parameters() {
+    let root = std::env::temp_dir().join(format!("in-receiver-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut results = Vec::new();
+    for (file, source) in [
+        (
+            "counter.go",
+            r"package main
+type Counter struct { total int }
+func (c *Counter) Add(self int) int {
+    c.total += self
+    return c.total
+}
+func (c *Counter) Subtract(total int) int {
+    c.total = c.total - total
+    return total
+}
+func answer() int {
+    counter := Counter{total: 7}
+    sum := counter.Add(8)
+    amount := counter.Subtract(4)
+    return sum * 100 + amount * 10 + counter.total
+}",
+        ),
+        (
+            "Counter.kt",
+            r"class Counter {
+    var total: Int = 7
+    fun add(delta: Int): Int {
+        total = total + delta
+        return total
+    }
+    fun subtract(total: Int): Int {
+        this.total = this.total - total
+        return total
+    }
+}
+fun answer(): Int {
+    val counter = Counter()
+    val sum = counter.add(8)
+    val amount = counter.subtract(4)
+    return sum * 100 + amount * 10 + counter.total
+}",
+        ),
+        (
+            "Counter.swift",
+            r"struct Counter {
+    var total: Int
+    mutating func add(_ delta: Int) -> Int {
+        total = total + delta
+        return total
+    }
+    mutating func subtract(_ total: Int) -> Int {
+        self.total = self.total - total
+        return total
+    }
+}
+func answer() -> Int {
+    var counter = Counter(total: 7)
+    let sum = counter.add(8)
+    let amount = counter.subtract(4)
+    let remaining = counter.total
+    return sum * 100 + amount * 10 + remaining
+}",
+        ),
+    ] {
+        std::fs::write(root.join(file), source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--entry",
+                "answer",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        results.push((
+            file,
+            report["eval_result"]["Int"].as_i64(),
+            report["error"].clone(),
+        ));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|(_, value, error)| *value == Some(1551) && error.is_null()),
+        "{results:?}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_field_boundaries() {
+    for (literal, value) in [("1L", 1_i64), ("2147483648", 2147483648_i64)] {
+        for expr in ["total", "take(total)"] {
+            let source = format!(
+                "fun take(n: Int): Int {{ return n }}\nclass Counter {{ var total = {literal}; fun value(): Int {{ return {expr} }} }}\nfun answer(): Int {{ val c = Counter(); return c.value() }}"
+            );
+            let (ok, report) = polyglot_report("wrong-field.kt", &source);
+            assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Kotlin type mismatch"),
+                "{report}"
+            );
+        }
+        for (param, expr, expected) in [
+            ("Int", "total + 1", value + 1),
+            ("Long", "take(total)", value),
+        ] {
+            let source = format!(
+                "fun take(n: {param}): {param} {{ return n }}\nclass Counter {{ var total = {literal}; fun value(): Long {{ return {expr} }} }}\nfun answer(): Long {{ val c = Counter(); return c.value() }}"
+            );
+            let (ok, report) = polyglot_report("long-use.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], expected);
+        }
+    }
+    for source in [
+        "class Counter { var total = 1L; fun value(): Int { val n = 2; total = n; return 42 } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+        "class Counter { var total = 1L; fun value(): Int { return this.total } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+        "class Counter { var total = 1L }\nfun answer(): Int { val c = Counter(); return c.total }",
+        "class Counter { var total: Short = 2; fun value(): Int { return total } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+    ] {
+        let (ok, report) = polyglot_report("field-type.kt", source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+    for (field, result, expected) in [("Long = 1L", "Long", 2), ("Byte = 2", "Int", 3)] {
+        let source = format!(
+            "class Counter {{ var total: {field}; fun value(): {result} {{ return total + 1 }} }}\nfun answer(): {result} {{ val c = Counter(); return c.value() }}"
+        );
+        let (ok, report) = polyglot_report("field-add.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_inferred_long_fields() {
+    for fields in [
+        "var total = 1L",
+        "var total = 2147483648",
+        "var total = 1L\n var offset: Int = 2\n var value = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "inferred.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(ok, "{fields}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 42);
+    }
+    for fields in [
+        "var total = 9223372036854775808",
+        "var total = 1L\n var offset: Int = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "invalid-long.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{fields}: {report}");
+    }
+    let (ok, report) = polyglot_report(
+        "read-long.kt",
+        "class Counter {\n var total = 2147483648\n fun value(): Long { return total }\n}\nfun answer(): Long { val c = Counter(); return c.value() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_abstract_receiver() {
+    let (ok, report) = polyglot_report(
+        "unused.kt",
+        "abstract class Counter { var total: Int = 7 }\nfun answer(): Int { return 42 }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 42);
+    let (ok, report) = polyglot_report(
+        "empty-constructor.kt",
+        "abstract class Counter() { var total: Int = 0x7fff_ffff }\nfun answer(): Int { return 42 }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 42);
+    for value in ["2147483648", "1L"] {
+        let (ok, report) = polyglot_report(
+            "invalid-field.kt",
+            &format!(
+                "abstract class Counter {{ var total: Int = {value} }}\nfun answer(): Int {{ return 42 }}"
+            ),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{value}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Kotlin Int field initializer"),
+            "{value}: {report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "abstract.kt",
+        "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("abstract Kotlin class: Counter"),
+        "{report}"
+    );
+}
+
+#[test]
+fn scalar_compound_assignments_keep_the_previous_value() {
+    let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut results = Vec::new();
+    for (file, source) in [
+        (
+            "sample.go",
+            "package main\nfunc answer() int { x := 13; x += 3; x *= 4; x -= 5; return x }",
+        ),
+        (
+            "sample.v",
+            "module main\nfn answer() int {\n mut x := 13\n x += 3\n x *= 4\n x -= 5\n return x\n}",
+        ),
+        (
+            "sample.kt",
+            "fun answer(): Int { var x: Int = 13; x += 3; x *= 4; x -= 5; return x }",
+        ),
+        (
+            "sample.dart",
+            "int answer() { int x = 13; x += 3; x *= 4; x -= 5; return x; }",
+        ),
+    ] {
+        std::fs::write(root.join(file), source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--entry",
+                "answer",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        results.push(report["eval_result"]["Int"].as_i64().unwrap());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(results, [59; 4], "Go, V, Kotlin, Dart");
+}
+
 #[test]
 fn c_family_ascii_character_literals_preserve_values() {
     let root = std::env::temp_dir().join(format!("in-char-{}", std::process::id()));
