@@ -214,7 +214,15 @@ fn php_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     };
     let body = n
         .child_by_field_name("body")
-        .map(|b| php_body(src, b))
+        .map(|b| {
+            if matches!(&ret, Typ::Named(t) if t == "int")
+                && let Some(stmts) =
+                    super::extract::updated_return(src, b, crate::parser_registry::ParserId::Php)
+            {
+                return stmts;
+            }
+            php_body(src, b)
+        })
         .unwrap_or_default();
     Some(Decl::Function {
         name,

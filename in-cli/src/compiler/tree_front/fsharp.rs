@@ -254,6 +254,9 @@ fn infer_fsharp_ret(body: &[Stmt]) -> Typ {
 }
 
 fn fsharp_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if let Some(stmt) = super::extract::integer_return(src, body) {
+        return vec![stmt];
+    }
     // ponytail: unit literal () = empty body
     if body.kind() == "unit" {
         return vec![];

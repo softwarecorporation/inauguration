@@ -135,15 +135,23 @@ fn lua_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     let compact = raw.replace(['.', ':'], "_");
     let name = normalize_entry(&compact);
     let params = lua_params(src, n);
-    let body = n
+    let block = n
         .child_by_field_name("body")
-        .or_else(|| first_named(n, "block"))
-        .map(|b| lua_body(src, b))
-        .unwrap_or_default();
+        .or_else(|| first_named(n, "block"));
+    let (ret, body) = if let Some(stmts) = block
+        .and_then(|b| super::extract::updated_return(src, b, crate::parser_registry::ParserId::Lua))
+    {
+        (Typ::Int, stmts)
+    } else {
+        (
+            Typ::Void,
+            block.map(|b| lua_body(src, b)).unwrap_or_default(),
+        )
+    };
     Some(Decl::Function {
         name,
         params,
-        ret: Typ::Void,
+        ret,
         body,
         type_params: vec![],
     })
@@ -202,6 +210,18 @@ fn lua_params<'a>(src: &[u8], n: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn lua_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    // Let normal Lua literal inference see the signed 64-bit result. Never
+    // collapse a multiple return or bypass other statements in the block.
+    if !body.has_error()
+        && body.named_child_count() == 1
+        && let Some(ret) = first_named(body, "return_statement")
+        && let Some(values) = first_named(ret, "expression_list")
+        && values.named_child_count() == 1
+        && let Some(expr) = values.named_child(0)
+        && let Some(value) = lua_closed_integer_initializer(src, expr)
+    {
+        return vec![Stmt::Return(Some(crate::core_ir::Expr::IntLit(value)))];
+    }
     ast_body(src, body, LUAAST)
 }
 

@@ -15,6 +15,7 @@ use super::elixir::extract_elixir;
 use super::erlang::extract_erlang;
 #[cfg(feature = "parse-extended")]
 use super::fsharp::extract_fsharp;
+#[cfg(test)]
 use super::go::{go_body, go_params, go_return_type};
 #[cfg(feature = "parse-extended")]
 use super::haskell::extract_haskell;
@@ -392,30 +393,7 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
                 )
             })?,
             src,
-            |b, r| {
-                extract_fn_nodes(
-                    b,
-                    r,
-                    &["function_declaration", "method_declaration"],
-                    |src, n| {
-                        let name_n = n.child_by_field_name("name")?;
-                        let name = normalize_entry(node_txt(src, name_n).trim());
-                        let params = go_params(src, n);
-                        let ret = go_return_type(src, n).unwrap_or(Typ::Void);
-                        let body = n
-                            .child_by_field_name("body")
-                            .map(|b| go_body(src, b))
-                            .unwrap_or_default();
-                        Some(Decl::Function {
-                            name,
-                            params,
-                            ret,
-                            body,
-                            type_params: vec![],
-                        })
-                    },
-                )
-            },
+            super::go::extract_go,
         ),
         ParserId::Rust => parse_lang(
             try_lang_for(ParserId::Rust).ok_or_else(|| {
@@ -635,6 +613,328 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
+/// A closed decimal expression needs no module, statement or closure parser.
+/// Check every intermediate value and require the entire input to be consumed.
+pub(super) fn integer_arithmetic(text: &str) -> Option<Expr> {
+    decimal_value(text, None).map(Expr::IntLit)
+}
+
+fn decimal_value(text: &str, local: Option<(&str, i32)>) -> Option<i64> {
+    fn parse(input: &mut &str, minimum: u8, local: Option<(&str, i32)>) -> Option<i64> {
+        *input = input.trim_start();
+        let mut value = if let Some(rest) = input.strip_prefix('(') {
+            *input = rest;
+            let n = parse(input, 0, local)?;
+            *input = input.strip_prefix(')')?;
+            n
+        } else if let Some(rest) = input.strip_prefix('-') {
+            *input = rest;
+            parse(input, 3, local)?.checked_neg()?
+        } else if let Some((name, n)) = local
+            && let Some(rest) = input.strip_prefix(name)
+        {
+            *input = rest;
+            i64::from(n)
+        } else {
+            let rest = input.trim_start_matches(|c: char| c.is_ascii_digit());
+            let digits = &input[..input.len() - rest.len()];
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            *input = rest;
+            digits.parse::<i64>().ok()?
+        };
+        loop {
+            // Local updates share only the range exact in every participating frontend.
+            if local.is_some() {
+                i32::try_from(value).ok()?;
+            }
+            *input = input.trim_start();
+            let op = input.as_bytes().first();
+            let rank = match op {
+                Some(b'+' | b'-') => 1,
+                Some(b'*') => 2,
+                _ => break,
+            };
+            if rank < minimum {
+                break;
+            }
+            *input = &input[1..];
+            let rhs = parse(input, rank + 1, local)?;
+            value = match op {
+                Some(b'+') => value.checked_add(rhs)?,
+                Some(b'-') => value.checked_sub(rhs)?,
+                _ => value.checked_mul(rhs)?,
+            };
+        }
+        Some(value)
+    }
+    if text.matches(['(', '+', '-', '*']).count() > 64 {
+        return None;
+    }
+    let mut rest = text;
+    let value = parse(&mut rest, 0, local)?;
+    rest.is_empty().then_some(value)
+}
+
+/// Fold only a complete local declaration, reassignment and return. Never
+/// search for a matching subsequence inside a conditional or a larger body.
+pub(super) fn local_integer_update(id: ParserId, body: &str) -> Option<Expr> {
+    use ParserId::*;
+    let body = match id {
+        Swift | Perl | Php | R => body.trim().strip_prefix('{')?.strip_suffix('}')?,
+        _ => body,
+    };
+    let (prefix, bind, separator) = match id {
+        Perl => ("my ", "=", ';'),
+        Php => ("", "=", ';'),
+        R => ("", "<-", ';'),
+        Swift => ("var ", "=", '\n'),
+        Lua => ("local ", "=", '\n'),
+        Julia | Crystal => ("", "=", '\n'),
+        _ => return None,
+    };
+    let body = body.trim();
+    let body = if matches!(id, Perl | Php) {
+        body.strip_suffix(';')?
+    } else {
+        body
+    };
+    let mut statements = body
+        .split(separator)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (name, init) = statements.next()?.strip_prefix(prefix)?.split_once(bind)?;
+    let name = name.trim();
+    let ident = if matches!(id, Perl | Php) {
+        name.strip_prefix('$')?
+    } else {
+        name
+    };
+    if !ident.as_bytes().first()?.is_ascii_lowercase()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let initial = init.trim();
+    if !initial.bytes().all(|b| b.is_ascii_digit())
+        || (initial.len() > 1 && initial.starts_with('0'))
+    {
+        return None;
+    }
+    let initial = initial.parse::<i32>().ok()?;
+    let update = statements.next()?;
+    let ret = statements.next()?;
+    let returned = if id == R {
+        ret.strip_prefix("return(")?.strip_suffix(')')?
+    } else {
+        ret.strip_prefix("return ")?
+    };
+    if returned.trim() != name || statements.next().is_some() {
+        return None;
+    }
+    let (lhs, rhs) = update.split_once('=')?;
+    let op = lhs.strip_prefix(name)?.trim_start();
+    if rhs.contains("--") || rhs.contains("++") || (matches!(id, R | Lua) && !op.is_empty()) {
+        return None;
+    }
+    let value = i32::try_from(decimal_value(rhs, Some((name, initial)))?).ok()?;
+    let result = match op {
+        "" => value,
+        "+" => initial.checked_add(value)?,
+        "-" => initial.checked_sub(value)?,
+        "*" => initial.checked_mul(value)?,
+        _ => return None,
+    };
+    Some(Expr::IntLit(i64::from(result)))
+}
+
+pub(super) fn updated_return(src: &[u8], node: Node<'_>, id: ParserId) -> Option<Vec<Stmt>> {
+    if node.has_error() {
+        return None;
+    }
+    let body = if id == ParserId::Julia {
+        let signature = first_named(node, "signature")?;
+        std::str::from_utf8(&src[signature.end_byte()..node.end_byte()])
+            .ok()?
+            .strip_suffix("end")?
+    } else {
+        node_txt(src, node)
+    };
+    Some(vec![Stmt::Return(Some(local_integer_update(id, body)?))])
+}
+
+pub(super) fn integer_return(src: &[u8], value: Node<'_>) -> Option<Stmt> {
+    if value.has_error() {
+        return None;
+    }
+    Some(Stmt::Return(Some(integer_arithmetic(node_txt(
+        src, value,
+    ))?)))
+}
+
+fn clojure_integer(text: &str) -> Option<Expr> {
+    fn read<'a>(
+        tokens: &mut std::iter::Peekable<std::str::SplitWhitespace<'a>>,
+        local: Option<(&'a str, i64)>,
+    ) -> Option<i64> {
+        let token = tokens.next()?;
+        if token != "(" {
+            if let Some((name, n)) = local
+                && name == token
+            {
+                return Some(n);
+            }
+            let digits = token.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            return token.parse().ok();
+        }
+        let op = tokens.next()?;
+        let result = match op {
+            "let" => {
+                tokens.next_if_eq(&"[")?;
+                let name = tokens.next()?;
+                if !name.bytes().all(|b| b.is_ascii_alphabetic())
+                    || matches!(name, "nil" | "true" | "false")
+                {
+                    return None;
+                }
+                let n = read(tokens, local)?;
+                tokens.next_if_eq(&"]")?;
+                read(tokens, Some((name, n)))?
+            }
+            "if" => {
+                tokens.next_if_eq(&"(")?;
+                let comparison = tokens.next()?;
+                let a = read(tokens, local)?;
+                let b = read(tokens, local)?;
+                tokens.next_if_eq(&")")?;
+                let yes = read(tokens, local)?;
+                let no = read(tokens, local)?;
+                let take = match comparison {
+                    "<" => a < b,
+                    ">" => a > b,
+                    "<=" => a <= b,
+                    ">=" => a >= b,
+                    "=" => a == b,
+                    _ => return None,
+                };
+                if take { yes } else { no }
+            }
+            "+" | "-" | "*" => {
+                let mut n = read(tokens, local)?;
+                if op == "-" && tokens.peek() == Some(&")") {
+                    n = n.checked_neg()?;
+                }
+                while tokens.peek() != Some(&")") {
+                    let rhs = read(tokens, local)?;
+                    n = match op {
+                        "+" => n.checked_add(rhs)?,
+                        "-" => n.checked_sub(rhs)?,
+                        _ => n.checked_mul(rhs)?,
+                    };
+                }
+                n
+            }
+            _ => return None,
+        };
+        tokens.next_if_eq(&")")?;
+        Some(result)
+    }
+    let spaced = text
+        .replace('(', " ( ")
+        .replace(')', " ) ")
+        .replace('[', " [ ")
+        .replace(']', " ] ");
+    let mut tokens = spaced.split_whitespace().peekable();
+    let n = read(&mut tokens, None)?;
+    tokens.next().is_none().then_some(Expr::IntLit(n))
+}
+
+fn d_return_value(body: &str) -> Option<i32> {
+    let rest = body.trim().strip_prefix("return")?.strip_suffix(';')?;
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with('(') {
+        return None;
+    }
+    let text = rest.trim();
+    let expression = match text.strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?,
+        None => text,
+    };
+    let mut product = 1i32;
+    for factor in expression.split('*') {
+        let factor = factor.trim();
+        let value = if let Some(hex) = factor
+            .strip_prefix("0x")
+            .or_else(|| factor.strip_prefix("0X"))
+        {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            i32::from_str_radix(hex, 16).ok()?
+        } else {
+            let digits = factor.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            factor.parse::<i32>().ok()?
+        };
+        product = product.checked_mul(value)?;
+    }
+    Some(product)
+}
+
+fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
+    let header = source
+        .strip_prefix("(defn ")
+        .or_else(|| source.strip_prefix("(defn- "))?;
+    let header = header.trim_start();
+    let mut args = header.strip_prefix(name)?.trim_start();
+    // A docstring may itself contain [] or an escaped quote.
+    if let Some(doc) = args.strip_prefix('"') {
+        let mut chars = doc.chars();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        }
+        args = chars.as_str().trim_start();
+    }
+    let body = args.strip_prefix("[]")?;
+    let (value, _) = body.split_once(')')?;
+    let value = value.trim();
+    let value = value.strip_suffix('N').unwrap_or(value);
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if digits.starts_with('0') {
+        (digits, 8)
+    } else {
+        return value.parse().ok();
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(digits, radix).ok()?;
+    i64::try_from(if value.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
 fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
     let source = source.trim();
     let value = match id {
@@ -644,33 +944,54 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
             if function.trim() != name {
                 return None;
             }
-            body.strip_suffix('}')?
-                .trim()
-                .strip_prefix("return ")?
-                .strip_suffix(';')?
+            let (body, _) = body.split_once('}')?;
+            if let Some(value) = d_return_value(body) {
+                return Some(Expr::IntLit(i64::from(value)));
+            }
+            // The line-oriented fallback would discard unsupported statements.
+            return Some(
+                super::d::integer_return(source)
+                    .unwrap_or_else(|| refused_expr("unsupported D integer body")),
+            );
         }
-        ParserId::Clojure => {
-            let (header, body) = source.strip_suffix(')')?.split_once("[]")?;
-            let function = header
-                .strip_prefix("(defn ")
-                .or_else(|| header.strip_prefix("(defn- "))?;
-            if function.trim() != name {
+        ParserId::Odin => {
+            let (header, body) = source.split_once('{')?;
+            if !header.trim_end().ends_with("proc() -> int") {
                 return None;
             }
-            body
+            let body = body.strip_suffix('}')?.trim();
+            body.strip_prefix("return ")?.trim_end_matches(';')
+        }
+        ParserId::VbNet => {
+            let mut lines = source.lines().map(str::trim).filter(|s| !s.is_empty());
+            let header = lines.next()?.to_ascii_lowercase();
+            if !header.starts_with("function ") || !header.ends_with("() as integer") {
+                return None;
+            }
+            let line = lines.next()?;
+            let keyword = line.split_whitespace().next()?;
+            let value = line.strip_prefix(keyword)?.trim();
+            if !keyword.eq_ignore_ascii_case("return")
+                || !lines.next()?.eq_ignore_ascii_case("end function")
+            {
+                return None;
+            }
+            value
+        }
+        ParserId::Clojure => {
+            if let Some(value) = clojure_return_value(name, source) {
+                return Some(Expr::IntLit(value));
+            }
+            let source = source.strip_suffix(')')?;
+            let (header, body) = source.split_once("[]")?;
+            if header.split_whitespace().count() != 2 || body.matches('(').count() > 64 {
+                return None;
+            }
+            return clojure_integer(body);
         }
         _ => return None,
-    }
-    .trim();
-    let digits = value.trim_start_matches(['+', '-']);
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    let n = value.parse::<i64>().ok()?;
-    if id == ParserId::D {
-        i32::try_from(n).ok()?;
-    }
-    Some(Expr::IntLit(n))
+    };
+    integer_arithmetic(value)
 }
 
 fn textual_fn(name: String, body_src: &str) -> Decl {
@@ -775,9 +1096,12 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
         ParserId::D => {
             for (i, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
-                if (trimmed.contains('(') && trimmed.ends_with('{'))
-                    || trimmed.starts_with("void ")
-                    || trimmed.starts_with("int ")
+                if let Some((prefix, _)) = trimmed.split_once('(')
+                    && prefix.split_whitespace().count() >= 2
+                    && !prefix.contains('=')
+                    && (trimmed.ends_with('{')
+                        || trimmed.starts_with("void ")
+                        || trimmed.starts_with("int "))
                 {
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
                     if parts.len() >= 2 {
@@ -811,10 +1135,7 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
     let mut decls = Vec::new();
     for (idx, (name, start)) in headers.iter().enumerate() {
         let end = headers.get(idx + 1).map(|(_, n)| *n).unwrap_or(lines.len());
-        // Both forms can put the entire body on the header line, which slice_lines omits.
-        if matches!(id, ParserId::D | ParserId::Clojure)
-            && let Some(value) = textual_integer_return(id, name, &lines[*start..end].join("\n"))
-        {
+        if let Some(value) = textual_integer_return(id, name, &lines[*start..end].join("\n")) {
             decls.push(Decl::Function {
                 name: name.clone(),
                 params: vec![],
@@ -901,7 +1222,7 @@ fn dedup_fns(decls: Vec<Decl>) -> Vec<Decl> {
     out
 }
 
-pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'a>) -> &'a str {
+pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'_>) -> &'a str {
     n.utf8_text(src).unwrap_or("")
 }
 
@@ -1056,6 +1377,29 @@ pub(super) fn ast_stmt(
     locals: &mut HashSet<String>,
 ) -> Option<Stmt> {
     let stmt = ast_body_node(stmt, shape).unwrap_or(stmt);
+    if stmt.kind() == "break_statement" && stmt.named_child_count() == 0 {
+        // A switch break must not escape an enclosing loop.
+        let mut parent = stmt.parent();
+        while let Some(node) = parent {
+            if kind_in(node, shape.while_kinds) {
+                return Some(Stmt::Break);
+            }
+            if !kind_in(node, shape.block_kinds)
+                && !kind_in(node, shape.if_kinds)
+                && node.kind() != "else_clause"
+            {
+                break;
+            }
+            parent = node.parent();
+        }
+    }
+    #[cfg(feature = "parse-extended")]
+    if matches!(stmt.kind(), "class_declaration" | "function_declaration")
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        // Kotlin hoists these declarations. Their names are not expressions.
+        return None;
+    }
     if kind_in(stmt, shape.return_kinds) {
         return ast_return_expr(src, stmt, shape).map(Stmt::Return);
     }
@@ -1070,6 +1414,17 @@ pub(super) fn ast_stmt(
         );
     }
     if kind_in(stmt, shape.assignment_kinds) {
+        #[cfg(feature = "parse-extended")]
+        if stmt.kind() == "assignment"
+            && let Some(op) = stmt.child_by_field_name("operator")
+            && op.kind() != "="
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+        {
+            return Some(
+                super::kotlin::compound_assignment(src, stmt, op)
+                    .unwrap_or_else(|| refused_stmt("Kotlin compound assignment")),
+            );
+        }
         return ast_assignment(src, stmt, shape, locals);
     }
     if kind_in(stmt, shape.if_kinds) {
@@ -1141,7 +1496,162 @@ fn ast_expr_statement(
     if kind_in(expr, shape.assignment_kinds) {
         return ast_assignment(src, expr, shape, locals);
     }
+    // In statement position the prefix and postfix results are both unused.
+    // Only a bare local can safely be read and written without a second evaluation.
+    if matches!(
+        expr.kind(),
+        "update_expression"
+            | "prefix_unary_expression"
+            | "postfix_unary_expression"
+            | "postfix_expression"
+            | "unary_expression"
+    ) && let Some(op) = expr
+        .children(&mut expr.walk())
+        .find_map(|token| match token.kind() {
+            "++" => Some("+"),
+            "--" => Some("-"),
+            _ => None,
+        })
+        && [
+            ParserId::Java,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Dart,
+            ParserId::JavaScript,
+            ParserId::TypeScript,
+        ]
+        .into_iter()
+        .filter_map(try_lang_for)
+        .any(|lang| lang == *expr.language())
+    {
+        let mut cursor = expr.walk();
+        let Some(mut target) = expr.named_children(&mut cursor).find(|n| !n.is_extra()) else {
+            return Some(refused_stmt(expr.kind()));
+        };
+        if target.kind() == "assignable_expression" && target.named_child_count() == 1 {
+            target = target.named_child(0)?;
+        }
+        if target.kind() != "identifier" {
+            return Some(refused_stmt(expr.kind()));
+        }
+        if is_javascript(shape)
+            && let Err(reason) = super::ts::update_binding(src, target)
+        {
+            return Some(refused_stmt(reason));
+        }
+        let name = node_txt(src, target);
+        let value = Expr::Binary {
+            op: op.into(),
+            lhs: Box::new(Expr::Ident(name.into())),
+            rhs: Box::new(Expr::IntLit(1)),
+        };
+        return Some(Stmt::Assign(name.into(), update_value(src, target, value)));
+    }
     ast_expr(src, expr, shape).map(Stmt::Expr)
+}
+
+pub(super) fn checked_integer(expr: &Expr, unsigned: Option<(&str, i64)>) -> Option<i64> {
+    let result = match expr {
+        Expr::IntLit(n) => *n,
+        Expr::Ident(id) => unsigned.filter(|(name, _)| id == name)?.1,
+        Expr::Unary { op, expr } if op == "-" => checked_integer(expr, unsigned)?.checked_neg()?,
+        Expr::Binary { op, lhs, rhs } => {
+            let a = checked_integer(lhs, unsigned)?;
+            let b = checked_integer(rhs, unsigned)?;
+            match op.as_str() {
+                "+" => a.checked_add(b)?,
+                "-" => a.checked_sub(b)?,
+                "*" => a.checked_mul(b)?,
+                "/" if unsigned.is_some() => a.checked_div(b)?,
+                "%" if unsigned.is_some() => a.checked_rem(b)?,
+                "&" => a & b,
+                "|" => a | b,
+                "^" => a ^ b,
+                "<<" if (0..64).contains(&b) => i64::try_from(i128::from(a) << b).ok()?,
+                ">>" if (0..64).contains(&b) => a >> b,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (unsigned.is_none() || result >= 0).then_some(result)
+}
+
+// Recover the storage width before the front erases it to Core Int.
+fn update_value(src: &[u8], target: Node<'_>, value: Expr) -> Expr {
+    let Some(parser) = [ParserId::Java, ParserId::CSharp, ParserId::Go]
+        .into_iter()
+        .find(|id| try_lang_for(*id).as_ref() == Some(&*target.language()))
+    else {
+        return value;
+    };
+    let name = node_txt(src, target);
+    let mut node = target;
+    let mut ty = None;
+    while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "block" | "statement_list") {
+            while let Some(prev) = node.prev_named_sibling() {
+                node = prev;
+                let decl = match prev.kind() {
+                    "local_variable_declaration" => prev,
+                    "local_declaration_statement" => {
+                        first_named(prev, "variable_declaration").unwrap_or(prev)
+                    }
+                    "var_declaration" => first_named(prev, "var_spec").unwrap_or(prev),
+                    "short_var_declaration"
+                        if prev
+                            .child_by_field_name("left")
+                            .is_some_and(|n| node_txt(src, n) == name) =>
+                    {
+                        return value;
+                    }
+                    _ => continue,
+                };
+                let binding = first_named(decl, "variable_declarator").unwrap_or(decl);
+                if binding
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_txt(src, n) == name)
+                {
+                    ty = decl.child_by_field_name("type");
+                    break;
+                }
+            }
+        }
+        if ty.is_some() {
+            break;
+        }
+        if let Some(params) = parent.child_by_field_name("parameters") {
+            ty = params
+                .named_children(&mut params.walk())
+                .find(|param| {
+                    param
+                        .children_by_field_name("name", &mut param.walk())
+                        .any(|n| node_txt(src, n) == name)
+                })
+                .and_then(|param| param.child_by_field_name("type"));
+            break;
+        }
+        node = parent;
+    }
+    let op = match (parser, ty.map(|n| node_txt(src, n))) {
+        (ParserId::Java | ParserId::CSharp, Some("int")) => "int-cast-i32",
+        (ParserId::Go, Some("int8")) => "int-cast-i8",
+        (ParserId::Go, Some("uint8" | "byte")) => "int-cast-u8",
+        (ParserId::Go, Some("int16")) => "int-cast-i16",
+        (ParserId::Go, Some("uint16")) => "int-cast-u16",
+        (ParserId::Go, Some("int32" | "rune")) => "int-cast-i32",
+        (ParserId::Go, Some("uint32")) => "int-cast-u32",
+        (ParserId::Go, Some("uint" | "uint64" | "uintptr")) => {
+            if ty.and_then(|t| super::go::unsigned_update_fits(src, target, t, &value))
+                == Some(true)
+            {
+                return value;
+            }
+            return refused_expr("unsigned Go assignment");
+        }
+        _ => return value,
+    };
+    crate::core_ir::integer_cast_expr(value, op).expect("known storage width")
 }
 
 pub(super) fn unsupported_body_stmt() -> Stmt {
@@ -1248,6 +1758,29 @@ fn template_escape(raw: &str) -> Option<String> {
 }
 
 fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
+    if decl.kind() == "var_declaration"
+        && let Some(spec) = first_named(decl, "var_spec")
+        && let Some(ty) = spec.child_by_field_name("type")
+        && matches!(node_txt(src, ty), "uint" | "uint64" | "uintptr")
+    {
+        if decl.named_child_count() != 1
+            || spec
+                .children_by_field_name("name", &mut spec.walk())
+                .count()
+                != 1
+        {
+            return Some(unsupported_body_stmt());
+        }
+        let name = node_txt(src, spec.child_by_field_name("name")?);
+        let value = match spec.child_by_field_name("value") {
+            Some(v) if v.named_child_count() == 1 && v.named_child(0)?.kind() == "int_literal" => {
+                ast_expr(src, v.named_child(0)?, shape)?
+            }
+            None => Expr::IntLit(0),
+            _ => return Some(unsupported_body_stmt()),
+        };
+        return Some(Stmt::Let(name.into(), Some(Typ::Int), value));
+    }
     // Read the owned RHS without discarding extra bindings or effects.
     let owned_assignment = first_named(decl, "assignment_statement")
         .filter(|assignment| kind_in(*assignment, shape.assignment_kinds));
@@ -1320,6 +1853,16 @@ fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
         .unwrap_or(decl);
     let name_node = var
         .child_by_field_name("name")
+        .or_else(|| {
+            // Kotlin nests the binding in variable_declaration; a direct
+            // identifier in `val c = b` is the initializer, not the name.
+            if var.kind() == "property_declaration"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*var.language())
+            {
+                return first_named(first_named(var, "variable_declaration")?, "identifier");
+            }
+            None
+        })
         .or_else(|| first_named(var, "identifier"))
         .or_else(|| named_descendant(var, "identifier"))?;
     let value = var
@@ -1390,13 +1933,35 @@ fn ast_decl_type(
     value: Node<'_>,
     shape: AstShape,
 ) -> Option<Typ> {
-    if shape.type_kinds.is_empty() {
+    // Go's := has no annotation. A type inside the initializer may be
+    // the element type of a composite literal, not the local's type.
+    if shape.type_kinds.is_empty() || decl.kind() == "short_var_declaration" {
         return None;
+    }
+    // Java local annotations reach equality checks without the signature
+    // normalization applied to parameters and return types.
+    if decl.kind() == "local_variable_declaration"
+        && let Some(ty) = decl.child_by_field_name("type")
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*decl.language())
+    {
+        match node_txt(src, ty) {
+            "int" => return Some(Typ::Int),
+            "String" | "java.lang.String" => return Some(Typ::String),
+            "java.util.List<Integer>" => return Some(Typ::Array(Box::new(Typ::Int))),
+            _ => {}
+        }
     }
     for kind in shape.type_kinds {
         let mut hits = Vec::new();
         collect_kinds(decl, &[*kind], &mut hits);
         if let Some(t) = hits.into_iter().find(|t| *t != name_node && *t != value) {
+            #[cfg(feature = "parse-extended")]
+            if matches!(node_txt(src, t), "Byte" | "Short" | "Long")
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*decl.language())
+            {
+                // Kotlin has already checked the source type at every use.
+                return Some(Typ::Int);
+            }
             return Some(Typ::Named(node_txt(src, t).trim().to_string()));
         }
     }
@@ -1415,11 +1980,128 @@ fn ast_assignment(
     if is_javascript(shape) {
         return Some(js_assignment(src, expr, shape));
     }
-    let left = expr
-        .child_by_field_name("left")
-        .or_else(|| expr.named_child(0))?;
-    let right = expr
-        .child_by_field_name("right")
+    let go_field = expr.child_by_field_name("left").filter(|left| {
+        left.kind() == "expression_list"
+            && first_named(*left, "selector_expression").is_some()
+            && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    });
+    if let Some(left) = expr.child_by_field_name("left")
+        && (go_field.is_some()
+            || (left.kind() == "navigation_expression"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())))
+    {
+        let right = expr.child_by_field_name("right")?;
+        if go_field.is_some() && (left.named_child_count() != 1 || right.named_child_count() != 1) {
+            return Some(refused_stmt(expr.kind()));
+        }
+        let operator = expr.child_by_field_name("operator")?;
+        let value = match node_txt(src, operator) {
+            "=" => ast_expr(src, right, shape),
+            "+=" | "-=" | "*=" => compound_value(src, operator, left, right, shape),
+            _ => None,
+        };
+        if let (Some(Expr::Field { base, name }), Some(value)) = (ast_expr(src, left, shape), value)
+            && matches!(base.as_ref(), Expr::Ident(id) if go_field.is_some() || id == "this")
+        {
+            return Some(Stmt::FieldAssign {
+                base: *base,
+                name,
+                value,
+            });
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
+    // Zig aliases statement assignments to variable_declaration, with no
+    // field names. Only the simple three-token form has one scalar target.
+    let (left, operator, right) = if expr.kind() == "variable_declaration"
+        && try_lang_for(ParserId::Zig).as_ref() == Some(&*expr.language())
+    {
+        let mut cursor = expr.walk();
+        let mut parts = expr
+            .children(&mut cursor)
+            .filter(|n| !n.is_extra() && n.kind() != ";");
+        let operands = (parts.next(), parts.next(), parts.next());
+        if parts.next().is_some() {
+            return Some(refused_stmt(expr.kind()));
+        }
+        operands
+    } else {
+        (
+            expr.child_by_field_name("left"),
+            expr.child_by_field_name("operator"),
+            expr.child_by_field_name("right"),
+        )
+    };
+    if let Some(operator) = operator
+        && (node_txt(src, operator) != "=" || left.is_some_and(|n| n.kind() == "expression_list"))
+        && let Some(parser) = [
+            ParserId::Go,
+            ParserId::V,
+            ParserId::Dart,
+            ParserId::Java,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Zig,
+        ]
+        .into_iter()
+        .find(|id| try_lang_for(*id).as_ref() == Some(&*expr.language()))
+    {
+        // Never fall through to plain assignment for an unsupported operator.
+        // Dart's modulo is Euclidean; its division and Groovy's need non-integer semantics.
+        match node_txt(src, operator) {
+            "=" if matches!(parser, ParserId::Go | ParserId::V) => {}
+            "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {}
+            "%=" => {}
+            "/=" if !matches!(parser, ParserId::Dart | ParserId::Groovy) => {}
+            _ => return Some(refused_stmt(expr.kind())),
+        }
+        // Go and V wrap both operands in lists. Dart wraps the target, which
+        // may also be a field or index that we must not read twice.
+        fn scalar(node: Node<'_>) -> Option<Node<'_>> {
+            if !matches!(node.kind(), "expression_list" | "assignable_expression") {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            let mut children = node.named_children(&mut cursor).filter(|n| !n.is_extra());
+            let only = children.next()?;
+            children.next().is_none().then_some(only)
+        }
+        if let (Some(left), Some(right)) = (left.and_then(scalar), right.and_then(scalar))
+            && left.kind() == "identifier"
+        {
+            let value = if node_txt(src, operator) == "=" {
+                ast_expr(src, right, shape)
+            } else if parser == ParserId::Dart && node_txt(src, operator) == "%=" {
+                // Normalize a signed remainder to [0, m). The bound keeps
+                // the intermediate sum below 2^63 even when the remainder is positive.
+                let Some(m) = ast_expr(src, right, shape)
+                    .and_then(|rhs| checked_integer(&rhs, None))
+                    .and_then(i64::checked_abs)
+                    .filter(|m| (1..=1 << 62).contains(m))
+                else {
+                    return Some(refused_stmt("Dart modulo divisor"));
+                };
+                let apply = |op: &str, value| Expr::Binary {
+                    op: op.into(),
+                    lhs: Box::new(value),
+                    rhs: Box::new(Expr::IntLit(m)),
+                };
+                let rem = apply("%", Expr::Ident(node_txt(src, left).into()));
+                Some(apply("%", apply("+", rem)))
+            } else {
+                compound_value(src, operator, left, right, shape)
+            };
+            if let Some(value) = value {
+                return Some(Stmt::Assign(
+                    node_txt(src, left).into(),
+                    update_value(src, left, value),
+                ));
+            }
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
+    let left = left.or_else(|| expr.named_child(0))?;
+    let right = right
         .or_else(|| expr.child_by_field_name("value"))
         .or_else(|| expr.named_child(expr.named_child_count().saturating_sub(1) as u32))?;
     let left = if matches!(
@@ -1472,9 +2154,11 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
     };
     let (compound, value) = match expr.kind() {
         "assignment_expression" => (false, ast_expr(src, right, shape)),
-        "augmented_assignment_expression" => {
-            (true, js_compound_value(src, expr, left, right, shape))
-        }
+        "augmented_assignment_expression" => (
+            true,
+            expr.child_by_field_name("operator")
+                .and_then(|op| compound_value(src, op, left, right, shape)),
+        ),
         _ => (false, None),
     };
     let Some(value) = value else {
@@ -1499,14 +2183,13 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
 /// The value a compound assignment stores: `x op= y` stores `x op y`.
 /// `&&=`, `||=` and `??=` are refused, because JavaScript skips `y` when `x`
 /// alone decides the result.
-fn js_compound_value(
+fn compound_value(
     src: &[u8],
-    expr: Node<'_>,
+    operator: Node<'_>,
     left: Node<'_>,
     right: Node<'_>,
     shape: AstShape,
 ) -> Option<Expr> {
-    let operator = expr.child_by_field_name("operator")?;
     let operator = node_txt(src, operator).trim();
     let binary = operator.strip_suffix('=')?;
     if matches!(binary, "&&" | "||" | "??") {
@@ -1584,7 +2267,9 @@ fn ast_if(src: &[u8], stmt: Node<'_>, shape: AstShape, locals: &HashSet<String>)
         .and_then(|n| ast_else_node(n, shape))
         .map(|n| ast_stmt_or_body(src, n, shape, &mut else_locals))
         .unwrap_or_default();
-    if else_body.is_empty() {
+    // With a named consequence, a second nested block can still belong to
+    // the true arm (for example Go's statement_list inside a block).
+    if else_body.is_empty() && stmt.child_by_field_name("consequence").is_none() {
         let mut bodies = Vec::new();
         collect_kinds(stmt, shape.block_kinds, &mut bodies);
         if let Some(n) = bodies.into_iter().nth(1) {
@@ -1729,14 +2414,235 @@ fn ast_stmt_or_body(
     locals: &mut HashSet<String>,
 ) -> Vec<Stmt> {
     let n = ast_else_node(n, shape).unwrap_or(n);
-    if ast_body_node(n, shape).is_some() {
+    // Groovy can label a braced if arm as a closure instead of a block.
+    let groovy_arm = n.kind() == "closure"
+        && n.parent()
+            .is_some_and(|parent| parent.kind() == "if_statement")
+        && try_lang_for(ParserId::Groovy).as_ref() == Some(&*n.language());
+    if groovy_arm || ast_body_node(n, shape).is_some() {
         ast_body_with_locals(src, n, shape, locals)
     } else {
         ast_stmt(src, n, shape, locals).into_iter().collect()
     }
 }
 
+/// Until the runtime can throw or panic, only read a known literal collection
+/// through an index proved in range in the same straight-line block.
+pub(super) fn checked_index(src: &[u8], read: Node<'_>, base: Expr, index: Expr) -> Expr {
+    fn offset(expr: &Expr, base: &Expr, len: i64, locals: &HashMap<&str, i64>) -> Option<i64> {
+        match expr {
+            Expr::IntLit(i) => Some(*i),
+            Expr::Ident(name) => locals.get(name.as_str()).copied(),
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(f) if f == "len" || f == "array-len")
+                    && args.as_slice() == std::slice::from_ref(base) =>
+            {
+                Some(len)
+            }
+            Expr::Binary { lhs, op, rhs } => {
+                let a = offset(lhs, base, len, locals)?;
+                let b = offset(rhs, base, len, locals)?;
+                match op.as_str() {
+                    "+" => a.checked_add(b),
+                    "-" => a.checked_sub(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let mut locals = HashMap::new();
+    let mut length = None;
+    let mut stmt = read;
+    while let Some(parent) = stmt.parent() {
+        if matches!(parent.kind(), "block" | "statement_list") {
+            break;
+        }
+        stmt = parent;
+    }
+    if !matches!(
+        stmt.kind(),
+        "return_statement" | "short_var_declaration" | "local_variable_declaration"
+    ) {
+        return refused_expr("collection index not proven in bounds");
+    }
+    while let Some(prev) = stmt.prev_named_sibling() {
+        stmt = prev;
+        if prev.is_extra() {
+            continue;
+        }
+        let binding = match prev.kind() {
+            "short_var_declaration" => prev
+                .child_by_field_name("left")
+                .zip(prev.child_by_field_name("right")),
+            "local_variable_declaration" => {
+                prev.child_by_field_name("declarator").and_then(|var| {
+                    var.child_by_field_name("name")
+                        .zip(var.child_by_field_name("value"))
+                })
+            }
+            _ => None,
+        };
+        let Some((name, value)) = binding else { break };
+        let name = node_txt(src, name);
+        let value = if value.kind() == "expression_list" && value.named_child_count() == 1 {
+            value.named_child(0).unwrap()
+        } else {
+            value
+        };
+        if matches!(&base, Expr::Ident(id) if id == name) {
+            length = match value.kind() {
+                "composite_literal" => {
+                    // A direct return needs no arithmetic. A local, argument or
+                    // larger expression would lose width or signedness in Core.
+                    if let Some(element) = value
+                        .child_by_field_name("type")
+                        .and_then(|ty| ty.child_by_field_name("element"))
+                        && !read.parent().is_some_and(|list| {
+                            list.kind() == "expression_list"
+                                && list.named_child_count() == 1
+                                && list
+                                    .parent()
+                                    .is_some_and(|s| s.kind() == "return_statement")
+                        })
+                    {
+                        match node_txt(src, element) {
+                            "uint64" | "uint" => {
+                                return refused_expr("unsigned Go collection element arithmetic");
+                            }
+                            "int8" | "int16" | "int32" | "rune" | "uint8" | "byte" | "uint16"
+                            | "uint32" => {
+                                return refused_expr("narrow Go collection element arithmetic");
+                            }
+                            _ => (),
+                        }
+                    }
+                    value.child_by_field_name("body")
+                }
+                "method_invocation"
+                    if value
+                        .child_by_field_name("object")
+                        .is_some_and(|n| node_txt(src, n) == "java.util.List")
+                        && value
+                            .child_by_field_name("name")
+                            .is_some_and(|n| node_txt(src, n) == "of") =>
+                {
+                    value.child_by_field_name("arguments")
+                }
+                _ => None,
+            }
+            .map(|items| {
+                items
+                    .named_children(&mut items.walk())
+                    .filter(|n| !n.is_extra())
+                    .count() as i64
+            });
+        } else if value.kind() == "int_literal"
+            && let Some(Expr::IntLit(n)) = super::go::go_integer(node_txt(src, value))
+        {
+            locals.insert(name, n);
+        } else if value.kind() == "decimal_integer_literal"
+            && let Ok(n) = node_txt(src, value).parse::<i32>()
+        {
+            locals.insert(name, i64::from(n));
+        } else {
+            break;
+        }
+    }
+    if let Some(len) = length
+        && offset(&index, &base, len, &locals).is_some_and(|i| (0..len).contains(&i))
+    {
+        Expr::Index {
+            base: Box::new(base),
+            index: Box::new(index),
+        }
+    } else {
+        refused_expr("collection index not proven in bounds")
+    }
+}
+
+// The common subset has no truthiness conversion, numeric promotion or
+// side effects. Require both arms even when the comparison is constant.
+pub(super) fn integer_choice(src: &[u8], node: Node<'_>) -> Option<Expr> {
+    let number = |n| {
+        let text = node_txt(src, n);
+        if text.len() > 1 && text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<i32>().ok().map(|v| Expr::IntLit(v.into()))
+    };
+    let condition = node
+        .child_by_field_name("condition")
+        .or_else(|| node.named_child(0))?;
+    if node.has_error()
+        || !matches!(
+            condition.kind(),
+            "binary_expression" | "relational_expression"
+        )
+    {
+        return None;
+    }
+    let (left, op, right) = ast_binary_parts(src, condition)?;
+    if !matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "!=") {
+        return None;
+    }
+    Some(Expr::Conditional {
+        cond: Box::new(Expr::Binary {
+            op,
+            lhs: Box::new(number(left)?),
+            rhs: Box::new(number(right)?),
+        }),
+        then_expr: Box::new(number(node.child_by_field_name("consequence")?)?),
+        else_expr: Box::new(number(node.child_by_field_name("alternative")?)?),
+    })
+}
+
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
+    // Statement updates are lowered separately. In value position unwrapping
+    // the single named child would silently discard the write.
+    if expr.kind() == "update_expression"
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+    {
+        return Some(refused_expr("unsupported Java update operand"));
+    }
+    if expr.kind() == "ternary_expression"
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+    {
+        let lower = |field| {
+            Box::new(
+                expr.child_by_field_name(field)
+                    .and_then(|node| ast_expr(src, node, shape))
+                    .unwrap_or_else(|| refused_expr("unsupported Java ternary operand")),
+            )
+        };
+        return Some(Expr::Conditional {
+            cond: lower("condition"),
+            then_expr: lower("consequence"),
+            else_expr: lower("alternative"),
+        });
+    }
+    if matches!(expr.kind(), "conditional_expression" | "ternary_expression")
+        && [
+            ParserId::JavaScript,
+            ParserId::TypeScript,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Dart,
+        ]
+        .into_iter()
+        .filter_map(try_lang_for)
+        .any(|lang| lang == *expr.language())
+    {
+        return integer_choice(src, expr);
+    }
+    if expr.kind() == "composite_literal"
+        && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    {
+        return Some(
+            super::go::composite_literal(src, expr)
+                .unwrap_or_else(|| refused_expr("unsupported Go composite literal")),
+        );
+    }
     if expr.kind() == "print_intrinsic" {
         let inner = expr.named_child(0)?;
         return Some(Expr::Call {
@@ -1760,6 +2666,12 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
         return ast_new_expr(src, expr, shape);
     }
     if matches!(expr.kind(), "identifier" | "simple_identifier") {
+        #[cfg(feature = "parse-extended")]
+        if matches!(node_txt(src, expr), "true" | "false")
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())
+        {
+            return Some(Expr::BoolLit(node_txt(src, expr) == "true"));
+        }
         return Some(Expr::Ident(node_txt(src, expr).trim().to_string()));
     }
     // ponytail: Zig expression wrapper - unwrap to first child
@@ -1855,6 +2767,16 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
         let index = expr
             .child_by_field_name("index")
             .or_else(|| expr.named_child(1))?;
+        if expr.kind() == "index_expression"
+            && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+        {
+            return Some(checked_index(
+                src,
+                expr,
+                ast_expr(src, base, shape)?,
+                ast_expr(src, index, shape)?,
+            ));
+        }
         return Some(Expr::Index {
             base: Box::new(ast_expr(src, base, shape)?),
             index: Box::new(ast_expr(src, index, shape)?),
@@ -1972,6 +2894,12 @@ fn ast_new_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
             break;
         }
     }
+    if args.is_empty()
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+        && let Some(init) = super::java::implicit_instance(src, expr, class_name)
+    {
+        return Some(init);
+    }
     Some(Expr::Call {
         callee: Box::new(Expr::Ident(format!("__new__{class_name}"))),
         args,
@@ -1981,8 +2909,10 @@ fn ast_new_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
 fn ast_binary_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
     if let Some(precedence) = shape.binary_precedence {
         return Some(
-            ast_precedence_binary(src, expr, shape, precedence)
-                .unwrap_or_else(|| Expr::Ident("#unsupported-binary-expression".into())),
+            ast_precedence_binary(src, expr, shape.binary_kinds, precedence, |node| {
+                ast_expr(src, node, shape)
+            })
+            .unwrap_or_else(|| Expr::Ident("#unsupported-binary-expression".into())),
         );
     }
     let (lhs, op, rhs) = ast_binary_parts(src, expr)?;
@@ -2014,24 +2944,25 @@ fn ast_binary_parts<'a>(src: &[u8], expr: Node<'a>) -> Option<(Node<'a>, String,
 
 /// Rebuild only a contiguous binary AST chain. Explicit grouping is opaque
 /// until its operand is lowered, so parentheses can never be flattened away.
-fn ast_precedence_binary(
+pub(super) fn ast_precedence_binary<'a>(
     src: &[u8],
-    node: Node<'_>,
-    shape: AstShape,
+    node: Node<'a>,
+    binary_kinds: &[&str],
     precedence: fn(&str) -> Option<u8>,
+    operand: impl Fn(Node<'a>) -> Option<Expr>,
 ) -> Option<Expr> {
     fn collect<'a>(
         src: &[u8],
         node: Node<'a>,
-        shape: AstShape,
+        binary_kinds: &[&str],
         values: &mut Vec<Node<'a>>,
         ops: &mut Vec<String>,
     ) -> Option<()> {
-        if kind_in(node, shape.binary_kinds) {
+        if kind_in(node, binary_kinds) {
             let (lhs, op, rhs) = ast_binary_parts(src, node)?;
-            collect(src, lhs, shape, values, ops)?;
+            collect(src, lhs, binary_kinds, values, ops)?;
             ops.push(op);
-            collect(src, rhs, shape, values, ops)?;
+            collect(src, rhs, binary_kinds, values, ops)?;
         } else {
             values.push(node);
         }
@@ -2050,9 +2981,9 @@ fn ast_precedence_binary(
     }
     let mut nodes = Vec::new();
     let mut ops = Vec::new();
-    collect(src, node, shape, &mut nodes, &mut ops)?;
+    collect(src, node, binary_kinds, &mut nodes, &mut ops)?;
     let mut nodes = nodes.into_iter();
-    let mut values = vec![ast_expr(src, nodes.next()?, shape)?];
+    let mut values = vec![operand(nodes.next()?)?];
     let mut stack = Vec::<String>::new();
     for (op, node) in ops.into_iter().zip(nodes) {
         let rank = precedence(&op)?;
@@ -2063,7 +2994,7 @@ fn ast_precedence_binary(
             reduce(&mut values, &mut stack)?;
         }
         stack.push(op);
-        values.push(ast_expr(src, node, shape)?);
+        values.push(operand(node)?);
     }
     while !stack.is_empty() {
         reduce(&mut values, &mut stack)?;
@@ -2091,6 +3022,10 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
             .and_then(|n| ast_expr(src, n, shape))?
     } else {
         call.child_by_field_name("function")
+            .or_else(|| {
+                first_named(call, "navigation_expression")
+                    .filter(|_| try_lang_for(ParserId::Kotlin).as_ref() == Some(&*call.language()))
+            })
             .and_then(|n| ast_expr(src, n, shape))
             .or_else(|| {
                 call.child_by_field_name("callee")
@@ -2145,6 +3080,13 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
             }
         }
     }
+    if call.kind() == "method_invocation"
+        && let Some(object) = call.child_by_field_name("object")
+        && let Expr::Ident(name) = &callee
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*call.language())
+    {
+        return super::java::qualified_call(src, call, object, name, args);
+    }
     Some(Expr::Call {
         callee: Box::new(callee),
         args,
@@ -2197,7 +3139,7 @@ pub(super) fn extract_fn_nodes<'a>(
     Ok(hits.into_iter().filter_map(|n| map_one(src, n)).collect())
 }
 
-fn java_int_literal(raw: &str) -> Option<i64> {
+pub(super) fn java_int_literal(raw: &str) -> Option<i64> {
     let lower = raw
         .trim()
         .trim_end_matches(['l', 'L'])
@@ -2448,16 +3390,24 @@ mod tests {
             let module = dispatch(id, Path::new("empty"), source).expect("definition");
             assert_eq!(main_body(&module), &[Stmt::Return(None)], "{id:?}");
         }
-        for (id, source) in [
-            (ParserId::Dart, "external int main();"),
-            (
-                ParserId::Kotlin,
-                "abstract class Main { abstract fun main(): Int }",
-            ),
-        ] {
-            let module = dispatch(id, Path::new("external"), source).expect("declaration");
-            assert!(main_body(&module).is_empty(), "{id:?}");
-        }
+        let module = dispatch(
+            ParserId::Dart,
+            Path::new("external"),
+            "external int main();",
+        )
+        .expect("declaration");
+        assert!(main_body(&module).is_empty(), "Dart");
+        let module = dispatch(
+            ParserId::Kotlin,
+            Path::new("external"),
+            "abstract class Main { abstract fun main(): Int }",
+        )
+        .expect("declaration");
+        assert!(
+            matches!(module.decls.as_slice(), [Decl::Class { name, methods, .. }]
+            if name == "Main" && matches!(methods.as_slice(), [Decl::Function {name, body, ..}]
+                if name.ends_with("_main") && body.is_empty()))
+        );
         for (id, source) in [
             (ParserId::Kotlin, "fun main() = 42"),
             (ParserId::Scala, "def main(): Int = 42"),
@@ -2677,11 +3627,7 @@ class X {
                                 name: "length".into(),
                             }],
                         }),
-                        Stmt::Let(
-                            "local".into(),
-                            Some(Typ::Named("int".into())),
-                            Expr::IntLit(9)
-                        ),
+                        Stmt::Let("local".into(), Some(Typ::Int), Expr::IntLit(9)),
                         Stmt::Return(Some(Expr::Binary {
                             op: "+".into(),
                             lhs: Box::new(Expr::Call {
@@ -2762,8 +3708,7 @@ class X {
                 assert!(
                     matches!(
                         &body[0],
-                        Stmt::Let(name, Some(Typ::Named(ty)), Expr::IntLit(1))
-                            if name == "value" && ty == "int"
+                        Stmt::Let(name, Some(Typ::Int), Expr::IntLit(1)) if name == "value"
                     ),
                     "{body:?}"
                 );
@@ -4673,11 +5618,6 @@ class Counter {
     #[test]
     fn js_statement_the_front_cannot_lower_is_refused_by_name() {
         for (source, syntax) in [
-            // `x++` was read as `x`.
-            (
-                "function main() { let x = 1; x++; return x; }",
-                "expression_statement",
-            ),
             (
                 "function main() { for (let i = 0; i < 3; i++) {} return 0; }",
                 "for_statement",

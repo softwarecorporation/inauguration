@@ -81,6 +81,12 @@ fn ocaml_params(src: &[u8], binding: Node<'_>) -> Vec<(String, Typ)> {
     let mut w = binding.walk();
     for ch in binding.named_children(&mut w) {
         if ch.kind() == "parameter" {
+            if ch
+                .child_by_field_name("pattern")
+                .is_some_and(|p| p.kind() == "unit")
+            {
+                continue;
+            }
             let name = first_named(ch, "value_name")
                 .or_else(|| first_named(ch, "value_pattern"))
                 .map(|n| node_txt(src, n).trim().to_string())
@@ -92,6 +98,19 @@ fn ocaml_params(src: &[u8], binding: Node<'_>) -> Vec<(String, Typ)> {
 }
 
 fn ocaml_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if let Some(stmt) = super::extract::integer_return(src, body) {
+        // OCaml lexes adjacent operator characters as one token. The decimal
+        // reader must not reinterpret a custom infix such as `--` as two signs.
+        let mut infixes = Vec::new();
+        super::extract::collect_kinds(body, &["infix_expression"], &mut infixes);
+        if infixes.into_iter().any(|expr| {
+            expr.child_by_field_name("operator")
+                .is_none_or(|op| !matches!(node_txt(src, op), "+" | "-" | "*"))
+        }) {
+            return vec![super::extract::refused_stmt("OCaml infix operator")];
+        }
+        return vec![stmt];
+    }
     // ponytail: unit literal () = empty body (void return)
     if body.kind() == "unit" {
         return vec![];

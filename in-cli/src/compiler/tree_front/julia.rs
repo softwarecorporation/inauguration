@@ -159,11 +159,13 @@ fn julia_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
 
     let params = julia_params(src, &sig);
 
-    let body = n
-        .child_by_field_name("body")
-        .or_else(|| first_named(n, "block"))
-        .or_else(|| last_named(n).filter(|child| child.kind() != "signature"))
-        .map(|b| julia_body(src, b))
+    let body = super::extract::updated_return(src, n, crate::parser_registry::ParserId::Julia)
+        .or_else(|| {
+            n.child_by_field_name("body")
+                .or_else(|| first_named(n, "block"))
+                .or_else(|| last_named(n).filter(|child| child.kind() != "signature"))
+                .map(|b| julia_body(src, b))
+        })
         .unwrap_or_default();
     let ret = infer_julia_ret(&body);
 
@@ -228,6 +230,18 @@ fn julia_params<'a>(src: &[u8], sig: &Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn julia_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if body.kind() == "return_statement"
+        && !body.has_error()
+        && body.named_child_count() == 1
+        && body
+            .prev_named_sibling()
+            .is_some_and(|prev| prev.kind() == "signature")
+        && let Some(stmt) = body
+            .named_child(0)
+            .and_then(|v| super::extract::integer_return(src, v))
+    {
+        return vec![stmt];
+    }
     // ponytail: try expression first (covers call_expression, juxtaposition_expression, etc.)
     if let Some(expr) = ast_expr(src, body, JULIAAST) {
         return vec![Stmt::Expr(expr)];

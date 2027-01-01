@@ -1,5 +1,5 @@
 use super::extract::{
-    AstShape, ast_body, collect_kinds, decl_fn, extract_fn_nodes, infer_expr_type,
+    AstShape, ast_body, collect_kinds, decl_fn, extract_fn_nodes, infer_expr_type, integer_return,
     named_descendant, node_txt, normalize_entry, simple_bounded_body, strict_simple_bounded_body,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
@@ -200,6 +200,13 @@ fn erlang_params<'a>(src: &[u8], n: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn erlang_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if !body.has_error()
+        && body.named_child_count() == 1
+        && let Some(value) = body.child_by_field_name("exprs")
+        && let Some(stmt) = integer_return(src, value)
+    {
+        return vec![stmt];
+    }
     if let Some(stmts) = strict_simple_bounded_body(node_txt(src, body), "=") {
         return clean_erlang_stmts(stmts);
     }

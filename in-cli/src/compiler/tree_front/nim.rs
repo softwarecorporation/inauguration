@@ -179,6 +179,17 @@ fn nim_statement_boundary(src: &[u8], node: Node<'_>) -> Option<&'static str> {
     {
         return Some("#unsupported-nim-call-statement-boundary");
     }
+    if nim_compound_operator(node).is_some()
+        && let (Some(name), Some(operator)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("operator"),
+        )
+        && src
+            .get(name.end_byte()..operator.start_byte())
+            .is_some_and(|gap| gap.contains(&b'\n') || gap.contains(&b'\r'))
+    {
+        return Some("#unsupported-nim-assignment-statement-boundary");
+    }
     if node.kind() == "binary_expression" {
         if let Some(lhs) = node.child_by_field_name("left") {
             let mut cursor = node.walk();
@@ -309,6 +320,17 @@ fn nim_prepare_return_tail(
     Some(Some((value, typ)))
 }
 
+fn nim_compound_operator(node: Node<'_>) -> Option<&'static str> {
+    if node.kind() != "assignment" {
+        return None;
+    }
+    match node.child_by_field_name("operator")?.kind() {
+        "+=" => Some("+"),
+        "*=" => Some("*"),
+        _ => None,
+    }
+}
+
 fn nim_stmt(
     src: &[u8],
     node: Node<'_>,
@@ -319,6 +341,18 @@ fn nim_stmt(
             Some((value, true)) => nim_expr(src, value).map(|value| Stmt::Return(Some(value))),
             _ => Some(Stmt::Return(None)),
         };
+    }
+    if let Some(operator) = nim_compound_operator(node) {
+        let name = nim_identifier(node_txt(src, node.child_by_field_name("name")?).trim());
+        let value = nim_expr(src, node.child_by_field_name("value")?)?;
+        return Some(Stmt::Assign(
+            name.clone(),
+            Expr::Binary {
+                op: operator.into(),
+                lhs: Box::new(Expr::Ident(name)),
+                rhs: Box::new(value),
+            },
+        ));
     }
     let mut statement = ast_stmt(src, node, NIM_AST, locals)?;
     if let Stmt::Let(name, annotation, _) = &mut statement {
@@ -515,6 +549,9 @@ fn nim_proc_body(
                 let Some(expected) = env.get(name) else {
                     return unsupported("assignment-target");
                 };
+                if nim_compound_operator(child).is_some() && actual != Typ::Int {
+                    return unsupported("compound-assignment-type");
+                }
                 if nim_expected_expr(value, actual, expected).is_none() {
                     return unsupported("value-type");
                 }
@@ -1223,6 +1260,9 @@ fn nim_auto_return(
             }
             Stmt::Assign(name, mut value) => {
                 let actual = nim_prepare_expr(&mut value, facts, &env)?;
+                if nim_compound_operator(node).is_some() && actual != Typ::Int {
+                    return None;
+                }
                 if !result_shadowed && name == "result" {
                     merge(&mut result, actual.clone())?;
                     env.insert(name, actual);
@@ -2084,6 +2124,147 @@ mod parameter_boundary_tests {
                     "{module:?}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compound_assignment_tests {
+    use super::*;
+
+    fn parse(source: &str) -> (bool, crate::core_ir::UnifiedModule) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::compiler::tree_front::nim_grammar::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        (
+            tree.root_node().has_error(),
+            crate::core_ir::UnifiedModule::new(
+                extract_nim(source.as_bytes(), tree.root_node()).unwrap(),
+            ),
+        )
+    }
+
+    #[test]
+    fn integer_compound_assignments_preserve_values_and_assignment_scope() {
+        for ret in ["int", "auto"] {
+            for (body, expected) in [
+                ("var x = 13\n    x += 5\n    x", 18),
+                ("var x = 13\n    x *= 3\n    x", 39),
+                ("var x = 2\n    x += 3 * 4\n    x *= (2 + 1)\n    x", 42),
+                ("var fooBar = 13\n    foo_bar += 5\n    fooBar", 18),
+                ("var result = 13\n    result *= 3\n    result", 39),
+                ("var x = 13\n    x +=\n        5\n    x", 18),
+            ] {
+                let source = format!("proc answer(): {ret} =\n    {body}\n");
+                let (has_error, parsed) = parse(&source);
+                assert!(!has_error, "{source}: grammar error");
+                assert!(
+                    !format!("{parsed:?}").contains("#unsupported"),
+                    "{source}: {parsed:?}"
+                );
+                let normalized = crate::typecheck::normalize_module(
+                    crate::parser_registry::ParserId::Nim,
+                    &parsed,
+                );
+                for profile in [
+                    crate::emit_profile::EmitProfile::Default,
+                    crate::emit_profile::EmitProfile::Lean,
+                    crate::emit_profile::EmitProfile::Harden,
+                ] {
+                    let mut module = normalized.clone();
+                    crate::core_opt::optimize_with_profile(
+                        &mut module.decls,
+                        Some("answer"),
+                        profile,
+                    );
+                    assert_eq!(
+                        crate::native_emit::inisa::eval_module(&module, "answer").unwrap(),
+                        expected,
+                        "{source} {profile:?}"
+                    );
+                }
+            }
+        }
+        for source in [
+            "proc answer():int =\n  result += 13\n  result *= 3\n",
+            "proc answer():int =\n  result=13\n  rEs_Ult *= 3\n  return\n",
+            "proc answer():auto =\n  result=13\n  result *= 3\n",
+            "proc factor():int=3\nproc answer():int =\n  var x=13\n  x *= factor()\n  x\n",
+            "proc work(x:int):int =\n  var x=x\n  x *= 3\n  x\nproc answer():int=work(13)\n",
+        ] {
+            let (has_error, parsed) = parse(source);
+            assert!(!has_error, "{source}: grammar error");
+            assert!(
+                !format!("{parsed:?}").contains("#unsupported"),
+                "{parsed:?}"
+            );
+            let module =
+                crate::typecheck::normalize_module(crate::parser_registry::ParserId::Nim, &parsed);
+            assert_eq!(
+                crate::native_emit::inisa::eval_module(&module, "answer").unwrap(),
+                39,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn compound_assignments_keep_mutability_integer_and_boundary_checks() {
+        for ret in ["int", "auto"] {
+            for body in [
+                "let x=13\n  x += 5\n  x",
+                "const x=13\n  x *= 3\n  x",
+                "x += 5\n  x",
+                "var x=13\n  x += missing\n  x",
+                "var x=13\n  x *= true\n  x",
+                "var x=13\n  x += 1 / 2\n  x",
+                "var x:float=13\n  x += 5\n  0",
+                "var x:float=13\n  x *= 3\n  0",
+                "var x=\"a\"\n  x += \"b\"\n  0",
+                "var x=true\n  x *= false\n  0",
+                "var x=13\n  var x=2\n  x += 5\n  x",
+                "result=13\n  result *= 3\n  result",
+            ] {
+                let source = format!("proc answer():{ret} =\n  {body}\n");
+                let (_, parsed) = parse(&source);
+                assert!(
+                    format!("{parsed:?}").contains("#unsupported-nim"),
+                    "{source}: {parsed:?}"
+                );
+            }
+        }
+        for operator in ["+=", "*="] {
+            let source = format!("proc work(x:int):int =\n  x {operator} 3\n  x\n");
+            let (_, parsed) = parse(&source);
+            assert!(format!("{parsed:?}").contains("#unsupported-nim-immutable-assignment"));
+            for gap in ["\n  ", "\r\n  ", "\r  ", " # comment\n  "] {
+                let source =
+                    format!("proc answer():int =\n  var x=13\n  x{gap}{operator} 3\n  x\n");
+                let (has_error, parsed) = parse(&source);
+                assert!(!has_error, "{source}: grammar error");
+                assert!(
+                    format!("{parsed:?}")
+                        .contains("#unsupported-nim-assignment-statement-boundary"),
+                    "{source}: {parsed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_compound_assignments_remain_grammar_refusals() {
+        for assignment in [
+            "x +=", "x *= (3", "x + = 5", "x **= 3", "x -= 3", "x += * 3",
+        ] {
+            let source = format!("proc answer():int =\n  var x=13\n  {assignment}\n");
+            let (has_error, parsed) = parse(&source);
+            assert!(has_error, "{source}: expected grammar error");
+            assert!(
+                format!("{parsed:?}").contains("#unsupported-nim-grammar-syntax"),
+                "{source}: {parsed:?}"
+            );
         }
     }
 }
