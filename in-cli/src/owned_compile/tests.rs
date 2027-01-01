@@ -5922,6 +5922,24 @@ fn rust_pathbuf_reborrow_preserves_display_and_owner() {
         true,
         r#"use std::path::PathBuf;
            fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&**r;
+               let text=format!("{}",copy.display()); let moved=p;
+               if text=="dir" {42} else {0}
+           }"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&**r; let moved=p;
+               if format!("{}",copy.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
                let p=PathBuf::from("dir"); let r=&p; let copy=&*r;
                let text=format!("{}",copy.display()); let moved=p;
                if text=="dir" {42} else {0}

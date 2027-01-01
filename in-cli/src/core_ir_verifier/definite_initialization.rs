@@ -336,7 +336,9 @@ impl State<'_> {
         };
         let source = match value {
             Expr::Unary { op, expr }
-                if direct.is_some() && rust_references::value_kind(op).is_some() =>
+                if direct.is_some()
+                    && (rust_references::value_kind(op).is_some()
+                        || op == rust_references::PATH_VIEW) =>
             {
                 expr.as_ref()
             }
