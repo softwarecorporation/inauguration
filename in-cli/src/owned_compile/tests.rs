@@ -3759,6 +3759,68 @@ fn rust_map_err_consumes_a_result_with_the_exact_error_type() {
 }
 
 #[test]
+fn rust_map_err_checks_public_functions_in_sibling_and_path_libraries() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    for dependency in [false, true] {
+        let root = temp_path("map-err-library");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let library = if dependency {
+            fs::create_dir_all(root.join("planner/src")).unwrap();
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nplanner = { path = \"planner\" }\n").unwrap();
+            root.join("planner")
+        } else {
+            root.clone()
+        };
+        fs::write(
+            library.join("Cargo.toml"),
+            "[package]\nname = \"planner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let entry = root.join("src/main.rs");
+        fs::write(
+            &entry,
+            r#"enum Error { Message(String) }
+            fn execute(out: Option<String>) -> Result<i64, Error> {
+                let n = planner::api::plan(out.as_deref()).map_err(Error::Message)?;
+                Ok(n)
+            }
+            fn answer() -> i64 { match execute(Some("πx".to_string())) { Ok(n) => n, Err(_) => 0 } }
+            fn main() { assert_eq!(answer(), 42); }"#,
+        )
+        .unwrap();
+        let request = default_request(entry, CompileTarget::Jit, Some("answer"), None);
+        for (module, function, valid) in [
+            ("pub", "pub", true),
+            ("", "pub", false),
+            ("pub", "pub(crate)", false),
+        ] {
+            fs::write(
+                library.join("src/lib.rs"),
+                format!(
+                    r#"{module} mod api {{
+                {function} fn plan(out: Option<&str>) -> Result<i64, String> {{
+                    let Some(text) = out else {{ return Err(String::new()); }};
+                    Ok(39 + text.len() as i64)
+                }}
+            }}"#
+                ),
+            )
+            .unwrap();
+            let report = compile_owned(&request);
+            assert_eq!(report.success, valid, "dependency={dependency}: {report:?}");
+            if valid {
+                assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+            } else {
+                assert!(!report.execution_started);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn rust_map_err_constructor_checks_the_linked_library_before_catching() {
     if !super::jit::host_supports_jit() {
         return;

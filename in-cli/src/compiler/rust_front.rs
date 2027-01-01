@@ -331,7 +331,7 @@ fn lower_file_items_at(
     let function_names = crate::core_bindings::module_names(&module.decls);
     let mut result_patterns = HashSet::new();
     let mut mapped = type_aliases::linked_result_captures();
-    mapped.retain(|target| stored_results::public_static(file, target));
+    mapped.retain(|target| stored_results::public_target(file, target));
     let mut captured = mapped.clone();
     let mut checked_callers = HashMap::new();
     for declaration in &mut module.decls {
@@ -408,7 +408,7 @@ fn lower_file_items_at(
                 captured.insert(target.clone());
                 if marker != stored_results::CAPTURE_DISCARD_ERR
                     && (access.contains_function(target)
-                        || stored_results::public_static(file, target))
+                        || stored_results::public_target(file, target))
                 {
                     mapped.insert(target.clone());
                 }

@@ -211,31 +211,31 @@ pub(super) fn mapped_try(
     })
 }
 
-pub(crate) fn sibling_captures(module: &mut UnifiedModule, library: &str) -> HashSet<String> {
-    let prefix = format!("{library}::");
-    let mut targets = HashSet::new();
+pub(crate) fn library_captures(module: &mut UnifiedModule) -> HashMap<String, HashSet<String>> {
+    let mut targets = HashMap::<String, HashSet<String>>::new();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
         if let Expr::Call { callee, args } = expr
-            && matches!(callee.as_ref(), Expr::Ident(name) if name == MAP_ERR)
+            && matches!(callee.as_ref(), Expr::Ident(name) if matches!(name.as_str(), MAP_ERR | MAP_ERR_CAPTURE))
             && let [Expr::Call { callee, .. }, _] = args.as_slice()
             && let Expr::Ident(name) = callee.as_ref()
-            && let Some(target) = name.strip_prefix(&prefix)
+            && let Some((library, target)) = name.split_once("::")
         {
-            targets.insert(target.to_owned());
+            targets
+                .entry(library.to_owned())
+                .or_default()
+                .insert(target.to_owned());
         }
     });
     targets
 }
 
-// An inherent method has no free-function access entry. Only a public static
-// constructor on a public enum through public modules can cross the crate edge.
-pub(super) fn public_static(file: &syn::File, target: &str) -> bool {
-    let Some((path, method)) = target.rsplit_once("::") else {
-        return false;
-    };
+// Every module on a cross-crate path must be public, as must the function
+// or the enum and its associated function.
+pub(super) fn public_target(file: &syn::File, target: &str) -> bool {
+    let (path, method) = target.rsplit_once("::").unwrap_or(("", target));
     let mut items = &file.items;
-    let (modules, owner) = path.rsplit_once("::").unwrap_or(("", path));
-    for part in modules.split("::").filter(|part| !part.is_empty()) {
+    let mut modules = path.split("::").filter(|part| !part.is_empty()).peekable();
+    while let Some(part) = modules.next() {
         let Some((_, inner)) = items.iter().find_map(|item| match item {
             syn::Item::Mod(m)
                 if m.ident == part
@@ -246,10 +246,17 @@ pub(super) fn public_static(file: &syn::File, target: &str) -> bool {
             }
             _ => None,
         }) else {
-            return false;
+            return modules.peek().is_none() && public_associated_function(items, part, method);
         };
         items = inner;
     }
+    items.iter().any(|item| {
+        matches!(item, syn::Item::Fn(f) if f.sig.ident == method && matches!(f.vis, syn::Visibility::Public(_)))
+            && type_aliases::item_presence(item) == type_aliases::Presence::Active
+    })
+}
+
+fn public_associated_function(items: &[syn::Item], owner: &str, method: &str) -> bool {
     let public_owner = items.iter().any(|item| {
         matches!(item, syn::Item::Enum(e) if e.ident == owner && matches!(e.vis, syn::Visibility::Public(_)))
             && type_aliases::item_presence(item) == type_aliases::Presence::Active
