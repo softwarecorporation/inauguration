@@ -97,9 +97,54 @@ mod textual_returns {
     }
 
     #[test]
+    fn selects_only_top_level_definitions() {
+        check(&[
+            (
+                "member.d",
+                "struct S {\n    int answer() { return 9; }\n}\nint answer() { return 53; }",
+                Some(53),
+            ),
+            (
+                "nested.d",
+                "int other() {\n    int answer() { return 9; }\n    return 11;\n}\nint answer() { return 53; }",
+                Some(53),
+            ),
+            (
+                "old.d",
+                "/* old version:\nint answer() { return 9; } */\nint answer() { return 42; }",
+                Some(42),
+            ),
+            (
+                "string.d",
+                "string old = `}\nint answer() { return 9; }\n`;\nint answer() { return 42; }",
+                Some(42),
+            ),
+            (
+                "old.clj",
+                "(comment\n  (defn answer [] 9))\n(defn answer [] 42)",
+                Some(42),
+            ),
+            (
+                "string.clj",
+                "(defn answer [] 42)\n\"(\n(defn answer [] 9)\n\"",
+                Some(42),
+            ),
+            (
+                "redefined.clj",
+                "(defn answer [] 42) (defn answer [] 43)",
+                Some(43),
+            ),
+        ]);
+    }
+
+    #[test]
     fn d_integer_expressions() {
         check(&[
             ("product.d", "int answer() { return 6 * 7; }", Some(42)),
+            // Linux exposes the low byte of the signed native result.
+            ("negative.d", "int answer() { return -7; }", Some(249)),
+            ("overflow.d", "int answer() { return 65536 * 65536; }", None),
+            ("zero.d", "int answer() { return 42 / 0; }", None),
             ("hex.d", "int answer() { return 0x2A; }", Some(42)),
             ("parens.d", "int answer() { return(42); }", Some(42)),
         ]);
@@ -108,6 +153,7 @@ mod textual_returns {
     #[test]
     fn clojure_integer_forms() {
         check(&[
+            ("negative.clj", "(defn answer [] -7)", Some(249)),
             ("hex.clj", "(defn answer [] 0x2A)", Some(42)),
             ("big.clj", "(defn answer [] 42N)", Some(42)),
             ("octal.clj", "(defn answer [] 007)", Some(7)),
