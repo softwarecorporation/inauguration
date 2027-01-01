@@ -261,6 +261,77 @@ fn ts_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     })
 }
 
+pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'static str> {
+    let name = node_txt(src, target);
+    let mut node = target;
+    let mut steps = 1u64;
+    let unknown = "cannot prove exact TypeScript Number update";
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "statement_block" {
+            // A later lexical declaration shadows outer bindings from the
+            // start of this block, including inside a nested loop or branch.
+            for decl in parent.named_children(&mut parent.walk()) {
+                if decl.start_byte() > target.start_byte()
+                    && decl.kind() == "lexical_declaration"
+                    && decl.named_children(&mut decl.walk()).any(|var| {
+                        var.child_by_field_name("name")
+                            .is_some_and(|id| node_txt(src, id) == name)
+                    })
+                {
+                    return Err("TypeScript update before declaration");
+                }
+            }
+            while let Some(prev) = node.prev_named_sibling() {
+                node = prev;
+                if prev.is_extra() {
+                    continue;
+                }
+                if prev.kind() == "expression_statement"
+                    && first_named(prev, "update_expression").is_some()
+                {
+                    steps += 1;
+                    continue;
+                }
+                if !matches!(prev.kind(), "lexical_declaration" | "variable_declaration") {
+                    return Err(unknown);
+                }
+                for var in prev.named_children(&mut prev.walk()) {
+                    if var
+                        .child_by_field_name("name")
+                        .is_some_and(|id| node_txt(src, id) == name)
+                    {
+                        if prev
+                            .child_by_field_name("kind")
+                            .is_some_and(|k| k.kind() == "const")
+                        {
+                            return Err("cannot update a TypeScript const binding");
+                        }
+                        // Count both directions conservatively. Every intermediate
+                        // integer in [-2^53, 2^53] is exactly representable.
+                        let value = var.child_by_field_name("value").ok_or(unknown)?;
+                        let initial = node_txt(src, value).parse::<i64>().map_err(|_| unknown)?;
+                        return (initial.unsigned_abs() + steps <= 1 << 53)
+                            .then_some(())
+                            .ok_or(unknown);
+                    }
+                }
+            }
+        }
+        if !matches!(
+            parent.kind(),
+            "statement_block"
+                | "if_statement"
+                | "else_clause"
+                | "expression_statement"
+                | "update_expression"
+        ) {
+            break;
+        }
+        node = parent;
+    }
+    Err(unknown)
+}
+
 /// A template substitution is kept where TypeScript declared a string
 /// parameter. Anything else stays as an explicit refusal.
 fn ts_body(src: &[u8], fun: Node<'_>, params: &[(String, Typ)]) -> Vec<Stmt> {

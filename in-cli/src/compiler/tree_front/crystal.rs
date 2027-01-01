@@ -29,7 +29,16 @@ const CRYSTAL_AST: AstShape = AstShape {
     match_kinds: &[],
     first_assignment_is_let: false,
     strict_args: false,
-    binary_precedence: None,
+    binary_precedence: Some(|op| match op {
+        "<" | "<=" | ">" | ">=" => Some(1),
+        "==" | "!=" => Some(2),
+        "|" | "^" => Some(3),
+        "&" => Some(4),
+        "<<" | ">>" => Some(5),
+        "+" | "-" => Some(6),
+        "*" | "/" | "//" | "%" => Some(7),
+        _ => None,
+    }),
     string_decoder: Some(crystal_string_literal),
     number_decoder: None,
 };

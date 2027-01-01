@@ -15,6 +15,7 @@ use super::elixir::extract_elixir;
 use super::erlang::extract_erlang;
 #[cfg(feature = "parse-extended")]
 use super::fsharp::extract_fsharp;
+#[cfg(test)]
 use super::go::{go_body, go_params, go_return_type};
 #[cfg(feature = "parse-extended")]
 use super::haskell::extract_haskell;
@@ -392,30 +393,7 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
                 )
             })?,
             src,
-            |b, r| {
-                extract_fn_nodes(
-                    b,
-                    r,
-                    &["function_declaration", "method_declaration"],
-                    |src, n| {
-                        let name_n = n.child_by_field_name("name")?;
-                        let name = normalize_entry(node_txt(src, name_n).trim());
-                        let params = go_params(src, n);
-                        let ret = go_return_type(src, n).unwrap_or(Typ::Void);
-                        let body = n
-                            .child_by_field_name("body")
-                            .map(|b| go_body(src, b))
-                            .unwrap_or_default();
-                        Some(Decl::Function {
-                            name,
-                            params,
-                            ret,
-                            body,
-                            type_params: vec![],
-                        })
-                    },
-                )
-            },
+            super::go::extract_go,
         ),
         ParserId::Rust => parse_lang(
             try_lang_for(ParserId::Rust).ok_or_else(|| {
@@ -1294,7 +1272,161 @@ fn ast_expr_statement(
     if kind_in(expr, shape.assignment_kinds) {
         return ast_assignment(src, expr, shape, locals);
     }
+    // In statement position the prefix and postfix results are both unused.
+    // Only a bare local can safely be read and written without a second evaluation.
+    if matches!(
+        expr.kind(),
+        "update_expression"
+            | "prefix_unary_expression"
+            | "postfix_unary_expression"
+            | "postfix_expression"
+            | "unary_expression"
+    ) && let Some(op) = expr
+        .children(&mut expr.walk())
+        .find_map(|token| match token.kind() {
+            "++" => Some("+"),
+            "--" => Some("-"),
+            _ => None,
+        })
+        && [
+            ParserId::Java,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Dart,
+            ParserId::TypeScript,
+        ]
+        .into_iter()
+        .filter_map(try_lang_for)
+        .any(|lang| lang == *expr.language())
+    {
+        let mut cursor = expr.walk();
+        let Some(mut target) = expr.named_children(&mut cursor).find(|n| !n.is_extra()) else {
+            return Some(refused_stmt(expr.kind()));
+        };
+        if target.kind() == "assignable_expression" && target.named_child_count() == 1 {
+            target = target.named_child(0)?;
+        }
+        if target.kind() != "identifier" {
+            return Some(refused_stmt(expr.kind()));
+        }
+        if try_lang_for(ParserId::TypeScript).as_ref() == Some(&*expr.language())
+            && let Err(reason) = super::ts::update_binding(src, target)
+        {
+            return Some(refused_stmt(reason));
+        }
+        let name = node_txt(src, target);
+        let value = Expr::Binary {
+            op: op.into(),
+            lhs: Box::new(Expr::Ident(name.into())),
+            rhs: Box::new(Expr::IntLit(1)),
+        };
+        return Some(Stmt::Assign(name.into(), update_value(src, target, value)));
+    }
     ast_expr(src, expr, shape).map(Stmt::Expr)
+}
+
+pub(super) fn checked_integer(expr: &Expr, unsigned: Option<(&str, i64)>) -> Option<i64> {
+    let result = match expr {
+        Expr::IntLit(n) => *n,
+        Expr::Ident(id) => unsigned.filter(|(name, _)| id == name)?.1,
+        Expr::Unary { op, expr } if op == "-" => checked_integer(expr, unsigned)?.checked_neg()?,
+        Expr::Binary { op, lhs, rhs } => {
+            let a = checked_integer(lhs, unsigned)?;
+            let b = checked_integer(rhs, unsigned)?;
+            match op.as_str() {
+                "+" => a.checked_add(b)?,
+                "-" => a.checked_sub(b)?,
+                "*" => a.checked_mul(b)?,
+                "/" if unsigned.is_some() => a.checked_div(b)?,
+                "%" if unsigned.is_some() => a.checked_rem(b)?,
+                "&" => a & b,
+                "|" => a | b,
+                "^" => a ^ b,
+                "<<" if (0..64).contains(&b) => i64::try_from(i128::from(a) << b).ok()?,
+                ">>" if (0..64).contains(&b) => a >> b,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (unsigned.is_none() || result >= 0).then_some(result)
+}
+
+// Recover the storage width before the front erases it to Core Int.
+fn update_value(src: &[u8], target: Node<'_>, value: Expr) -> Expr {
+    let Some(parser) = [ParserId::Java, ParserId::CSharp, ParserId::Go]
+        .into_iter()
+        .find(|id| try_lang_for(*id).as_ref() == Some(&*target.language()))
+    else {
+        return value;
+    };
+    let name = node_txt(src, target);
+    let mut node = target;
+    let mut ty = None;
+    while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "block" | "statement_list") {
+            while let Some(prev) = node.prev_named_sibling() {
+                node = prev;
+                let decl = match prev.kind() {
+                    "local_variable_declaration" => prev,
+                    "local_declaration_statement" => {
+                        first_named(prev, "variable_declaration").unwrap_or(prev)
+                    }
+                    "var_declaration" => first_named(prev, "var_spec").unwrap_or(prev),
+                    "short_var_declaration"
+                        if prev
+                            .child_by_field_name("left")
+                            .is_some_and(|n| node_txt(src, n) == name) =>
+                    {
+                        return value;
+                    }
+                    _ => continue,
+                };
+                let binding = first_named(decl, "variable_declarator").unwrap_or(decl);
+                if binding
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_txt(src, n) == name)
+                {
+                    ty = decl.child_by_field_name("type");
+                    break;
+                }
+            }
+        }
+        if ty.is_some() {
+            break;
+        }
+        if let Some(params) = parent.child_by_field_name("parameters") {
+            ty = params
+                .named_children(&mut params.walk())
+                .find(|param| {
+                    param
+                        .children_by_field_name("name", &mut param.walk())
+                        .any(|n| node_txt(src, n) == name)
+                })
+                .and_then(|param| param.child_by_field_name("type"));
+            break;
+        }
+        node = parent;
+    }
+    let op = match (parser, ty.map(|n| node_txt(src, n))) {
+        (ParserId::Java | ParserId::CSharp, Some("int")) => "int-cast-i32",
+        (ParserId::Go, Some("int8")) => "int-cast-i8",
+        (ParserId::Go, Some("uint8" | "byte")) => "int-cast-u8",
+        (ParserId::Go, Some("int16")) => "int-cast-i16",
+        (ParserId::Go, Some("uint16")) => "int-cast-u16",
+        (ParserId::Go, Some("int32" | "rune")) => "int-cast-i32",
+        (ParserId::Go, Some("uint32")) => "int-cast-u32",
+        (ParserId::Go, Some("uint" | "uint64" | "uintptr")) => {
+            if ty.and_then(|t| super::go::unsigned_update_fits(src, target, t, &value))
+                == Some(true)
+            {
+                return value;
+            }
+            return refused_expr("unsigned Go assignment");
+        }
+        _ => return value,
+    };
+    crate::core_ir::integer_cast_expr(value, op).expect("known storage width")
 }
 
 pub(super) fn unsupported_body_stmt() -> Stmt {
@@ -1401,6 +1533,29 @@ fn template_escape(raw: &str) -> Option<String> {
 }
 
 fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
+    if decl.kind() == "var_declaration"
+        && let Some(spec) = first_named(decl, "var_spec")
+        && let Some(ty) = spec.child_by_field_name("type")
+        && matches!(node_txt(src, ty), "uint" | "uint64" | "uintptr")
+    {
+        if decl.named_child_count() != 1
+            || spec
+                .children_by_field_name("name", &mut spec.walk())
+                .count()
+                != 1
+        {
+            return Some(unsupported_body_stmt());
+        }
+        let name = node_txt(src, spec.child_by_field_name("name")?);
+        let value = match spec.child_by_field_name("value") {
+            Some(v) if v.named_child_count() == 1 && v.named_child(0)?.kind() == "int_literal" => {
+                ast_expr(src, v.named_child(0)?, shape)?
+            }
+            None => Expr::IntLit(0),
+            _ => return Some(unsupported_body_stmt()),
+        };
+        return Some(Stmt::Let(name.into(), Some(Typ::Int), value));
+    }
     // Read the owned RHS without discarding extra bindings or effects.
     let owned_assignment = first_named(decl, "assignment_statement")
         .filter(|assignment| kind_in(*assignment, shape.assignment_kinds));
@@ -1556,6 +1711,16 @@ fn ast_decl_type(
     if shape.type_kinds.is_empty() {
         return None;
     }
+    // Java local annotations reach equality checks without the signature
+    // normalization applied to parameters and return types.
+    if decl.kind() == "local_variable_declaration"
+        && decl
+            .child_by_field_name("type")
+            .is_some_and(|t| node_txt(src, t) == "int")
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*decl.language())
+    {
+        return Some(Typ::Int);
+    }
     for kind in shape.type_kinds {
         let mut hits = Vec::new();
         collect_kinds(decl, &[*kind], &mut hits);
@@ -1585,11 +1750,111 @@ fn ast_assignment(
     if is_javascript(shape) {
         return Some(js_assignment(src, expr, shape));
     }
-    let left = expr
-        .child_by_field_name("left")
-        .or_else(|| expr.named_child(0))?;
-    let right = expr
-        .child_by_field_name("right")
+    let go_field = expr.child_by_field_name("left").filter(|left| {
+        left.kind() == "expression_list"
+            && first_named(*left, "selector_expression").is_some()
+            && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    });
+    if let Some(left) = expr.child_by_field_name("left")
+        && (go_field.is_some()
+            || (left.kind() == "navigation_expression"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())))
+    {
+        let right = expr.child_by_field_name("right")?;
+        if go_field.is_some() && (left.named_child_count() != 1 || right.named_child_count() != 1) {
+            return Some(refused_stmt(expr.kind()));
+        }
+        let operator = expr.child_by_field_name("operator")?;
+        let value = match node_txt(src, operator) {
+            "=" => ast_expr(src, right, shape),
+            "+=" | "-=" | "*=" => compound_value(src, operator, left, right, shape),
+            _ => None,
+        };
+        if let (Some(Expr::Field { base, name }), Some(value)) = (ast_expr(src, left, shape), value)
+            && matches!(base.as_ref(), Expr::Ident(id) if go_field.is_some() || id == "this")
+        {
+            return Some(Stmt::FieldAssign {
+                base: *base,
+                name,
+                value,
+            });
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
+    // Zig aliases statement assignments to variable_declaration, with no
+    // field names. Only the simple three-token form has one scalar target.
+    let (left, operator, right) = if expr.kind() == "variable_declaration"
+        && try_lang_for(ParserId::Zig).as_ref() == Some(&*expr.language())
+    {
+        let mut cursor = expr.walk();
+        let mut parts = expr
+            .children(&mut cursor)
+            .filter(|n| !n.is_extra() && n.kind() != ";");
+        let operands = (parts.next(), parts.next(), parts.next());
+        if parts.next().is_some() {
+            return Some(refused_stmt(expr.kind()));
+        }
+        operands
+    } else {
+        (
+            expr.child_by_field_name("left"),
+            expr.child_by_field_name("operator"),
+            expr.child_by_field_name("right"),
+        )
+    };
+    if let Some(operator) = operator
+        && (node_txt(src, operator) != "=" || left.is_some_and(|n| n.kind() == "expression_list"))
+        && let Some(parser) = [
+            ParserId::Go,
+            ParserId::V,
+            ParserId::Dart,
+            ParserId::Java,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Zig,
+        ]
+        .into_iter()
+        .find(|id| try_lang_for(*id).as_ref() == Some(&*expr.language()))
+    {
+        // Never fall through to plain assignment for an unsupported operator.
+        // Dart's modulo is Euclidean; its division and Groovy's need non-integer semantics.
+        match node_txt(src, operator) {
+            "=" if matches!(parser, ParserId::Go | ParserId::V) => {}
+            "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {}
+            "%=" if parser != ParserId::Dart => {}
+            "/=" if !matches!(parser, ParserId::Dart | ParserId::Groovy) => {}
+            _ => return Some(refused_stmt(expr.kind())),
+        }
+        // Go and V wrap both operands in lists. Dart wraps the target, which
+        // may also be a field or index that we must not read twice.
+        fn scalar(node: Node<'_>) -> Option<Node<'_>> {
+            if !matches!(node.kind(), "expression_list" | "assignable_expression") {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            let mut children = node.named_children(&mut cursor).filter(|n| !n.is_extra());
+            let only = children.next()?;
+            children.next().is_none().then_some(only)
+        }
+        if let (Some(left), Some(right)) = (left.and_then(scalar), right.and_then(scalar))
+            && left.kind() == "identifier"
+        {
+            let value = if node_txt(src, operator) == "=" {
+                ast_expr(src, right, shape)
+            } else {
+                compound_value(src, operator, left, right, shape)
+            };
+            if let Some(value) = value {
+                return Some(Stmt::Assign(
+                    node_txt(src, left).into(),
+                    update_value(src, left, value),
+                ));
+            }
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
+    let left = left.or_else(|| expr.named_child(0))?;
+    let right = right
         .or_else(|| expr.child_by_field_name("value"))
         .or_else(|| expr.named_child(expr.named_child_count().saturating_sub(1) as u32))?;
     let left = if matches!(
@@ -1642,9 +1907,11 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
     };
     let (compound, value) = match expr.kind() {
         "assignment_expression" => (false, ast_expr(src, right, shape)),
-        "augmented_assignment_expression" => {
-            (true, js_compound_value(src, expr, left, right, shape))
-        }
+        "augmented_assignment_expression" => (
+            true,
+            expr.child_by_field_name("operator")
+                .and_then(|op| compound_value(src, op, left, right, shape)),
+        ),
         _ => (false, None),
     };
     let Some(value) = value else {
@@ -1669,14 +1936,13 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
 /// The value a compound assignment stores: `x op= y` stores `x op y`.
 /// `&&=`, `||=` and `??=` are refused, because JavaScript skips `y` when `x`
 /// alone decides the result.
-fn js_compound_value(
+fn compound_value(
     src: &[u8],
-    expr: Node<'_>,
+    operator: Node<'_>,
     left: Node<'_>,
     right: Node<'_>,
     shape: AstShape,
 ) -> Option<Expr> {
-    let operator = expr.child_by_field_name("operator")?;
     let operator = node_txt(src, operator).trim();
     let binary = operator.strip_suffix('=')?;
     if matches!(binary, "&&" | "||" | "??") {
@@ -1770,7 +2036,9 @@ fn ast_if(src: &[u8], stmt: Node<'_>, shape: AstShape, locals: &HashSet<String>)
         .and_then(|n| ast_else_node(n, shape))
         .map(|n| ast_stmt_or_body(src, n, shape, &mut else_locals))
         .unwrap_or_default();
-    if else_body.is_empty() {
+    // With a named consequence, a second nested block can still belong to
+    // the true arm (for example Go's statement_list inside a block).
+    if else_body.is_empty() && stmt.child_by_field_name("consequence").is_none() {
         let mut bodies = Vec::new();
         collect_kinds(stmt, shape.block_kinds, &mut bodies);
         if let Some(n) = bodies.into_iter().nth(1) {
@@ -1915,7 +2183,12 @@ fn ast_stmt_or_body(
     locals: &mut HashSet<String>,
 ) -> Vec<Stmt> {
     let n = ast_else_node(n, shape).unwrap_or(n);
-    if ast_body_node(n, shape).is_some() {
+    // Groovy can label a braced if arm as a closure instead of a block.
+    let groovy_arm = n.kind() == "closure"
+        && n.parent()
+            .is_some_and(|parent| parent.kind() == "if_statement")
+        && try_lang_for(ParserId::Groovy).as_ref() == Some(&*n.language());
+    if groovy_arm || ast_body_node(n, shape).is_some() {
         ast_body_with_locals(src, n, shape, locals)
     } else {
         ast_stmt(src, n, shape, locals).into_iter().collect()
@@ -1923,6 +2196,34 @@ fn ast_stmt_or_body(
 }
 
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
+    // Statement updates are lowered separately. In value position unwrapping
+    // the single named child would silently discard the write.
+    if expr.kind() == "update_expression"
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+    {
+        return Some(refused_expr("unsupported Java update operand"));
+    }
+    if expr.kind() == "ternary_expression"
+        && try_lang_for(ParserId::Java).as_ref() == Some(&*expr.language())
+    {
+        let lower = |field| {
+            Box::new(
+                expr.child_by_field_name(field)
+                    .and_then(|node| ast_expr(src, node, shape))
+                    .unwrap_or_else(|| refused_expr("unsupported Java ternary operand")),
+            )
+        };
+        return Some(Expr::Conditional {
+            cond: lower("condition"),
+            then_expr: lower("consequence"),
+            else_expr: lower("alternative"),
+        });
+    }
+    if expr.kind() == "composite_literal"
+        && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    {
+        return super::go::struct_literal(src, expr);
+    }
     if expr.kind() == "print_intrinsic" {
         let inner = expr.named_child(0)?;
         return Some(Expr::Call {
@@ -2173,8 +2474,10 @@ fn ast_new_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
 fn ast_binary_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
     if let Some(precedence) = shape.binary_precedence {
         return Some(
-            ast_precedence_binary(src, expr, shape, precedence)
-                .unwrap_or_else(|| Expr::Ident("#unsupported-binary-expression".into())),
+            ast_precedence_binary(src, expr, shape.binary_kinds, precedence, |node| {
+                ast_expr(src, node, shape)
+            })
+            .unwrap_or_else(|| Expr::Ident("#unsupported-binary-expression".into())),
         );
     }
     let (lhs, op, rhs) = ast_binary_parts(src, expr)?;
@@ -2206,24 +2509,25 @@ fn ast_binary_parts<'a>(src: &[u8], expr: Node<'a>) -> Option<(Node<'a>, String,
 
 /// Rebuild only a contiguous binary AST chain. Explicit grouping is opaque
 /// until its operand is lowered, so parentheses can never be flattened away.
-fn ast_precedence_binary(
+pub(super) fn ast_precedence_binary<'a>(
     src: &[u8],
-    node: Node<'_>,
-    shape: AstShape,
+    node: Node<'a>,
+    binary_kinds: &[&str],
     precedence: fn(&str) -> Option<u8>,
+    operand: impl Fn(Node<'a>) -> Option<Expr>,
 ) -> Option<Expr> {
     fn collect<'a>(
         src: &[u8],
         node: Node<'a>,
-        shape: AstShape,
+        binary_kinds: &[&str],
         values: &mut Vec<Node<'a>>,
         ops: &mut Vec<String>,
     ) -> Option<()> {
-        if kind_in(node, shape.binary_kinds) {
+        if kind_in(node, binary_kinds) {
             let (lhs, op, rhs) = ast_binary_parts(src, node)?;
-            collect(src, lhs, shape, values, ops)?;
+            collect(src, lhs, binary_kinds, values, ops)?;
             ops.push(op);
-            collect(src, rhs, shape, values, ops)?;
+            collect(src, rhs, binary_kinds, values, ops)?;
         } else {
             values.push(node);
         }
@@ -2242,9 +2546,9 @@ fn ast_precedence_binary(
     }
     let mut nodes = Vec::new();
     let mut ops = Vec::new();
-    collect(src, node, shape, &mut nodes, &mut ops)?;
+    collect(src, node, binary_kinds, &mut nodes, &mut ops)?;
     let mut nodes = nodes.into_iter();
-    let mut values = vec![ast_expr(src, nodes.next()?, shape)?];
+    let mut values = vec![operand(nodes.next()?)?];
     let mut stack = Vec::<String>::new();
     for (op, node) in ops.into_iter().zip(nodes) {
         let rank = precedence(&op)?;
@@ -2255,7 +2559,7 @@ fn ast_precedence_binary(
             reduce(&mut values, &mut stack)?;
         }
         stack.push(op);
-        values.push(ast_expr(src, node, shape)?);
+        values.push(operand(node)?);
     }
     while !stack.is_empty() {
         reduce(&mut values, &mut stack)?;
@@ -2881,11 +3185,7 @@ class X {
                                 name: "length".into(),
                             }],
                         }),
-                        Stmt::Let(
-                            "local".into(),
-                            Some(Typ::Named("int".into())),
-                            Expr::IntLit(9)
-                        ),
+                        Stmt::Let("local".into(), Some(Typ::Int), Expr::IntLit(9)),
                         Stmt::Return(Some(Expr::Binary {
                             op: "+".into(),
                             lhs: Box::new(Expr::Call {
@@ -2966,8 +3266,7 @@ class X {
                 assert!(
                     matches!(
                         &body[0],
-                        Stmt::Let(name, Some(Typ::Named(ty)), Expr::IntLit(1))
-                            if name == "value" && ty == "int"
+                        Stmt::Let(name, Some(Typ::Int), Expr::IntLit(1)) if name == "value"
                     ),
                     "{body:?}"
                 );

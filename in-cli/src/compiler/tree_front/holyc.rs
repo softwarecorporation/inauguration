@@ -103,10 +103,32 @@ fn holyc_local_decl(src: &[u8], decl: Node<'_>) -> Option<Stmt> {
     let ty = decl
         .child_by_field_name("type")
         .map(|t| holyc_coarse_typ(node_txt(src, t).trim()));
-    let value = decl
-        .child_by_field_name("value")
-        .and_then(|v| holyc_expr(src, v))
-        .unwrap_or(Expr::IntLit(0));
+    let value = if decl.has_error() {
+        // The HolyC grammar omits bitwise operators and can parse `&` as
+        // unary after losing the left operand. Recover the whole declaration
+        // with C tokens, then apply HolyC precedence below.
+        let text = &src[decl.byte_range()];
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c::LANGUAGE.into())
+            .ok()
+            .and_then(|()| parser.parse(text, None))
+            .filter(|tree| {
+                !tree.root_node().has_error() && tree.root_node().named_child_count() == 1
+            })
+            .and_then(|tree| {
+                let binding = tree
+                    .root_node()
+                    .named_child(0)?
+                    .child_by_field_name("declarator")?;
+                holyc_expr(text, binding.child_by_field_name("value")?)
+            })
+    } else if let Some(v) = decl.child_by_field_name("value") {
+        holyc_expr(src, v)
+    } else {
+        Some(Expr::IntLit(0))
+    }
+    .unwrap_or_else(|| super::extract::refused_expr("HolyC initializer"));
     Some(Stmt::Let(name, ty, value))
 }
 
@@ -255,23 +277,26 @@ fn holyc_expr(src: &[u8], node: Node<'_>) -> Option<Expr> {
                 rhs: Box::new(rhs),
             })
         }
-        "binary_expression" => {
-            let lhs = node
-                .child_by_field_name("left")
-                .or_else(|| node.named_child(0))?;
-            let rhs = node
-                .child_by_field_name("right")
-                .or_else(|| node.named_child(node.named_child_count().saturating_sub(1) as u32))?;
-            let op = std::str::from_utf8(src.get(lhs.end_byte()..rhs.start_byte())?)
-                .ok()?
-                .trim()
-                .to_string();
-            Some(Expr::Binary {
-                op,
-                lhs: Box::new(holyc_expr(src, lhs)?),
-                rhs: Box::new(holyc_expr(src, rhs)?),
-            })
-        }
+        "binary_expression" => super::extract::ast_precedence_binary(
+            src,
+            node,
+            &["binary_expression"],
+            |op| match op {
+                "||" => Some(1),
+                "&&" => Some(2),
+                // TempleOS Compiler/CInit.HC: shifts have exponent precedence.
+                "==" | "!=" => Some(3),
+                "<" | "<=" | ">" | ">=" => Some(4),
+                "+" | "-" => Some(5),
+                "|" => Some(6),
+                "^" => Some(7),
+                "&" => Some(8),
+                "*" | "/" | "%" => Some(9),
+                "<<" | ">>" => Some(10),
+                _ => None,
+            },
+            |operand| holyc_expr(src, operand),
+        ),
         "parenthesized_expression" => {
             let mut w = node.walk();
             node.named_children(&mut w)
