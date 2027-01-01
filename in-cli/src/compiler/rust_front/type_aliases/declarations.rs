@@ -546,10 +546,12 @@ pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Result<Vec<Fai
     if let Some(error) = validator.impl_error {
         return Err(error);
     }
+    // The check consumes the obligations, so read the resolved Copy impls first.
+    let copy_owners = validator.obligations.copy_owners();
     if validator.frame.at_crate_root() {
         validator.obligations.check()?;
     }
-    super::copy_impl_owners(Some(validator.obligations.copy_owners()));
+    super::copy_impl_owners(Some(copy_owners));
     Ok(validator.failures)
 }
 
