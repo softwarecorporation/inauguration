@@ -1870,44 +1870,231 @@ mod tests {
     }
 
     #[test]
-    fn the_link_names_of_the_sources_of_a_crate_state_their_parameters() {
+    fn the_blocks_extern_of_the_sources_of_a_crate_state_their_functions() {
         // The toolchain states the signature of a declaration that is private
         // to a crate in no other way than the plain text of the crate.
-        let source = "// #[link_name = \"old\"] fn old(a: i64, b: i64) -> i64;\n\
-                      extern \"C\" {\n\
-                          // A comment, with a comma.\n\
-                          #[cfg(unix)]\n\
-                          #[link_name = \"tagged-report\"] /* another, with a comma */\n\
-                          pub unsafe fn tagged_report(x: i64) -> i64;\n\
-                          #[link_name = \"wide-hook\"]\n\
-                          fn wide_hook(a: i64, b: (i64, i64), c: HashMap<K, Vec<u8>, S>, d: Result<fn() -> u8, Error>, /* , */ e: &dyn Fn(i64) -> i64,) -> i64;\n\
-                          #[link_name = \"generic\"]\n\
-                          fn generic<T: Copy>(a: T, b: Vec<T>) -> T;\n\
-                          #[link_name = \"printf\"]\n\
-                          fn printf(format: *const u8, ...);\n\
-                          #[link_name = \"nothing\"]\n\
-                          fn nothing() -> i64;\n\
-                      }\n";
-        let counts = |name: &str| super::boot::link_name_parameters(source, name);
-        assert_eq!(counts("tagged-report"), [Some(1)]);
-        assert_eq!(counts("wide-hook"), [Some(5)]);
-        assert_eq!(counts("generic"), [Some(2)]);
-        assert_eq!(counts("printf"), [Some(2)]);
-        assert_eq!(counts("nothing"), [Some(0)]);
-        // A declaration that a comment holds and a name that no attribute
-        // gives are no declarations of the name.
-        assert!(counts("old").is_empty());
-        assert!(counts("absent").is_empty());
-        // An attribute of the name that a plain declaration does not follow
-        // is found, and its parameters cannot be read.
+        let declared = super::boot::extern_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // libc, in `src/windows/mod.rs`: a line comment lies between the
+        // attribute and the function, and one function is variadic.
         assert_eq!(
-            super::boot::link_name_parameters("#[link_name = \"woven\"]\nwoven!(a, b);\n", "woven"),
-            [None]
+            declared(
+                r#"extern "C" {
+    #[link_name = "_execlpe"]
+    pub fn execlpe(path: *const c_char, arg0: *const c_char, ...) -> intptr_t;
+    #[link_name = "_execv"]
+    // DIFF(main): changed to `intptr_t` in e77f551de9
+    pub fn execv(prog: *const c_char, argv: *const *const c_char) -> intptr_t;
+}
+"#
+            ),
+            [function("_execlpe", None), function("_execv", Some(2))]
+        );
+        // apple-cf, in `src/raw/generated.rs`: the link name holds an escape,
+        // a doc comment follows the attribute and the parameters lie on
+        // several lines.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "\u{1}_dispatch_queue_create_with_target$V2"]
+    /// Apple SDK function `dispatch_queue_create_with_target`.
+    pub fn dispatch_queue_create_with_target(
+        label: *const ::core::ffi::c_char,
+        attr: dispatch_queue_attr_t,
+        qos_class: dispatch_qos_class_t,
+        relative_priority: ::core::ffi::c_int,
+    ) -> dispatch_queue_attr_t;
+}
+"#
+            ),
+            [function(
+                "\u{1}_dispatch_queue_create_with_target$V2",
+                Some(4)
+            )]
+        );
+        // A line that holds only a line comment, and comments inside the list.
+        assert_eq!(
+            declared(
+                r#"#[cfg(unix)]
+extern "C" {
+    #[link_name = "bare"]
+    //
+    fn bare(a: i64, // one, with a comma
+        b: (i64, i64), /* two, with a comma */ c: i64) -> i64;
+}
+"#
+            ),
+            [function("bare", Some(3))]
+        );
+        // A function without a link name is declared under its own name.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn r#type(a: i32, b: i32) -> i32;
+}
+"#
+            ),
+            [function("malloc", Some(1)), function("type", Some(2))]
+        );
+        // The forms of a declaration that crates use, and a static that takes
+        // no link name.
+        assert_eq!(
+            declared(
+                r#"pub unsafe extern "C" {
+    safe fn fill(dest: *mut u8, len: usize) -> i32;
+    pub(crate) fn timerfd_create(clockid: c_int, flags: c_int) -> c_int;
+    pub unsafe fn other();
+    #[link_name = "before_static"]
+    pub static S: i32;
+    #[link_name = "after"]
+    fn after(a: i64);
+}
+"#
+            ),
+            [
+                function("fill", Some(2)),
+                function("timerfd_create", Some(2)),
+                function("other", Some(0)),
+                function("after", Some(1)),
+            ]
+        );
+        // wasip2 declares one name under two configurations.
+        assert_eq!(
+            declared(
+                r#"pub fn now() -> Instant { unsafe {
+    #[cfg(target_arch = "wasm32")]
+    #[link(wasm_import_module = "wasi:clocks/monotonic-clock@0.2.12")]
+    unsafe extern "C" {
+        #[link_name = "now"]
+        fn wit_import0() -> i64;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe extern "C" fn wit_import0() -> i64 { unreachable!() }
+    #[cfg(target_arch = "wasm64")]
+    unsafe extern "C" {
+        #[link_name = "now"]
+        fn wit_import1(x: *mut u8) -> i64;
+    }
+    0
+} }
+"#
+            ),
+            [function("now", Some(0)), function("now", Some(1))]
         );
         assert_eq!(
-            super::boot::link_name_parameters("#[link_name = \"cut\"]\nfn cut(a: i64,", "cut"),
-            [None]
+            declared(
+                r#"extern "C" {
+    #[link_name = "generic"]
+    #[allow(dead_code)]
+    pub fn generic<T: Copy, U>(a: T, b: Vec<U>, c: HashMap<K, Vec<(u8, u8)>, S>, d: Result<fn() -> u8, Error>) -> T;
+}
+"#
+            ),
+            [function("generic", Some(4))]
         );
+    }
+
+    #[test]
+    fn what_a_comment_a_string_or_a_trait_states_is_no_declaration() {
+        // The text is read as the compiler reads it.
+        let declared = super::boot::extern_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        assert_eq!(
+            declared(
+                r##"extern "C" {
+    /* #[link_name = "hidden"] fn hidden(a: i64, b: i64); /* #[link_name = "nested"] fn nested(); */ */
+    // #[link_name = "commented"] fn commented(a: i64);
+    #[link_name = "real"] fn real(a: i64);
+}
+const TEXT: &str = "extern \"C\" { #[link_name = \"in_string\"] fn in_string(); }";
+const RAW: &str = r#"extern "C" { #[link_name = "in_raw"] fn in_raw(a, b); }"#;
+trait Clock { fn now(&self, a: i64) -> i64; }
+"##
+            ),
+            [function("real", Some(1))]
+        );
+        assert!(
+            declared(
+                r#"fn f() {} // #[link_name = "tail"] fn tail(a: i64, b: i64);
+"#
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_reader_of_declarations_ends_on_text_that_never_closes() {
+        // Text that a comment, a string, a group or a list leaves open runs to
+        // its end, and nothing is read from it that is not there.
+        for (name, source) in [
+            (r"nothing", r""),
+            (r"slashes", r"//"),
+            (r"comment", r"/*"),
+            (r"comment with slash", r"/* /* */"),
+            (r"quote", r#"""#),
+            (r"raw string", r#"r#""#),
+            (r"raw string open", r#"r#"abc"#),
+            (r"apostrophe", r"'"),
+            (r"three", r"'''"),
+            (r"escape", r"'\''"),
+            (r"extern", r"extern"),
+            (r"extern quote", r#"extern ""#),
+            (r"extern brace", r#"extern "C" {"#),
+            (r"function", r#"extern "C" { fn f("#),
+            (r"generics", r#"extern "C" { #[link_name = "g"] fn g<T("#),
+            (r"attribute", r#"#[link_name = ""#),
+            (r"code point", r#"#[link_name = "\u{"#),
+            (r"byte", r#"#[link_name = "\x4"#),
+            (
+                r"link name of C",
+                r#"extern "C" { #[link_name = c"x"] fn y(); }"#,
+            ),
+            (
+                r"macro",
+                r#"macro_rules! m { () => { extern "C" { #[link_name = "lit"] fn $n($t: i64); } } }"#,
+            ),
+        ] {
+            let found = super::boot::extern_declarations(source);
+            assert!(
+                found
+                    .iter()
+                    .all(|found| found.parameters.is_none() || found.name == "z"),
+                "{name}"
+            );
+        }
+        // A link name that an attribute gives in a form that cannot be read
+        // states no declaration of the function that follows it.
+        assert_eq!(
+            super::boot::extern_declarations(
+                "extern \"C\" { #[link_name = c\"x\"] fn y(); fn z(a: i32); }"
+            ),
+            [super::boot::Declared {
+                name: "z".to_owned(),
+                parameters: Some(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn declarations_that_count_other_arguments_allow_the_program_when_one_agrees() {
+        // A crate may declare one name with different counts under different
+        // configurations, and the declaration that holds is not known.
+        let agree = super::boot::counts_agree;
+        // Nothing states the name, or nothing readable does.
+        assert!(agree(&[], 3));
+        assert!(agree(&[None], 3));
+        assert!(agree(&[Some(1), None], 1));
+        // Readable declarations exist and none counts the arguments.
+        assert!(!agree(&[Some(1), None], 2));
+        assert!(!agree(&[Some(0), Some(1)], 2));
+        assert!(agree(&[Some(0), Some(1)], 1));
     }
 
     /// An archive with one member, as `ar` writes it: a header of 60 bytes

@@ -328,10 +328,13 @@ impl RustPackage {
                         ));
                     }
                     let report = strict;
-                    // The sources of the crates. Each states in plain text
-                    // how many arguments its code passes to a function it
-                    // calls.
-                    let sources = crate_sources(&cargo);
+                    // The functions that the blocks `extern` of the sources of
+                    // the crates declare.
+                    let declared: Vec<(String, Option<usize>)> = crate_sources(&cargo)
+                        .iter()
+                        .flat_map(|source| extern_declarations(source))
+                        .map(|declared| (declared.name, declared.parameters))
+                        .collect();
                     for name in live.keys() {
                         // The program must declare the function, and that
                         // declaration states its parameters and result.
@@ -350,27 +353,30 @@ impl RustPackage {
                             ));
                         }
                         // A stub moves the arguments that lie on the stack as
-                        // the declaration of the program counts them. The
-                        // code of the crate passes the arguments that its own
-                        // declaration counts, so the two must agree.
-                        for count in sources
+                        // the declaration of the program counts them. The code
+                        // of the crate passes the arguments that its own
+                        // declaration counts, so the two must agree when the
+                        // crate states that declaration in its sources.
+                        let counts: Vec<Option<usize>> = declared
                             .iter()
-                            .flat_map(|source| link_name_parameters(source, name))
-                        {
-                            match count {
-                                Some(count) if count == declaration.arguments => {}
-                                Some(count) => {
-                                    return Err(format!(
-                                        "Rust code of `{}` calls `{name}` with {count} arguments and the program declares {}; the declaration of the program must count the arguments that the crate declares, since the stub of an import moves the arguments that lie on the stack",
-                                        self.manifest.name, declaration.arguments
-                                    ));
-                                }
-                                None => {
-                                    return Err(format!(
-                                        "the declaration of `{name}` in the source of a dependency follows its attribute in a form the compiler cannot read; an import needs a function of an `extern` block in plain text"
-                                    ));
-                                }
-                            }
+                            .filter(|(declared, _)| declared == name)
+                            .map(|(_, count)| *count)
+                            .collect();
+                        if !counts_agree(&counts, declaration.arguments) {
+                            let counted = counts.iter().flatten().copied().collect::<Vec<_>>();
+                            return Err(format!(
+                                "Rust code of `{}` calls `{name}` with {} and the program declares {}; the declaration of the program must count the arguments that the crate declares, since the stub of an import moves the arguments that lie on the stack",
+                                self.manifest.name,
+                                counted
+                                    .iter()
+                                    .map(|count| match count {
+                                        1 => "1 argument".to_owned(),
+                                        count => format!("{count} arguments"),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" or "),
+                                declaration.arguments
+                            ));
                         }
                         // The stub keeps the register of the frame and the
                         // alignment of the stack, and calls its provider. The
@@ -619,209 +625,348 @@ fn holds_a_call(bytes: &[u8]) -> bool {
         && (after[prefix.len() + 1] == call || after[prefix.len() + 1] == jump)
 }
 
-/// The numbers of parameters of the declarations that give a function the
-/// link name `name` in the source of a crate. The toolchain states the
-/// signature of a declaration that is private to a crate in no other way.
-/// Each `#[link_name = "name"]` of the plain text of a source gives one
-/// entry: the number of parameters of the function it declares, or `None`
-/// when what follows the attribute cannot be read as such a declaration.
-pub(super) fn link_name_parameters(source: &str, name: &str) -> Vec<Option<usize>> {
-    let mut found = Vec::new();
+/// A function that a block `extern` of the source of a crate declares. It
+/// is linked under its link name when an attribute gives it one, and under
+/// its own name otherwise.
+///
+/// `parameters` is the number of its parameters, or `None` when the function
+/// is variadic or the list of its parameters cannot be read.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Declared {
+    pub name: String,
+    pub parameters: Option<usize>,
+}
+
+/// The functions that the blocks `extern` of the text of a crate declare, in
+/// the order of their text. The toolchain states the signature of a
+/// declaration that is private to a crate in no other way than the plain
+/// text of the crate.
+///
+/// The text is read as the compiler reads it. Comments and literals of
+/// strings are skipped, and a group counts as a block `extern` only when the
+/// word `extern` precedes its brace, so a function that a comment, a string
+/// or a trait states is no declaration. A block that a configuration leaves
+/// out is read like any other, since the configuration that holds is not
+/// known here.
+pub(super) fn extern_declarations(source: &str) -> Vec<Declared> {
+    let mut found: Vec<Declared> = Vec::new();
+    // Whether each group that is open is a block `extern`.
+    let mut groups: Vec<bool> = Vec::new();
+    // Whether the next brace opens a block `extern`.
+    let mut block = false;
+    // The link name that an attribute gives to the next function of a block
+    // `extern`, and `Err` when the attribute gives one that cannot be read.
+    let mut link_name: Option<Result<String, ()>> = None;
     let mut at = 0;
-    while let Some(offset) = source[at..].find("link_name") {
-        let start = at + offset;
-        at = start + "link_name".len();
-        // The attribute that holds it is `#[link_name = "..."]`, at the start
-        // of its line or after another attribute or a block. Text that a
-        // comment or a string holds is no declaration.
-        let Some(head) = start.checked_sub(2).and_then(|at| source.get(at..start)) else {
-            continue;
-        };
-        if head != "#[" || !starts_a_declaration(&source[..start - 2]) {
-            continue;
+    while let Some(c) = source.get(at..).and_then(|rest| rest.chars().next()) {
+        at += c.len_utf8();
+        let rest = |at: usize| source.get(at..).unwrap_or("");
+        match c {
+            '/' if rest(at).starts_with('/') => at = past_line(source, at + 1),
+            '/' if rest(at).starts_with('*') => at = past_comment(source, at + 1),
+            '"' => at = past_string(source, at),
+            '\'' => at = past_quote(source, at),
+            '#' if rest(at).starts_with('[') => {
+                let end = past_brackets(source, at + 1);
+                block = false;
+                if groups.last() == Some(&true)
+                    && let Some(given) = link_name_of(&source[at + 1..end - 1])
+                {
+                    link_name = Some(given);
+                }
+                at = end;
+            }
+            '{' => {
+                groups.push(std::mem::take(&mut block));
+                link_name = None;
+            }
+            '(' | '[' => {
+                groups.push(false);
+                block = false;
+            }
+            '}' | ')' | ']' => {
+                groups.pop();
+                block = false;
+            }
+            _ if c.is_alphabetic() || c == '_' => {
+                let start = at - c.len_utf8();
+                if let Some(after) = past_raw_string_at(source, start) {
+                    at = after;
+                    continue;
+                }
+                let (word, after) = past_word(source, start);
+                at = after;
+                let name = word.strip_prefix("r#").unwrap_or(word);
+                if name == "extern" {
+                    block = opens_block(source, at);
+                } else if groups.last() == Some(&true) {
+                    if name == "fn" {
+                        found.extend(function(source, at, &mut link_name));
+                    } else if name == "static" {
+                        link_name = None;
+                    }
+                } else if matches!(word, "b" | "c") && rest(at).starts_with('"') {
+                    at = past_string(source, at + 1);
+                }
+            }
+            // Whitespace and comments lie between `extern` and its brace.
+            _ => block &= c.is_whitespace(),
         }
-        let Some(after) = past_link_name(source, at, name) else {
-            continue;
-        };
-        found.push(declared_parameters(source, after));
     }
     found
 }
 
-/// Whether an attribute that follows `before` starts a declaration: its
-/// line holds nothing before the attribute but whitespace, comments that end
-/// and the end of another attribute or of a block. An attribute that lies in
-/// a comment is no declaration.
-fn starts_a_declaration(before: &str) -> bool {
-    let line = before
-        .rsplit_once('\n')
-        .map_or(before, |(_, last)| last)
-        .trim_start();
-    if line.starts_with("//") {
-        return false;
+/// The function that starts at `at`, after the word `fn` of a block
+/// `extern`: its name, optional generic parameters and the list of its
+/// parameters. `link_name` is the link name that an attribute gave it, and
+/// it is used here. A function whose link name an attribute gives in a form
+/// that cannot be read states no declaration.
+fn function(
+    source: &str,
+    at: usize,
+    link_name: &mut Option<Result<String, ()>>,
+) -> Option<Declared> {
+    let at = past_noise(source, at);
+    let (word, at) = past_word(source, at);
+    let own = word.strip_prefix("r#").unwrap_or(word);
+    let mut at = past_noise(source, at);
+    if source.get(at..).is_some_and(|rest| rest.starts_with('<')) {
+        at = past_angles(source, at);
+        at = past_noise(source, at);
     }
-    let Some(plain) = without_comments(line) else {
-        return false;
+    let parameters = source
+        .get(at..)
+        .filter(|rest| rest.starts_with('('))
+        .and_then(|_| past_parentheses(source, at + 1))
+        .and_then(|(list, _)| parameters(&list));
+    let name = match link_name.take() {
+        Some(Ok(given)) => given,
+        Some(Err(())) => return None,
+        None if own.is_empty() => return None,
+        None => own.to_owned(),
     };
-    plain.is_empty() || plain.ends_with(['{', '}', ']', ';'])
+    Some(Declared { name, parameters })
 }
 
-/// The characters of `line` that are neither whitespace nor comments. `None`
-/// when a comment runs to the end of the line, so that what follows the line
-/// lies in that comment.
-fn without_comments(line: &str) -> Option<String> {
-    let mut plain = String::new();
-    let mut at = 0;
-    while at < line.len() {
-        let rest = &line[at..];
-        if rest.starts_with("/*") && past_block(&rest[2..]).is_none() {
-            return None;
-        }
-        at = past_blank(line, at);
-        let Some(c) = line.get(at..)?.chars().next() else {
-            break;
-        };
-        plain.push(c);
-        at += c.len_utf8();
-    }
-    Some(plain)
-}
-
-/// The place after the attribute `#[link_name = "name"]` whose name is
-/// `name`, when the text at `at` continues it. `None` when the attribute
-/// names another function or is not in that form.
-fn past_link_name(source: &str, at: usize, name: &str) -> Option<usize> {
-    let mut at = past_blank(source, at);
-    if !source.get(at..)?.starts_with('=') {
+/// The link name that the body of an attribute gives, when it is
+/// `#[link_name = "..."]`: `Ok` for the name, and `Err` when the attribute
+/// is of that kind but its name cannot be read. `None` for any other
+/// attribute.
+fn link_name_of(body: &str) -> Option<Result<String, ()>> {
+    let head = body.trim_start().strip_prefix("link_name")?;
+    if head.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
         return None;
     }
-    at = past_blank(source, at + 1);
-    if !source.get(at..)?.starts_with('"') {
-        return None;
+    let mut at = past_noise(head, 0);
+    if !head.get(at..).is_some_and(|rest| rest.starts_with('=')) {
+        return Some(Err(()));
     }
-    // The closing quote, past the characters that a backslash escapes.
-    let mut end = at + 1;
-    loop {
-        let byte = *source.as_bytes().get(end)?;
-        end += 1;
-        match byte {
-            b'\\' => end += 1,
-            b'"' => break,
-            _ => {}
-        }
+    at = past_noise(head, at + 1);
+    if !head.get(at..).is_some_and(|rest| rest.starts_with('"')) {
+        return Some(Err(()));
     }
-    if &source[at + 1..end - 1] != name {
-        return None;
-    }
-    let at = past_blank(source, end);
-    (source.get(at..)?.starts_with(']')).then_some(at + 1)
+    let end = past_string(head, at + 1);
+    Some(unquote(&head[at + 1..end.saturating_sub(1)]))
 }
 
-/// The number of parameters of the function that the text at `at` declares
-/// after an attribute: other attributes, an optional `pub` and an optional
-/// `unsafe`, `fn`, a name, optional generic parameters and the list of the
-/// parameters. `None` when the text is not a declaration of that form.
-fn declared_parameters(source: &str, at: usize) -> Option<usize> {
-    let mut at = past_blank(source, at);
-    while source.get(at..)?.starts_with("#[") {
-        at = past_group(source, at + 1, b'[', b']')?;
-        at = past_blank(source, at);
-    }
-    for word in ["pub", "unsafe"] {
-        let after = past_blank(source, at);
-        let rest = source.get(after..)?;
-        if rest.starts_with(word)
-            && !rest[word.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-        {
-            at = past_blank(source, after + word.len());
+/// The characters of the literal of a string that lies between its quotes.
+/// `Err` when it holds an escape that is not known here.
+fn unquote(literal: &str) -> Result<String, ()> {
+    let mut text = String::with_capacity(literal.len());
+    let mut chars = literal.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => text.push('\n'),
+            Some('r') => text.push('\r'),
+            Some('t') => text.push('\t'),
+            Some('0') => text.push('\0'),
+            Some('\\') => text.push('\\'),
+            Some('\'') => text.push('\''),
+            Some('"') => text.push('"'),
+            Some('x') => {
+                let digits = chars.by_ref().take(2).collect::<String>();
+                let value = u8::from_str_radix(&digits, 16).map_err(|_| ())?;
+                text.push(char::from(value));
+            }
+            Some('u') => {
+                if chars.next() != Some('{') {
+                    return Err(());
+                }
+                let digits = chars.by_ref().take_while(|c| *c != '}').collect::<String>();
+                let value = u32::from_str_radix(&digits, 16).map_err(|_| ())?;
+                text.push(char::from_u32(value).ok_or(())?);
+            }
+            // A backslash that ends a line lets the whitespace after it.
+            Some('\n') => {
+                while chars
+                    .clone()
+                    .next()
+                    .is_some_and(|next| next.is_whitespace())
+                {
+                    chars.next();
+                }
+            }
+            _ => return Err(()),
         }
     }
-    let rest = source.get(at..)?;
-    rest.strip_prefix("fn")
-        .filter(|rest| rest.starts_with(char::is_whitespace))?;
-    let at = past_blank(source, at + 2);
-    // The name of the function, which may be a raw identifier.
-    let rest = source.get(at..)?;
-    let name = rest.strip_prefix("r#").unwrap_or(rest);
-    let len = name
-        .find(|c: char| !c.is_alphanumeric() && c != '_')
-        .unwrap_or(name.len());
-    let mut at = past_blank(source, at + rest.len() - name.len() + len);
-    if source.get(at..)?.starts_with('<') {
-        at = past_angles(source, at)?;
-        at = past_blank(source, at);
-    }
-    let end = past_group(source, at, b'(', b')')?;
-    Some(parameters(&source[at + 1..end - 1]))
+    Ok(text)
 }
 
-/// The first place at or after `at` that is neither whitespace nor a
-/// comment. A comment that never ends runs to the end of the text.
-fn past_blank(source: &str, at: usize) -> usize {
-    let mut at = at.min(source.len());
+/// Whether the brace that follows the word `extern` opens a block `extern`:
+/// names of calling conventions may lie between them.
+fn opens_block(source: &str, at: usize) -> bool {
+    let mut at = past_noise(source, at);
+    while source.get(at..).is_some_and(|rest| rest.starts_with('"')) {
+        at = past_string(source, at + 1);
+        at = past_noise(source, at);
+    }
+    source.get(at..).is_some_and(|rest| rest.starts_with('{'))
+}
+
+/// The word that starts at `at`, which is the start of an identifier and may
+/// be raw, and the place after it.
+fn past_word(source: &str, at: usize) -> (&str, usize) {
+    let rest = &source[at..];
+    let plain = rest.strip_prefix("r#").unwrap_or(rest);
+    let len = plain
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum::<usize>();
+    let word = &rest[..rest.len() - plain.len() + len];
+    (word, at + word.len())
+}
+
+/// The place after a literal of a raw string that starts at `at`, when one
+/// does: `r`, `br` or `cr`, any number of hashes and a quote.
+fn past_raw_string_at(source: &str, at: usize) -> Option<usize> {
+    let rest = &source[at..];
+    let tail = ["br", "cr", "r"]
+        .into_iter()
+        .find_map(|prefix| rest.strip_prefix(prefix))?;
+    let hashes = tail.bytes().take_while(|byte| *byte == b'#').count();
+    let after = at + rest.len() - tail.len() + hashes;
+    tail.get(hashes..)?
+        .starts_with('"')
+        .then(|| past_raw_string(source, after))
+}
+
+/// The place after the line comment whose second slash ends at `at`.
+fn past_line(source: &str, at: usize) -> usize {
+    source[at..]
+        .find('\n')
+        .map_or(source.len(), |to| at + to + 1)
+}
+
+/// The place after the block comment that opens at `at`, which follows its
+/// `/*`, with the comments nested in it. A comment that never ends runs to
+/// the end of the text.
+fn past_comment(source: &str, at: usize) -> usize {
+    let (mut depth, mut at) = (1usize, at);
     loop {
         let rest = &source[at..];
-        at += rest.len() - rest.trim_start().len();
-        let rest = &source[at..];
-        if let Some(line) = rest.strip_prefix("//") {
-            at += line.find('\n').unwrap_or(line.len());
-        } else if let Some(body) = rest.strip_prefix("/*") {
-            at += 2 + past_block(body).unwrap_or(body.len());
-        } else {
-            return at;
-        }
-    }
-}
-
-/// The length of the body of a block comment, which starts after its `/*`,
-/// with the comments nested in it. `None` when the comment never ends.
-fn past_block(body: &str) -> Option<usize> {
-    let (mut depth, mut at) = (1usize, 0usize);
-    loop {
-        let rest = &body[at..];
-        let close = rest.find("*/")?;
-        match rest.find("/*").filter(|open| *open < close) {
-            Some(open) => {
+        let (open, close) = (rest.find("/*"), rest.find("*/"));
+        match (open, close) {
+            (Some(open), Some(close)) if open < close => {
                 depth += 1;
                 at += open + 2;
             }
-            None => {
+            (_, Some(close)) => {
                 depth -= 1;
                 at += close + 2;
                 if depth == 0 {
-                    return Some(at);
+                    return at;
                 }
             }
+            _ => return source.len(),
         }
     }
 }
 
-/// The place after the group that opens at `at`, with the groups of its
-/// kind that are nested in it and its comments left out. `None` when the
-/// group never closes.
-fn past_group(source: &str, at: usize, open: u8, close: u8) -> Option<usize> {
-    let (mut depth, mut at) = (0i32, at);
+/// The place after the literal of a string that starts at `at`, which
+/// follows its opening quote. A backslash escapes the character after it. A
+/// literal that never ends runs to the end of the text.
+fn past_string(source: &str, at: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut at = at;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'"' => return (at + 1).min(bytes.len()),
+            _ => at += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// The place after a literal of a raw string whose hashes or opening quote
+/// start at `at`.
+fn past_raw_string(source: &str, at: usize) -> usize {
+    let hashes = source[at..]
+        .bytes()
+        .take_while(|byte| *byte == b'#')
+        .count();
+    let start = at + hashes + 1;
+    let close = format!("\"{}", "#".repeat(hashes));
+    source[start..]
+        .find(&close)
+        .map_or(source.len(), |to| start + to + close.len())
+}
+
+/// The place after the character that follows an apostrophe at `at`: a
+/// literal of a character, or the name of a lifetime.
+fn past_quote(source: &str, at: usize) -> usize {
+    let mut chars = source[at..].chars();
+    match chars.next() {
+        Some('\\') => source[at + 1..]
+            .find('\'')
+            .map_or(source.len(), |to| at + 1 + to + 1),
+        Some(c) if chars.next() == Some('\'') => at + c.len_utf8() + 1,
+        Some(c) if c.is_alphanumeric() || c == '_' => {
+            at + source[at..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .map(char::len_utf8)
+                .sum::<usize>()
+        }
+        _ => at + 1,
+    }
+}
+
+/// The place after the group of brackets whose opening bracket ends at `at`,
+/// with the groups nested in it and its comments and literals skipped. A
+/// group that never closes runs to the end of the text.
+fn past_brackets(source: &str, at: usize) -> usize {
+    let (mut depth, mut at) = (1usize, at);
     loop {
-        at += source.get(at..)?.find([open as char, close as char, '/'])?;
-        if source[at..].starts_with("//") || source[at..].starts_with("/*") {
-            at = past_blank(source, at);
-            continue;
-        }
-        if source[at..].starts_with(open as char) {
-            depth += 1;
-        } else if source[at..].starts_with(close as char) {
-            depth -= 1;
-        }
-        at += 1;
-        if depth == 0 {
-            return Some(at);
+        at = past_noise(source, at);
+        let Some(c) = source.get(at..).and_then(|rest| rest.chars().next()) else {
+            return at;
+        };
+        at += c.len_utf8();
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            '"' => at = past_string(source, at),
+            '\'' => at = past_quote(source, at),
+            _ => {}
         }
     }
 }
 
-/// The place after the generic parameters that open at `at`. An arrow ends
-/// no group. `None` when they never close.
-fn past_angles(source: &str, at: usize) -> Option<usize> {
+/// The place after the generic parameters whose opening bracket is at `at`.
+/// An arrow ends no group. A list that never closes runs to the end of the
+/// text.
+fn past_angles(source: &str, at: usize) -> usize {
     let (mut depth, mut at) = (0i32, at);
     while let Some(to) = source[at..].find(['<', '>']) {
         at += to;
@@ -830,32 +975,54 @@ fn past_angles(source: &str, at: usize) -> Option<usize> {
         } else if !source[..at].ends_with('-') {
             depth -= 1;
             if depth == 0 {
-                return Some(at + 1);
+                return at + 1;
             }
         }
         at += 1;
     }
-    None
+    source.len()
 }
 
-/// The number of parameters in the text between the parentheses of a
-/// declaration. A comma ends a parameter only outside the parentheses, the
-/// brackets, the braces and the angle brackets of a type, and outside
-/// comments.
-fn parameters(list: &str) -> usize {
-    let (mut count, mut depth, mut angles, mut begun) = (0usize, 0usize, 0usize, false);
-    let mut at = 0;
-    while at < list.len() {
-        if list[at..].starts_with("//") || list[at..].starts_with("/*") {
-            at = past_blank(list, at);
-            continue;
+/// The text between a pair of parentheses, without its comments and
+/// whitespace, and the place after its closing one. `at` follows the opening
+/// one. `None` when the pair never closes.
+fn past_parentheses(source: &str, at: usize) -> Option<(String, usize)> {
+    let (mut depth, mut list) = (0usize, String::new());
+    let mut at = at;
+    loop {
+        at = past_noise(source, at);
+        let c = source.get(at..).and_then(|rest| rest.chars().next())?;
+        at += c.len_utf8();
+        if c == ')' {
+            if depth == 0 {
+                return Some((list, at));
+            }
+            depth -= 1;
+        } else if c == '(' {
+            depth += 1;
         }
-        let c = list[at..].chars().next().expect("a character boundary");
+        list.push(c);
+    }
+}
+
+/// The number of parameters in a list of them that has no comments and no
+/// whitespace, or `None` when the function is variadic. A comma ends a
+/// parameter only outside the parentheses, the brackets, the braces and the
+/// angle brackets of a type.
+fn parameters(list: &str) -> Option<usize> {
+    let (mut count, mut depth, mut angles, mut begun, mut at) =
+        (0usize, 0usize, 0usize, false, 0usize);
+    while at < list.len() {
+        let rest = &list[at..];
+        if rest.starts_with("...") && depth == 0 && angles == 0 {
+            return None;
+        }
+        let c = rest.chars().next().expect("a character boundary");
         match c {
             ',' if depth == 0 && angles == 0 => {
                 count += usize::from(begun);
-                at += c.len_utf8();
                 begun = false;
+                at += 1;
                 continue;
             }
             '(' | '[' | '{' => depth += 1,
@@ -864,10 +1031,40 @@ fn parameters(list: &str) -> usize {
             '>' if !list[..at].ends_with('-') => angles = angles.saturating_sub(1),
             _ => {}
         }
-        begun |= !c.is_whitespace();
+        begun = true;
         at += c.len_utf8();
     }
-    count + usize::from(begun)
+    Some(count + usize::from(begun))
+}
+
+/// The first place at or after `at` that is neither whitespace nor a
+/// comment. A comment that never ends runs to the end of the text.
+fn past_noise(source: &str, at: usize) -> usize {
+    let mut at = at;
+    loop {
+        let rest = &source[at..];
+        at += rest.len() - rest.trim_start().len();
+        let rest = &source[at..];
+        if rest.starts_with("//") {
+            at = past_line(source, at + 2);
+        } else if rest.starts_with("/*") {
+            at = past_comment(source, at + 2);
+        } else {
+            return at;
+        }
+    }
+}
+
+/// Whether the declarations of a name in the sources of the crates allow
+/// the program to declare `arguments` parameters for its import. They allow
+/// it when no declaration of the name is readable, or when at least one
+/// readable declaration counts `arguments`. The program is refused only when
+/// readable declarations exist and none of them counts them: a crate may
+/// declare one name with different counts under different configurations,
+/// and the declaration that holds is not known here.
+pub(super) fn counts_agree(declared: &[Option<usize>], arguments: usize) -> bool {
+    let readable = declared.iter().flatten().collect::<Vec<_>>();
+    readable.is_empty() || readable.contains(&&arguments)
 }
 
 /// The text of the Rust files below the directory of the root file of each

@@ -21614,6 +21614,71 @@ fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
 }
 
 #[test]
+fn sci_package_imports_a_rust_call_declared_twice_with_other_counts() {
+    // A crate may declare one name under two configurations with different
+    // counts, as wasip2 declares `now`. The program declares the count of the
+    // declaration that holds, and the import stands although the other
+    // declaration counts other arguments.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[cfg(all())]\n    #[link_name = \"twice-declared\"]\n    fn once(x: i64) -> i64;\n    #[cfg(any())]\n    #[link_name = \"twice-declared\"]\n    fn twice(x: i64, y: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { once(x) }\n}\n";
+    let program = "extern c fn twice-declared(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) =
+        compile_guest("sci-guest-declared-twice", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["twice-declared".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_compares_an_import_declared_under_its_own_name() {
+    // The declaration of the crate has no link name, so the function is
+    // linked under its own name. The program may declare that name when the
+    // declaration lies in a module of the crate, and it must count the
+    // arguments of the declaration.
+    let guest = "#![no_std]\nmod hooks {\n    extern \"C\" {\n        pub fn plain_hook(a: i64, b: i64) -> i64;\n    }\n    pub fn call(a: i64, b: i64) -> i64 {\n        unsafe { plain_hook(a, b) }\n    }\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    hooks::call(x, 1)\n}\n";
+    let program = |parameters: &str| {
+        format!(
+            "extern c fn plain_hook({parameters}) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int {{ return report(x); }}\n"
+        )
+    };
+    let error = compile_guest(
+        "sci-guest-own-name",
+        &[("guest", guest)],
+        &program("a: Int"),
+    )
+    .expect_err("the program declares one argument for a function of two");
+    assert!(
+        error.contains("calls `plain_hook` with 2 arguments and the program declares 1"),
+        "{error}"
+    );
+    let Some(image) = compile_guest(
+        "sci-guest-own-name-agreed",
+        &[("guest", guest)],
+        &program("a: Int, b: Int"),
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["plain_hook".to_owned()]
+    );
+}
+
+#[test]
 fn sci_package_refuses_an_import_whose_declaration_counts_other_arguments() {
     // The crate declares eight arguments. A stub moves the arguments that
     // lie on the stack as the declaration of the program counts them: a
