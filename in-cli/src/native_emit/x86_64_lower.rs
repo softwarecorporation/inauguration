@@ -1119,6 +1119,61 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
             _ => None,
         })
         .collect();
+    // Return types retain their concrete arguments, while the declaration
+    // and an inferred constructor use the bare record name. Keep each
+    // specialization separate so callers use the same layout as the callee.
+    let mut returns = HashMap::<&str, Vec<&str>>::new();
+    for decl in &module.decls {
+        if let Decl::Function {
+            ret: Typ::Named(name),
+            ..
+        } = decl
+            && name.ends_with('>')
+            && !structs.contains_key(name)
+        {
+            returns
+                .entry(super::lower::base_struct_name(name))
+                .or_default()
+                .push(name);
+        }
+    }
+    for decl in &module.decls {
+        let Decl::Struct {
+            name,
+            type_params,
+            fields,
+        } = decl
+        else {
+            continue;
+        };
+        let Some(instances) = returns.get(name.as_str()) else {
+            continue;
+        };
+        for &instance in instances {
+            let Some((_, args)) = instance.strip_suffix('>').and_then(|s| s.split_once('<')) else {
+                continue;
+            };
+            let mut schema = fields.clone();
+            // Const parameters have no type slot. A numeric argument can
+            // only reuse fields whose layout is already concrete.
+            let types: Vec<_> = args
+                .split(',')
+                .map(str::trim)
+                .filter(|arg| arg.parse::<u64>().is_err())
+                .collect();
+            if types.len() != type_params.len() {
+                continue;
+            }
+            for (_, typ) in &mut schema {
+                if let Typ::Generic(parameter) = typ
+                    && let Some(index) = type_params.iter().position(|p| p == parameter)
+                {
+                    *typ = Typ::Named(types[index].into()).canonical();
+                }
+            }
+            structs.insert(instance.into(), schema);
+        }
+    }
     // Synthetic struct defs for common Rust std types
     if !structs.contains_key("Vec") {
         structs.insert(
@@ -1685,7 +1740,23 @@ fn lower_stmt(
                         .rev()
                         .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
                         .collect();
-                    store_struct_value(emitter, ctx, expr, &fields, pending_calls)?;
+                    let concrete;
+                    let value = if let Expr::StructInit {
+                        name: owner,
+                        fields,
+                    } = expr
+                        && owner != name
+                        && owner == super::lower::base_struct_name(name)
+                    {
+                        concrete = Expr::StructInit {
+                            name: name.clone(),
+                            fields: fields.clone(),
+                        };
+                        &concrete
+                    } else {
+                        expr
+                    };
+                    store_struct_value(emitter, ctx, value, &fields, pending_calls)?;
                     let mut offsets: Vec<_> = fields.values().copied().collect();
                     offsets.sort_unstable_by(|a, b| b.cmp(a));
                     lower_heap_array(emitter, ctx, &offsets, pending_calls)?;

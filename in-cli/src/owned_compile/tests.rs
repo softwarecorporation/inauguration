@@ -1071,6 +1071,34 @@ fn rust_invalid_standard_impls_fail_without_a_copy_use() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
+fn rust_generic_record_returns_preserve_initializer_order() {
+    for (declaration, result) in [
+        ("struct Pair<T>{a:T,b:T}", "Pair<i64>"),
+        ("struct Pair<const N:usize>{a:i64,b:i64}", "Pair<2>"),
+    ] {
+        for (fields, expected) in [
+            ("b:record(4),a:record(2)", 42),
+            ("a:record(2),b:record(4)", 24),
+        ] {
+            let source = format!(
+                r#"{declaration}
+                static mut TRACE:i64=0;
+                fn record(n:i64)->i64 {{ unsafe {{ TRACE=TRACE*10+n; }} n }}
+                fn make()->{result} {{ Pair {{ {fields} }} }}
+                fn main()->i64 {{ make(); unsafe {{ TRACE }} }}"#
+            );
+            check_rust_execution(&source, Some(expected));
+        }
+        let read_back = format!(
+            "{declaration} fn make()->{result} {{ Pair {{ b:2, a:4 }} }}
+             fn main()->i64 {{ let pair = make(); pair.a*10 + pair.b }}"
+        );
+        check_rust_execution(&read_back, Some(42));
+    }
+}
+
+#[test]
 fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
     check_rust_execution_cases(&[(
         true,
@@ -3599,36 +3627,46 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
 }
 
 fn check_rust_execution_cases(cases: &[(bool, &str)]) {
+    for &(valid, source) in cases {
+        check_rust_execution(source, valid.then_some(42));
+    }
+}
+
+fn check_rust_execution(source: &str, expected: Option<i64>) {
     if !super::jit::host_supports_jit() {
         return;
     }
-    for &(valid, source) in cases {
-        let path = temp_path("execution.rs");
-        fs::write(&path, source).unwrap();
-        for target in [CompileTarget::Jit, CompileTarget::Native] {
-            let out = temp_path("execution-native");
-            let report = compile_owned(&default_request(
-                path.clone(),
-                target,
-                Some("main"),
-                Some(out.clone()),
-            ));
-            assert_eq!(report.success, valid, "{source}: {report:?}");
-            if !valid {
-                assert!(!report.execution_started && !out.exists());
-            } else if target == CompileTarget::Jit {
-                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
-            } else {
-                assert_eq!(
-                    std::process::Command::new(&out).status().unwrap().code(),
-                    Some(42),
-                    "{source}"
-                );
-                fs::remove_file(out).unwrap();
-            }
+    let path = temp_path("execution.rs");
+    fs::write(&path, source).unwrap();
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        let out = temp_path("execution-native");
+        let report = compile_owned(&default_request(
+            path.clone(),
+            target,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert_eq!(report.success, expected.is_some(), "{source}: {report:?}");
+        let Some(expected) = expected else {
+            assert!(!report.execution_started && !out.exists());
+            continue;
+        };
+        if target == CompileTarget::Jit {
+            assert_eq!(
+                report.eval_result,
+                Some(EvalValue::Int(expected)),
+                "{source}"
+            );
+        } else {
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(expected as i32),
+                "{source}"
+            );
+            fs::remove_file(out).unwrap();
         }
-        fs::remove_file(path).unwrap();
     }
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
