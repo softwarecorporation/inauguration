@@ -315,11 +315,12 @@ impl State<'_> {
         let Some((root, field)) = borrowed_place(source) else {
             return;
         };
-        if self
-            .types
-            .get(root)
-            .is_some_and(rust_references::shared_view)
-        {
+        // A view through another binding keeps every loan that binding holds,
+        // whether the binding is a shared or a mutable reference.
+        if matches!(
+            self.types.get(root),
+            Some(Typ::Named(ty)) if rust_references::decode(ty).is_some()
+        ) {
             self.inherit_loans(holder, root, field);
         }
         // A whole record is an owner like a vector or a string: a view of it
