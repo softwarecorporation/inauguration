@@ -764,11 +764,11 @@ mod tests {
                     emit: None,
                     base: None,
                 });
-            assert!(
-                report.success && report.execution_started,
-                "{source}: {target:?}: {report:?}"
-            );
+            assert!(report.success, "{source}: {target:?}: {report:?}");
+            // Only the JIT reports that execution started. The native build
+            // is run from its executable below.
             if target == CompileTarget::Jit {
+                assert!(report.execution_started, "{source}: {report:?}");
                 assert_eq!(
                     report.eval_result,
                     Some(crate::owned_compile::EvalValue::Int(i64::from(expected))),
