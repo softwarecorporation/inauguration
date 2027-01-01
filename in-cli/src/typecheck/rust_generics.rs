@@ -706,66 +706,113 @@ fn lift_borrowed_visitors(module: &mut UnifiedModule) {
     }
     let mut items = Vec::new();
     let mut names = crate::core_bindings::module_names(&module.decls);
+    let checker = super::TypeChecker::new();
+    let facts = checker.collect_facts(module);
     let mut next = 0;
-    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
-        if let Expr::Call { callee, args } = expr
-            && let Expr::Ident(target) = callee.as_ref()
-            && let Some((index, parameter, signature)) = visitors.get(target)
-            && let Some(Expr::Unary { op, expr }) = args.get_mut(*index)
-            && op == rust_references::MUTABLE_VALUE
-            && let Expr::Call { callee, args } = expr.as_mut()
-            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
-            && let [
-                Expr::Closure {
-                    params,
-                    ret,
-                    body,
-                    captures,
-                },
-            ] = args.as_mut_slice()
-            && captures.is_empty()
-            && matches!(params.as_slice(), [(_, Typ::Generic(hole))] if hole == "_")
-            && matches!(ret, Typ::Generic(hole) if hole == "_")
-            && matches!(body.last(), Some(Stmt::Return(None)))
-            && {
-                // Lift only a callback that mentions no name other than its
-                // parameters and names declared inside it. Writes, assignment
-                // bases and nested closures all count as mentions.
-                let mut mentioned = HashSet::new();
-                crate::core_bindings::reserve_body(body, &mut mentioned);
+    for declaration in &mut module.decls {
+        // A name bound in this declaration shadows a module-level function.
+        let bound = match declaration {
+            Decl::Function { params, body, .. } => {
                 let mut bound: HashSet<String> =
                     params.iter().map(|(name, _)| name.clone()).collect();
                 crate::lower_core::collect_bound_names_in_body(body, &mut bound);
-                mentioned
-                    .into_iter()
-                    .all(|name| bound.contains(&name) || crate::core_ir::is_compiler_callee(&name))
+                bound
             }
-        {
-            // One underscore per earlier visitor keeps every name distinct.
-            let mut name = String::from("#rust-visitor:");
-            for _ in 0..next {
-                name.push('_');
+            _ => HashSet::new(),
+        };
+        crate::core_opt::map_decl_exprs_mut(std::slice::from_mut(declaration), &mut |expr| {
+            if let Expr::Call { callee, args } = expr
+                && let Expr::Ident(target) = callee.as_ref()
+                && let Some((index, parameter, signature)) = visitors.get(target)
+                && let Some(Expr::Unary { op, expr }) = args.get_mut(*index)
+                && op == rust_references::MUTABLE_VALUE
+                && let Expr::Call { callee, args } = expr.as_mut()
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+                && let [
+                    Expr::Closure {
+                        params,
+                        ret,
+                        body,
+                        captures,
+                    },
+                ] = args.as_mut_slice()
+                && captures.is_empty()
+                && matches!(params.as_slice(), [(_, Typ::Generic(hole))] if hole == "_")
+                && matches!(ret, Typ::Generic(hole) if hole == "_")
+                && {
+                    // Lift only a callback that mentions no name other than its
+                    // parameters, names declared inside it, a compiler operation or a
+                    // module-level function that no local in this declaration
+                    // shadows. Writes, assignment bases and nested closures all
+                    // count as mentions.
+                    let mut mentioned = HashSet::new();
+                    crate::core_bindings::reserve_body(body, &mut mentioned);
+                    let mut declared: HashSet<String> =
+                        params.iter().map(|(name, _)| name.clone()).collect();
+                    crate::lower_core::collect_bound_names_in_body(body, &mut declared);
+                    mentioned.into_iter().all(|name| {
+                        declared.contains(&name)
+                            || crate::core_ir::is_compiler_callee(&name)
+                            || (!bound.contains(&name) && names.contains(&name))
+                    })
+                }
+            {
+                // A braced body ends in a unit return. An expression body is a
+                // unit visitor only when its expression itself has unit type,
+                // which is what rustc requires of the closure.
+                let unit = match body.last() {
+                    Some(Stmt::Return(None)) => true,
+                    Some(Stmt::Return(Some(value))) => {
+                        // A store always has unit type; the checker cannot type
+                        // the compiler's own store calls.
+                        let store = matches!(value, Expr::Call { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ident(name) if matches!(name.as_str(),
+                            crate::core_ir::FIELD_MODIFY_VALUE_FIRST
+                                | crate::core_ir::FIELD_MODIFY_PLACE_FIRST
+                                | crate::core_ir::INDEX_MODIFY_VALUE_FIRST
+                                | crate::core_ir::INDEX_MODIFY_PLACE_FIRST
+                                | crate::core_ir::INDEX_ASSIGN_VALUE_FIRST)));
+                        store || {
+                            let types = HashMap::from([(params[0].0.clone(), parameter.clone())]);
+                            checker
+                                .expr_type(value, &facts, &types)
+                                .is_some_and(|typ| typ == Typ::Void)
+                        }
+                    }
+                    _ => false,
+                };
+                if !unit {
+                    return;
+                }
+                if let Some(Stmt::Return(Some(value))) = body.pop() {
+                    body.push(Stmt::Expr(value));
+                }
+                // One underscore per earlier visitor keeps every name distinct.
+                let mut name = String::from("#rust-visitor:");
+                for _ in 0..next {
+                    name.push('_');
+                }
+                next += 1;
+                names.insert(name.clone());
+                params[0].1 = parameter.clone();
+                body.insert(
+                    0,
+                    Stmt::Expr(Expr::Unary {
+                        op: rust_callables::declaration(signature),
+                        expr: Box::new(Expr::UnitLit),
+                    }),
+                );
+                items.push(Decl::Function {
+                    name: name.clone(),
+                    params: std::mem::take(params),
+                    ret: Typ::Void,
+                    body: std::mem::take(body),
+                    type_params: vec![],
+                });
+                args[0] = Expr::Ident(name);
             }
-            next += 1;
-            names.insert(name.clone());
-            params[0].1 = parameter.clone();
-            body.insert(
-                0,
-                Stmt::Expr(Expr::Unary {
-                    op: rust_callables::declaration(signature),
-                    expr: Box::new(Expr::UnitLit),
-                }),
-            );
-            items.push(Decl::Function {
-                name: name.clone(),
-                params: std::mem::take(params),
-                ret: Typ::Void,
-                body: std::mem::take(body),
-                type_params: vec![],
-            });
-            args[0] = Expr::Ident(name);
-        }
-    });
+        });
+    }
     module.decls.extend(items);
 }
 

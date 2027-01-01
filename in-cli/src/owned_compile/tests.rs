@@ -450,6 +450,32 @@ fn rust_box_borrow_deref_coerces_at_visitor_calls() {
 }
 
 #[test]
+fn rust_expression_body_visitors_get_a_function_identity() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Node{value:i64}
+               fn add(node:&mut Node){node.value+=2;}
+               fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut n=Node{value:40};walk(&mut n,&mut |x|add(x));n.value}"#,
+        ),
+        (
+            true,
+            r#"struct Node{value:i64}
+               fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut n=Node{value:40};walk(&mut n,&mut |x|x.value+=2);n.value}"#,
+        ),
+        (
+            false,
+            r#"struct Node{value:i64}
+               fn size(node:&mut Node)->i64{node.value+2}
+               fn walk(node:&mut Node,f:&mut impl FnMut(&mut Node)){f(node);}
+               fn main()->i64{let mut n=Node{value:40};walk(&mut n,&mut |x|size(x));n.value}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_text_scrutinees_borrow_string_receivers() {
     check_rust_execution_cases(&[
         (
