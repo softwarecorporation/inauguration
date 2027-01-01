@@ -123,6 +123,28 @@ pub(super) fn resolve(
     )
 }
 
+/// Whether a qualified path's owner is a type the program declares as other
+/// than an enum: a struct, a union or a trait.
+fn declared_struct_owner(frame: &Frame, owner: &syn::Path) -> bool {
+    let Some(ident) = owner.get_ident() else {
+        return false;
+    };
+    (0..=frame.locals.len()).rev().any(|index| {
+        let scope = if index == 0 {
+            frame.catalog.modules.get(&frame.module).map(Rc::as_ref)
+        } else {
+            Some(frame.locals[index - 1].as_ref())
+        };
+        scope.is_some_and(|scope| {
+            matches!(
+                scope.bindings.get(&ident.to_string()),
+                Some(Binding::Visible(binding, _))
+                    if matches!(binding.as_ref(), Binding::Nominal(_))
+            ) && !scope.enums.contains_key(&ident.to_string())
+        })
+    })
+}
+
 fn lookup(
     path: &syn::Path,
     frame: &Frame,
@@ -162,11 +184,13 @@ fn lookup(
                 usage,
             );
         }
-        if matches!(usage, VariantUse::ValuePattern) {
-            // A qualified path names a variant or a constant. Anything
-            // else, such as an associated constant, which this catalog
-            // does not hold, must not become a binder that matches every
-            // scrutinee.
+        // A qualified path names a variant or a constant. When its owner is
+        // a type the program declares other than an enum, the member is
+        // usually an associated constant, which this catalog does not hold.
+        // The path must not fall through to a binding that matches every
+        // scrutinee. An enum's variants and any other owner keep the earlier
+        // treatment, which lowers them elsewhere.
+        if matches!(usage, VariantUse::ValuePattern) && declared_struct_owner(frame, &owner) {
             return Err(unsupported("unresolved qualified value pattern"));
         }
         return Ok(None);
