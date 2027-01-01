@@ -4081,6 +4081,22 @@ fn rust_literals_take_ownership_of_a_consuming_value() {
             "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s]; s.len() as i64 }",
             "s",
         ),
+        // Each element takes the value as it is read, so the second element
+        // reads a moved value.
+        (
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s, s]; 42 }",
+            "s",
+        ),
+        (
+            "struct Row { n: i64 }
+             fn main() -> i64 { let row = Row { n: 7 }; let a = [row, row]; 42 }",
+            "row",
+        ),
+        (
+            "fn take(v: [String; 2]) -> i64 { 1 }
+             fn main() -> i64 { let s = String::from(\"ab\"); take([s, s]) + 41 }",
+            "s",
+        ),
     ] {
         check_rust_refusal(
             source,
@@ -4088,6 +4104,22 @@ fn rust_literals_take_ownership_of_a_consuming_value() {
             false,
         );
     }
+    // An array repeat copies its element, so rustc requires Copy.
+    check_rust_refusal(
+        "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s; 3]; 42 }",
+        "array repeat requires a Copy element `s` in `main`",
+        false,
+    );
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s]; a[0].len() as i64 + 40 }",
+        ),
+        (
+            true,
+            "fn main() -> i64 { let a = [7i64; 3]; a[0] + a[2] + 28 }",
+        ),
+    ]);
     check_rust_execution_cases(&[(
         true,
         "struct Row { n: i64 } struct Outer { inner: Row }

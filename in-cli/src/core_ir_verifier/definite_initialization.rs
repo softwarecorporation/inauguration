@@ -981,6 +981,7 @@ fn expression_result(
         }
         _ => {
             let mut result = Ok(true);
+            let elements = literal_elements(value);
             crate::core_ir::for_each_expr_child(value, &mut |child| {
                 if matches!(result, Ok(true)) {
                     result = expression(
@@ -991,19 +992,37 @@ fn expression_result(
                         loop_control.as_deref_mut(),
                         memo,
                     );
+                    // An element of a tuple or an array literal takes ownership
+                    // of a consuming value as soon as it is read, as a field of
+                    // a record does, so `[s, s]` moves `s` twice.
+                    if matches!(result, Ok(true))
+                        && state.moving_calls.is_some()
+                        && let Some(items) = elements
+                        && items.iter().any(|item| std::ptr::eq(item, child))
+                    {
+                        state.transfer(None, None, child, false, context.facts);
+                    }
                 }
             });
             if !result? {
                 return Ok(false);
             }
-            // An element of a tuple or an array literal takes ownership of a
-            // consuming value, as a field of a record does.
+            // An array repeat copies its element, so rustc requires Copy.
             if state.moving_calls.is_some()
-                && let Some(items) = literal_elements(value)
+                && let Expr::Call { callee, args } = value
+                && let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::ARRAY_REPEAT
+                && let [element, _] = args.as_slice()
+                && expr_type(element, context.facts, &state.types)
+                    .is_some_and(|typ| consumes_value(&typ, context.facts))
             {
-                for item in items {
-                    state.transfer(None, None, item, false, context.facts);
-                }
+                let place = match element.as_ref() {
+                    Expr::Ident(name) => format!(" `{name}`"),
+                    _ => String::new(),
+                };
+                return Err(format!(
+                    "array repeat requires a Copy element{place} in `{owner}`"
+                ));
             }
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
