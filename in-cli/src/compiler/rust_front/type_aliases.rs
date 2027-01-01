@@ -726,6 +726,22 @@ impl Frame {
         path.push(name.to_owned());
         Some(path)
     }
+    /// The declaration path of an item that is lowered while its own generic
+    /// parameters are in scope. A parameter scope names no block, so the path
+    /// skips such scopes and names the block or module the item is declared in.
+    pub(super) fn item_declaration_path(&self, name: &str) -> Vec<String> {
+        let mut path = self.module.clone();
+        if let Some(block) = self
+            .locals
+            .iter()
+            .rev()
+            .find_map(|scope| scope.declaration_block)
+        {
+            path.push(format!("#block-{block}"));
+        }
+        path.push(name.to_owned());
+        path
+    }
     // None means this path could be a reexport of the standard trait.
     pub(super) fn standard_trait(
         &self,

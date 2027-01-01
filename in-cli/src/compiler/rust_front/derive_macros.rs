@@ -921,11 +921,9 @@ fn asks_for_copy(
     probe.attrs = attrs.to_vec();
     probe.generics = generics.clone();
     let declared = type_aliases::current()
-        .and_then(|frame| frame.declaration_path(&item.to_string()))
-        .map(|path| path.join("::"));
-    enum_copy(&probe, file).is_some()
-        || may_derive(attrs, "Copy")
-        || declared.is_some_and(|owner| type_aliases::has_copy_impl(&owner))
+        .map(|frame| frame.item_declaration_path(&item.to_string()))
+        .is_some_and(|path| type_aliases::has_copy_impl(&path.join("::")));
+    enum_copy(&probe, file).is_some() || may_derive(attrs, "Copy") || declared
 }
 
 /// A struct that derives or implements Copy reads as a copy. Carry the proof
@@ -2881,5 +2879,62 @@ mod tests {
             );
             assert!(readme.contains(owned.supports), "{}", owned.path);
         }
+    }
+
+    #[test]
+    fn a_copy_impl_for_a_record_with_a_lifetime_reaches_the_marker_list() {
+        let source = "struct Holder<'a> { r: &'a i64 }
+            impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+            impl<'a> Copy for Holder<'a> {}
+            fn main() {}";
+        let file: syn::File = syn::parse_file(source).unwrap();
+        let record = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Struct(item) => Some(item),
+                _ => None,
+            })
+            .unwrap();
+        let implementation = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Impl(item)
+                    if item
+                        .trait_
+                        .as_ref()
+                        .is_some_and(|(_, path, _)| path.is_ident("Copy")) =>
+                {
+                    Some(item)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let frame = type_aliases::Frame::root(type_aliases::Catalog::new(&file));
+        // Inside the impl's own parameters, the owner query resolves the self
+        // type and names the record that declared it.
+        let owner = {
+            let _parameters = frame.generics(&implementation.generics).enter();
+            let Typ::Named(signature) =
+                type_aliases::copy_pattern(&implementation.self_ty).unwrap()
+            else {
+                panic!("the self type of the Copy impl did not resolve");
+            };
+            CopyOwner::from_signature(&signature).expect("the self type names a record")
+        };
+        assert_eq!(owner.identity, "Holder");
+        assert_eq!(owner.arguments, [Typ::Generic("'a".into())]);
+        // The declaration check lists that record, and the marker reads the list
+        // under the path it computes inside the record's own parameters.
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        assert!(type_aliases::has_copy_impl("Holder"));
+        let _parameters = frame.generics(&record.generics).enter();
+        let path = type_aliases::current()
+            .unwrap()
+            .item_declaration_path("Holder")
+            .join("::");
+        assert_eq!(path, "Holder");
+        assert!(type_aliases::has_copy_impl(&path));
     }
 }
