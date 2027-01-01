@@ -5664,22 +5664,57 @@ fn a_stored_string_literal_is_not_saved_as_a_temporary() {
     // A string literal already names static storage. Saving it as a
     // temporary would turn it into an owned String that a borrowed slot
     // refuses, whether it is stored, passed by a borrow, or read in a method.
-    check_rust_execution_cases(&[
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let cases: &[(&str, i32)] = &[
         (
-            true,
             r#"fn main()->i64{let mut v:Vec<&'static str>=vec!["a","b"];v[0]="xx";v[0].len() as i64+40}"#,
+            42,
         ),
         (
-            true,
             r#"fn pick(r:&str,p:&str)->usize{if r.contains(p){p.len()}else{r.len()}}
                fn main()->i64{pick(" abc ".trim(),&"b") as i64+40}"#,
+            41,
         ),
         (
-            true,
             r#"struct Row{v:i64} impl Row{fn pick(&self,t:&str,p:&'static str)->&'static str{if t.contains(p){p}else{""}}}
                fn main()->i64{(Row{v:1}).pick(" abc ".trim(),"b").len() as i64+41}"#,
+            42,
         ),
-    ]);
+    ];
+    for &(source, expected) in cases {
+        let path = temp_path("execution.rs");
+        fs::write(&path, source).unwrap();
+        for target in [CompileTarget::Jit, CompileTarget::Native] {
+            let out = temp_path("execution-native");
+            let report = compile_owned(&default_request(
+                path.clone(),
+                target,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                report.success && report.execution_started,
+                "{source}: {report:?}"
+            );
+            if target == CompileTarget::Jit {
+                assert_eq!(
+                    report.eval_result,
+                    Some(EvalValue::Int(i64::from(expected))),
+                    "{source}"
+                );
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(expected),
+                    "{source}"
+                );
+                fs::remove_file(out).unwrap();
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]
