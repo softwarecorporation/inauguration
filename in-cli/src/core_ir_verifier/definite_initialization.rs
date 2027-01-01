@@ -96,6 +96,21 @@ fn mutable_record(typ: &Typ) -> bool {
         .is_some_and(|r| r.mutable && matches!(r.referent, Typ::Named(_))))
 }
 
+// A view is a reference, or an option or a tuple that holds one.
+fn holds_view(typ: &Typ) -> bool {
+    let Typ::Named(name) = typ else {
+        return false;
+    };
+    if rust_references::decode(name).is_some() {
+        return true;
+    }
+    if let Some(payload) = rust_options::payload(name) {
+        return holds_view(&payload);
+    }
+    crate::core_ir::tuples::fields(name)
+        .is_some_and(|fields| fields.iter().any(|(_, field)| holds_view(field)))
+}
+
 fn mutates_place(name: &str) -> bool {
     matches!(
         name,
@@ -1449,10 +1464,21 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
                     .is_some_and(|typ| consumes_value(&typ, &facts)),
                 _ => false,
             });
+        // A binding of a view records a loan, so a later write to its owner
+        // needs this proof even when nothing else in the function moves.
+        let may_view = body.iter().any(|stmt| match stmt {
+            Stmt::Let(_, Some(typ), _) => holds_view(typ),
+            Stmt::Let(_, None, value) | Stmt::Assign(_, value) => {
+                matches!(value, Expr::Unary { op, .. } if rust_references::value_kind(op).is_some())
+                    || expr_type(value, &facts, &HashMap::new()).is_some_and(|typ| holds_view(&typ))
+            }
+            _ => false,
+        });
         if body_has_declaration(body) {
             declarations.push(index);
         } else if !may_reborrow
             && !may_own
+            && !may_view
             && !used.iter().any(|name| {
                 name.starts_with("#option-try-")
                     || moving_calls.contains(name.as_str())
