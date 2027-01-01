@@ -802,9 +802,7 @@ fn past_block(body: &str) -> Option<usize> {
 fn past_group(source: &str, at: usize, open: u8, close: u8) -> Option<usize> {
     let (mut depth, mut at) = (0i32, at);
     loop {
-        at += source
-            .get(at..)?
-            .find([open as char, close as char, '/'])?;
+        at += source.get(at..)?.find([open as char, close as char, '/'])?;
         if source[at..].starts_with("//") || source[at..].starts_with("/*") {
             at = past_blank(source, at);
             continue;
