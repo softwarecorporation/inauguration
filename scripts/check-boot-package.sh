@@ -364,8 +364,8 @@ def records(offset, count):
 assert sorted(records(exports, ne)) == [(b'kernel-entry', 0)], ne
 (name, site), = records(imports, ni)
 assert name == b'host_hook', (name, ni)
-# The stub pushes a register, calls the provider and returns. The loader writes the displacement of the call.
-assert image[63+site:71+site] == b'\x55\xe8\0\0\0\0\x5d\xc3', site
+# The stub pushes the register of the frame, sets its frame, calls the provider and returns. The loader writes the displacement of the call.
+assert image[60+site:71+site] == b'\x55\x48\x89\xe5\xe8\0\0\0\0\x5d\xc3', site
 # Play the loader: a provider that answers its argument and 23 follows the
 # image, which starts at the base of the library.
 provider = entry - 64 + len(image)
