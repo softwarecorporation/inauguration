@@ -12843,7 +12843,7 @@ int main() { return combine(0,0,0,0,0,0,0,0,4,helper(0,0,0,0,0,0,0,0,99)); }
 
 #[test]
 fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
-    if !native_backend::native_subset_host_available() {
+    if !super::jit::host_supports_jit() {
         return;
     }
     let params = (0..32)
