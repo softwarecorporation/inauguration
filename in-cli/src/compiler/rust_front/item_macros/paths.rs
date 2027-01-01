@@ -1,8 +1,9 @@
 //! Macro paths are module-wide. Textual macro_rules bindings start at their
 //! declaration, but an import of the same definition is not a second candidate.
 use super::super::imports::{glob_sources, import_leaves};
-use super::super::type_aliases::{Extent, visibility_extent};
+use super::super::type_aliases::{Extent, enabled_by_default, visibility_extent};
 use super::{Definition, Presence, Scope, attrs_presence, item_presence, rules};
+use quote::ToTokens;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -23,15 +24,27 @@ pub(super) fn insert(imports: &mut Imports, name: String, candidate: Imported) -
         imports.insert(name, candidate);
         return true;
     };
-    let rank = |i: &Imported| (i.conditions.is_empty(), !i.glob);
-    if rank(&candidate) > rank(previous) {
+    // Prefer the default configuration without stripping cfg from the expansion.
+    let rank = |i: &Imported| {
+        (
+            enabled_by_default(&i.conditions),
+            !i.glob,
+            i.conditions.is_empty(),
+        )
+    };
+    let priority = rank(&candidate).cmp(&rank(previous));
+    if priority.is_gt() {
         *previous = candidate;
         return true;
     }
-    if rank(&candidate) != rank(previous)
-        || previous.problem.is_some()
-        || !previous.conditions.is_empty()
-    {
+    fn guards(import: &Imported) -> impl Iterator<Item = String> + '_ {
+        import
+            .conditions
+            .iter()
+            .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+            .map(|attr| attr.to_token_stream().to_string())
+    }
+    if priority.is_lt() || previous.problem.is_some() || !guards(previous).eq(guards(&candidate)) {
         return false;
     }
     previous.problem = candidate.problem.or_else(|| {

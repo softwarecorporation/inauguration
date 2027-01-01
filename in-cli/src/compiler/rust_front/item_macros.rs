@@ -752,7 +752,9 @@ impl VisitMut for BlockImpls<'_> {
                         qualified.as_ref()
                     };
                     let textual = if bare { scope.get(name) } else { None };
-                    if let Some(binding) = imported.filter(|i| i.conditions.is_empty()) {
+                    if let Some(binding) =
+                        imported.filter(|i| textual.is_none() || i.conditions.is_empty())
+                    {
                         if let Some(problem) = binding.problem {
                             *self.error = Some(format!("{problem} `{name}`"));
                             return;

@@ -87,6 +87,9 @@ pub(super) fn meta_arguments(list: &syn::MetaList) -> Option<Vec<syn::Meta>> {
         .map(|values| values.into_iter().collect())
 }
 pub(super) fn cfg_predicate(meta: &syn::Meta) -> Presence {
+    predicate_with_unknown(meta, Presence::Conditional)
+}
+fn predicate_with_unknown(meta: &syn::Meta, unknown: Presence) -> Presence {
     // The Rust frontend compiles ordinary source, not a test harness or rustdoc.
     // This is the source compilation mode, independent of this compiler's own
     // cfg(test), which is enabled when running its regression suite.
@@ -108,7 +111,7 @@ pub(super) fn cfg_predicate(meta: &syn::Meta) -> Presence {
             {
                 Some(features) if features.contains(&feature.value()) => Presence::Active,
                 Some(_) => Presence::Inactive,
-                None => Presence::Conditional,
+                None => unknown,
             }
         });
     }
@@ -135,29 +138,29 @@ pub(super) fn cfg_predicate(meta: &syn::Meta) -> Presence {
                 {
                     Some(target) if target.contains(&predicate) => Presence::Active,
                     Some(_) => Presence::Inactive,
-                    None => Presence::Conditional,
+                    None => unknown,
                 }
             });
         }
     }
     let syn::Meta::List(list) = meta else {
-        return Presence::Conditional;
+        return unknown;
     };
     let Some(arguments) = meta_arguments(list) else {
         return Presence::Conditional;
     };
     if list.path.is_ident("all") {
         arguments.iter().fold(Presence::Active, |value, argument| {
-            value.and(cfg_predicate(argument))
+            value.and(predicate_with_unknown(argument, unknown))
         })
     } else if list.path.is_ident("any") {
         arguments
             .iter()
             .fold(Presence::Inactive, |value, argument| {
-                value.or(cfg_predicate(argument))
+                value.or(predicate_with_unknown(argument, unknown))
             })
     } else if list.path.is_ident("not") && arguments.len() == 1 {
-        match cfg_predicate(&arguments[0]) {
+        match predicate_with_unknown(&arguments[0], unknown) {
             Presence::Active => Presence::Inactive,
             Presence::Inactive => Presence::Active,
             Presence::Conditional => Presence::Conditional,
@@ -166,7 +169,7 @@ pub(super) fn cfg_predicate(meta: &syn::Meta) -> Presence {
         Presence::Conditional
     }
 }
-fn meta_presence(meta: &syn::Meta) -> Presence {
+fn meta_presence(meta: &syn::Meta, unknown: Presence) -> Presence {
     let syn::Meta::List(list) = meta else {
         return if meta.path().is_ident("cfg") || meta.path().is_ident("cfg_attr") {
             Presence::Conditional
@@ -178,7 +181,7 @@ fn meta_presence(meta: &syn::Meta) -> Presence {
         return meta_arguments(list)
             .filter(|arguments| arguments.len() == 1)
             .map_or(Presence::Conditional, |arguments| {
-                cfg_predicate(&arguments[0])
+                predicate_with_unknown(&arguments[0], unknown)
             });
     }
     if !list.path.is_ident("cfg_attr") {
@@ -188,9 +191,9 @@ fn meta_presence(meta: &syn::Meta) -> Presence {
         return Presence::Conditional;
     };
     let applied = arguments[1..].iter().fold(Presence::Active, |value, meta| {
-        value.and(meta_presence(meta))
+        value.and(meta_presence(meta, unknown))
     });
-    match cfg_predicate(&arguments[0]) {
+    match predicate_with_unknown(&arguments[0], unknown) {
         Presence::Active => applied,
         Presence::Inactive => Presence::Active,
         Presence::Conditional if applied == Presence::Active => Presence::Active,
@@ -220,8 +223,13 @@ pub(super) fn item_presence(item: &syn::Item) -> Presence {
 }
 pub(super) fn attrs_presence(attrs: &[syn::Attribute]) -> Presence {
     attrs.iter().fold(Presence::Active, |value, attr| {
-        value.and(meta_presence(&attr.meta))
+        value.and(meta_presence(&attr.meta, Presence::Conditional))
     })
+}
+pub(super) fn enabled_by_default(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .all(|attr| meta_presence(&attr.meta, Presence::Inactive) == Presence::Active)
 }
 fn generic_presence(parameter: &syn::GenericParam) -> Presence {
     let attrs = match parameter {

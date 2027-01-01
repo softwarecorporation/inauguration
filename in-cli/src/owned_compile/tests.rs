@@ -803,6 +803,44 @@ fn rust_copy_followup_conditional_import_does_not_force_ambiguity() {
 }
 
 #[test]
+fn rust_copy_followup_default_macro_import_order() {
+    let header = format!(
+        "struct S; impl Copy for S {{}} {CLONE_Q_MODULE}
+        mod a {{ {CLONE_S} pub(crate) use clone_s; }} fn main() -> i64 {{ 42 }}"
+    );
+    let explicit = "#[cfg(not(flag))] use a::clone_s;";
+    for other in ["use defs::*;", "#[cfg(flag)] use defs::clone_s;"] {
+        for imports in [format!("{explicit} {other}"), format!("{other} {explicit}")] {
+            check_rust_execution_cases(&[
+                (
+                    true,
+                    &format!("{header} fn f() {{ {imports} clone_s!(); }}"),
+                ),
+                (
+                    true,
+                    &format!("{header} {imports} fn f() {{ clone_s!(); }}"),
+                ),
+            ]);
+        }
+    }
+}
+
+#[test]
+fn rust_copy_followup_same_condition_macro_conflicts() {
+    for (leaf, diagnostic) in [
+        ("clone_s", "duplicate source macro import `clone_s`"),
+        ("*", "ambiguous source macro `clone_s`"),
+    ] {
+        for (first, second) in [("a", "defs"), ("defs", "a")] {
+            check_rust_refusal(&format!("struct S; impl Copy for S {{}} {CLONE_Q_MODULE}
+                mod a {{ {CLONE_S} pub(crate) use clone_s; }}
+                fn f() {{ #[cfg(not(flag))] use {first}::{leaf}; #[cfg(not(flag))] use {second}::{leaf}; clone_s!(); }}
+                fn main() -> i64 {{ 42 }}"), diagnostic, true);
+        }
+    }
+}
+
+#[test]
 fn rust_copy_followup_conflicting_imports() {
     for (imports, diagnostic) in [
         ("use a::*; use b::*;", "ambiguous source macro `clone_s`"),
