@@ -1033,11 +1033,18 @@ fn a_static_is_not_a_pattern_constant() {
         r#"fn key()->&'static str{"x"} fn main()->i64 { match "other" { key => 42, _ => 0 } }"#,
     )]);
     // It may not shadow a static. rustc rejects that with E0530; as a binder
-    // the arm would be chosen for the wrong reason.
-    check_rust_execution_cases(&[(
-        false,
-        r#"static KEY:&str="x"; fn main()->i64 { match "other" { KEY => 42, _ => 0 } }"#,
-    )]);
+    // the arm would be chosen for the wrong reason. A static reached through
+    // its module is a qualified path, and was taken as a binding as well.
+    check_rust_execution_cases(&[
+        (
+            false,
+            r#"static KEY:&str="x"; fn main()->i64 { match "other" { KEY => 42, _ => 0 } }"#,
+        ),
+        (
+            false,
+            r#"mod m{pub static KEY:&str="x";} fn main()->i64 { match "other" { m::KEY => 42, _ => 0 } }"#,
+        ),
+    ]);
     // A constant of text is compared with the scrutinee.
     check_rust_execution_cases(&[(
         true,
