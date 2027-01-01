@@ -47,6 +47,30 @@ Packages have two distinct ways to use external code:
 - For [Rust crate dependencies](docs/in-language.md#rust-crates-in-native-packages), Cargo builds a static library and `in build` links it through C-compatible exports. This requires Cargo and a system linker. It does not extend the Rust frontend or work through `in execute`.
 - For [npm dependencies](docs/languages.md#npm-packages), Inauguration compiles supported JavaScript functions from the package entry file without Node.js. Packages with a declared adapter keep that adapter.
 
+## Local C headers
+
+`import "./graphics.h";` in an `.in` file reads external C prototypes relative
+to that file. Link the generated native object with the C implementation.
+For example, this header lets `.in` call `pixel_index(current_surface(), 7, 3)`
+without knowing the layout of `Surface`:
+
+```c
+typedef struct Surface Surface;
+const Surface *current_surface(void);
+long pixel_index(const Surface *, long x, long y);
+```
+
+Use one fixed-arity prototype per declaration, the default C calling convention
+and the actual linker symbol. Use `(void)` for no arguments. On LP64 targets,
+`long`, `unsigned long`, `size_t`, `ssize_t` and opaque data pointers cross as
+integer words. Windows targets reject scalar `long` and `unsigned long` because
+they are 32-bit there. Pointers to those types still pass as addresses.
+Pointer parameters can be named or unnamed. A function can also
+return `void`. The importer skips `#pragma once` and `#include` without loading
+other headers. It does not expand macros or resolve typedefs. Local definitions
+of `size_t` or `ssize_t`, attributes, assembly labels, variadics, callbacks,
+floating-point scalars and structs passed by value are unsupported.
+
 ## Freestanding targets
 
 Code that runs without a host operating system needs a target-specific entry point and memory layout. Use `in compile` with an explicit target triple and linkage to produce a linkable object, or select boot output for a supported target. The caller supplies any required runtime services. See [native output formats](docs/native-backend.md) and [the Thumbv8-M guide](docs/freestanding-thumbv8m.md).

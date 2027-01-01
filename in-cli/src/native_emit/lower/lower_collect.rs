@@ -39,6 +39,7 @@ pub(crate) fn collect_functions(
                 ret: canonical_type(ret),
                 body: body.clone(),
                 may_throw: false,
+                indirect_params: Vec::new(),
                 float_params: signatures
                     .get(name)
                     .map_or_else(Vec::new, |(widths, _)| widths.clone()),

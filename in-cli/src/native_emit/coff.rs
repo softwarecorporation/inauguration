@@ -21,6 +21,9 @@ const PE_OFFSET: u32 = 0x80;
 
 pub const COFF_WINDOWS_TRIPLE: &str = "x86_64-pc-windows-msvc";
 
+mod archive;
+pub(super) use archive::static_archive;
+
 pub struct CoffDll {
     pub code: Vec<u8>,
     pub entry_offset: u32,

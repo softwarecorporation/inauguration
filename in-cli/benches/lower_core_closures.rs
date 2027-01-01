@@ -48,6 +48,7 @@ fn generate_module_with_closures() -> UnifiedModule {
             module: Some("test".to_string()),
         },
         regions: vec![],
+        interrupt_fns: Default::default(),
         decls: vec![func],
     }
 }

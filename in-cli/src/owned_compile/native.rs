@@ -534,6 +534,7 @@ mod tests {
         let module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".to_string(),
                 params: vec![],

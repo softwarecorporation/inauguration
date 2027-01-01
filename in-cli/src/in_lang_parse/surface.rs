@@ -1,4 +1,5 @@
 use super::decl::parse_extern_fn_block;
+use super::lexer::{normalize_human_in_source, split_top_level_items};
 use super::types::parse_fn_header;
 use super::util::*;
 use crate::core_ir::{Decl, Typ};
@@ -356,7 +357,7 @@ pub(crate) fn parallel_tasks_from_content(content: &str, region: usize) -> Vec<I
 }
 
 pub fn parse_in_surface_info(source: &str) -> Result<InSurfaceInfo, String> {
-    let items = super::lexer::split_top_level_items(source)?;
+    let items = split_top_level_items(&normalize_human_in_source(source))?;
     parse_in_surface_info_with_items(&items)
 }
 

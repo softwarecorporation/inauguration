@@ -554,6 +554,56 @@ fn in_soft_f32_bits(x: Int) -> Int {
     return sign | ((e2 - 896) << 23) | ((value >> 29) & 8388607);
 }
 
+fn in_soft_sqrt_f32(x: Int) -> Int {
+    let bits: Int = in_soft_f32_bits(x);
+    let mag: Int = bits & 0x7FFFFFFF;
+    if mag == 0 || bits == 0x7F800000 {
+        return in_soft_from_f32_bits(bits);
+    }
+    if mag > 0x7F800000 {
+        return in_soft_from_f32_bits(bits | 0x400000);
+    }
+    if bits != mag {
+        return in_soft_from_f32_bits(0x7FC00000);
+    }
+
+    let e: Int = (bits >> 23) - 127;
+    let m: Int = bits & 0x7FFFFF;
+    if e == -127 {
+        e = -126;
+        while m < 0x800000 {
+            m = m << 1;
+            e = e - 1;
+        }
+    } else {
+        m = m | 0x800000;
+    }
+    if (e & 1) != 0 {
+        m = m << 1;
+        e = e - 1;
+    }
+
+    // Restoring square root, starting at the highest power of four in 48 bits.
+    let rem: Int = m << 23;
+    let root: Int = 0;
+    let bit: Int = 1 << 46;
+    while bit != 0 {
+        let trial: Int = root + bit;
+        root = root >> 1;
+        if rem >= trial {
+            rem = rem - trial;
+            root = root + bit;
+        }
+        bit = bit >> 2;
+    }
+    // (root + 1/2)^2 - root^2 = root + 1/4, so no integer remainder ties.
+    if rem > root {
+        root = root + 1;
+    }
+    // Add the implicit one into the exponent so a rounding carry propagates.
+    return in_soft_from_f32_bits((((e + 252) >> 1) << 23) + root);
+}
+
 // The 64-bit float with the 32 bits of a float.
 fn in_soft_from_f32_bits(u: Int) -> Int {
     let sign: Int = (u & -2147483648) << 32;

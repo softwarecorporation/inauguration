@@ -43,6 +43,7 @@ pub struct BackendOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum BackendKind {
     AArch64MachO,
+    X86_64MachO,
     AArch64Elf,
     X86_64Elf,
     Arm32Elf,
@@ -55,6 +56,7 @@ pub enum BackendKind {
 impl BackendKind {
     pub const ALL: &'static [BackendKind] = &[
         BackendKind::AArch64MachO,
+        BackendKind::X86_64MachO,
         BackendKind::AArch64Elf,
         BackendKind::X86_64Elf,
         BackendKind::Arm32Elf,
@@ -67,6 +69,7 @@ impl BackendKind {
     pub fn description(&self) -> &'static str {
         match self {
             BackendKind::AArch64MachO => "AArch64 Mach-O (Apple silicon)",
+            BackendKind::X86_64MachO => "x86_64 Mach-O (static libraries)",
             BackendKind::AArch64Elf => "AArch64 ELF (Linux, freestanding)",
             BackendKind::X86_64Elf => "x86_64 ELF (Linux, freestanding)",
             BackendKind::Arm32Elf => "ARMv7 ELF (Linux)",
@@ -78,15 +81,29 @@ impl BackendKind {
     }
 }
 
+fn static_only(triple: &str) -> bool {
+    crate::target::android_static_target(triple)
+        || crate::target::apple_target(triple)
+            .is_some_and(|target| target != crate::target::AppleTarget::MacOS)
+}
+
 /// Select the [`BackendKind`] for a [`ComponentSpec`].
 pub fn select_backend(spec: &ComponentSpec) -> Result<BackendKind, BackendError> {
     let triple = spec.target.to_lowercase();
     let kind = spec.artifact_kind;
 
+    if (triple.contains("-android") && !crate::target::android_static_target(&spec.target))
+        || (kind != ArtifactKind::StaticLibrary && static_only(&triple))
+    {
+        return Err(BackendError::UnsupportedTarget(triple, kind));
+    }
+
     match spec.object_format() {
         "mach-o" => {
             if triple.contains("aarch64") || triple.contains("arm64") {
                 Ok(BackendKind::AArch64MachO)
+            } else if crate::target::apple_target(&triple).is_some_and(|target| target.is_intel()) {
+                Ok(BackendKind::X86_64MachO)
             } else {
                 Err(BackendError::UnsupportedTarget(triple, kind))
             }
@@ -119,7 +136,10 @@ pub fn select_backend(spec: &ComponentSpec) -> Result<BackendKind, BackendError>
 /// Map a [`BackendKind`] to its default output file extension.
 pub fn backend_extension(kind: BackendKind, is_dylib: bool, is_staticlib: bool) -> &'static str {
     match kind {
-        BackendKind::AArch64MachO | BackendKind::X86_64Coff | BackendKind::AArch64Coff => {
+        BackendKind::AArch64MachO
+        | BackendKind::X86_64MachO
+        | BackendKind::X86_64Coff
+        | BackendKind::AArch64Coff => {
             if is_dylib {
                 "dylib"
             } else if is_staticlib {
@@ -156,10 +176,15 @@ pub struct BackendCapabilities {
 }
 
 pub fn backend_capabilities(triple: &str) -> BackendCapabilities {
+    let static_only = static_only(triple);
     let spec = ComponentSpec {
         name: "query".into(),
         target: triple.to_string(),
-        artifact_kind: ArtifactKind::Executable,
+        artifact_kind: if static_only {
+            ArtifactKind::StaticLibrary
+        } else {
+            ArtifactKind::Executable
+        },
         deterministic: false,
         checkpoint: String::new(),
         optimization_level: super::metadata::OptimizationLevel::Default,
@@ -175,8 +200,8 @@ pub fn backend_capabilities(triple: &str) -> BackendCapabilities {
         Ok(kind) => BackendCapabilities {
             kind,
             object_format,
-            supports_executable: true,
-            supports_shared_library: kind != BackendKind::RawBinary,
+            supports_executable: !static_only,
+            supports_shared_library: !static_only && kind != BackendKind::RawBinary,
             supports_static_library: kind != BackendKind::Wasm32 && kind != BackendKind::RawBinary,
             supports_wasm_module: kind == BackendKind::Wasm32,
             supports_raw_binary: kind == BackendKind::RawBinary,
@@ -231,9 +256,56 @@ mod tests {
     }
 
     #[test]
-    fn selects_macho_for_apple_silicon() {
+    fn android_only_selects_the_two_static_elf_targets() {
+        for (target, backend) in [
+            ("aarch64-linux-android", BackendKind::AArch64Elf),
+            ("x86_64-linux-android", BackendKind::X86_64Elf),
+        ] {
+            let caps = backend_capabilities(target);
+            assert_eq!(caps.kind, backend);
+            assert!(caps.implemented && caps.supports_static_library);
+            assert!(!caps.supports_executable && !caps.supports_shared_library);
+            assert!(select_backend(&spec(target, Executable)).is_err());
+            let registered = crate::target::target_spec_by_name(target).unwrap();
+            assert!(registered.implemented);
+            assert_eq!(registered.artifact_kind, "elf-relocatable-object");
+        }
+        for other in [
+            "arm64-linux-android",
+            "armv7-linux-androideabi",
+            "x86_64-linux-android24",
+        ] {
+            assert!(select_backend(&spec(other, StaticLibrary)).is_err());
+        }
+    }
+
+    #[test]
+    fn selects_macho_for_apple_targets() {
         let kind = select_backend(&spec("aarch64-apple-darwin", Executable)).unwrap();
         assert_eq!(kind, BackendKind::AArch64MachO);
+        let mac = backend_capabilities("aarch64-apple-darwin");
+        assert!(mac.implemented && mac.supports_static_library);
+        assert!(mac.supports_executable && mac.supports_shared_library);
+        for triple in [
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "aarch64-apple-ios-macabi",
+            "x86_64-apple-darwin",
+            "x86_64-apple-ios",
+            "x86_64-apple-ios-macabi",
+        ] {
+            let caps = backend_capabilities(triple);
+            let expected = if triple.starts_with("x86_64") {
+                BackendKind::X86_64MachO
+            } else {
+                BackendKind::AArch64MachO
+            };
+            assert_eq!(caps.kind, expected);
+            assert!(caps.implemented && caps.supports_static_library);
+            assert!(!caps.supports_executable && !caps.supports_shared_library);
+            assert!(select_backend(&spec(triple, Executable)).is_err());
+            assert!(select_backend(&spec(triple, SharedLibrary)).is_err());
+        }
     }
 
     #[test]

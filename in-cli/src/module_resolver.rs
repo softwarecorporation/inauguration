@@ -9,6 +9,7 @@ const MAX_DEPTH: usize = 16;
 #[derive(Debug, Clone)]
 pub struct ModuleResolver {
     search_paths: Vec<PathBuf>,
+    pub(crate) import_options: in_lang_parse::module::ImportOptions,
 }
 
 impl Default for ModuleResolver {
@@ -21,6 +22,7 @@ impl ModuleResolver {
     pub fn new() -> Self {
         Self {
             search_paths: vec![PathBuf::from(".")],
+            import_options: Default::default(),
         }
     }
 
@@ -28,14 +30,14 @@ impl ModuleResolver {
         self.search_paths.push(path);
     }
 
-    /// Resolve `use` imports declared in `source`, returning parsed modules (non-fatal).
+    /// Skip missing `use` imports, but report errors in modules we find.
     pub fn resolve_imports(&self, source: &str) -> Result<Vec<UnifiedModule>, String> {
         let surface = in_lang_parse::parse_in_surface_info(source)
             .map_err(|e| format!("surface info: {e}"))?;
         let mut modules = Vec::new();
         let mut seen = HashSet::new();
         for name in &surface.semantic_imports {
-            self.resolve_recursive(name, &mut modules, &mut seen, 0);
+            self.resolve_recursive(name, &mut modules, &mut seen, 0)?;
         }
         Ok(modules)
     }
@@ -46,61 +48,36 @@ impl ModuleResolver {
         out: &mut Vec<UnifiedModule>,
         seen: &mut HashSet<PathBuf>,
         depth: usize,
-    ) {
+    ) -> Result<(), String> {
         if depth >= MAX_DEPTH {
             if crate::in_lang_parse::lexer::human_in_debug() {
                 eprintln!("[import] warning: max depth ({MAX_DEPTH}) reached for `{name}`");
             }
-            return;
+            return Ok(());
         }
         let Some(path) = self.find_module(name) else {
             if crate::in_lang_parse::lexer::human_in_debug() {
                 eprintln!("[import] warning: module not found: `{name}`");
             }
-            return;
+            return Ok(());
         };
         let key = path.canonicalize().unwrap_or_else(|_| path.clone());
         if !seen.insert(key) {
-            return;
+            return Ok(());
         }
-        let imported = match in_lang_parse::parse_in_library_file(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                if crate::in_lang_parse::lexer::human_in_debug() {
-                    eprintln!("[import] warning: `{name}` ({}): {e}", path.display());
-                }
-                return;
-            }
-        };
+        let imported =
+            in_lang_parse::module::parse_in_file_with_imports(&path, false, self.import_options)
+                .map_err(|e| format!("`{name}` ({}): {e}", path.display()))?;
         // Resolve the imported module's own `use` imports
-        let nested_source = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                if crate::in_lang_parse::lexer::human_in_debug() {
-                    eprintln!(
-                        "[import] warning: cannot read `{name}` ({}): {e}",
-                        path.display()
-                    );
-                }
-                return;
-            }
-        };
-        let nested_surface = match in_lang_parse::parse_in_surface_info(&nested_source) {
-            Ok(s) => s,
-            Err(e) => {
-                if crate::in_lang_parse::lexer::human_in_debug() {
-                    eprintln!(
-                        "[import] warning: surface info for `{name}` ({}): {e}",
-                        path.display()
-                    );
-                }
-                return;
-            }
-        };
+        let nested_source = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read `{name}` ({}): {e}", path.display()))?;
+        let nested_surface = in_lang_parse::parse_in_surface_info(&nested_source)
+            .map_err(|e| format!("surface info for `{name}` ({}): {e}", path.display()))?;
         for nested_name in &nested_surface.semantic_imports {
-            self.resolve_recursive(nested_name, out, seen, depth + 1);
+            self.resolve_recursive(nested_name, out, seen, depth + 1)?;
         }
         out.push(imported);
+        Ok(())
     }
 
     fn find_module(&self, name: &str) -> Option<PathBuf> {
@@ -195,7 +172,7 @@ mod tests {
         fs::write(dir.join("base.in"), "fn base_fn() -> Int { return 1; }\n").unwrap();
         fs::write(
             dir.join("lib.in"),
-            "use base;\nfn lib_fn() -> Int { return base_fn(); }\n",
+            "use base;\nfn lib_fn() -> Int:\n  return base_fn();\n",
         )
         .unwrap();
         fs::write(

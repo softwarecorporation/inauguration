@@ -136,6 +136,13 @@ fn no_inuit_program() -> crate::InError {
 /// hosted interface when it is linked into this program, and otherwise with
 /// Inuit's own program.
 pub(crate) fn cmd_inuit(command: InuitCommand) -> Result<()> {
+    if !cfg!(inuit_required_host)
+        && std::env::var("INUIT_INAUGURATION").as_deref() == Ok("required")
+    {
+        return Err(crate::InError::Message(
+            "INUIT_INAUGURATION=required needs `in` built with --features inuit in required mode; external renderers and unverified hosts are not accepted (see shared/inuit/README.md)".into(),
+        ));
+    }
     let InuitCommand::Render {
         path,
         context,

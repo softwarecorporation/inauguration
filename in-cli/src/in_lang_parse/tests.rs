@@ -768,7 +768,68 @@ fn file_import_merges_local_in_declarations() {
 }
 
 #[test]
-fn file_import_reports_missing_local_in_file() {
+fn parallel_imports_keep_the_interrupt_abi_in_the_root_and_its_dependencies() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "in-interrupt-imports-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("plain.in"), "fn plain() -> void { return; }\n").unwrap();
+    fs::write(
+        dir.join("irq.in"),
+        "interrupt fn imported_irq() -> void { return; }\n",
+    )
+    .unwrap();
+    let main = dir.join("main.in");
+    fs::write(
+        &main,
+        "import \"./plain.in\";\nimport \"./irq.in\";\n\
+         interrupt fn root_irq() -> void { return; }\nfn main() -> void { return; }\n",
+    )
+    .unwrap();
+    let module = parse_in_file(&main).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let check = |module: &crate::core_ir::UnifiedModule, handlers: bool| {
+        let lowered =
+            crate::native_emit::x86_64_lower::lower_native_module(module, "main").unwrap();
+        for (name, interrupt) in [
+            ("root_irq", handlers),
+            ("imported_irq", handlers),
+            ("plain", false),
+            ("main", false),
+        ] {
+            let mut exports = lowered.exports.iter().skip_while(|(n, _)| n != name);
+            let start = exports.next().unwrap().1 as usize;
+            let end = exports
+                .next()
+                .map_or(lowered.code.len(), |(_, n)| *n as usize);
+            let code = &lowered.code[start..end];
+            // Only an interrupt handler saves RAX on entry and returns with IRETQ.
+            assert_eq!(code.starts_with(&[0x50]), interrupt, "{name}");
+            assert_eq!(
+                code.windows(2).any(|op| op == [0x48, 0xcf]),
+                interrupt,
+                "{name}"
+            );
+        }
+    };
+    check(&module, true);
+    // The compiler daemon can process both requests on the same thread.
+    let ordinary = parse_in_source(
+        "fn plain() -> void { return; }\nfn imported_irq() -> void { return; }\n\
+         fn root_irq() -> void { return; }\nfn main() -> void { return; }\n",
+    )
+    .unwrap();
+    check(&ordinary, false);
+    std::thread::scope(|scope| scope.spawn(|| check(&module, true)).join().unwrap());
+}
+
+#[test]
+fn file_diagnostics_prioritize_surface_then_imports_then_declarations() {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock before UNIX_EPOCH")
@@ -777,14 +838,27 @@ fn file_import_reports_missing_local_in_file() {
         "inauguration-missing-import-{}-{unique}.in",
         std::process::id()
     ));
-    fs::write(
-        &path,
-        "import \"./missing.in\";\nfn main() -> void { return; }\n",
-    )
-    .expect("write main");
+    let source = format!("import \"./missing-{unique}.in\";\nfn main(bad) -> void {{ return; }}\n");
+    fs::write(&path, format!("module a;\nmodule b;\n{source}")).unwrap();
+    assert_eq!(
+        parse_in_file(&path).unwrap_err(),
+        ".in: duplicate module declaration"
+    );
+    fs::write(&path, &source).unwrap();
     let err = parse_in_file(&path).expect_err("missing import");
-    let _ = fs::remove_file(&path);
-    assert!(err.contains("missing.in"), "{err}");
+    assert!(err.contains(&format!("missing-{unique}.in")), "{err}");
+
+    let header = path.with_extension("h");
+    fs::write(&header, "long draw(double scale);").unwrap();
+    let name = header.file_name().unwrap().to_str().unwrap();
+    fs::write(&path, format!("import \"{name}\";\n{source}")).unwrap();
+    let err = parse_in_file(&path).unwrap_err();
+    assert!(
+        err.contains(name) && err.contains("unsupported C header ABI"),
+        "{err}"
+    );
+    fs::remove_file(header).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 #[test]

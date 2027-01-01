@@ -1377,7 +1377,10 @@ pub(crate) fn lower_struct_expr_into_slots(
                     "native-lower: struct assignment type mismatch: expected `{typ}`, found `{local_typ}` in `{fn_name}`"
                 ));
             }
-            for (field, &dst) in fields {
+            // Emit copies in stack order, independent of the field map's random seed.
+            let mut copies: Vec<_> = fields.iter().collect();
+            copies.sort_unstable_by_key(|&(_, &dst)| dst);
+            for (field, &dst) in copies {
                 let Some(&src) = local_fields.get(field) else {
                     return Err(format!(
                         "native-lower: field `{field}` missing on source struct `{typ}` in `{fn_name}`"
@@ -1713,7 +1716,7 @@ pub(crate) fn lower_owned_word_storage(
         emitter.emit_insns(&aarch64::load_i64(1, 0));
         return Ok(());
     }
-    if super::TL_NATIVE_MODE.with(|mode| *mode.borrow()) {
+    if super::is_native_mode() {
         // Runtime allocation must not bind to same-named user functions.
         let runtime_functions = HashMap::new();
         super::lower_call::lower_call(

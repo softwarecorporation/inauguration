@@ -496,6 +496,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) param_stores: Vec<(u8, u32)>,
     /// Stack-based params: (incoming_stack_offset, local_stack_offset)
     pub(crate) stack_params: Vec<(u32, u32)>,
+    /// First local slot (initially the incoming pointer) and record length in words.
+    pub(crate) indirect_records: Vec<(u32, u32)>,
     /// The parameters that the convention of C passes in a register of floats:
     /// the register, the slot of the parameter and the width of the float in bits.
     pub(crate) float_params: Vec<(usize, u32, u8)>,
@@ -753,6 +755,7 @@ impl<'a> LowerCtx<'a> {
             param_types: HashMap::new(),
             param_stores: Vec::new(),
             stack_params: Vec::new(),
+            indirect_records: Vec::new(),
             float_params: Vec::new(),
             float_result: None,
             locals: HashMap::new(),
@@ -1377,22 +1380,38 @@ impl<'a> LowerCtx<'a> {
 
     /// Moves the float parameters, of the given widths in the order of the
     /// parameters, from the registers of integers to registers of floats, as
-    /// the convention of C passes them. The other parameters keep the
-    /// registers of integers, and the stack after the eighth, in their order.
-    pub(crate) fn pass_floats_in_float_registers(&mut self, widths: &[u8]) {
+    /// the convention of C passes them. Each indirect record uses a single
+    /// integer register or stack slot. The remaining words keep their order.
+    pub(crate) fn pass_native_params(&mut self, widths: &[u8], indirect: &[usize]) {
         self.float_params.clear();
         let mut register = 0usize;
         let mut moved: Vec<u32> = Vec::new();
+        for &index in indirect {
+            let name = &self._params_src[index].0;
+            let LocalSlot::Struct { typ, fields } = &self.locals[name] else {
+                unreachable!("indirect parameters are flat integer records");
+            };
+            let layout = &self.structs[typ];
+            self.indirect_records
+                .push((fields[&layout[0].0], layout.len() as u32));
+            moved.extend(layout[1..].iter().map(|(field, _)| fields[field]));
+        }
         for ((name, _), bits) in self._params_src.iter().zip(widths) {
             if *bits == 0 {
                 continue;
             }
-            let Some(offset) = self.params.get(name).copied() else {
-                continue;
+            let mut assign = |offset| {
+                self.float_params.push((register, offset, *bits));
+                register += 1;
+                moved.push(offset);
             };
-            self.float_params.push((register, offset, *bits));
-            register += 1;
-            moved.push(offset);
+            if let Some(LocalSlot::Struct { typ, fields }) = self.locals.get(name) {
+                for (field, _) in &self.structs[typ] {
+                    assign(fields[field]);
+                }
+            } else if let Some(&offset) = self.params.get(name) {
+                assign(offset);
+            }
         }
         if moved.is_empty() {
             return;

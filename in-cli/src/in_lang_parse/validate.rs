@@ -1002,11 +1002,21 @@ fn replace_stmt_idents(stmt: &mut Stmt, consts: &std::collections::HashMap<Strin
 }
 
 pub fn inline_const_values(module: &mut UnifiedModule) {
+    inline_constants(module, false);
+}
+
+pub(crate) fn inline_constants(module: &mut UnifiedModule, keep_int_tables: bool) {
     // Collect const init values: name -> cloned init expression
     let consts: std::collections::HashMap<String, Expr> = module
         .decls
         .iter()
         .filter_map(|d| match d {
+            // Keep the table's identity for indexed guest reads and for the
+            // verifier, which rejects writes and mutable aliases of constants.
+            Decl::Global {
+                typ: Typ::Array(elem),
+                ..
+            } if keep_int_tables && elem.canonical() == Typ::Int => None,
             Decl::Global {
                 name,
                 init,

@@ -453,6 +453,7 @@ pub fn merge_dependency_modules(main: &mut UnifiedModule, deps: Vec<(String, Uni
         .collect();
     for (crate_name, mut dep_module) in deps {
         main.regions.append(&mut dep_module.regions);
+        main.interrupt_fns.append(&mut dep_module.interrupt_fns);
         // Tuple and Option identities are structural, not crate-local. Coalesce schemas
         // shared by different artifacts, never duplicates within one source or
         // malformed declarations that must still fail verification.

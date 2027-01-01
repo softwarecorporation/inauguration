@@ -5,14 +5,14 @@ use super::decl::{
 use super::expr::parse_module_expr;
 use super::lexer::{is_core_decl_item, normalize_human_in_source, split_top_level_items};
 use super::surface::{
-    binding_decl, in_standard_import_bindings, normalize_import_path, parse_in_surface_info,
+    InSurfaceInfo, binding_decl, in_standard_import_bindings, normalize_import_path,
     parse_in_surface_info_with_items,
 };
 use super::types::{parse_fn_header, parse_in_type};
 use super::util::*;
 use super::validate::{
     collect_top_level_type_names, desugar_method_calls, duplicate_top_level_names,
-    infer_in_expr_type, inline_const_values, type_known, validate_class_contracts,
+    infer_in_expr_type, inline_constants, type_known, validate_class_contracts,
     validate_stmt_types,
 };
 use crate::core_ir::{CoreModuleIdentity, Decl, Typ, UnifiedModule};
@@ -43,7 +43,8 @@ fn parse_module_from_blocks<'a>(
     blocks: impl IntoIterator<Item = &'a (usize, String)>,
     mut counts: Option<&mut Vec<usize>>,
 ) -> Result<ParsedInModule, String> {
-    let mut decls = Vec::new();
+    let mut module = UnifiedModule::new(Vec::new());
+    let decls = &mut module.decls;
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
     for (start_line, block) in blocks {
@@ -58,9 +59,9 @@ fn parse_module_from_blocks<'a>(
             if has_empty_braces(block) {
                 body.clear();
             }
-            crate::core_ir::register_interrupt_fn(&name);
+            module.interrupt_fns.insert(name.clone());
             decls.push(Decl::Function {
-                name: name.clone(),
+                name,
                 params,
                 ret,
                 body,
@@ -197,7 +198,7 @@ fn parse_module_from_blocks<'a>(
         }
     }
     Ok(ParsedInModule {
-        module: UnifiedModule::new(decls),
+        module,
         pending_globals,
         empty_brace_fns,
         package_decls: HashMap::new(),
@@ -215,20 +216,18 @@ fn is_skipped_topology_block(line: &str) -> bool {
         || line.starts_with("startup ")
 }
 
-fn parse_in_module_without_validation(
-    source: &str,
-    source_path: Option<&std::path::Path>,
-) -> Result<ParsedInModule, String> {
+fn parse_in_module_without_validation(source: &str) -> Result<ParsedInModule, String> {
     let items = split_top_level_items(source)?;
-    parse_in_module_from_items(&items, source_path, None)
+    let surface = parse_in_surface_info_with_items(&items)?;
+    parse_in_module_from_items(&items, &surface, None, None)
 }
 
 fn parse_in_module_from_items(
     items: &[(usize, String)],
+    surface: &InSurfaceInfo,
     source_path: Option<&std::path::Path>,
     counts: Option<&mut Vec<usize>>,
 ) -> Result<ParsedInModule, String> {
-    let surface = parse_in_surface_info_with_items(items)?;
     let identity = CoreModuleIdentity {
         package: surface.package.clone(),
         module: surface.module.clone(),
@@ -245,14 +244,15 @@ fn parse_in_module_from_items(
     module.identity = identity;
     let mut std_decls = Vec::new();
     let mut package_decls: HashMap<String, String> = HashMap::new();
-    for import in surface.imports {
+    for import in &surface.imports {
         std_decls.extend(
-            in_standard_import_bindings(&import)
+            in_standard_import_bindings(import)
                 .into_iter()
                 .map(|binding| binding_decl(&binding)),
         );
     }
-    if let Some(path) = source_path
+    if !surface.semantic_imports.is_empty()
+        && let Some(path) = source_path
         && let Ok((root, manifest)) =
             crate::package_manifest::load_package_manifest_from_source(path)
     {
@@ -316,7 +316,11 @@ fn parse_in_module_from_items(
 }
 
 /// Resolve private omitted-type metadata only after the complete import graph is available.
-fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<UnifiedModule, String> {
+fn finalize_in_module(
+    parsed: ParsedInModule,
+    require_main: bool,
+    keep_int_tables: bool,
+) -> Result<UnifiedModule, String> {
     let ParsedInModule {
         mut module,
         mut pending_globals,
@@ -403,7 +407,7 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
         }
     }
     desugar_method_calls(&mut module);
-    inline_const_values(&mut module);
+    inline_constants(&mut module, keep_int_tables);
     super::record_view::lower(&mut module)?;
     validate_module(&module, require_main)?;
     Ok(module)
@@ -490,8 +494,8 @@ pub(crate) fn validate_module(module: &UnifiedModule, require_main: bool) -> Res
 
 /// Parse and validate `.in` v0.2 source; returns human-readable errors as strings.
 pub fn parse_in_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source), None)?;
-    finalize_in_module(parsed, true)
+    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source))?;
+    finalize_in_module(parsed, true, false)
 }
 
 /// Preserve source-item order and the generated-binding prefix for canonical output.
@@ -507,7 +511,8 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
     let normalized = normalize_human_in_source(source);
     let items = split_top_level_items(&normalized)?;
     let mut counts = Vec::new();
-    let parsed = parse_in_module_from_items(&items, None, Some(&mut counts))?;
+    let surface = parse_in_surface_info_with_items(&items)?;
+    let parsed = parse_in_module_from_items(&items, &surface, None, Some(&mut counts))?;
     let user_count: usize = counts.iter().sum();
     let generated_count = parsed
         .module
@@ -515,7 +520,7 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
         .len()
         .checked_sub(user_count)
         .ok_or(".in: inconsistent source declaration provenance")?;
-    let module = finalize_in_module(parsed, true)?;
+    let module = finalize_in_module(parsed, true, false)?;
     Ok(CanonicalSource {
         module,
         items,
@@ -526,13 +531,17 @@ pub(crate) fn parse_in_source_for_canonical(source: &str) -> Result<CanonicalSou
 
 /// Parse library source without requiring a `main` entry point.
 pub fn parse_in_library_source(source: &str) -> Result<UnifiedModule, String> {
-    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source), None)?;
-    finalize_in_module(parsed, false)
+    let parsed = parse_in_module_without_validation(&normalize_human_in_source(source))?;
+    finalize_in_module(parsed, false, false)
 }
 
 pub(crate) fn local_in_import_path(base: &Path, raw: &str) -> Option<PathBuf> {
     let import = normalize_import_path(raw);
-    if !(import.ends_with(".in") || import.starts_with("./") || import.starts_with("../")) {
+    if !(import.ends_with(".in")
+        || import.ends_with(".h")
+        || import.starts_with("./")
+        || import.starts_with("../"))
+    {
         return None;
     }
     let path = Path::new(import);
@@ -544,79 +553,122 @@ pub(crate) fn local_in_import_path(base: &Path, raw: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
-// Keep source-file provenance until the complete graph is merged. A declaration
-// name is not an import identity: distinct files may declare the same name, and
-// validation must still report that collision.
-fn parse_in_file_inner(
-    path: &Path,
-    seen: &mut HashSet<PathBuf>,
-) -> Result<Vec<(PathBuf, ParsedInModule)>, String> {
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if !seen.insert(key.clone()) {
-        return Ok(Vec::new());
-    }
-    let source = normalize_human_in_source(
-        &fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
-    );
-    let surface = parse_in_surface_info(&source)?;
-    let mut files = Vec::new();
-    let mut emitted = HashSet::new();
-    let mut scheduled = HashSet::new();
-    let imports: Vec<_> = surface
-        .imports
-        .into_iter()
-        .filter_map(|import| local_in_import_path(path, &import))
-        .filter(|import| {
-            let key = import.canonicalize().unwrap_or_else(|_| import.clone());
-            !seen.contains(&key) && scheduled.insert(key)
-        })
-        .collect();
-    if imports.len() > 1 {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(imports.len());
-            for import_path in imports {
-                // Include ancestors so a cycle crossing a worker boundary stops.
-                // Each worker keeps independent visitation; join order decides
-                // which occurrence of a shared dependency is retained.
-                let mut local_seen = seen.clone();
-                handles.push(s.spawn(move || parse_in_file_inner(&import_path, &mut local_seen)));
-            }
-            for handle in handles {
-                let imported = handle
-                    .join()
-                    .map_err(|e| format!("import parse thread panicked: {e:?}"))??;
-                for (key, parsed) in imported {
-                    seen.insert(key.clone());
-                    if emitted.insert(key.clone()) {
-                        files.push((key, parsed));
-                    }
-                }
-            }
-            Ok::<(), String>(())
-        })?;
-    } else {
-        for import_path in imports {
-            for (key, parsed) in parse_in_file_inner(&import_path, seen)? {
-                if emitted.insert(key.clone()) {
-                    files.push((key, parsed));
-                }
-            }
-        }
-    }
-    files.push((
-        key,
-        parse_in_module_without_validation(&source, Some(path))?,
-    ));
-    Ok(files)
+enum InFile {
+    Source {
+        path: PathBuf,
+        items: Vec<(usize, String)>,
+        surface: Box<InSurfaceInfo>,
+    },
+    Header {
+        path: PathBuf,
+        source: String,
+    },
 }
 
-fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
-    let mut files = parse_in_file_inner(path, &mut HashSet::new())?;
+#[derive(Default)]
+struct ImportTraversal {
+    seen: HashSet<PathBuf>,
+    files: Vec<InFile>,
+}
+
+impl ImportTraversal {
+    // Claim each file before descending so shared subtrees are parsed once.
+    fn visit(&mut self, path: &Path) -> Result<(), String> {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if !self.seen.insert(key) {
+            return Ok(());
+        }
+        let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if path.extension().is_some_and(|ext| ext == "h") {
+            self.files.push(InFile::Header {
+                path: path.to_owned(),
+                source,
+            });
+            return Ok(());
+        }
+        let items = split_top_level_items(&normalize_human_in_source(&source))?;
+        drop(source);
+        let surface = parse_in_surface_info_with_items(&items)?;
+        for import in &surface.imports {
+            if let Some(child) = local_in_import_path(path, import) {
+                self.visit(&child)?;
+            }
+        }
+        self.files.push(InFile::Source {
+            path: path.to_owned(),
+            items,
+            surface: Box::new(surface),
+        });
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImportOptions {
+    pub keep_int_tables: bool,
+    pub windows: bool,
+}
+
+fn parse_in_files(files: &[InFile], windows: bool) -> Result<Vec<ParsedInModule>, String> {
+    let parse = |chunk: &[InFile]| {
+        chunk
+            .iter()
+            .map(|file| match file {
+                InFile::Source {
+                    path,
+                    items,
+                    surface,
+                } => parse_in_module_from_items(items, surface, Some(path), None),
+                InFile::Header { path, source } => {
+                    let module = crate::compiler::tree_front::parse_c_header(source, windows)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    Ok(ParsedInModule {
+                        module,
+                        pending_globals: HashSet::new(),
+                        empty_brace_fns: HashSet::new(),
+                        package_decls: HashMap::new(),
+                    })
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    if files.len() <= 2 {
+        return parse(files);
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        let mut chunks = files.chunks(files.len().div_ceil(workers));
+        let first = chunks.next().unwrap();
+        let handles: Vec<_> = chunks
+            .map(|chunk| scope.spawn(move || parse(chunk)))
+            .collect();
+        let mut parsed = parse(first)?;
+        for handle in handles {
+            parsed.extend(
+                handle
+                    .join()
+                    .map_err(|e| format!("import parse thread panicked: {e:?}"))??,
+            );
+        }
+        Ok(parsed)
+    })
+}
+
+pub(crate) fn parse_in_file_with_imports(
+    path: &Path,
+    require_main: bool,
+    options: ImportOptions,
+) -> Result<UnifiedModule, String> {
+    let mut inputs = ImportTraversal::default();
+    // Earlier imports' declaration errors precede a later missing file.
+    let collected = inputs.visit(path);
+    let mut files = parse_in_files(&inputs.files, options.windows)?;
+    collected?;
     // An initially empty visited set always includes the root file last.
-    let (_, root) = files
+    let root = files
         .pop()
         .ok_or_else(|| format!("{}: missing root module", path.display()))?;
-    let identity = root.module.identity.clone();
+    let mut module = root.module;
     // A name that more than one file imports from one package is listed once,
     // with the package it comes from. Two packages that offer the same name
     // would replace each other silently.
@@ -624,7 +676,7 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
-    for parsed in files.into_iter().map(|(_, parsed)| parsed) {
+    for parsed in files {
         for decl in parsed.module.decls {
             let name = declaration_name(&decl).unwrap_or("").to_string();
             if let Some(import) = parsed.package_decls.get(&name) {
@@ -643,25 +695,28 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
         }
         pending_globals.extend(parsed.pending_globals);
         empty_brace_fns.extend(parsed.empty_brace_fns);
+        module.interrupt_fns.extend(parsed.module.interrupt_fns);
     }
-    decls.extend(root.module.decls);
+    decls.extend(module.decls);
+    module.decls = decls;
     pending_globals.extend(root.pending_globals);
     empty_brace_fns.extend(root.empty_brace_fns);
-    Ok(ParsedInModule {
-        module: UnifiedModule::with_identity(decls, identity),
+    let parsed = ParsedInModule {
+        module,
         pending_globals,
         empty_brace_fns,
         package_decls,
-    })
+    };
+    finalize_in_module(parsed, require_main, options.keep_int_tables)
 }
 
 /// Read a `.in` file and parse to core IR.
 pub fn parse_in_file(path: &Path) -> Result<UnifiedModule, String> {
-    finalize_in_module(parse_in_file_with_imports(path)?, true)
+    parse_in_file_with_imports(path, true, ImportOptions::default())
 }
 
 pub fn parse_in_library_file(path: &Path) -> Result<UnifiedModule, String> {
-    finalize_in_module(parse_in_file_with_imports(path)?, false)
+    parse_in_file_with_imports(path, false, ImportOptions::default())
 }
 
 #[cfg(test)]

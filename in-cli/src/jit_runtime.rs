@@ -5461,6 +5461,7 @@ fn step(a: f32, b: f32) -> f32 {
         let mut module = UnifiedModule {
             identity: Default::default(),
             regions: vec![],
+            interrupt_fns: Default::default(),
             decls: vec![Decl::Function {
                 name: "main".into(),
                 params: vec![],

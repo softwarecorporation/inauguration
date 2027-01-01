@@ -2238,6 +2238,9 @@ fn check_expr_with_array_borrow(
                     format!("unsupported float bit operation `{op}` in `{fn_name}`"),
                 ));
             }
+            if op == "float-sqrt-f32" {
+                require_type(fn_name, op, &Typ::Float, expr, facts, env)?;
+            }
             if op.starts_with("float-cast-") {
                 if !matches!(op.as_str(), "float-cast-f32" | "float-cast-f64") {
                     return Err((
@@ -2854,7 +2857,7 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
                 Some(Typ::Float)
             }
             op if crate::core_ir::float_to_bits_width(op).is_some() => Some(Typ::Int),
-            "float-cast-f32" | "float-cast-f64" => Some(Typ::Float),
+            "float-cast-f32" | "float-cast-f64" | "float-sqrt-f32" => Some(Typ::Float),
             op if crate::core_ir::integer_cast_spec(op).is_some()
                 || crate::core_ir::saturating_float_cast_spec(op).is_some() =>
             {

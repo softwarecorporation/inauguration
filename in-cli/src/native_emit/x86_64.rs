@@ -440,6 +440,15 @@ pub fn sub_rsp_i32(imm: i32) -> Vec<u8> {
     sub_rmi32(RSP, imm)
 }
 
+/// lea r64, [rip + disp32], with the displacement filled after pool layout.
+pub fn lea_rip(reg: u8) -> Vec<u8> {
+    debug_assert!(!is_32bit());
+    let mut code = Vec::new();
+    push_rex_wr(&mut code, reg, 0);
+    code.extend_from_slice(&[0x8D, modrm(0, reg, 5), 0, 0, 0, 0]);
+    code
+}
+
 /// lea r32/r64, [rsp + disp8]
 pub fn lea_rsp_disp(reg: u8, disp: u8) -> Vec<u8> {
     let mut code = Vec::new();

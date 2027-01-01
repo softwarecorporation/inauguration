@@ -3641,6 +3641,83 @@ fn native_executable_emits_arm32_linux_elf_file() {
 }
 
 #[test]
+fn native_c_header_long_follows_the_target_abi() {
+    let source = temp_path("header-long.in");
+    let header = source.with_extension("h");
+    let name = header.file_name().unwrap().to_str().unwrap();
+    let out = source.with_extension("o");
+    let mut request = default_request(
+        source.clone(),
+        CompileTarget::Native,
+        None,
+        Some(out.clone()),
+    );
+    request.linkage = NativeLinkage::StaticLib;
+    request.profile = EmitProfile::Lean;
+    for (prototype, call) in [
+        ("long negative(void);", "negative()"),
+        ("unsigned long negative(void);", "negative()"),
+        ("size_t negative(long x);", "negative(1)"),
+        ("size_t negative(unsigned long);", "negative(1)"),
+        ("long *negative(unsigned long *p);", "negative(0)"),
+    ] {
+        fs::write(&header, prototype).unwrap();
+        fs::write(
+            &source,
+            format!("import \"./{name}\";\nfn answer() -> Int {{ return {call}; }}\n"),
+        )
+        .unwrap();
+        for target in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            request.target_triple = Some(target.into());
+            let report = compile_owned(&request);
+            if target.contains("windows") && !prototype.contains('*') {
+                assert!(!report.success, "{prototype}: {report:?}");
+                let error = report.error.unwrap();
+                assert!(
+                    error.contains("negative")
+                        && error.contains("long")
+                        && error.contains("32-bit"),
+                    "{error}"
+                );
+            } else {
+                assert!(report.success, "{prototype}: {report:?}");
+                fs::remove_file(&out).unwrap();
+            }
+        }
+    }
+    fs::remove_file(source).unwrap();
+    fs::remove_file(header).unwrap();
+}
+
+#[test]
+fn named_imports_reject_incompatible_c_headers_before_writing_objects() {
+    let dir = temp_path("named-header");
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.in");
+    let out = dir.join("answer.obj");
+    fs::write(&source, "use lib;\nfn answer() -> Int { return 42; }\n").unwrap();
+    fs::write(dir.join("lib.in"), "import \"./graphics.h\";\n").unwrap();
+    fs::write(dir.join("graphics.h"), "long negative(void);\n").unwrap();
+    let mut request = default_request(source, CompileTarget::Native, None, Some(out.clone()));
+    request.linkage = NativeLinkage::StaticLib;
+    request.profile = EmitProfile::Lean;
+    request.target_triple = Some("x86_64-pc-windows-msvc".into());
+
+    let report = compile_owned(&request);
+    let wrote_object = out.exists();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        !report.success && !wrote_object,
+        "wrote_object={wrote_object}: {report:?}"
+    );
+    let error = report.error.unwrap();
+    assert!(
+        error.contains("negative") && error.contains("long") && error.contains("Windows"),
+        "{error}"
+    );
+}
+
+#[test]
 fn native_executable_emits_windows_pe_exe_file() {
     let source_path = temp_path("windows-executable.in");
     let out_path = temp_path("windows-executable.exe");
@@ -4160,6 +4237,110 @@ fn report_defaults_identity_metadata_without_source_identity() {
     assert_eq!(identity.effective_module_id, "App");
 
     fs::remove_file(source_path).unwrap();
+}
+
+#[test]
+fn native_cache_tracks_shared_transitive_imports_and_package_identity() {
+    let run_native = cfg!(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ));
+    let dir = temp_path("native-cache");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join(crate::package_manifest::PACKAGE_MANIFEST_FILE);
+    fs::write(&manifest, "name: original\nversion: 1.0.0\n").unwrap();
+    let main = dir.join("main.in");
+    fs::write(
+        &main,
+        "import \"./left.in\";\nimport \"./right.in\";\nfn main() -> Int { return left()+right(); }\n",
+    )
+    .unwrap();
+    for name in ["left", "right"] {
+        fs::write(
+            dir.join(format!("{name}.in")),
+            format!("import \"./shared.in\";\nfn {name}() -> Int {{ return shared(); }}\n"),
+        )
+        .unwrap();
+    }
+    let shared = dir.join("shared.in");
+    let out = dir.join("app");
+    let mut request = default_request(main, CompileTarget::Native, None, Some(out.clone()));
+    if !run_native {
+        request.target_triple = Some("x86_64-unknown-linux-gnu".into());
+    }
+    for (value, expected) in [(19, 38), (21, 42), (19, 38)] {
+        fs::write(
+            &shared,
+            format!("fn shared() -> Int {{ return {value}; }}\n"),
+        )
+        .unwrap();
+        for hit in [false, true] {
+            let report = compile_owned(&request);
+            assert!(report.success, "{report:?}");
+            assert_eq!(report.cache_hit, hit, "{report:?}");
+            if run_native {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+    fs::write(&manifest, "name: renamed\nversion: 1.0.0\n").unwrap();
+    let renamed = compile_owned(&request);
+    assert!(renamed.success && !renamed.cache_hit, "{renamed:?}");
+    assert_eq!(renamed.package_name.as_deref(), Some("renamed"));
+    fs::remove_file(&manifest).unwrap();
+    let unpackaged = compile_owned(&request);
+    assert!(
+        unpackaged.success && !unpackaged.cache_hit,
+        "{unpackaged:?}"
+    );
+    assert_eq!(unpackaged.package_name, None);
+    assert!(compile_owned(&request).cache_hit);
+    fs::write(&manifest, "name: renamed\nversion: 1.0.0\n").unwrap();
+    let restored = compile_owned(&request);
+    assert!(restored.success, "{restored:?}");
+    assert_eq!(restored.package_name.as_deref(), Some("renamed"));
+    fs::write(&manifest, "name: renamed\nversion: 1.0.0\nentry: main\n").unwrap();
+    let entry = compile_owned(&request);
+    assert!(entry.success && !entry.cache_hit, "{entry:?}");
+    assert!(compile_owned(&request).cache_hit);
+    fs::remove_file(shared).unwrap();
+    let missing = compile_owned(&request);
+    assert!(!missing.success && !missing.cache_hit, "{missing:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn native_cache_tracks_imported_float_widths() {
+    let dir = temp_path("imported-width");
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.in");
+    let out = dir.join("out.o");
+    fs::write(
+        &source,
+        "import \"./helper.in\"; fn answer() -> Int { return 42; }",
+    )
+    .unwrap();
+    let mut request = default_request(source, CompileTarget::Native, None, Some(out.clone()));
+    request.linkage = NativeLinkage::StaticLib;
+    request.target_triple = Some(crate::target::ANDROID_X86_64.into());
+    let compile = |width: &str| {
+        fs::write(
+            dir.join("helper.in"),
+            format!("fn identity(x: {width}) -> {width} {{ return x; }}"),
+        )
+        .unwrap();
+        let report = compile_owned(&request);
+        assert!(report.success && !report.cache_hit, "{report:?}");
+        assert!(compile_owned(&request).cache_hit);
+        fs::read(&out).unwrap()
+    };
+    let single = compile("f32");
+    assert_ne!(single, compile("Float"));
+    assert_eq!(single, compile("f32"));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
