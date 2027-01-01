@@ -972,9 +972,7 @@ fn pattern_loans(
             (Some(root), _, true) => {
                 let container = place_fields(place)
                     .iter()
-                    .fold(Some(root.clone()), |typ, field| {
-                        typ.and_then(|typ| field_type(&typ, field, facts))
-                    });
+                    .try_fold(root.clone(), |typ, field| field_type(&typ, field, facts));
                 let element = match &container {
                     Some(Typ::Vector(element) | Typ::Array(element)) => Some((**element).clone()),
                     Some(Typ::Named(name)) => {
