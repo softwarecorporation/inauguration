@@ -6732,14 +6732,92 @@ fn linux_executables_build_the_previously_refused_fixtures() {
 #[test]
 fn linux_runtime_routines_serve_only_what_the_jit_serves() {
     let out = temp_path("linux-runtime-selection");
+    for (expression, expected) in [
+        (
+            "__inrt_str_substr(\"abcd\",1,2)",
+            EvalValue::Str("bc".into()),
+        ),
+        (
+            "__inrt_str_substr(\"éabc\",2,2)",
+            EvalValue::Str("ab".into()),
+        ),
+        (
+            "__inrt_str_substr(\"abcd\",3,2)",
+            EvalValue::Str(String::new()),
+        ),
+        ("__inrt_str_eq(\"a\",\"a\")", EvalValue::Bool(true)),
+        ("__inrt_str_contains(\"ab\",\"a\")", EvalValue::Bool(true)),
+        (
+            "__inrt_str_contains(\"abcd\",\"bc\")",
+            EvalValue::Bool(true),
+        ),
+        (
+            "__inrt_str_starts_with(\"abcd\",\"cd\")",
+            EvalValue::Bool(false),
+        ),
+        (
+            "__inrt_str_ends_with(\"abcd\",\"cd\")",
+            EvalValue::Bool(true),
+        ),
+    ] {
+        let path = temp_path("linux-runtime-parity.in");
+        let (typ, tag, word, payload, status) = match &expected {
+            EvalValue::Str(s) => ("String", 5, s.len() as u64, s.as_bytes(), 0),
+            EvalValue::Bool(b) => ("Bool", 2, u64::from(*b), &[][..], i32::from(*b)),
+            _ => unreachable!(),
+        };
+        fs::write(&path, format!("fn main()->{typ}{{return {expression};}}")).unwrap();
+        let mut request = default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        );
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let host = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        if host {
+            request.emit = Some(OwnedEmit::ResultChannel);
+        }
+        let native = compile_owned(&request);
+        assert!(
+            native.success && native.degradations.is_empty(),
+            "{expression}: {native:?}"
+        );
+        if host {
+            let jit = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            assert!(jit.success, "{expression}: {jit:?}");
+            assert_eq!(jit.eval_result.as_ref(), Some(&expected), "{expression}");
+            let output = std::process::Command::new("sh")
+                .args(["-c", "exec \"$1\" 3>&1", "sh"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(status),
+                "{expression}: {output:?}"
+            );
+            let mut frame = b"INR1".to_vec();
+            frame.push(tag);
+            frame.extend_from_slice(&word.to_le_bytes());
+            frame.extend_from_slice(payload);
+            assert_eq!(output.stdout, frame, "{expression}");
+        }
+        fs::remove_file(&out).unwrap();
+        fs::remove_file(path).unwrap();
+    }
     for (source, error) in [
         // A wrapper with no embedded routine is refused by name.
         (
             "fn main()->Int{let text=read-file(\"x\");return str-len(text);}",
             "native ELF unresolved runtime import `read-file`",
         ),
-        // The runtime's own names are not wrapper calls. The JIT refuses them
-        // as imports, so an executable does too.
+        // The JIT refuses the internal print names, so an executable does too.
         (
             "fn main()->Int{__inrt_print(\"x\");return 0;}",
             "unresolved runtime import `__inrt_print`",
@@ -6747,14 +6825,6 @@ fn linux_runtime_routines_serve_only_what_the_jit_serves() {
         (
             "fn main()->Int{__inrt_print_int(1);return 0;}",
             "unresolved runtime import `__inrt_print_int`",
-        ),
-        (
-            "fn main()->Int{if __inrt_str_eq(\"a\",\"a\"){return 0;}return 1;}",
-            "unresolved runtime import `__inrt_str_eq`",
-        ),
-        (
-            "fn main()->Int{if __inrt_str_contains(\"ab\",\"a\"){return 0;}return 1;}",
-            "unresolved runtime import `__inrt_str_contains`",
         ),
         // A call with another contract never reaches a routine.
         (

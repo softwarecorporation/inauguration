@@ -3400,7 +3400,9 @@ fn lower_builtin_call(
     {
         return Ok(false);
     }
-    if ctx.runtime == RuntimeAbi::Linux && matches!(target_name, "str-eq" | "str_eq") {
+    if ctx.runtime == RuntimeAbi::Linux
+        && matches!(target_name, "str-eq" | "str_eq" | crate::inrt::INRT_STR_EQ)
+    {
         // The JIT wrapper `in_str_eq` compares the two payloads, as `==` does.
         crate::native_emit::stdlib_wrappers::validate_intrinsic_call(
             "str-eq",
