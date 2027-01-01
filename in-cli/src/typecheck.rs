@@ -2732,12 +2732,18 @@ impl TypeChecker {
                     values: None,
                 };
             }
-            if name == crate::compiler::rust_front::FORMAT_VALUE {
+            let hex = name == crate::compiler::rust_front::FORMAT_HEX;
+            if hex || name == crate::compiler::rust_front::FORMAT_VALUE {
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.
-                if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
+                if !hex
+                    && matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
                 {
                     *expr = args.remove(0);
+                } else if hex
+                    && matches!(resolved_arguments.as_deref(), Some([Some(Typ::Named(source)), _]) if core_ir::rust_integer_type_name(source) == Some("usize"))
+                {
+                    *name = crate::compiler::rust_front::integer_parse::USIZE_HEX.into();
                 } else {
                     *name = ResolutionFailure::Unsupported(
                         "Rust format! requires a proven text or usize operand".into(),

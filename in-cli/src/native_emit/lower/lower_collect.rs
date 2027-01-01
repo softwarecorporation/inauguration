@@ -360,6 +360,7 @@ fn collect_expr_strings(expr: &Expr, values: &mut Vec<String>) {
         Expr::MatchValue { scrutinee, arms } => {
             collect_expr_strings(scrutinee, values);
             for arm in arms {
+                collect_pattern_strings(&arm.pattern, values);
                 if let Some(guard) = &arm.guard {
                     collect_expr_strings(guard, values);
                 }

@@ -305,6 +305,37 @@ fn lower_arm_pattern<'a>(
     }
 }
 
+// A name in matches! may bind rather than compare. Only the same proven
+// literal alternatives as a match arm can be lowered without a binding scope.
+pub(super) fn text_predicate(
+    pattern: &syn::Pat,
+    locals: &HashMap<String, String>,
+) -> Option<Vec<MatchValueArm>> {
+    let mut arms = Vec::new();
+    let mut push = |pat: &syn::Pat| {
+        let (pattern, None) = lower_arm_pattern(pat, locals, None).ok()? else {
+            return None;
+        };
+        arms.push(MatchValueArm {
+            pattern,
+            guard: None,
+            value: Expr::BoolLit(true),
+        });
+        Some(())
+    };
+    if let syn::Pat::Or(or) = pattern {
+        or.cases.iter().try_for_each(push)?;
+    } else {
+        push(pattern)?;
+    }
+    arms.push(MatchValueArm {
+        pattern: "_".into(),
+        guard: None,
+        value: Expr::BoolLit(false),
+    });
+    Some(arms)
+}
+
 // Splitting an or-pattern must not turn inconsistent bindings into separate
 // legal arms. Resolve field types in their declaration's module, not the caller.
 fn alternative_bindings(pattern: &syn::Pat) -> Option<HashMap<String, (bool, Typ)>> {
