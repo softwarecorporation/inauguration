@@ -193,9 +193,27 @@ impl State<'_> {
                 self.transfer(dest, typ, then_expr, inferred, facts);
                 self.transfer(dest, typ, else_expr, inferred, facts);
             }
-            Expr::MatchValue { arms, .. } => {
+            Expr::MatchValue { scrutinee, arms } => {
                 for arm in arms {
-                    self.transfer(dest, typ, &arm.value, inferred, facts);
+                    // The join has discarded the arm's bindings. Recreate their
+                    // projections while transferring the returned value only.
+                    if let Some(holder) = dest
+                        && !self.flow.loans.is_empty()
+                        && let Ok(mut branch) =
+                            pattern_state(&arm.pattern, scrutinee, self, facts, holder)
+                    {
+                        branch.transfer(dest, typ, &arm.value, inferred, facts);
+                        self.flow.merge(&branch.flow, &self.types);
+                        self.flow.loans.extend(
+                            branch
+                                .flow
+                                .loans
+                                .into_iter()
+                                .filter(|loan| loan.holder == holder),
+                        );
+                    } else {
+                        self.transfer(dest, typ, &arm.value, inferred, facts);
+                    }
                 }
             }
             // An explicit format! argument keeps the place it reads borrowed
@@ -780,7 +798,8 @@ fn expression_result(
             }
             let mut normal = Vec::new();
             for arm in arms {
-                let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
+                let mut branch =
+                    pattern_state(&arm.pattern, scrutinee, state, context.facts, owner)?;
                 if let Some(guard) = &arm.guard
                     && !expression(
                         guard,
@@ -870,15 +889,15 @@ fn pattern_state<'a>(
     pattern: &str,
     scrutinee: &Expr,
     state: &State<'a>,
-    context: &CompletionContext<'_, '_>,
+    facts: &ModuleFacts<'_>,
     owner: &str,
 ) -> Result<State<'a>, String> {
     let pattern = MatchPattern::parse(pattern).map_err(|error| {
         format!("definite-initialization-unsupported: match pattern in `{owner}`: {error}")
     })?;
-    let bindings = match expr_type(scrutinee, context.facts, &state.types) {
+    let bindings = match expr_type(scrutinee, facts, &state.types) {
         Some(typ) => pattern
-            .typed_bindings(&typ, &|name| context.facts.structs.get(name).copied())
+            .typed_bindings(&typ, &|name| facts.structs.get(name).copied())
             .unwrap_or_else(|_| untyped_bindings(&pattern)),
         None => untyped_bindings(&pattern),
     };
@@ -896,6 +915,23 @@ fn pattern_state<'a>(
                     if matches!(binding, MatchPattern::IdentPat(id) if id == &name) {
                         result.project_loans(&name, alias, field);
                     }
+                }
+            } else if let MatchPattern::TuplePat(items) = &pattern
+                && let Some(index) = items
+                    .iter()
+                    .position(|item| matches!(item, MatchPattern::IdentPat(id) if id == &name))
+                && let Some(typ) = state.types.get(alias)
+            {
+                let suffix = items[..index].contains(&MatchPattern::RestPat);
+                let slot = if suffix {
+                    items.len() - 1 - index
+                } else {
+                    index
+                };
+                if let Some((field, _)) =
+                    crate::core_ir::tuples::let_field(typ, slot as i64, suffix)
+                {
+                    result.project_loans(&name, alias, &field);
                 }
             }
         }
@@ -1327,7 +1363,8 @@ fn statement(
             }
             let mut normal = Vec::new();
             for arm in arms {
-                let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
+                let mut branch =
+                    pattern_state(&arm.pattern, scrutinee, state, context.facts, owner)?;
                 if let Some(guard) = &arm.guard
                     && !expression(
                         guard,

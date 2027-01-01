@@ -3039,7 +3039,9 @@ impl TypeChecker {
                     expr,
                     expected,
                     arguments,
-                    policy == ResolvePolicy::RustGenericArguments,
+                    policy == ResolvePolicy::RustGenericArguments
+                        || (matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
+                            && matches!(arguments, [Some(typ)] if crate::core_ir::source_types::path_view(typ))),
                     &|name| facts.structs.get(name).cloned(),
                 )
             })

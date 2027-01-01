@@ -5917,6 +5917,67 @@ fn rust_pathbuf_projections_keep_only_the_selected_loan() {
 }
 
 #[test]
+fn rust_pathbuf_let_else_preserves_payload_loan() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let opt=Some(&p);
+               let Some(r)=opt else{return 0;};let copy=r;
+               if format!("{}",copy.display())=="dir"{42}else{0}}"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let opt=Some(&p);
+               let Some(r)=opt else{return 0;};let copy=r;let moved=p;
+               if format!("{}",copy.display())=="dir"{42}else{0}}"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+}
+
+#[test]
+fn rust_pathbuf_match_preserves_both_returned_loans() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let q=PathBuf::from("alt");
+               let opt=Some(&p);let r=match opt{Some(x)=>x,None=>&q};
+               if format!("{}",r.display())=="dir"{42}else{0}}"#,
+    )]);
+    for owner in ["p", "q"] {
+        check_rust_refusal(
+            &format!(
+                r#"use std::path::PathBuf;
+               fn main()->i64{{let p=PathBuf::from("dir");let q=PathBuf::from("alt");
+                   let opt=Some(&p);let r=match opt{{Some(x)=>x,None=>&q}};let moved={owner};
+                   if format!("{{}}",r.display())=="dir"{{42}}else{{0}}}}"#
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+}
+
+#[test]
+fn rust_pathbuf_tuple_match_preserves_selected_loan() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let t=(&p,1i64);
+               let text=match t{(x,_)=>format!("{}",x.display()),_=>String::new()};
+               if text=="dir"{42}else{0}}"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let t=(&p,1i64);
+               let text=match t{(x,_)=>{let moved=p;format!("{}",x.display())},_=>String::new()};
+               if text=="dir"{42}else{0}}"#,
+        "use of moved or uninitialized `x`",
+        false,
+    );
+}
+
+#[test]
 fn rust_pathbuf_reborrow_preserves_display_and_owner() {
     check_rust_execution_cases(&[(
         true,
