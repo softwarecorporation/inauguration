@@ -266,6 +266,7 @@ enum Binding {
     Module(Vec<String>),
     External,
     Nominal(syn::Generics),
+    Trait(syn::Generics),
     Generic,
     Value,
     Constant(Rc<(syn::Type, syn::Expr)>),
@@ -298,6 +299,7 @@ struct Scope {
     shadowed_macros: HashSet<&'static str>,
     unexpanded_items: bool,
     unknown_trait_items: bool,
+    conversion_imports: Vec<String>,
     conversion_members: HashSet<String>,
     imports_try_from: bool,
 }
@@ -431,12 +433,12 @@ impl Scope {
                     }
                     Some((
                         item.ident.to_string(),
-                        Binding::Nominal(item.generics.clone()),
+                        Binding::Trait(item.generics.clone()),
                     ))
                 }
                 syn::Item::TraitAlias(item) => Some((
                     item.ident.to_string(),
-                    Binding::Nominal(item.generics.clone()),
+                    Binding::Trait(item.generics.clone()),
                 )),
                 syn::Item::Fn(item) => Some((item.sig.ident.to_string(), Binding::Value)),
                 syn::Item::Const(item) => Some((
@@ -466,10 +468,12 @@ impl Scope {
                         // Conditional imports lose their path below. A standard
                         // import cannot introduce a competing trait in either arm
                         // provided the standard roots are unshadowed at the call.
-                        scope.unknown_trait_items |= !matches!(
+                        if !matches!(
                             &target, Some((path, _))
                                 if matches!(path.first().map(String::as_str), Some("std" | "core"))
-                        );
+                        ) {
+                            scope.conversion_imports.push(name.clone());
+                        }
                         scope.imports_try_from |= presence == Presence::Active
                             && matches!(&target, Some((path, _)) if path == &["std", "convert", "TryFrom"]);
                         let binding = target.map_or(Binding::UnknownImport, |(path, absolute)| {
@@ -759,7 +763,7 @@ impl Frame {
                 _ => None,
             };
             let local = |binding: &Binding| {
-                (parts.len() == 1 && matches!(binding, Binding::Visible(inner, _) if matches!(inner.as_ref(), Binding::Nominal(_)))).then_some(false)
+                (parts.len() == 1 && matches!(binding, Binding::Visible(inner, _) if matches!(inner.as_ref(), Binding::Nominal(_) | Binding::Trait(_)))).then_some(false)
             };
             if !absolute {
                 for (index, scope) in scopes.iter().enumerate().rev() {
@@ -913,6 +917,74 @@ impl Frame {
                 !scope.glob && !bound(name) && !bound(&format!("r#{name}"))
             })
     }
+    // A value and a trait may share a name. Check the original declaration
+    // in both namespaces before trusting a renamed import.
+    fn non_trait_import(&self, scope: &Scope, name: &str) -> bool {
+        if !self.catalog.owns_crate_root
+            || scope.unexpanded_items
+            || matches!(
+                name,
+                "_" | "TryFrom" | "Into" | "ToString" | "From" | "ToOwned"
+            )
+            || scope.bindings.contains_key(name)
+            || scope.values.contains_key(name)
+        {
+            return false;
+        }
+        let Some([Binding::Visible(binding, vis)]) = scope.imports.get(name).map(Vec::as_slice)
+        else {
+            return false;
+        };
+        let Binding::Import(path, false) = binding.as_ref() else {
+            return false;
+        };
+        let [root, prefix @ .., item] = path.as_slice() else {
+            return false;
+        };
+        if root != "crate" || path.iter().any(|part| part.starts_with("r#")) {
+            return false;
+        }
+        let mut module = self.root_frame().module;
+        module.extend_from_slice(prefix);
+        let Some(owner) = self.catalog.modules.get(&module) else {
+            return false;
+        };
+        let raw = format!("r#{item}");
+        if owner.conditional
+            || owner.unexpanded_items
+            || owner.glob
+            || owner.imports.contains_key(item)
+            || owner.bindings.contains_key(&raw)
+            || owner.imports.contains_key(&raw)
+            || owner.values.contains_key(&raw)
+        {
+            return false;
+        }
+        let binding = match (owner.bindings.get(item), owner.values.get(item)) {
+            (Some(Binding::Visible(binding, _)), None)
+            | (None, Some(Binding::Visible(binding, _))) => binding,
+            _ => return false,
+        };
+        if !matches!(
+            binding.as_ref(),
+            Binding::Nominal(_)
+                | Binding::Module(_)
+                | Binding::Alias(_)
+                | Binding::Value
+                | Binding::Constant(_)
+        ) {
+            return false;
+        }
+        let Ok(path) = syn::parse_str(&path.join("::")) else {
+            return false;
+        };
+        let Ok(target) = path_type(&path, self, &mut HashSet::new(), false) else {
+            return false;
+        };
+        let (target, extent) = target.visibility();
+        !matches!(target, Resolved::Missing)
+            && visibility_extent(vis, &self.module).is_ok_and(|required| extent.includes(&required))
+    }
     // A competing trait can use a different name. Do not guess which
     // associated functions a glob, unresolved import or macro introduces.
     pub(super) fn standard_conversion(&self, method: &str) -> bool {
@@ -929,6 +1001,10 @@ impl Frame {
         {
             if scope.glob
                 || scope.unknown_trait_items
+                || scope
+                    .conversion_imports
+                    .iter()
+                    .any(|name| !self.non_trait_import(scope, name))
                 || scope.conversion_members.contains(method)
                 || method == "try_from" && scope.bindings.contains_key("TryFrom")
                 || scope
@@ -2004,7 +2080,12 @@ fn resolve_parts(
                         "private source type binding `{first}`"
                     )));
                 }
-                (*binding, extent)
+                // Trait declarations use the same generic obligations as other nominal types.
+                let binding = match *binding {
+                    Binding::Trait(generics) => Binding::Nominal(generics),
+                    other => other,
+                };
+                (binding, extent)
             }
             binding => (binding, Extent::Module(frame.module.clone())),
         };
@@ -2096,7 +2177,7 @@ fn resolve_parts(
                     },
                 )]))
             }
-            Binding::Nominal(..) => Ok(Resolved::Missing),
+            Binding::Nominal(..) | Binding::Trait(..) => Ok(Resolved::Missing),
             Binding::External if context.ordinary_value_owner || context.constant_value => {
                 Ok(Resolved::Missing)
             }
