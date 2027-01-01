@@ -4086,8 +4086,11 @@ fn rust_result_let_else_rejects_unproven_calls_and_patterns() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_option_string_as_deref_preserves_borrows_and_eager_fallbacks() {
     let accepted = [
@@ -9189,8 +9192,11 @@ fn native_polyglot_answer_entries_compile_on_aarch64_host() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn report_has_empty_external_invocations() {
     let source_path = temp_path("external.in");
@@ -9211,8 +9217,11 @@ fn report_has_empty_external_invocations() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn bare_source_without_entry_keeps_main_through_optimization() {
     let source_path = temp_path("bare-main.in");
@@ -9246,8 +9255,11 @@ fn bare_source_without_entry_keeps_main_through_optimization() {
 /// and stays 0.
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn float_entry_reports_its_value_without_an_exit_status() {
     let source_path = temp_path("float-main.in");
@@ -9272,8 +9284,11 @@ fn float_entry_reports_its_value_without_an_exit_status() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn report_to_json_roundtrip_fields() {
     let source_path = temp_path("json.in");
@@ -9334,8 +9349,11 @@ fn report_to_json_serialization_format() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn report_carries_core_identity_metadata() {
     let source_path = temp_path("identity.in");
@@ -9364,8 +9382,11 @@ fn report_carries_core_identity_metadata() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn report_defaults_identity_metadata_without_source_identity() {
     let source_path = temp_path("default-identity.in");
@@ -9390,8 +9411,11 @@ fn report_defaults_identity_metadata_without_source_identity() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn jit_execution_does_not_reuse_report_cache() {
     let source_path = temp_path("cache.in");
@@ -10197,7 +10221,7 @@ fn owned_jit_refuses_reachable_declarations_without_implementations() {
 #[test]
 #[cfg_attr(
     not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    ignore = "the x86-64 JIT runtime lacks __inrt_str_substr"
 )]
 fn owned_jit_uses_runtime_builtin_result_types() {
     for (typ, expression, expected) in [
@@ -10257,8 +10281,11 @@ fn owned_jit_uses_runtime_builtin_result_types() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_jit_preserves_caught_scalar_payload_types() {
     for (typ, value, expected) in [
@@ -10320,8 +10347,11 @@ fn owned_jit_rejects_constant_writes_in_exception_bodies() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_jit_preserves_error_type_through_calls_and_rethrows() {
     for profile in [
@@ -10476,8 +10506,11 @@ fn owned_jit_reports_uncaught_errors_before_decoding_results() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_jit_stops_effects_after_throwing_calls() {
     for profile in [
@@ -10508,8 +10541,11 @@ fn owned_jit_stops_effects_after_throwing_calls() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_jit_preserves_shadowed_bindings() {
     for profile in [
@@ -10554,8 +10590,11 @@ fn owned_jit_preserves_shadowed_bindings() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn inlining_preserves_argument_call_evaluation() {
     for profile in [
@@ -10639,8 +10678,11 @@ fn inlining_preserves_argument_call_evaluation() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn harden_jit_preserves_typed_float_results() {
     let source = temp_path("harden-float.in");
@@ -10803,8 +10845,11 @@ fn owned_rust_integer_inference_keeps_valid_selfhost_compile_only() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_compile_only_reports_unsupported_global_data_without_execution() {
     let path = temp_path("rust-static-ir-only.rs");
@@ -10848,8 +10893,11 @@ fn owned_rust_compile_only_reports_unsupported_global_data_without_execution() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_compile_only_keeps_unsupported_type_contracts_without_executing() {
     let unsupported = "struct Row;trait Other{type Output;}impl Other for Row{type Output=i64;}trait Factory{type Output;fn make()->Self::Output;}impl Factory for Row{type Output=<Self as Other>::Output;fn make()->Self::Output{42}}fn main()->i64{<Row as Factory>::make()}";
@@ -10896,8 +10944,11 @@ fn owned_rust_compile_only_keeps_unsupported_type_contracts_without_executing() 
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_compile_only_preserves_unsupported_pattern_shadowing() {
     for source in [
@@ -10927,8 +10978,11 @@ fn owned_rust_compile_only_preserves_unsupported_pattern_shadowing() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_verifies_before_execution_or_emission() {
     for (source, message) in [
@@ -10968,8 +11022,11 @@ fn owned_rust_verifies_before_execution_or_emission() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_inclusive_ranges_include_the_endpoint() {
     for (source, expected) in [
@@ -11019,8 +11076,11 @@ fn owned_rust_jit_inclusive_ranges_include_the_endpoint() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_loop_temporaries_preserve_user_names() {
     for (source, expected) in [
@@ -11066,8 +11126,11 @@ fn owned_rust_jit_loop_temporaries_preserve_user_names() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_complement_preserves_operand_type() {
     for (source, expected) in [
@@ -11124,8 +11187,11 @@ fn owned_rust_jit_complement_preserves_operand_type() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_complement_refuses_nonintegral_operands() {
     for source in [
@@ -11155,8 +11221,11 @@ fn owned_rust_jit_complement_refuses_nonintegral_operands() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_in_jit_bitwise_complement_handles_negative_operands() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -11173,8 +11242,11 @@ fn owned_in_jit_bitwise_complement_handles_negative_operands() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_preserves_conditional_returns_and_tail_values() {
     for source in [
@@ -11220,8 +11292,11 @@ fn owned_rust_jit_preserves_conditional_returns_and_tail_values() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_refuses_missing_values() {
     for source in [
@@ -11244,8 +11319,11 @@ fn owned_rust_jit_refuses_missing_values() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_unit_tails_execute_in_the_enclosing_function() {
     for source in [
@@ -11273,8 +11351,11 @@ fn owned_rust_jit_unit_tails_execute_in_the_enclosing_function() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_tail_branches_preserve_primitive_result_types() {
     for (source, expected) in [
@@ -11308,8 +11389,11 @@ fn owned_rust_jit_tail_branches_preserve_primitive_result_types() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_match_guards_select_the_first_successful_arm() {
     for source in [
@@ -11335,8 +11419,11 @@ fn owned_rust_jit_match_guards_select_the_first_successful_arm() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_guarded_matches_share_lowering_across_frontends() {
     for fixture in ["match-guard-effects.in", "match-guard.icore"] {
@@ -11356,8 +11443,11 @@ fn owned_guarded_matches_share_lowering_across_frontends() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_match_guards_require_boolean_conditions() {
     for (suffix, source) in [
@@ -11391,8 +11481,11 @@ fn owned_match_guards_require_boolean_conditions() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn raw_native_guard_lowering_preserves_effect_order() {
     let source = include_str!("../../../conformance/control-flow/match-guard-effects.in");
@@ -11409,8 +11502,11 @@ fn raw_native_guard_lowering_preserves_effect_order() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_user_range_is_not_replaced_by_numeric_iteration() {
     let path = temp_path("rust-user-range.rs");
@@ -11429,8 +11525,11 @@ fn owned_rust_user_range_is_not_replaced_by_numeric_iteration() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_range_syntax_does_not_call_a_user_range_function() {
     let path = temp_path("rust-range-syntax.rs");
@@ -11448,8 +11547,11 @@ fn owned_rust_range_syntax_does_not_call_a_user_range_function() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_noninlined_range_call_retains_its_array_abi() {
     let path = temp_path("rust-range-array-abi.rs");
@@ -11471,8 +11573,11 @@ fn owned_rust_noninlined_range_call_retains_its_array_abi() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn raw_x86_user_range_iterator_executes_the_function_result() {
     let source = "fn range(start: i64, end: i64) -> [i64; 2] { if start == 1 { return [10, 20]; } else { return [30, 40]; } } fn main() -> i64 { let mut sum = 0; for item in range(1, 2) { sum = sum + item; } return sum; }";
@@ -11489,8 +11594,11 @@ fn raw_x86_user_range_iterator_executes_the_function_result() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_open_ranges_iterate_from_their_start() {
     for (source, expected) in [
@@ -11531,8 +11639,11 @@ fn owned_rust_open_ranges_iterate_from_their_start() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_in_open_ranges_evaluate_the_start_once() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -11549,8 +11660,11 @@ fn owned_in_open_ranges_evaluate_the_start_once() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_range_iterators_do_not_invent_missing_bounds() {
     for (suffix, source) in [
@@ -11591,8 +11705,11 @@ fn owned_range_iterators_do_not_invent_missing_bounds() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_array_repeats_preserve_count() {
     for (source, expected) in [
@@ -11658,8 +11775,11 @@ fn owned_rust_array_repeats_preserve_count() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_array_repeats_preserve_effect_order() {
     for (source, expected) in [
@@ -11724,8 +11844,11 @@ fn owned_array_repeats_preserve_effect_order() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_array_repeat_counts_require_supported_constants() {
     for source in [
@@ -11750,8 +11873,11 @@ fn owned_array_repeat_counts_require_supported_constants() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_class_array_repeats_use_field_types() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -11768,8 +11894,11 @@ fn owned_class_array_repeats_use_field_types() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_scalar_struct_parameters_preserve_layout_and_stack_arguments() {
     for source in [
@@ -11793,8 +11922,11 @@ fn owned_scalar_struct_parameters_preserve_layout_and_stack_arguments() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_compile_time_constants_copy_values_at_use() {
     for (source, expected) in [
@@ -11913,8 +12045,11 @@ fn rust_text_constants_keep_their_borrow_in_branch_values() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_large_repeat_respects_native_frame_limits() {
     let path = temp_path("large-repeat.rs");
@@ -11944,8 +12079,11 @@ fn owned_large_repeat_respects_native_frame_limits() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_indexed_compound_assignments_store_results() {
     for (op, initial, rhs, expected) in [
@@ -11983,8 +12121,11 @@ fn owned_rust_indexed_compound_assignments_store_results() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_indexed_compound_stores_preserve_value_first_effects() {
     for (source, expected) in [
@@ -12029,8 +12170,11 @@ fn owned_indexed_compound_stores_preserve_value_first_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_float_indexed_compound_assignment() {
     let path = temp_path("float-indexed-compound.rs");
@@ -12052,8 +12196,11 @@ fn owned_rust_float_indexed_compound_assignment() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_field_compound_assignments_update_original_storage() {
     for (op, initial, rhs, expected) in [
@@ -12091,8 +12238,11 @@ fn owned_rust_field_compound_assignments_update_original_storage() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_field_compounds_read_after_rhs_effects() {
     let path = temp_path("field-compound-effects.in");
@@ -12110,8 +12260,11 @@ fn owned_field_compounds_read_after_rhs_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_float_field_compound_assignment() {
     let path = temp_path("float-field-compound.rs");
@@ -12129,8 +12282,11 @@ fn owned_rust_float_field_compound_assignment() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_field_compound_throw_preserves_original_field() {
     let path = temp_path("field-compound-throw.in");
@@ -12148,8 +12304,11 @@ fn owned_field_compound_throw_preserves_original_field() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_boolean_bitwise_operations_preserve_boolean_results() {
     for (source, expected) in [
@@ -12193,8 +12352,11 @@ fn owned_rust_boolean_bitwise_operations_preserve_boolean_results() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_boolean_bitwise_operators_evaluate_both_operands() {
     for (op, left, right, negate) in [
@@ -12228,8 +12390,11 @@ fn owned_boolean_bitwise_operators_evaluate_both_operands() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_bitwise_operands_do_not_mix_boolean_float_and_integer_types() {
     for source in [
@@ -12279,8 +12444,11 @@ fn owned_bitwise_operands_do_not_mix_boolean_float_and_integer_types() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_for_loops_preserve_updates_and_control_flow() {
     for extension in ["c", "cpp"] {
@@ -12343,8 +12511,11 @@ fn owned_c_for_loops_preserve_updates_and_control_flow() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_unsupported_loop_parts_are_refused_instead_of_dropped() {
     for extension in ["c", "cpp"] {
@@ -12369,8 +12540,11 @@ fn owned_c_unsupported_loop_parts_are_refused_instead_of_dropped() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_global_storage_is_shared_and_zero_initialized() {
     for extension in ["c", "cpp"] {
@@ -12405,8 +12579,11 @@ fn owned_c_global_storage_is_shared_and_zero_initialized() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_global_definitions_preserve_refusal_boundaries() {
     for extension in ["c", "cpp"] {
@@ -12433,8 +12610,11 @@ fn owned_c_global_definitions_preserve_refusal_boundaries() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_cpp_compound_assignment_reads_target_after_rhs_once() {
     for (op, expected) in [
@@ -12509,8 +12689,11 @@ fn owned_cpp_compound_assignment_reads_target_after_rhs_once() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_integer_literal_radices_reach_native_unchanged() {
     for extension in ["c", "cpp"] {
@@ -12561,8 +12744,11 @@ fn owned_c_integer_literal_radices_reach_native_unchanged() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_local_declarators_preserve_order_dependencies_and_scope() {
     for extension in ["c", "cpp"] {
@@ -12603,8 +12789,11 @@ fn owned_c_local_declarators_preserve_order_dependencies_and_scope() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_unsupported_later_declarators_are_not_discarded() {
     for extension in ["c", "cpp"] {
@@ -12630,8 +12819,11 @@ fn owned_c_unsupported_later_declarators_are_not_discarded() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_numeric_boolean_conversions_preserve_control_flow_and_effects() {
     for extension in ["c", "cpp"] {
@@ -12683,8 +12875,11 @@ fn owned_c_numeric_boolean_conversions_preserve_control_flow_and_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_non_c_frontends_keep_strict_boolean_operands() {
     for (extension, source) in [
@@ -12715,8 +12910,11 @@ fn owned_non_c_frontends_keep_strict_boolean_operands() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn raw_c_floating_conditions_preserve_zero_and_nan_truth_values() {
     for (value, expected) in [
@@ -12757,8 +12955,11 @@ fn raw_c_floating_conditions_preserve_zero_and_nan_truth_values() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn raw_c_boolean_stores_use_field_and_element_types() {
     for source in [
@@ -12781,8 +12982,11 @@ fn raw_c_boolean_stores_use_field_and_element_types() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_cpp_condition_initializers_keep_effects_bindings_and_scope() {
     for source in [
@@ -12810,8 +13014,11 @@ fn owned_cpp_condition_initializers_keep_effects_bindings_and_scope() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_cpp_scalar_conversion_does_not_guess_objects_or_references() {
     for source in [
@@ -12838,8 +13045,11 @@ fn owned_cpp_scalar_conversion_does_not_guess_objects_or_references() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_parameter_assignment_reuses_the_parameter_frame_slot() {
     for extension in ["c", "cpp"] {
@@ -12870,8 +13080,11 @@ fn owned_c_parameter_assignment_reuses_the_parameter_frame_slot() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_stack_arguments_survive_later_argument_calls() {
     let source = r#"int helper(int a, int b, int c, int d, int e, int f, int g, int h, int i) {
@@ -12908,7 +13121,7 @@ int main() { return combine(0,0,0,0,0,0,0,0,4,helper(0,0,0,0,0,0,0,0,99)); }
 #[test]
 #[cfg_attr(
     not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    ignore = "x86-64 lowering refuses a call to combine with 32 arguments"
 )]
 fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
     let params = (0..32)
@@ -12955,8 +13168,11 @@ fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_decimal_floating_literals_reach_native_values() {
     for extension in ["c", "cpp"] {
@@ -13005,8 +13221,11 @@ fn owned_c_decimal_floating_literals_reach_native_values() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_cpp_while_declarations_reevaluate_and_keep_scope() {
     for source in [
@@ -13039,8 +13258,11 @@ fn owned_cpp_while_declarations_reevaluate_and_keep_scope() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_do_while_keeps_posttest_effects_continue_and_scope() {
     for extension in ["c", "cpp"] {
@@ -13080,8 +13302,11 @@ fn owned_c_do_while_keeps_posttest_effects_continue_and_scope() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_numeric_conversions_preserve_effects_and_truncate() {
     for extension in ["c", "cpp"] {
@@ -13125,8 +13350,11 @@ fn owned_c_numeric_conversions_preserve_effects_and_truncate() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_numeric_casts_preserve_value_and_effects() {
     for extension in ["c", "cpp"] {
@@ -13208,8 +13436,11 @@ fn owned_c_numeric_casts_preserve_value_and_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn raw_unsigned_word_operations_preserve_values_and_checked_failure_effects() {
     use crate::core_ir::Expr;
@@ -13296,8 +13527,11 @@ fn owned_c_unsigned_expressions_refuse_unrepresented_mixed_integer_ranks() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_c_unsigned_integer_expressions_preserve_width_order_and_effects() {
     for extension in ["c", "cpp"] {
@@ -13370,8 +13604,11 @@ fn owned_c_numeric_casts_refuse_pointer_object_and_extended_types() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_primitive_from_executes_only_proven_conversions() {
     assert_primitive_conversions(&[
@@ -13420,8 +13657,11 @@ fn rust_primitive_from_executes_only_proven_conversions() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_primitive_try_from_checks_before_casting_and_requires_source_identity() {
     assert_primitive_conversions(&[
@@ -13726,8 +13966,11 @@ fn assert_primitive_conversions(cases: &[(&str, Option<i64>)]) {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_integer_casts_truncate_and_extend() {
     for source in [
@@ -13767,8 +14010,11 @@ fn owned_rust_integer_casts_truncate_and_extend() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_rust_floating_width_casts_round_and_keep_values() {
     for source in [
@@ -13802,8 +14048,11 @@ fn owned_rust_floating_width_casts_round_and_keep_values() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_signed_shift_sources_preserve_sign_and_compound_updates() {
     for (extension, source) in [
@@ -13847,8 +14096,11 @@ fn owned_signed_shift_sources_preserve_sign_and_compound_updates() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_in_index_compound_updates_evaluate_place_once_before_rhs() {
     for source in [
@@ -13885,8 +14137,11 @@ fn owned_in_index_compound_updates_evaluate_place_once_before_rhs() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn owned_global_field_projection_does_not_discard_constructor_effects() {
     for profile in [
@@ -17168,8 +17423,11 @@ fn rust_callable_bounds_refuse_unproved_signatures_traits_and_explicit_anonymous
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn retained_neg_bounds_do_not_discharge_unrelated_or_wrong_source_obligations() {
     for source in [
@@ -17272,8 +17530,11 @@ fn retained_neg_post_inline_failure_aborts_before_execution() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn directory_rust_crate_root_is_parsed_once_and_retains_neg_binding() {
     let root = temp_path("retained-root-project");
@@ -17944,8 +18205,11 @@ fn rust_concrete_aliases_and_scoped_imports_preserve_values() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_external_module_calls_preserve_function_namespaces_across_profiles() {
     for (name, files) in [
@@ -18508,8 +18772,11 @@ fn rust_fixed_array_external_count_errors_survive_unused_functions() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_constant_negation_preserves_cold_values_and_nominal_dispatch() {
     for (name, source) in [
@@ -18681,8 +18948,11 @@ fn rust_unused_alias_declarations_refuse_before_entry_pruning() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_unused_alias_declarations_preserve_valid_and_deferred_scopes() {
     for source in [
@@ -18723,8 +18993,11 @@ fn rust_unused_alias_declarations_preserve_valid_and_deferred_scopes() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_generic_alias_applications_execute_with_source_type_semantics() {
     for source in [
@@ -18871,8 +19144,11 @@ fn rust_unused_generic_alias_parameters_refuse_before_entry_pruning() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_f32_values_preserve_source_width_and_rounding() {
     for source in [
@@ -18920,8 +19196,11 @@ fn rust_f32_values_preserve_source_width_and_rounding() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_f32_aggregate_values_preserve_width() {
     for source in [
@@ -19008,8 +19287,11 @@ fn rust_f32_aggregate_values_preserve_width() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_f32_generic_call_contexts_preserve_precision() {
     for source in [
@@ -19088,8 +19370,11 @@ fn rust_f32_generic_call_contexts_preserve_precision() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn invalid_or_unproven_captured_closures_refuse_before_execution() {
     for source in [
@@ -19165,8 +19450,11 @@ fn captured_environment_refusal_survives_native_normalization() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_captured_match_guards_preserve_scope_and_execute() {
     for source in [
@@ -19212,8 +19500,11 @@ fn rust_captured_match_guards_preserve_scope_and_execute() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
     for source in [
@@ -19261,8 +19552,11 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn rust_shared_iter_count_refuses_unproven_adapters() {
     for call in [
@@ -19341,8 +19635,11 @@ fn rust_shared_len_casts_read_the_sequence_descriptor() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_integer_float_casts_preserve_precision_and_sign() {
     for source in [
@@ -19415,8 +19712,11 @@ fn rust_integer_float_casts_preserve_precision_and_sign() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn rust_integer_float_casts_preserve_default_integer_range_refusals() {
     for source in [
@@ -19461,8 +19761,11 @@ fn rust_integer_float_casts_preserve_default_integer_range_refusals() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_integer_literal_casts_infer_source_types_and_preserve_explicit_sources() {
     for source in [
@@ -19520,8 +19823,11 @@ fn rust_integer_literal_casts_infer_source_types_and_preserve_explicit_sources()
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn rust_integer_literal_casts_refuse_invalid_sources_before_execution() {
     for source in [
@@ -19653,8 +19959,11 @@ fn rust_f64_round_resolves_only_owned_calls_and_evaluates_once() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_ieee_bit_conversions_preserve_transfers_and_effects() {
     let patterns32 = [
@@ -19728,8 +20037,11 @@ fn rust_ieee_bit_conversions_preserve_transfers_and_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn rust_ieee_bit_conversions_refuse_invalid_primitive_sources() {
     for source in [
@@ -19775,8 +20087,11 @@ fn rust_ieee_bit_conversions_refuse_invalid_primitive_sources() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_ieee_trait_static_calls_preserve_owned_scope_and_dispatch_priority() {
     for source in [
@@ -19831,8 +20146,11 @@ fn rust_ieee_trait_static_calls_preserve_owned_scope_and_dispatch_priority() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn rust_ieee_trait_static_calls_refuse_invalid_source_contracts() {
     for source in [
@@ -19922,8 +20240,11 @@ fn rust_retained_neg_result_casts_preserve_operand_effects_once() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )),
+    ignore = "requires a host-native executable backend"
 )]
 fn rust_nested_function_aliases_preserve_lexical_callable_identity() {
     let cases = [
@@ -20009,8 +20330,11 @@ fn rust_nested_function_aliases_preserve_lexical_callable_identity() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
 )]
 fn rust_nested_function_qualification_preserves_privacy_and_conditional_refusal() {
     for (name, source) in [
