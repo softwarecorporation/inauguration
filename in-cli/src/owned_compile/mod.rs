@@ -226,13 +226,13 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
         };
         source.clone()
     } else {
-        match fs::read_to_string(&request.path) {
+        match crate::compiler::read_source_text(&request.path) {
             Ok(content) => content,
             Err(err) => {
                 return OwnedCompileReport {
                     reason_code: Some("frontend-read-failed".to_string()),
                     reason: Some(err.to_string()),
-                    error: Some(err.to_string()),
+                    error: Some(format!("{}: {err}", request.path.display())),
                     ..report
                 };
             }
