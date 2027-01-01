@@ -18,6 +18,7 @@ struct Loan {
 struct State<'a> {
     types: HashMap<String, Typ>,
     moving_calls: Option<&'a HashSet<&'a str>>,
+    static_results: Option<&'a HashSet<String>>,
     flow: Flow,
 }
 
@@ -302,7 +303,16 @@ impl State<'_> {
                 }
                 inner
             }
-            Expr::Call { args, .. } if args.len() == 1 => &args[0],
+            Expr::Call { callee, args } if args.len() == 1 => {
+                if let Expr::Ident(name) = callee.as_ref()
+                    && self
+                        .static_results
+                        .is_some_and(|calls| calls.contains(name))
+                {
+                    return;
+                }
+                &args[0]
+            }
             _ => return,
         };
         let Some((root, field)) = borrowed_place(source) else {
@@ -1338,6 +1348,17 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
 /// providers are still present. A move cancels initialization until assignment.
 pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
     use crate::core_ir::type_proofs::ResolutionFailure;
+    let mut static_results = HashSet::new();
+    for decl in &mut module.decls {
+        if let Decl::Function { name, body, .. } = decl
+            && let Some(index) = body.iter().position(|stmt| {
+                matches!(stmt, Stmt::Expr(Expr::Unary { op, .. }) if op == rust_front::STATIC_RESULT)
+            })
+        {
+            body.remove(index);
+            static_results.insert(name.clone());
+        }
+    }
     let option_views = module.decls.iter().any(|decl| {
         matches!(decl, Decl::Struct { name, .. } if rust_options::payload(name)
             .is_some_and(|typ| rust_references::has_reference_proof(&typ)))
@@ -1410,6 +1431,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         let mut state = State {
             types: params.iter().cloned().collect(),
             moving_calls: Some(&moving_calls),
+            static_results: Some(&static_results),
             ..State::default()
         };
         let context = context.get_or_init(|| CompletionContext::new(module, &facts));

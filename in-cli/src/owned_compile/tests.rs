@@ -5842,6 +5842,50 @@ fn rust_format_displays_buffers_from_borrowed_text() {
 }
 
 #[test]
+fn rust_pathbuf_static_results_do_not_borrow_the_argument() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::{Path, PathBuf};
+               fn fixed(_: &PathBuf) -> &'static Path { Path::new("fixed") }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let r=fixed(&p); let moved=p;
+                   if format!("{}",r.display())=="fixed" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::{Path, PathBuf};
+               fn fixed(_: &PathBuf) -> &'static Path { Path::new("fixed") }
+               fn main()->i64 {
+                   let mut p=PathBuf::from("dir"); let r=fixed(&p); p=PathBuf::from("new");
+                   if format!("{}{}",r.display(),p.display())=="fixednew" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn label(_: &PathBuf) -> &'static str { "dir" }
+               fn main()->i64 {
+                   let p=PathBuf::from("other"); let r=label(&p); let moved=p;
+                   if format!("{}",r)=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+    // Elision ties the result to the argument even if the body returns a literal.
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn label(_: &PathBuf) -> &str { "dir" }
+           fn main()->i64 {
+               let p=PathBuf::from("other"); let r=label(&p); let moved=p;
+               if format!("{}",r)=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `r`",
+        false,
+    );
+}
+
+#[test]
 fn rust_format_path_buffer_moves_but_display_only_borrows() {
     if !native_backend::native_subset_host_available() {
         return;
