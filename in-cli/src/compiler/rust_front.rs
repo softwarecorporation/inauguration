@@ -5243,8 +5243,10 @@ fn lower_let_chain(
     let mut steps = Vec::with_capacity(tests.len());
     for test in tests.into_iter().rev() {
         if let syn::Expr::Let(binding) = test {
-            let scrutinee = lower_expr_with_types(&binding.expr, &mut inner);
-            let pattern = enums::pattern(&binding.pat);
+            let (pattern, scrutinee) = enums::let_pattern(
+                &binding.pat,
+                lower_expr_with_types(&binding.expr, &mut inner),
+            );
             crate::core_bindings::reserve_pattern(&pattern, &mut bound);
             inner = match_locals(&binding.pat, &binding.expr, &inner);
             steps.push((scrutinee, Some(pattern)));
@@ -5331,7 +5333,10 @@ fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, 
         };
     }
     if let syn::Expr::Let(expr_let) = &*w.cond {
-        let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
+        let (pattern, scrutinee) = enums::let_pattern(
+            &expr_let.pat,
+            lower_expr_with_types(&expr_let.expr, local_types),
+        );
         let body = lower_block_no_implicit_return_with_types(
             &w.body,
             &mut match_locals(&expr_let.pat, &expr_let.expr, local_types),
@@ -5344,7 +5349,7 @@ fn lower_while_with_types(w: &syn::ExprWhile, local_types: &mut HashMap<String, 
                 arms: vec![
                     MatchArm {
                         guard: None,
-                        pattern: enums::pattern(&expr_let.pat),
+                        pattern,
                         body,
                     },
                     MatchArm {
@@ -5415,7 +5420,10 @@ fn lower_if_with_types(
         }
         // `if let Pat = Expr { ... } else { ... }`
         // Lower to: let _pat = Expr; match _pat { Pat => ..., _ => else }
-        let scrutinee = lower_expr_with_types(&expr_let.expr, local_types);
+        let (pattern, scrutinee) = enums::let_pattern(
+            &expr_let.pat,
+            lower_expr_with_types(&expr_let.expr, local_types),
+        );
         let then_body = lower_block_inner_with_types(
             &eif.then_branch,
             tail,
@@ -5429,7 +5437,7 @@ fn lower_if_with_types(
         let arms = vec![
             MatchArm {
                 guard: None,
-                pattern: enums::pattern(&expr_let.pat),
+                pattern,
                 body: then_body,
             },
             MatchArm {
@@ -6818,11 +6826,15 @@ fn lower_expr_with_types_inner(
             let syn::Expr::Let(binding) = value.cond.as_ref() else {
                 unreachable!()
             };
+            let (pattern, scrutinee) = enums::let_pattern(
+                &binding.pat,
+                lower_expr_with_types(&binding.expr, local_types),
+            );
             Expr::MatchValue {
-                scrutinee: Box::new(lower_expr_with_types(&binding.expr, local_types)),
+                scrutinee: Box::new(scrutinee),
                 arms: vec![
                     MatchValueArm {
-                        pattern: enums::pattern(&binding.pat),
+                        pattern,
                         guard: None,
                         value: lower_block_value(&value.then_branch, local_types),
                     },

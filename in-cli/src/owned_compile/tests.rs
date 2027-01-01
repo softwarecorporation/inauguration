@@ -468,6 +468,33 @@ fn an_unrelated_as_str_method_does_not_disable_the_text_check() {
 }
 
 #[test]
+fn a_let_text_pattern_requires_a_proven_str_scrutinee() {
+    // `if let` and `while let` read a text pattern as a match arm does. A
+    // literal pattern accepts borrowed text only, not an owned String:
+    // rustc rejects the two refused programs with E0308.
+    check_rust_refusals(
+        &[
+            r#"fn main()->i64{let s=String::from("ab");if let "ab"=s{42}else{0}}"#,
+            r#"fn main()->i64{let s=String::from("ab");let mut n=0;while let "ab"=s{n=42;break;}n}"#,
+        ],
+        &[
+            "Rust text patterns require a proven &str scrutinee",
+            "Rust text patterns require a proven &str scrutinee",
+        ],
+    );
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main()->i64{let s=String::from("ab");if let "ab"=s.as_str(){42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{let s=String::from("ab");let mut n=0;while let "ab"=s.as_str(){n=42;break;}n}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn a_method_on_string_by_value_replaces_the_built_in_text_method() {
     // rustc tries the receiver by value before it borrows it, so a method
     // implemented on String itself runs in place of the built-in one. The

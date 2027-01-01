@@ -183,6 +183,22 @@ pub(super) fn text_scrutinee(value: Expr) -> Expr {
     }
 }
 
+/// The pattern and scrutinee of an `if let`, a `while let` or a let chain.
+/// A literal text pattern reads borrowed text exactly as a match arm does,
+/// so the same check refuses an owned String scrutinee.
+pub(super) fn let_pattern(source: &syn::Pat, scrutinee: Expr) -> (String, Expr) {
+    let lowered = pattern(source);
+    let scrutinee = if matches!(
+        crate::core_ir::MatchPattern::parse(&lowered),
+        Ok(crate::core_ir::MatchPattern::StringPat(_))
+    ) {
+        text_scrutinee(scrutinee)
+    } else {
+        scrutinee
+    };
+    (lowered, scrutinee)
+}
+
 pub(super) fn match_parts<'a>(
     value: &'a syn::ExprMatch,
     locals: &'a mut HashMap<String, String>,
