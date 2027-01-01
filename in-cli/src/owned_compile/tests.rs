@@ -20646,3 +20646,33 @@ fn main() -> Int { return 1; }
     }
     fs::remove_dir_all(workspace).unwrap();
 }
+#[test]
+fn rust_pathbuf_loan_probe3() {
+    for (case, helper, body) in [
+        ("fixed", r#"fn fixed(_: &PathBuf)->&'static Path { Path::new("fixed") }"#, r#"let r=fixed(&p); let moved=p; format!("{}",r.display())"#),
+        ("reassign", r#"fn fixed(_: &PathBuf)->&'static Path { Path::new("fixed") }"#, r#"let r=fixed(&p); p=PathBuf::from("x"); format!("{}",r.display())"#),
+        ("label", r#"fn label(_: &PathBuf)->&'static str { "dir" }"#, r#"let r=label(&p); let moved=p; format!("{}",r)"#),
+        ("elided", r#"fn label(_: &PathBuf)->&str { "dir" }"#, r#"let r=label(&p); let moved=p; format!("{}",r)"#),
+        ("relay", "fn relay(x:&PathBuf)->&PathBuf{x}", r#"let r=relay(&p); let moved=p; format!("{}",r.display())"#),
+        ("same", r#"fn take(_:PathBuf)->String{String::from("x")}"#, r#"let r=&p;let copy=r;format!("{}{}",copy.display(),take(p))"#),
+        ("sameassign", "", r#"let r=&p;let copy=r;format!("{}{}",copy.display(),{p=PathBuf::from("x");"x"})"#),
+        ("nested", r#"fn take(_:PathBuf)->String{String::from("x")}"#, r#"let r=&p;let copy=r;format!("{}{}",format!("{}",copy.display()),take(p))"#),
+        ("option", "", r#"let opt=Some(&p);let Some(r)=opt else{return String::from("none");};let copy=r;let moved=p;format!("{}",copy.display())"#),
+        ("match", "", r#"let opt=Some(&p);match opt {Some(r)=>{let moved=p;format!("{}",r.display())},None=>String::from("none")}"#),
+        ("tuple", "", r#"let t=(&p,1i64);let r=t.0;let moved=p;format!("{}",r.display())"#),
+        ("destructure", "", r#"let t=(&p,1i64);let (r,n)=t;let moved=p;format!("{}",r.display())"#),
+        ("field", "struct Holder<'a>{path:&'a PathBuf}", r#"let h=Holder{path:&p};let r=h.path;let moved=p;format!("{}",r.display())"#),
+        ("other", "", r#"let q=PathBuf::from("other");let t=(&p,&q);let r=t.1;let moved=p;format!("{}",r.display())"#),
+        ("reborrow", "", r#"let r=&p;let copy=&*r;let moved=p;format!("{}",copy.display())"#),
+        ("reborrow_ok", "", r#"let r=&p;let copy=&*r;format!("{}",copy.display())"#),
+    ] {
+        let source = format!(r#"use std::path::{{Path, PathBuf}}; {helper} fn render()->String{{let mut p=PathBuf::from("dir");{body}}} fn main()->i64{{if render()=="dir"{{42}}else{{0}}}}"#);
+        let path = temp_path("probe.rs");
+        let out = temp_path("probe-out");
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(path.clone(), CompileTarget::Native, Some("main"), Some(out.clone())));
+        eprintln!("PROBE {case} {} {:?}", report.success, report.error);
+        if out.exists(){fs::remove_file(out).unwrap();}
+        fs::remove_file(path).unwrap();
+    }
+}
