@@ -2826,14 +2826,12 @@ impl TypeChecker {
                         rust_references::TextPlace::operand(receiver, None, &infer),
                         Some((rust_references::TextPlace::StrRef, _))
                     );
-                    let owner_of = |typ: &Typ| {
-                        let key = rust_references::receiver_identity(typ)?;
-                        rust_references::receiver_nominal_identity(&key).map(str::to_owned)
-                    };
                     // An unbound method call has no type yet, so an unknown
                     // type here must not end the search for a competing method.
                     let actual = self.expr_type(receiver, facts, env);
-                    let referent = actual.as_ref().and_then(&owner_of);
+                    let referent = actual
+                        .as_ref()
+                        .and_then(|typ| self_owner(typ).map(str::to_owned));
                     let own = facts.functions.iter().any(|(target, (params, _))| {
                         let Some((arg, typ)) = params.first() else {
                             return false;
@@ -2845,21 +2843,23 @@ impl TypeChecker {
                         {
                             return false;
                         }
-                        match owner_of(typ) {
-                            // The compiler binds a method only for a type the
-                            // module declares, and a trait declaration only
-                            // names Self. Any other method may be the String's
-                            // own, so it must not be replaced by the built-in
-                            // conversion.
-                            None => string_receiver,
+                        match self_owner(typ) {
+                            // A method of a type the module declares belongs to
+                            // that type, and a trait declaration only names Self.
+                            // Any other method on String may be its own, so it
+                            // must not be replaced by the built-in conversion.
                             Some(owner) if string_receiver => {
-                                owner != "Self" && !facts.structs.contains_key(&owner)
+                                owner != "Self"
+                                    && !facts.structs.contains_key(owner)
+                                    && rust_references::string_owner(typ)
                             }
                             Some(owner) => actual.as_ref().is_some_and(|actual| {
                                 typ.canonical() == actual.canonical()
-                                    || referent.as_deref() == Some(owner.as_str())
+                                    || referent.as_deref() == Some(owner)
                                     || rust_trait_methods::receiver_rank(actual, typ).is_some()
                             }),
+                            // A generic or unknown self type may be the String's own.
+                            None => string_receiver,
                         }
                     });
                     // True names a String's own method, which cannot be bound
@@ -7013,6 +7013,22 @@ fn is_compatible(expected: &Typ, actual: &Typ) -> bool {
         return true;
     }
     expected.compatible_with(actual)
+}
+
+/// The nominal owner of a method's `self` type, without its borrow or generic
+/// arguments. None when the type is generic or carries no resolved name.
+fn self_owner(typ: &Typ) -> Option<&str> {
+    let Typ::Named(name) = typ else {
+        return None;
+    };
+    if let Some(reference) = crate::core_ir::rust_references::decode(name) {
+        return self_owner(&reference.referent);
+    }
+    if crate::core_ir::type_proofs::decode(name).is_some() {
+        return None;
+    }
+    let base = name.split('<').next()?;
+    (!base.is_empty()).then_some(base)
 }
 
 fn is_builtin_fn(name: &str) -> bool {

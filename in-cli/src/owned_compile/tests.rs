@@ -450,6 +450,21 @@ fn an_unrelated_as_str_method_does_not_disable_the_text_check() {
         r#"trait Own{fn as_str(&self)->&'static str;}
            fn main()->i64{let s=String::from("ab");match s.as_str(){"ab"=>42,_=>0}}"#,
     )]);
+    // An owner keeps its own method under its generic arguments, and so
+    // does a builtin type the module does not declare.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Tag<T>(T);impl<T> Tag<T>{fn as_str(&self)->&'static str{"tag"}}
+               fn main()->i64{let s=String::from("ab");match s.as_str(){"ab"=>42,_=>0}}"#,
+        ),
+        (
+            true,
+            r#"trait Label{fn as_str(&self)->&'static str;}
+               impl Label for i32{fn as_str(&self)->&'static str{"int"}}
+               fn main()->i64{let s=String::from("ab");match s.as_str(){"ab"=>42,_=>0}}"#,
+        ),
+    ]);
 }
 
 #[test]

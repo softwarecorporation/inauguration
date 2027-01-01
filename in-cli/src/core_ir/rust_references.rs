@@ -240,6 +240,20 @@ pub(crate) fn receiver_identity(value: &Typ) -> Option<String> {
     }
 }
 
+/// Whether a method's `self` type is the built-in String, by value or by
+/// reference: the type itself, a path that ends in `::String`, or a borrow of
+/// either. A `str` borrower and every other owner keep their own methods.
+pub(crate) fn string_owner(value: &Typ) -> bool {
+    match value {
+        Typ::String => true,
+        Typ::Named(name) => match decode(name) {
+            Some(reference) => string_owner(&reference.referent),
+            None => name.rsplit("::").next() == Some("String"),
+        },
+        _ => false,
+    }
+}
+
 /// Source proof equality deliberately ignores the context-specific old runtime
 /// representation. It must never equate an owned value and a borrow.
 pub(crate) fn same_source_type(left: &Typ, right: &Typ) -> bool {
