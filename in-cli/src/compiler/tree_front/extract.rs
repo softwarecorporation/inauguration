@@ -1031,7 +1031,7 @@ fn dedup_fns(decls: Vec<Decl>) -> Vec<Decl> {
     out
 }
 
-pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'a>) -> &'a str {
+pub(super) fn node_txt<'a>(src: &'a [u8], n: Node<'_>) -> &'a str {
     n.utf8_text(src).unwrap_or("")
 }
 
@@ -1186,6 +1186,13 @@ pub(super) fn ast_stmt(
     locals: &mut HashSet<String>,
 ) -> Option<Stmt> {
     let stmt = ast_body_node(stmt, shape).unwrap_or(stmt);
+    #[cfg(feature = "parse-extended")]
+    if matches!(stmt.kind(), "class_declaration" | "function_declaration")
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        // Kotlin hoists these declarations. Their names are not expressions.
+        return None;
+    }
     if kind_in(stmt, shape.return_kinds) {
         return ast_return_expr(src, stmt, shape).map(Stmt::Return);
     }
@@ -1200,6 +1207,22 @@ pub(super) fn ast_stmt(
         );
     }
     if kind_in(stmt, shape.assignment_kinds) {
+        #[cfg(feature = "parse-extended")]
+        if stmt.kind() == "assignment"
+            && let Some(op) = stmt.child_by_field_name("operator")
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+        {
+            if op.kind() == "=" {
+                return Some(
+                    ast_assignment(src, stmt, shape, locals)
+                        .unwrap_or_else(|| refused_stmt("Kotlin assignment target or value")),
+                );
+            }
+            return Some(
+                super::kotlin::compound_assignment(src, stmt, op)
+                    .unwrap_or_else(|| refused_stmt("Kotlin compound assignment")),
+            );
+        }
         return ast_assignment(src, stmt, shape, locals);
     }
     if kind_in(stmt, shape.if_kinds) {
@@ -1450,6 +1473,16 @@ fn ast_local_decl(src: &[u8], decl: Node<'_>, shape: AstShape) -> Option<Stmt> {
         .unwrap_or(decl);
     let name_node = var
         .child_by_field_name("name")
+        .or_else(|| {
+            // Kotlin nests the binding in variable_declaration; a direct
+            // identifier in `val c = b` is the initializer, not the name.
+            if var.kind() == "property_declaration"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*var.language())
+            {
+                return first_named(first_named(var, "variable_declaration")?, "identifier");
+            }
+            None
+        })
         .or_else(|| first_named(var, "identifier"))
         .or_else(|| named_descendant(var, "identifier"))?;
     let value = var
@@ -1527,6 +1560,13 @@ fn ast_decl_type(
         let mut hits = Vec::new();
         collect_kinds(decl, &[*kind], &mut hits);
         if let Some(t) = hits.into_iter().find(|t| *t != name_node && *t != value) {
+            #[cfg(feature = "parse-extended")]
+            if matches!(node_txt(src, t), "Byte" | "Short" | "Long")
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*decl.language())
+            {
+                // Kotlin has already checked the source type at every use.
+                return Some(Typ::Int);
+            }
             return Some(Typ::Named(node_txt(src, t).trim().to_string()));
         }
     }
@@ -1700,6 +1740,22 @@ fn ast_if(src: &[u8], stmt: Node<'_>, shape: AstShape, locals: &HashSet<String>)
                 .iter()
                 .find_map(|k| first_named(stmt, k).and_then(|n| ast_expr(src, n, shape)))
         })?;
+    #[cfg(feature = "parse-extended")]
+    if stmt.kind() == "if_expression"
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        let (then_node, else_node) = super::kotlin::if_branches(stmt);
+        let lower = |branch: Option<Node<'_>>| {
+            branch
+                .map(|n| ast_stmt_or_body(src, n, shape, &mut locals.clone()))
+                .unwrap_or_default()
+        };
+        return Some(Stmt::If {
+            cond,
+            then_body: lower(then_node),
+            else_body: lower(else_node),
+        });
+    }
     let mut then_locals = locals.clone();
     let then_body = stmt
         .child_by_field_name("consequence")
@@ -1890,6 +1946,12 @@ pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Ex
         return ast_new_expr(src, expr, shape);
     }
     if matches!(expr.kind(), "identifier" | "simple_identifier") {
+        #[cfg(feature = "parse-extended")]
+        if matches!(node_txt(src, expr), "true" | "false")
+            && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())
+        {
+            return Some(Expr::BoolLit(node_txt(src, expr) == "true"));
+        }
         return Some(Expr::Ident(node_txt(src, expr).trim().to_string()));
     }
     // ponytail: Zig expression wrapper - unwrap to first child
@@ -2221,6 +2283,10 @@ fn ast_call_expr(src: &[u8], call: Node<'_>, shape: AstShape) -> Option<Expr> {
             .and_then(|n| ast_expr(src, n, shape))?
     } else {
         call.child_by_field_name("function")
+            .or_else(|| {
+                first_named(call, "navigation_expression")
+                    .filter(|_| try_lang_for(ParserId::Kotlin).as_ref() == Some(&*call.language()))
+            })
             .and_then(|n| ast_expr(src, n, shape))
             .or_else(|| {
                 call.child_by_field_name("callee")
@@ -2578,16 +2644,24 @@ mod tests {
             let module = dispatch(id, Path::new("empty"), source).expect("definition");
             assert_eq!(main_body(&module), &[Stmt::Return(None)], "{id:?}");
         }
-        for (id, source) in [
-            (ParserId::Dart, "external int main();"),
-            (
-                ParserId::Kotlin,
-                "abstract class Main { abstract fun main(): Int }",
-            ),
-        ] {
-            let module = dispatch(id, Path::new("external"), source).expect("declaration");
-            assert!(main_body(&module).is_empty(), "{id:?}");
-        }
+        let module = dispatch(
+            ParserId::Dart,
+            Path::new("external"),
+            "external int main();",
+        )
+        .expect("declaration");
+        assert!(main_body(&module).is_empty(), "Dart");
+        let module = dispatch(
+            ParserId::Kotlin,
+            Path::new("external"),
+            "abstract class Main { abstract fun main(): Int }",
+        )
+        .expect("declaration");
+        assert!(
+            matches!(module.decls.as_slice(), [Decl::Class { name, methods, .. }]
+            if name == "Main" && matches!(methods.as_slice(), [Decl::Function {name, body, ..}]
+                if name.ends_with("_main") && body.is_empty()))
+        );
         for (id, source) in [
             (ParserId::Kotlin, "fun main() = 42"),
             (ParserId::Scala, "def main(): Int = 42"),
