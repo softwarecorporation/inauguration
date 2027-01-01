@@ -3790,6 +3790,50 @@ fn rust_annotated_optional_borrow_keeps_the_reference_loan() {
 }
 
 #[test]
+fn rust_field_and_index_assignments_move_a_consuming_value() {
+    check_rust_refusal(
+        "struct Pair { a: String, b: String }
+         fn main() -> i64 {
+             let s = String::from(\"s\");
+             let mut p = Pair { a: String::from(\"a\"), b: String::from(\"b\") };
+             p.a = s; s.len() as i64
+         }",
+        "use of moved or uninitialized `s`",
+        false,
+    );
+    check_rust_refusal(
+        "fn main() -> i64 {
+             let s = String::from(\"s\");
+             let mut v = vec![String::from(\"x\")];
+             v[0] = s; s.len() as i64
+         }",
+        "use of moved or uninitialized `s`",
+        false,
+    );
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Pair { a: String, b: String }
+             fn main() -> i64 {
+                 let s = String::from(\"s\");
+                 let mut p = Pair { a: String::from(\"a\"), b: String::from(\"b\") };
+                 p.a = s;
+                 if p.a == \"s\" && p.b == \"b\" { 42 } else { 0 }
+             }",
+        ),
+        (
+            true,
+            "fn main() -> i64 {
+                 let s = String::from(\"s\");
+                 let mut v = vec![String::from(\"x\")];
+                 v[0] = s;
+                 if v[0] == \"s\" && v.len() == 1 { 42 } else { 0 }
+             }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

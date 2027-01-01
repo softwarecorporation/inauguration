@@ -123,6 +123,25 @@ fn field_path(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+// The type of one field of `base`, a record or a reference to one.
+fn field_type(
+    base: &Expr,
+    name: &str,
+    facts: &ModuleFacts<'_>,
+    env: &HashMap<String, Typ>,
+) -> Option<Typ> {
+    let record = rust_references::dereferenced(&expr_type(base, facts, env)?);
+    let Typ::Named(record) = record else {
+        return None;
+    };
+    let (_, typ) = facts
+        .structs
+        .get(record.as_str())?
+        .iter()
+        .find(|(field, _)| field == name)?;
+    Some(typ.clone())
+}
+
 // Sibling fields are disjoint, but an index can alias any other index.
 fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
     match expr {
@@ -792,6 +811,18 @@ fn expression_result(
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
                 && let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
+                && let [place, _, item] = args.as_slice()
+                && let Some(typ) = expr_type(place, context.facts, &state.types)
+                    .and_then(crate::core_ir::rust_arrays::indexed_element)
+                && consumes_value(&typ, context.facts)
+            {
+                // Assigning a consuming value into an element moves it.
+                state.transfer(None, Some(&typ), item, false, context.facts);
+            }
+            if state.moving_calls.is_some()
+                && let Expr::Call { callee, args } = value
+                && let Expr::Ident(name) = callee.as_ref()
                 && mutates_place(name)
                 && let Some((root, field)) = args.first().and_then(borrowed_place)
             {
@@ -1090,6 +1121,13 @@ fn statement(
                     .moved_fields
                     .retain(|moved| !moved.starts_with(&path));
             }
+            // Assigning a consuming value moves it out of its source.
+            if state.moving_calls.is_some()
+                && let Some(typ) = field_type(base, name, context.facts, &state.types)
+                && consumes_value(&typ, context.facts)
+            {
+                state.transfer(None, Some(&typ), value, false, context.facts);
+            }
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field.or(Some(name)), true);
             }
@@ -1107,6 +1145,13 @@ fn statement(
                 )? {
                     return Ok(false);
                 }
+            }
+            // Assigning a consuming value moves it out of its source.
+            if state.moving_calls.is_some()
+                && let Some(typ) = expr_type(base, context.facts, &state.types)
+                && consumes_value(&typ, context.facts)
+            {
+                state.transfer(None, Some(&typ), value, false, context.facts);
             }
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field, true);
