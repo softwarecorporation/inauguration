@@ -3705,13 +3705,13 @@ fn rust_sibling_field_reads_keep_a_mutable_field_loan() {
             true,
             &format!(
                 "{head} let n = a.extra.len(); let x = *first; x as i64 + n as i64 }}
-                 fn main() -> i64 {{ apply(Buffer {{ bytes: vec![39u8], extra: vec![7u8; 3] }}) }}"
+                 fn main() -> i64 {{ apply(Buffer {{ bytes: vec![39u8], extra: vec![7u8, 7u8, 7u8] }}) }}"
             ),
         ),
         (
             true,
             &format!(
-                "{head} a.extra = vec![1u8; 2]; let x = *first; x as i64 + a.extra.len() as i64 }}
+                "{head} a.extra = vec![1u8, 1u8]; let x = *first; x as i64 + a.extra.len() as i64 }}
                  fn main() -> i64 {{ apply(Buffer {{ bytes: vec![40u8], extra: vec![7u8] }}) }}"
             ),
         ),
