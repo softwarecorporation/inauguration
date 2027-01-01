@@ -332,6 +332,14 @@ fn method_target<'a>(
     Some(target)
 }
 
+fn method_args<'a>(expr: &'a mut Expr, method: &str) -> Option<&'a mut [Expr]> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    matches!(callee.as_ref(), Expr::Ident(name) if receiver_name(name) == Some(method))
+        .then_some(args.as_mut_slice())
+}
+
 fn prepare_body(
     body: &mut [Stmt],
     params: &[(String, Typ)],
@@ -364,9 +372,13 @@ fn prepare_body(
     }
     let mut env: HashMap<_, _> = params.iter().cloned().collect();
     let mut matched = Vec::new();
+    let mut trim_reads = HashMap::<String, usize>::new();
     let checker = TypeChecker::new();
     for stmt in body.iter_mut() {
         if let Stmt::Let(name, typ, value) = stmt {
+            if typ.is_none() && method_args(value, "trim").is_some() {
+                trim_reads.insert(name.clone(), 0);
+            }
             if let Some(typ) = typ
                 .clone()
                 .or_else(|| checker.expr_type(value, facts, &env))
@@ -408,6 +420,13 @@ fn prepare_body(
                 let Expr::Ident(name) = callee.as_mut() else {
                     return;
                 };
+                if matches!(receiver_name(name), Some("is_empty" | "to_string"))
+                    && !name.ends_with(METHOD_MUTABLE_PLACE)
+                    && let [Expr::Ident(local)] = args.as_slice()
+                    && let Some(count) = trim_reads.get_mut(local)
+                {
+                    *count += 1;
+                }
                 if let Some(uses) = unmatched.get_mut(spelling(name)) {
                     // Move a resolved method use from its provisional spelling
                     // to its actual owner. An unrelated method can consume self.
@@ -521,6 +540,25 @@ fn prepare_body(
         }
     }
     for stmt in body {
+        // trim reborrows its input. A shared parameter outlives the local;
+        // every read must consume the view without forwarding it.
+        if let Stmt::Let(local, None, value) = stmt
+            && let Some(&count) = trim_reads.get(local)
+            && count > 0
+            && reads.get(local).is_some_and(|&(total, _)| total == count)
+            && !assigned.contains(local)
+            && let Some([chain]) = method_args(value, "trim")
+            && let Some([view, fallback]) = method_args(chain, "unwrap_or")
+            && string_literal(fallback)
+            && let Some([receiver]) = method_args(view, "as_deref")
+            && matches!(receiver, Expr::Ident(_) | Expr::Field { .. })
+            && let Some(root) = place(receiver)
+            && params
+                .iter()
+                .any(|(name, typ)| name == root && rust_references::shared_view(typ))
+        {
+            permit(chain, None, &stable, sources);
+        }
         map_stmt_exprs_mut(stmt, &mut |expr| {
             consumers(expr, facts, &env, |arg| {
                 if let Expr::Call { callee, args } = arg

@@ -57,6 +57,16 @@ impl TypeChecker {
     /// A normalized private view makes local shadows distinct from globals and
     /// call targets, without changing the input or adding expression markers.
     pub(crate) fn typed_proof_nodes(&self, decls: &[Decl]) -> HashMap<String, ResolutionFailure> {
+        self.typed_proof_nodes_with_sources(decls, |_, _| {})
+    }
+
+    /// Report each declaration's own failure before a stronger callee failure
+    /// can replace it. Callers that only need the final map keep no extra data.
+    pub(crate) fn typed_proof_nodes_with_sources(
+        &self,
+        decls: &[Decl],
+        mut source: impl FnMut(&str, &ResolutionFailure),
+    ) -> HashMap<String, ResolutionFailure> {
         if !type_proofs::present(decls) {
             return HashMap::new();
         }
@@ -113,6 +123,7 @@ impl TypeChecker {
                 unreachable!()
             };
             if let Some(proof) = result.into_inner() {
+                source(name, &proof);
                 direct.push((proof, name.as_str()));
             }
             for target in references.into_inner() {

@@ -5,6 +5,7 @@ use crate::core_ir::{rust_integer_type_name, rust_options, type_proofs::Resoluti
 
 const OK: &str = "#rust-try-from-ok:";
 const OR: &str = "#rust-try-from-or:";
+pub(super) const MAPPED: &str = "#rust-try-from-map-error:";
 
 // A type alias to Result<u8, E> has u8 return storage, but is not a u8 owner.
 pub(super) fn integer_owner(path: &syn::ExprPath) -> Option<String> {
@@ -31,11 +32,14 @@ pub(super) fn integer_owner(path: &syn::ExprPath) -> Option<String> {
 pub(super) fn consumer(
     method: &syn::ExprMethodCall,
     locals: &mut HashMap<String, String>,
+    fallible: bool,
 ) -> Option<Expr> {
     let prefix = if method.method == "ok" && method.args.is_empty() {
         OK
     } else if method.method == "unwrap_or" && method.args.len() == 1 {
         OR
+    } else if fallible && method.method == "map_err" && method.args.len() == 1 {
+        MAPPED
     } else {
         return None;
     };
@@ -55,14 +59,41 @@ pub(super) fn consumer(
         return None;
     }
     let target = integer_owner(path)?;
-    Some(Expr::Call {
-        callee: Box::new(Expr::Ident(format!("{prefix}{target}"))),
-        args: call
-            .args
+    let args = if prefix == MAPPED {
+        // The conversion error is opaque. Only a wildcard can discard it,
+        // and the mapped literal must stay on the failure path.
+        let syn::Expr::Closure(map) = unparenthesized(&method.args[0]) else {
+            return None;
+        };
+        if map.asyncness.is_some()
+            || map.lifetimes.is_some()
+            || map.constness.is_some()
+            || map.inputs.len() != 1
+            || !matches!(map.inputs.first(), Some(syn::Pat::Wild(p)) if p.attrs.is_empty())
+            || !matches!(map.output, syn::ReturnType::Default)
+        {
+            return None;
+        }
+        let error = match unparenthesized(&map.body) {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(text),
+                attrs,
+            }) if attrs.is_empty() && text.suffix().is_empty() => {
+                lower_expr_with_types(&map.body, locals)
+            }
+            other => literal_string_error(other, locals, "to_string")?,
+        };
+        vec![lower_expr_with_types(&call.args[0], locals), error]
+    } else {
+        call.args
             .iter()
             .chain(&method.args)
             .map(|argument| lower_expr_with_types(argument, locals))
-            .collect(),
+            .collect()
+    };
+    Some(Expr::Call {
+        callee: Box::new(Expr::Ident(format!("{prefix}{target}"))),
+        args,
     })
 }
 
@@ -477,8 +508,12 @@ fn lower(expr: &mut Expr, params: &HashSet<String>, functions: &HashSet<String>)
         .symbol();
         return;
     }
+    *expr = checked_cast(target, args.remove(0), args.pop());
+}
+
+pub(super) fn checked_cast(target: &str, value: Expr, default: Option<Expr>) -> Expr {
     let source = "#try-from-source";
-    let mut body = vec![Stmt::Let(source.into(), None, args.remove(0))];
+    let mut body = vec![Stmt::Let(source.into(), None, value)];
     let cast = Expr::Unary {
         op: format!("rust-integer-value-{target}"),
         expr: Box::new(Expr::Unary {
@@ -486,7 +521,7 @@ fn lower(expr: &mut Expr, params: &HashSet<String>, functions: &HashSet<String>)
             expr: Box::new(Expr::Ident(source.into())),
         }),
     };
-    let (success, failure) = if let Some(default) = args.pop() {
+    let (success, failure) = if let Some(default) = default {
         // unwrap_or evaluates the default even on success, after the receiver.
         let fallback = "#try-from-default";
         body.push(Stmt::Let(
@@ -507,7 +542,7 @@ fn lower(expr: &mut Expr, params: &HashSet<String>, functions: &HashSet<String>)
             },
         )
     };
-    *expr = Expr::Block {
+    Expr::Block {
         body,
         result: Some(Box::new(Expr::Conditional {
             cond: Box::new(Expr::Unary {
@@ -517,5 +552,5 @@ fn lower(expr: &mut Expr, params: &HashSet<String>, functions: &HashSet<String>)
             then_expr: Box::new(success),
             else_expr: Box::new(failure),
         })),
-    };
+    }
 }

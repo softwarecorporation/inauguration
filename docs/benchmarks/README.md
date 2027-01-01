@@ -96,7 +96,8 @@ The terminal calculators produced identical output (234,003 bytes). Median wall 
 ```bash
 ./scripts/bench-self-host.sh && python3 scripts/render-self-host-bench-md.py
 ./scripts/bench-polyglot-compilers.sh  # set IN_BIN and IN_COMMIT as shown in the polyglot report
-in bench   # JIT samples (see jit.md)
 ```
+
+`in bench` summarizes local hot-reload events. Run `in run` and edit a watched file to record events in `.brisk/hotreload/metrics/latest.ndjson`, or use `in bench --metrics <path>` with an existing NDJSON log. The command exits non-zero if the file is missing or contains no valid rows. The JSON comparison reports in this directory use different fields.
 
 **How to read ratios:** On polyglot rows, **`in/native < 1`** means inauguration finished faster than that native check for the same sample. On self-host, the front-only `in build` wall time is compared to an incremental **Cargo release** rebuild (not a clean `cargo clean` cold build).

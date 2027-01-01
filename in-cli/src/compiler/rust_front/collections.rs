@@ -196,6 +196,11 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                         ("#rust-source-signature:slice", [_, item]) => {
                             return Some(Typ::Array(Box::new(storage(item)?)));
                         }
+                        ("#rust-source-signature:std:vec:Vec", [_, item]) => {
+                            let element =
+                                type_aliases::owned_vector_scalar((*item).clone()).ok()?;
+                            return Some(Typ::Vector(Box::new(element)));
+                        }
                         ("#rust-source-signature:std:option:Option", [_, value]) => {
                             return Some(crate::core_ir::rust_options::typ(storage(value)?));
                         }

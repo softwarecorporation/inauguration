@@ -333,8 +333,110 @@ fn rust_nested_enum_constructors_preserve_payloads_and_both_tags() {
 }
 
 #[test]
+fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod keys { pub const SECOND:&str="π"; }
+               use keys::SECOND as RIGHT;
+               const FIRST:&str="a";
+               fn member(s:&str)->bool{matches!(s, | FIRST | RIGHT | "a\0b",)}
+               fn main()->i64 {
+                   let mut calls=0;
+                   let yes=matches!({calls+=1;"π"}, "other" | keys::SECOND);
+                   if yes && calls==1 && member("a") && member("π") && member("a\0b")
+                       && !member("a\0c") && !member("") {42}else{1}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn punctuation(s:&str)->bool{matches!(s,"|"|"=="|"||"|"<=")}
+               fn main()->i64{if punctuation("||") && !punctuation("=") && matches!("x","x"){42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let n=42usize;
+                   assert!(matches!("ok", "ok" | "yes"));
+                   if format!("{n:02x}")=="2a" {42}else{1}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{
+                   use core::stringify as assert;
+                   assert!(false);
+                   if matches!("ok","ok"){42}else{1}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{if matches!(String::from("x"),"x"){42}else{0}}"#,
+        ),
+        (false, r#"fn main()->i64{if matches!(42,"42"){42}else{0}}"#),
+        (
+            false,
+            r#"fn main()->i64{if matches!("x","x" if false){42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{if matches!("x","x" | missing){42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"macro_rules! matches { ($($t:tt)*) => {false} }
+               fn main()->i64{if matches!("x","x"){42}else{9}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod keys { pub const RIGHT: &str = "π"; }
+               use keys::RIGHT as SECOND;
+               const FIRST: &str = "a";
+               fn score(s: &str) -> i64 {
+                   match s { FIRST | SECOND => 20, "ab" => 2, _ => 0 }
+               }
+               fn main() -> i64 { score("a") + score("π") + score("ab") + score("other") }"#,
+        ),
+        (
+            false,
+            r#"mod keys { const HIDDEN: &str = "no"; }
+               use keys::HIDDEN as KEY;
+               fn main() -> i64 { match "other" { KEY => 42, _ => 0 } }"#,
+        ),
+        (
+            true,
+            r#"mod keys { pub const K: &str = "a\x7cb"; }
+               mod alias { pub use crate::keys::K as LABEL; }
+               use alias::LABEL as KEY;
+               fn score(s:&str)->i64 { let n:i64; match s { KEY => n=40, "a" => n=2, _ => n=0 } n }
+               fn main()->i64 { score("a|b") + score("a") + score("a|c") }"#,
+        ),
+        (
+            false,
+            r#"mod keys { pub const K: &str = "x"; }
+               mod alias { use crate::keys::K; }
+               use alias::K;
+               fn main()->i64 { match "other" { K => 42, _ => 7 } }"#,
+        ),
+        (
+            false,
+            r#"const K:&str="x"tag; fn main()->i64 { match "x" { K => 42, _ => 7 } }"#,
+        ),
+        (
+            false,
+            r#"const K:&str="x"; fn main()->i64 { match String::from("x") { K => 42, _ => 7 } }"#,
+        ),
+        (
+            false,
+            r#"const K:&str="x"; fn main()->i64 { let s=String::from("x");
+               let n:i64; match s { K => n=42, _ => n=7 } n }"#,
+        ),
         (
             true,
             "fn main()->i64{let mut calls=0;let n=11i64;(match n{11|11 if {calls+=1;calls==2}=>40,_=>5})+calls}",
@@ -2785,6 +2887,29 @@ fn rust_option_text_only_requires_borrows_on_live_payloads() {
 }
 
 #[test]
+fn rust_option_vector_propagation_preserves_the_element_type() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn bytes(has:bool)->Option<Vec<u8>>{if has{Some(vec![42u8,11])}else{None}}
+             fn first(has:bool)->Option<u8>{let v=bytes(has)?;Some(v[0])}
+             fn main()->i64{if first(false).is_some(){return 1;}
+                 match first(true){Some(n)=>n as i64,None=>2}}",
+        ),
+        (
+            false,
+            "fn first(v:Option<Vec<u16>>)->Option<u8>{let bytes=v?;Some(bytes[0])}
+             fn main()->i64{let _=first(None);42}",
+        ),
+        (
+            false,
+            "fn first(v:&Option<Vec<u8>>)->Option<u8>{let bytes=v?;Some(bytes[0])}
+             fn main()->i64{let _=first(&None);42}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_payloads_preserve_reference_depth_and_string_ownership() {
     if !super::jit::host_supports_jit() {
         return;
@@ -3103,6 +3228,41 @@ fn rust_vector_word_appends_evaluate_once_and_grow_the_callers_header() {
 #[test]
 fn rust_slice_extension_preserves_the_source_and_updates_the_owner() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn write(out:&mut Vec<u8>,name:&str){
+                   out.push(name.len() as u8);out.extend_from_slice(name.as_bytes());
+               }
+               fn main()->i64{let mut v=Vec::<u8>::with_capacity(1);
+                   write(&mut v,"π\0*");write(&mut v,"");
+                   if v.len()==6 && v[0]==4 && v[1]==207 && v[2]==128 && v[3]==0 && v[5]==0
+                       {v[4] as i64}else{1}}"#,
+        ),
+        (false, r#"fn main()->i64{let mut v=Vec::<i8>::new();let s="*";v.extend_from_slice(s.as_bytes());42}"#),
+        (false, r#"fn main()->i64{let v=Vec::<u8>::new();let s="*";v.extend_from_slice(s.as_bytes());42}"#),
+        (false, r#"fn main()->i64{let mut v=Vec::<u8>::new();let s=42usize;v.extend_from_slice(s.as_bytes());42}"#),
+        (
+            true,
+            "fn emit(v:&mut Vec<u8>,n:u8){v.extend_from_slice(&[0x0f,n,0xff]);}
+             fn main()->i64{let mut v=vec![0x66u8];emit(&mut v,42);v.extend_from_slice(&[]);
+                 if v.len()==4 && v[0]==0x66 && v[1]==15 && v[3]==255 {v[2] as i64}else{7}}",
+        ),
+        (
+            true,
+            "fn main()->i64{let mut v=Vec::<f64>::with_capacity(1);v.push(-8.25);
+                 v.extend_from_slice(&[0.5,7.0,42.75]);
+                 if v[0]==-8.25 && v[1]==0.5 && v[2]==7.0 && v[3]==42.75 {42}else{2}}",
+        ),
+        (
+            true,
+            "fn main()->i64{let mut v:Vec<u8>=vec![40];v.extend_from_slice(&[v[0],v.len() as u8]);
+                 (v[1]+v[2]+1) as i64}",
+        ),
+        (false, "fn main()->i64{let v:Vec<u8>=vec![];v.extend_from_slice(&[42]);42}"),
+        (false, "fn main()->i64{let mut v:Vec<u8>=vec![];v.extend_from_slice(&[1,42i8]);42}"),
+        (false, "fn main()->i64{let mut v:Vec<u8>=vec![];v.extend_from_slice(&[256]);42}"),
+        (false, "fn main()->i64{let mut v:Vec<u8>=vec![];v.extend_from_slice([42]);42}"),
+        (false, "fn main()->i64{let mut v=vec![42u8];let x=&v[0];v.extend_from_slice(&[1]);*x as i64}"),
         (
             true,
             "struct Emitter{bytes:Vec<u8>}
@@ -3557,6 +3717,42 @@ fn rust_checked_i64_binary_methods_guard_bounds_and_divisors() {
 }
 
 #[test]
+fn rust_option_trimmed_views_do_not_outlive_their_owner() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Config { repo_slug: Option<String> }
+               impl Config {
+                   fn text(&self) -> String {
+                       let raw = self.repo_slug.as_deref().unwrap_or("").trim();
+                       if raw.is_empty() { return "fallback".to_string(); }
+                       raw.to_string()
+                   }
+               }
+               fn main() -> i64 {
+                   let a = Config { repo_slug: Some(String::from(" π ")) };
+                   let b = Config { repo_slug: None };
+                   if a.text() == "π" && b.text() == "fallback" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn stale(x:&Option<String>)->&'static str{
+                   let raw=x.as_deref().unwrap_or("").trim(); if raw.is_empty(){return "";} raw
+               }
+               fn main()->i64{let _=stale(&None);42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{
+                   let raw=Some(String::from(" tmp ")).as_deref().unwrap_or("").trim();
+                   if raw.is_empty(){0}else{42}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     check_rust_execution_cases(&[
         (
@@ -3618,13 +3814,20 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
 }
 
 fn check_rust_execution_cases(cases: &[(bool, &str)]) {
-    if !super::jit::host_supports_jit() {
-        return;
-    }
+    let targets = [
+        (CompileTarget::Jit, super::jit::host_supports_jit()),
+        (
+            CompileTarget::Native,
+            crate::native_emit::lower::host_supports_native_subset(),
+        ),
+    ];
     for &(valid, source) in cases {
         let path = temp_path("execution.rs");
         fs::write(&path, source).unwrap();
-        for target in [CompileTarget::Jit, CompileTarget::Native] {
+        for (target, available) in targets {
+            if !available {
+                continue;
+            }
             let out = temp_path("execution-native");
             let report = compile_owned(&default_request(
                 path.clone(),
@@ -4565,6 +4768,311 @@ fn rust_borrowed_text_consumers_require_the_source_result_destination() {
 }
 
 #[test]
+fn rust_direct_record_results_transfer_success_and_discard_only_the_error() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Plan { dual: bool, n: i64 }
+             fn plan(h: Option<&str>) -> Result<Plan, i64> { Ok(Plan { dual: h.is_some(), n: 42 }) }
+             fn main() -> i64 { match plan(None) { Ok(v) => { let moved = v; if moved.dual { 9 } else { moved.n } }, Err(_) => 8 } }",
+        ),
+        (
+            true,
+            "struct ResolvedEmit { dual: bool }
+             fn plan(h: Option<&str>) -> Result<ResolvedEmit, String> { Ok(ResolvedEmit { dual: h.is_some() }) }
+             fn load(h: Option<String>) -> Result<i64, String> {
+                 let v = plan(h.as_deref())?;
+                 Ok(if !v.dual { 42 } else { 9 })
+             }
+             fn main() -> i64 { match load(None) { Ok(n) => n, Err(_) => 8 } }",
+        ),
+        (
+            true,
+            r#"struct ResolvedEmit { dual: bool }
+               fn plan(h: Option<&str>) -> Result<ResolvedEmit, String> { Ok(ResolvedEmit { dual: h.is_some() }) }
+               fn pass(h: Option<String>) -> Result<ResolvedEmit, String> { plan(h.as_deref()) }
+               fn rewrap(h: Option<String>) -> Result<ResolvedEmit, String> { let v = plan(h.as_deref())?; Ok(v) }
+               fn load(h: Option<String>) -> Result<i64, String> {
+                   let v = plan(h.as_deref())?;
+                   Ok(if v.dual { 12 } else { 10 })
+               }
+               fn main() -> i64 {
+                   let a = match pass(None) { Ok(v) => if !v.dual { 9 } else { 1 }, Err(_) => 2 };
+                   let b = match rewrap(Some(String::from("rp"))) { Ok(v) => if v.dual { 11 } else { 1 }, Err(_) => 3 };
+                   let c = match load(None) { Ok(n) => n, Err(_) => 4 };
+                   let d = match load(Some(String::from("rp"))) { Ok(n) => n, Err(_) => 5 };
+                   if a == 9 && b == 11 && c == 10 && d == 12 { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"struct Plan { amount: i64 }
+               fn plan(h:Option<&str>)->Result<Plan,String>{
+                   if h.is_none() { return Err(String::from("missing")); }
+                   Ok(Plan { amount: 22 })
+               }
+               fn pass(h:Option<String>)->Result<Plan,String>{plan(h.as_deref())}
+               fn load(h:Option<String>)->Result<i64,String>{let v=plan(h.as_deref())?;Ok(v.amount)}
+               fn main()->i64{
+                   let a=match pass(None){Err(_)=>10,Ok(_)=>1};
+                   let b=match load(None){Ok(_)=>2,Err(e)=>if e=="missing" {10}else{3}};
+                   match pass(Some(String::from("ok"))){Ok(v)=>a+b+v.amount,Err(_)=>4}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            "struct A{n:i64}struct B{n:i64}
+            fn plan(h:Option<&str>)->Result<A,String>{Ok(A{n:42})}
+            fn pass(h:Option<String>)->Result<B,String>{plan(h.as_deref())}
+            fn main()->i64{match pass(None){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}struct B{n:i64}
+            fn plan()->Result<A,String>{Ok(B{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan()->Result<A,i64>{let v=A{n:42};Ok(&v)}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct Any{n:i64}
+            fn plan()->Result<Any,i64>{Ok(Any{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan(h:Option<&str>)->Result<A,u8>{Ok(A{n:42})}
+            fn load(h:Option<String>)->Result<i64,i64>{let v=plan(h.as_deref())?;Ok(v.n)}
+            fn main()->i64{match load(None){Ok(v)=>v,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan(h:Option<&str>)->Result<A,i64>{Ok(A{n:42})}
+            fn pass(h:Option<String>)->Result<A,u8>{plan(h.as_deref())}
+            fn main()->i64{match pass(None){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            r#"struct A{n:i64}
+            fn plan()->Result<A,String>{if false{return Err("borrowed");}Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}"#,
+        ),
+        (
+            false,
+            r#"struct A{n:i64}
+            fn plan()->Result<A,&'static str>{Err("borrowed")}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan(h:Option<&str>)->Result<A,String>{Ok(A{n:42})}
+            fn pass(h:Option<String>)->Result<A,String>{let moved=h;plan(h.as_deref())}
+            fn main()->i64{match pass(None){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let moved=v;v.n},Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn take(v:A)->i64{v.n}
+            fn plan(h:Option<&str>)->Result<A,String>{Ok(A{n:42})}
+            fn load(h:Option<String>)->Result<i64,String>{let v=plan(h.as_deref())?;take(v);Ok(v.n)}
+            fn main()->i64{match load(None){Ok(v)=>v,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let moved=Some(v);v.n},Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Err(42)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(e)=>e}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{let r=plan();match plan(){Ok(_)=>r.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(_)=>plan().n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}async fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:&'static str}fn plan()->Result<A,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+        (
+            false,
+            "struct A{n:Result<bool,i64>}fn plan()->Result<A,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+        (
+            false,
+            "struct A<T>{n:T}fn plan()->Result<A<i64>,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}impl Drop for A{fn drop(&mut self){}}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i64}
+            fn plan()->Result<A,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_checked_string_errors_keep_the_conversion_and_propagation_boundaries() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn next(n:u8)->Result<u8,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow".to_string())?;Ok(b)
+               }
+               fn main()->i64{match next(255){Ok(_)=>0,Err(msg)=>if msg=="overflow"{42}else{1}}}"#,
+        ),
+        (
+            false,
+            r#"fn next(n:u8)->Result<u8,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow"tag.to_string())?;Ok(b)
+               }
+               fn main()->i64{match next(255){Ok(_)=>0,Err(msg)=>if msg=="overflow"{42}else{1}}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range"tag)?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range"tag.to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|#[unknown] "range")?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            true,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"too large".to_string())?;
+                   let value=b.checked_add(1).ok_or_else(||"overflow".to_string())?;
+                   Ok(value)
+               }
+               fn main()->i64{
+                   let a=match byte(39){Ok(n)=>n as i64,Err(_)=>0};
+                   let b=match byte(255){Err(msg)=>if msg=="overflow"{1}else{0},Ok(_)=>0};
+                   match byte(256){Err(msg)=>if msg=="too large"{a+b+1}else{0},Ok(_)=>3}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn signed(n:i64)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range")?;Ok(b)
+               }
+               fn main()->i64{
+                   let a=match signed(40){Ok(n)=>n as i64,Err(_)=>1};
+                   match signed(-1){Err(s)=>if s=="range"{a+2}else{0},Ok(_)=>3}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u16,String>{
+                   let b=u8::try_from(n).map_err(|_|"range".to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(42){Ok(n)=>n as i64,Err(_)=>1}}"#,
+        ),
+        (
+            false,
+            r#"fn word()->Result<usize,u8>{Ok(42)}
+               fn byte()->Result<u8,String>{
+                   let b=u8::try_from(word()).map_err(|_|"bad".to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(){Ok(n)=>n as i64,Err(_)=>1}}"#,
+        ),
+        (
+            false,
+            r#"trait Other{fn to_string(self)->String;}
+               impl Other for &str{fn to_string(self)->String{String::new()}}
+               fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range".to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn next(n:u64)->Result<u64,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow".into())?;Ok(b)
+               }
+               fn main()->i64{match next(41){Ok(n)=>n as i64,Err(_)=>1}}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_conversions_distinguish_owned_nontrait_imports_from_competing_traits() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"mod types{pub enum Mode{A}} use crate::types::Mode;
+               fn byte(n:u64)->Result<u64,String>{
+                   if n>42{return Err("too large".into());}Ok(n)
+               }
+               fn main()->i64{
+                   let a=match byte(40){Ok(n)=>n as i64,Err(_)=>1};
+                   match byte(43){Err(msg)=>if msg=="too large"{a+2}else{0},Ok(_)=>3}
+               }"#,
+        ),
+        (
+            false,
+            r#"mod types{pub trait Mode{fn into(self)->String;}
+                   impl Mode for &str{fn into(self)->String{String::new()}}}
+               use crate::types::Mode as Unrelated;
+               fn byte()->Result<u64,String>{Err("ambiguous".into())}
+               fn main()->i64{match byte(){Ok(_)=>1,Err(_)=>42}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_path() {
     check_rust_execution_cases(&[
         (
@@ -4862,11 +5370,74 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
                }
                fn main()->i64{describe(String::from("ok"),7)}"#,
         ),
+        (
+            true,
+            r#"fn decimal(n:i64,id:u32,big:u64)->String{format!("INT64_C({n}):{id}:{big}")}
+               fn main()->i64{
+                   if decimal(i64::MIN,u32::MAX,u64::MAX)=="INT64_C(-9223372036854775808):4294967295:18446744073709551615"
+                       && decimal(0,0,0)=="INT64_C(0):0:0"{42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let mut n=1i64;
+                   let text=format!("{}:{}",{n+=1;n},{n*=10;n});
+                   if text=="2:20" && n==20 {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{
+                   macro_rules! format { ($s:expr) => { String::from("macro") }; }
+                   let s="ordinary"; if format!("{s}")=="macro" {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"use core::stringify as format;
+               fn main()->i64{let x=42usize;let _=format!("{x}");42}"#,
+        ),
         (false, r#"fn main()->i64{let text=format!("{missing}");42}"#),
         (false, r#"fn main()->i64{let text=format!("broken {");42}"#),
         (
             false,
-            r#"fn main()->i64{let n=2usize;let text=format!("{n:04x}");42}"#,
+            r#"fn main()->i64{let n=42usize;let text=format!("{n}"tag);if text=="42"{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"fn describe(hash:u64,n:usize)->String{format!("{hash:016x}:{n:04x}:{:x}",u64::MAX)}
+               fn main()->i64{
+                   if describe(42,2)=="000000000000002a:0002:ffffffffffffffff"{42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let mut n=0x122u32;
+                   let text=format!("{:02x}:{:x}:{}",{n+=1;n},0u8,7usize);
+                   if text=="123:0:7" && n==0x123 {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n="hi";let text=format!("{n:x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=-1i64;let text=format!("{n:x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=1u32;let text=format!("{n:#x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=1usize;let text=format!("{n:0n$x}");42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n=1u32;let text=format!("{n:065536x}");42}"#,
         ),
         (
             false,
@@ -5197,6 +5768,54 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
                    *second::<i64>(&a) + size(&a) as i64
                } else { 0 }
            }"#]);
+}
+
+#[test]
+fn rust_character_array_search_uses_one_text_receiver() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn separator(name:&str)->bool{name.contains(['/', '\\'])}
+                    fn main()->i64{
+                        let s="πa\0z";
+                        if separator("a/b") && separator("b\\c") && !separator("abc")
+                            && s.starts_with(['x','π']) && s.ends_with(['z','π'])
+                            && s.contains(['x','q','\0']) && !s.starts_with(['z','a'])
+                            && !s.ends_with(['a','π']) {42}else{1}
+                    }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                        let mut calls=0;
+                        let result={calls+=1;"abc"}.contains(['x','b']);
+                        if result && calls==1 {42}else{1}
+                    }"#,
+        ),
+        (
+            true,
+            r#"fn has_delimiter(s:String)->i64 {
+                    let found=s.contains([',',';']);
+                    if found && !s.ends_with([',',';']) && s.len()==3 {42}else{1}
+                }
+                fn main()->i64{has_delimiter(String::from("a;b"))}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n:i64="abc".contains(['a','c']);42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let _="abc".contains(['a',"bc"]);42}"#,
+        ),
+        (false, r#"fn main()->i64{let _="abc".contains('a','b');42}"#),
+        (
+            false,
+            r#"trait Check{fn contains(&self,p:[char;2])->bool;}
+                    impl Check for String{fn contains(&self,p:[char;2])->bool{false}}
+                    fn main()->i64{let s="abc".to_string();if s.contains(['a','x']){42}else{7}}"#,
+        ),
+    ]);
 }
 
 #[test]
@@ -5827,6 +6446,41 @@ fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
 #[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r##"mod methods {
+                    const PREFIX:&str="#receiver-method:";
+                    const MUTABLE:&str="#mutable-place";
+                    pub fn name(s:&str)->Option<&str>{
+                        let method=s.strip_prefix(PREFIX)?;
+                        Some(method.strip_suffix(MUTABLE).unwrap_or(method))
+                    }
+                }
+                fn main()->i64{
+                    let a=match methods::name("#receiver-method:π#mutable-place"){Some(t)=>t=="π",None=>false};
+                    let b=match methods::name("#receiver-method:calm"){Some(t)=>t=="calm",None=>false};
+                    if a && b && methods::name("ordinary").is_none(){42}else{0}
+                }"##,
+        ),
+        (
+            false,
+            r#"fn name(s:&str)->Option<&str>{Some(s)}
+               mod methods {
+                   pub fn name(s:&str)->Option<&'static str>{
+                       let rest=s.strip_prefix("a")?;
+                       Some(rest.strip_suffix("b").unwrap_or(rest))
+                   }
+               }
+               fn main()->i64{let _=methods::name("abc");42}"#,
+        ),
+        (
+            false,
+            r#"fn leak<'a>(s:&'a str,other:&str)->Option<&'a str>{
+                   let rest=s.strip_prefix("a")?;
+                   Some(rest.strip_suffix("b").unwrap_or(other))
+               }
+               fn main()->i64{let _=leak("abc","abc");42}"#,
+        ),
         (
             true,
             r#"fn parse_base(value:&str)->i64 {
@@ -8057,6 +8711,18 @@ fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
         (true, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn relay(x:u8,v:&mut Vec<u8>){put(v,x);}
                 fn bytes()->Vec<u8>{let mut v=Vec::with_capacity(1);relay(19,&mut v);relay(23,&mut v);v}
                 fn main()->i64{let v=bytes();(v[0]+v[1])as i64}"),
+        (true, "fn put(v:&mut Vec<u8>,n:u8){v.push(n);}
+                fn section(v:&mut Vec<u8>,id:u8,src:&[u8]){v.push(id);put(v,src.len() as u8);v.extend_from_slice(src);}
+                fn main()->i64{let mut v=Vec::<u8>::with_capacity(1);let src=[0u8,42,255];
+                    section(&mut v,7,&src);section(&mut v,9,&[]);
+                    if v.len()==7 && v[0]==7 && v[1]==3 && v[2]==0 && v[4]==255
+                       && v[5]==9 && v[6]==0 && src[1]==42 {v[3] as i64}else{1}}"),
+        (false, "fn add(v:&mut Vec<u8>,src:&[u8]){v.extend_from_slice(src);}
+                 fn main()->i64{let mut v=vec![42u8];add(&mut v,&v[..]);42}"),
+        (false, "fn add(v:&mut Vec<u8>,src:&[u8]){v.extend_from_slice(src);}
+                 fn main()->i64{let mut v=vec![42u8];add(&mut v,&[2i8]);42}"),
+        (false, "fn add(v:&mut Vec<u8>,src:&[u8]){v.extend_from_slice(src);}
+                 fn main()->i64{let mut v=vec![42u8];add(&mut v,[2u8]);42}"),
         (true, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
                 fn main()->i64{let mut v=vec![20i64];let n=fill(&mut v);v.push(n);v[0]+v[1]+v[2]}"),
         (true, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
@@ -9879,7 +10545,10 @@ fn substring_builtin_copies_bytes_and_checks_ranges() {
 }
 
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 fn native_vectors_construct_grow_and_preserve_fields() {
     for text in [
         "fn fill(v:&mut Vec<i64>) {let mut n=1;while n<=16 {v.push(n);n+=1;}}
@@ -9954,7 +10623,10 @@ fn native_vector_runtime_refuses_invalid_headers_and_failed_allocations() {
 }
 
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 fn native_vector_clones_preserve_independent_storage_and_returns() {
     for text in [
         "fn main()->i64{let v=vec![42];v.clone().clear();v[0]}",
@@ -19115,6 +19787,13 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
     for source in [
         "struct Row{compatible:bool,hit:bool}fn main()->i64{let rows=[Row{compatible:true,hit:false},Row{compatible:false,hit:true},Row{compatible:true,hit:true}];let n=rows.iter().filter(|m| m.compatible).count();if n as f64==2.0f64 && rows.iter().filter(|m:&&Row| m.hit&&!m.compatible).count()==1usize{42}else{7}}",
         "struct Row{compatible:bool,ms:u64,hit:bool}fn main()->i64{let rows=vec![Row{hit:true,ms:8,compatible:false},Row{compatible:true,ms:4,hit:false},Row{compatible:false,hit:false,ms:2},Row{ms:1,hit:false,compatible:true}];let n=rows.iter().filter(|m|m.compatible).count();let hits=rows.iter().filter(|m|m.hit).count();if n==2usize && hits==1usize{42}else{7}}",
+        "struct Row { valid: bool, size: u64 }
+         fn main() -> i64 {
+             let items = vec![Row { valid: false, size: 98 }, Row { valid: true, size: 40 }];
+             let n = items.iter().filter(|x| x.valid).count();
+             let total = items.len();
+             if n as f64 / total as f64 == 0.5f64 && items[n].size == 40 { 42 } else { 9 }
+         }",
         "fn main()->i64{let rows=vec![1,2];let n=rows.iter().count();if n as f64==2.0f64{42}else{7}}",
         "fn size(a:&[i64])->f32{a.iter().count() as f32}fn main()->i64{if size(&[5,3,9])==3.0f32{42}else{7}}",
         "fn main()->i64{let a=[4u8,9,2,1];((&a).iter().count()*10+a[1..3].iter().count()) as i64}",

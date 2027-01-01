@@ -259,6 +259,12 @@ pub(super) fn little_endian_array(word: &mut Expr, typ: &Option<Typ>) -> Option<
 /// source array and integer metadata still exist, before emitting any store.
 pub(super) fn byte_copy(operation: &str, args: &mut [Expr], types: &[Option<Typ>]) -> Option<Expr> {
     use crate::core_ir::{LoopKind, Stmt, rust_integer_type_name};
+    let id = |name: &str| Expr::Ident(name.into());
+    let op = |op: &str, a: Expr, b: Expr| Expr::Binary {
+        op: op.into(),
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+    };
     if operation == rust_arrays::PATCH_BYTES {
         let [dst @ Expr::Field { .. }, lo, hi, bytes] = args else {
             return None;
@@ -277,12 +283,6 @@ pub(super) fn byte_copy(operation: &str, args: &mut [Expr], types: &[Option<Typ>
         {
             return None;
         }
-        let id = |name: &str| Expr::Ident(name.into());
-        let op = |op: &str, a: Expr, b: Expr| Expr::Binary {
-            op: op.into(),
-            lhs: Box::new(a),
-            rhs: Box::new(b),
-        };
         let width = Expr::IntLit(i64::try_from(array.length).ok()?);
         let len = Expr::Unary {
             op: "rust-integer-value-usize".into(),
@@ -348,7 +348,7 @@ pub(super) fn byte_copy(operation: &str, args: &mut [Expr], types: &[Option<Typ>
     }
     if matches!(
         operation,
-        rust_arrays::EXTEND_LE_BYTES | rust_arrays::EXTEND_SLICE
+        rust_arrays::EXTEND_LE_BYTES | rust_arrays::EXTEND_SLICE | rust_arrays::EXTEND_UTF8
     ) {
         let [dst @ Expr::Field { .. }, input] = args else {
             return None;
@@ -386,6 +386,45 @@ pub(super) fn byte_copy(operation: &str, args: &mut [Expr], types: &[Option<Typ>
         }
         if !matches!(&**element, Typ::Named(name) if rust_integer_type_name(name)==Some("u8")) {
             return None;
+        }
+        if operation == rust_arrays::EXTEND_UTF8 {
+            // `str` is packed UTF-8, not a slice of native-width array elements.
+            // Read through the string ABI, including embedded NULs.
+            let text = rust_references::shared_str();
+            if source.as_ref() != Some(&text) {
+                return None;
+            }
+            let length = Expr::Call {
+                callee: Box::new(id("str-len")),
+                args: vec![id("#text")],
+            };
+            let byte = Expr::Call {
+                callee: Box::new(id(crate::compiler::rust_front::integer_parse::STR_BYTE)),
+                args: vec![id("#text"), id("#byte")],
+            };
+            return Some(Expr::Block {
+                body: vec![
+                    Stmt::Let(
+                        "#text".into(),
+                        Some(text),
+                        std::mem::replace(input, Expr::UnitLit),
+                    ),
+                    Stmt::Let(
+                        "#byte".into(),
+                        Some(Typ::Named("#rust-integer-usize".into())),
+                        Expr::IntLit(0),
+                    ),
+                    Stmt::Loop {
+                        kind: LoopKind::While,
+                        cond: Some(op("<", id("#byte"), length)),
+                        body: vec![
+                            push(as_byte(byte)),
+                            Stmt::Assign("#byte".into(), op("+", id("#byte"), Expr::IntLit(1))),
+                        ],
+                    },
+                ],
+                result: Some(Box::new(Expr::UnitLit)),
+            });
         }
         return Some(little_endian_stores(
             input,
@@ -452,15 +491,19 @@ pub(super) fn byte_copy(operation: &str, args: &mut [Expr], types: &[Option<Typ>
 const WORD: &str = "#rust-le-word";
 
 fn little_endian_byte(index: i64) -> Expr {
+    as_byte(Expr::Binary {
+        op: ">>".into(),
+        lhs: Box::new(Expr::Ident(WORD.into())),
+        rhs: Box::new(Expr::IntLit(index * 8)),
+    })
+}
+
+fn as_byte(value: Expr) -> Expr {
     Expr::Unary {
         op: "rust-integer-value-u8".into(),
         expr: Box::new(Expr::Unary {
             op: "numeric-cast-u8".into(),
-            expr: Box::new(Expr::Binary {
-                op: ">>".into(),
-                lhs: Box::new(Expr::Ident(WORD.into())),
-                rhs: Box::new(Expr::IntLit(index * 8)),
-            }),
+            expr: Box::new(value),
         }),
     }
 }

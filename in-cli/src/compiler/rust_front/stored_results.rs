@@ -45,6 +45,162 @@ pub(super) fn scalar_payload(typ: &Typ) -> bool {
         || matches!(typ, Typ::Named(n) if crate::core_ir::rust_integer_type_name(n).is_some())
 }
 
+const RECORD_RESULT: &str = "#rust-direct-record-result";
+
+pub(crate) fn record_result_marker(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Expr(Expr::Unary { op, expr })
+        if op == RECORD_RESULT && matches!(expr.as_ref(), Expr::UnitLit))
+}
+
+// A scalar-looking layout alone is not proof: a Result field, for example,
+// can already have lost its error type. Check the declaration in its source
+// scope and carry that fact with the function until the Rust move pass.
+pub(super) fn mark_record_results(
+    file: &syn::File,
+    decls: &mut [Decl],
+    access: &function_access::FunctionAccessFacts,
+    targets: &HashSet<String>,
+) {
+    use crate::core_ir::rust_references::{receiver_identity, receiver_nominal_identity};
+    use type_aliases::Presence;
+
+    // Include forwarding functions with the same success owner, but don't
+    // change the move policy for unrelated records in the module.
+    let mut owners: HashSet<_> = decls
+        .iter()
+        .filter_map(|decl| {
+            let Decl::Function {
+                name, ret, body, ..
+            } = decl
+            else {
+                return None;
+            };
+            let Typ::Named(owner) = ret else { return None };
+            if !targets.contains(name) || owner.starts_with('#') || owner.contains("::") {
+                return None;
+            }
+            source_direct_result(&source_signature(body)?.result, Some(ret))?;
+            Some(owner.as_str())
+        })
+        .collect();
+    if owners.is_empty() {
+        return;
+    }
+
+    let mut schemas = HashMap::new();
+    for decl in decls.iter() {
+        match decl {
+            Decl::Struct {
+                name,
+                fields,
+                type_params,
+            } if owners.contains(name.as_str()) => {
+                // ARM returns at most eight scalar words in registers. Keep
+                // the original field types for the target-width checks.
+                if !type_params.is_empty()
+                    || !(1..=8).contains(&fields.len())
+                    || schemas.insert(name.as_str(), fields).is_some()
+                {
+                    owners.remove(name.as_str());
+                }
+            }
+            Decl::Function { name, params, .. } if name.ends_with("::drop") => {
+                let Some(key) = params.first().and_then(|(_, ty)| receiver_identity(ty)) else {
+                    return;
+                };
+                let Some(owner) = receiver_nominal_identity(&key) else {
+                    return;
+                };
+                owners.remove(owner);
+            }
+            _ => {}
+        }
+    }
+    let mut functions = HashSet::new();
+    let mut proven = HashSet::new();
+    for item in &file.items {
+        if let syn::Item::Fn(function) = item {
+            let sig = &function.sig;
+            if sig.asyncness.is_none()
+                && sig.generics.params.is_empty()
+                && sig.generics.where_clause.is_none()
+                && type_aliases::item_presence(item) == Presence::Active
+                && !function.attrs.iter().any(|attr| {
+                    attr.path().is_ident("target_feature") || attr.path().is_ident("cfg_attr")
+                })
+            {
+                functions.insert(sig.ident.to_string());
+            }
+            continue;
+        }
+        let syn::Item::Struct(record) = item else {
+            continue;
+        };
+        let name = record.ident.to_string();
+        if !owners.contains(name.as_str()) {
+            continue;
+        }
+        let Some(schema) = schemas.get(name.as_str()) else {
+            continue;
+        };
+        let syn::Fields::Named(fields) = &record.fields else {
+            continue;
+        };
+        let mut slots = HashSet::new();
+        if type_aliases::item_presence(item) == Presence::Active
+            && record.generics.params.is_empty()
+            && record.generics.where_clause.is_none()
+            && fields.named.len() == schema.len()
+            && fields
+                .named
+                .iter()
+                .zip(schema.iter())
+                .all(|(field, (slot, runtime))| {
+                    slots.insert(slot)
+                        && field
+                            .ident
+                            .as_ref()
+                            .is_some_and(|ident| ident == slot.as_str())
+                        && type_aliases::attrs_presence(&field.attrs) == Presence::Active
+                        && scalar_payload(runtime)
+                        && type_aliases::source_signature_type(&field.ty).ok().as_ref()
+                            == Some(runtime)
+                })
+        {
+            proven.insert(name);
+        }
+    }
+    for decl in decls {
+        if let Decl::Function {
+            name,
+            ret,
+            body,
+            type_params,
+            ..
+        } = decl
+            && matches!(&*ret, Typ::Named(owner) if proven.contains(owner))
+            && !ret.is_any()
+            && ret.canonical() == *ret
+            && functions.contains(name)
+            && type_params.is_empty()
+            && access.contains_function(name)
+            && access.validate(name, name).is_none()
+            && let Some(signature) = source_signature(body)
+            && signature.ordinary_rust_form()
+            && let Some((ok, _)) = source_direct_result(&signature.result, Some(ret))
+            && collections::storage(&ok).as_ref() == Some(&*ret)
+        {
+            body.insert(
+                1,
+                Stmt::Expr(Expr::Unary {
+                    op: RECORD_RESULT.into(),
+                    expr: Box::new(Expr::UnitLit),
+                }),
+            );
+        }
+    }
+}
+
 pub(super) fn payloads(typ: &Typ) -> Option<(Typ, Typ)> {
     let Typ::Named(name) = typ else { return None };
     let fields = collections::result_fields(name)?;
@@ -187,8 +343,8 @@ pub(super) fn matched(
     // A direct wildcard catch uses the same Option as Result::ok().
     let discard = typ.is_none() && err_name.is_none();
     let tag = if discard { "tag" } else { "_0" };
-    // A wildcard leaves the owned error in place. The only supported Ok
-    // bindings are Copy, so no temporary needs to move the scrutinee.
+    // Only stored scalar successes can reuse the scrutinee. A direct call
+    // always has a fresh temporary, even when its success is a record.
     let (mut body, subject) = match input {
         Expr::Ident(name) if err_name.is_none() => (Vec::new(), name),
         _ => (vec![Stmt::Let(MATCHED.into(), typ, input)], MATCHED.into()),
