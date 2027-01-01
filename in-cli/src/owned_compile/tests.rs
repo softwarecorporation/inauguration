@@ -668,6 +668,28 @@ fn text_borrowed_from_a_temporary_may_be_read_inside_its_statement() {
 }
 
 #[test]
+fn text_from_a_temporary_cannot_be_stored_from_inside_a_match_arm() {
+    // The temporary lives until the end of the statement that created it.
+    // Statements inside an arm of that statement end earlier and must not
+    // end it, so storing the text there keeps it alive past the temporary.
+    // rustc rejects all three programs with E0716.
+    let make = "fn make() -> String { String::from(\"ab\") } ";
+    let sources = [
+        format!(
+            "{make}fn main() -> i64 {{ let mut v: &str = \"\"; match make().as_str() {{ \"x\" => {{}}, t => {{ let m = 1; v = t; }} }} v.len() as i64 + 40 }}"
+        ),
+        format!(
+            "{make}fn main() -> i64 {{ let r: &str = match make().as_str() {{ \"x\" => \"\", t => {{ let m = 1; t }} }}; r.len() as i64 + 40 }}"
+        ),
+        format!(
+            "{make}struct H{{t:&'static str}} fn main() -> i64 {{ let mut h = H{{t:\"\"}}; h.t = match make().as_str() {{ \"\" => \"\", x => x }}; h.t.len() as i64 + 40 }}"
+        ),
+    ];
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    check_rust_refusals(&sources, &["text borrowed from a temporary"; 3]);
+}
+
+#[test]
 fn a_match_result_as_scrutinee_lends_its_bindings_loans() {
     // The inner match can evaluate to a binding that borrows `s`, so each
     // binding of the outer match borrows `s` as well.

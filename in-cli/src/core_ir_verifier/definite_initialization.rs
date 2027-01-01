@@ -12,6 +12,10 @@ struct Loan {
     field: Option<String>,
     holder: String,
     exclusive: bool,
+    // The nesting level of the statement whose evaluation created a
+    // temporary loan. Statements inside that statement sit deeper. Loans of
+    // places other than temporaries leave it at zero.
+    depth: usize,
 }
 
 #[derive(Clone, Default)]
@@ -25,6 +29,9 @@ struct State<'a> {
     // Counts the loans that keep matched text borrowed, so each match in a
     // line of nesting has a holder no other match releases.
     text_holders: usize,
+    // The nesting level of the statement being checked. The function body is
+    // at level one.
+    depth: usize,
 }
 
 #[derive(Clone, Default)]
@@ -265,12 +272,13 @@ impl State<'_> {
                     {
                         if temporary {
                             // No owner can be named for this text. Keeping it
-                            // in the result is refused when the function ends.
+                            // in the result is refused when that statement ends.
                             self.flow.loans.insert(Loan {
                                 source: String::new(),
                                 field: None,
                                 holder: dest.into(),
                                 exclusive: true,
+                                depth: self.depth,
                             });
                         } else {
                             self.flow
@@ -305,6 +313,7 @@ impl State<'_> {
                         field: field.map(str::to_owned),
                         holder: dest.into(),
                         exclusive: false,
+                        depth: 0,
                     });
                 }
             }
@@ -427,6 +436,7 @@ impl State<'_> {
             field: field.map(str::to_owned),
             holder: holder.into(),
             exclusive: mutable,
+            depth: 0,
         });
     }
 
@@ -921,12 +931,13 @@ fn pattern_state<'a>(
             }));
             if temporary {
                 // No owner can be named for this text. Keeping it past the
-                // match is refused when the function ends.
+                // statement that created it is refused when that ends.
                 result.flow.loans.insert(Loan {
                     source: String::new(),
                     field: None,
                     holder: name,
                     exclusive: true,
+                    depth: state.depth,
                 });
             }
         }
@@ -1012,6 +1023,7 @@ fn pattern_loans(
                 field: field.map(str::to_owned),
                 holder: String::new(),
                 exclusive: false,
+                depth: state.depth,
             }]);
         }
         if other {
@@ -1162,6 +1174,22 @@ fn statements(
     state: &mut State,
     context: &CompletionContext<'_, '_>,
     owner: &str,
+    loop_control: Option<&mut LoopControl<'_>>,
+    memo: &mut LoopMemo,
+) -> Result<bool, String> {
+    // Statements inside another statement's expression, such as the body of
+    // a match arm, sit one level deeper than that statement.
+    state.depth += 1;
+    let result = statement_list(body, state, context, owner, loop_control, memo);
+    state.depth -= 1;
+    result
+}
+
+fn statement_list(
+    body: &[Stmt],
+    state: &mut State,
+    context: &CompletionContext<'_, '_>,
+    owner: &str,
     mut loop_control: Option<&mut LoopControl<'_>>,
     memo: &mut LoopMemo,
 ) -> Result<bool, String> {
@@ -1188,19 +1216,24 @@ fn statements(
 /// that created the temporary. Keeping it in a local that outlives that
 /// statement is refused. A match binding and a name the compiler generates end
 /// with the statement too, and so do the loans they hold.
+///
+/// Statements inside that statement end earlier and must not end its
+/// temporaries, so only loans created at the ending statement's level, or
+/// deeper inside it, end here.
 fn end_statement(owner: &str, state: &mut State) -> Result<(), String> {
+    let ends_now = |loan: &Loan| temporary_loan(loan) && loan.depth >= state.depth;
     if let Some(loan) = state
         .flow
         .loans
         .iter()
-        .find(|loan| temporary_loan(loan) && state.locals.contains(&loan.holder))
+        .find(|loan| ends_now(loan) && state.locals.contains(&loan.holder))
     {
         return Err(format!(
             "text borrowed from a temporary is still in use by `{}` in `{owner}`",
             loan.holder
         ));
     }
-    state.flow.loans.retain(|loan| !temporary_loan(loan));
+    state.flow.loans.retain(|loan| !ends_now(loan));
     Ok(())
 }
 
@@ -1409,6 +1442,13 @@ fn statement(
                 return Ok(false);
             }
             let normal = expression(value, state, context, owner, loop_control, memo)?;
+            // A field has no binding to carry the loan, so the text itself
+            // must not come from a temporary.
+            if temporary_result(value, state).is_some() {
+                return Err(format!(
+                    "text borrowed from a temporary is stored in `{name}` in `{owner}`"
+                ));
+            }
             state.transfer_record(name, value, context.facts);
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field.or(Some(name)), true);
@@ -1427,6 +1467,11 @@ fn statement(
                 )? {
                     return Ok(false);
                 }
+            }
+            if temporary_result(value, state).is_some() {
+                return Err(format!(
+                    "text borrowed from a temporary is stored in an element in `{owner}`"
+                ));
             }
             state.transfer_record(owner, value, context.facts);
             if let Some((root, field)) = borrowed_place(base) {
