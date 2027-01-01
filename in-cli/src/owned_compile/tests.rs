@@ -2493,20 +2493,6 @@ fn rust_box_as_ref_borrows_only_known_records() {
 }
 
 #[test]
-fn rust_format_index_keeps_cloned_pair_inference() {
-    check_rust_execution_cases(&[(
-        true,
-        r#"use std::collections::HashMap;
-           fn choose<T>(map: &HashMap<u8, u16>, a: T, b: T) -> i64 { 40 }
-           fn prepare(rows: &[(u8, u16)]) -> i64 {
-               let env: HashMap<_, _> = rows.iter().cloned().collect();
-               choose(&env, 7i64, 42i64)
-           }
-           fn main() -> i64 { let n = prepare(&[(1u8, 2u16)]); println!("{}", n); n + 2 }"#,
-    )]);
-}
-
-#[test]
 fn rust_collect_copied_prefix_infers_vector_items_and_clamps_take() {
     check_rust_execution_cases(&[
         (

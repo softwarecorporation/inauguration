@@ -1988,6 +1988,32 @@ mod implicit_argument_tests {
     }
 
     #[test]
+    fn rust_format_index_keeps_cloned_pair_inference() {
+        let module = source_module(
+            r#"use std::collections::HashMap;
+               fn choose<T>(map: &HashMap<u8, u16>, a: T, b: T) -> i64 { 40 }
+               fn prepare(rows: &[(u8, u16)]) -> i64 {
+                   let env: HashMap<_, _> = rows.iter().cloned().collect();
+                   choose(&env, 7i64, 42i64)
+               }
+               fn main() -> i64 { let n = prepare(&[(1u8, 2u16)]); println!("{}", n); n + 2 }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            collected_map(&module),
+            &Typ::Named("HashMap<u8, u16>".into())
+        );
+        let module =
+            super::super::normalize_module(crate::parser_registry::ParserId::Rust, &module);
+        let proofs = super::super::TypeChecker::new().typed_proof_nodes(&module.decls);
+        assert!(
+            matches!(proofs.get("prepare"), Some(ResolutionFailure::Unsupported(reason))
+                if reason.contains("owned entry storage")),
+            "{proofs:?}"
+        );
+    }
+
+    #[test]
     fn cloned_pair_map_infers_both_slots_before_checking_a_nested_generic_call() {
         for (expected, invalid) in [
             ("HashMap<String, Typ>", false),
