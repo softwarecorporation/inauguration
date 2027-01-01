@@ -848,6 +848,33 @@ fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
 }
 
 #[test]
+fn a_static_is_not_a_pattern_constant() {
+    // A pattern binding may shadow a function, so it matches every scrutinee.
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn key()->&'static str{"x"} fn main()->i64 { match "other" { key => 42, _ => 0 } }"#,
+    )]);
+    // It may not shadow a static. rustc rejects that with E0530; as a binder
+    // the arm would be chosen for the wrong reason.
+    check_rust_execution_cases(&[(
+        false,
+        r#"static KEY:&str="x"; fn main()->i64 { match "other" { KEY => 42, _ => 0 } }"#,
+    )]);
+    // A constant of text is compared with the scrutinee.
+    check_rust_execution_cases(&[(
+        true,
+        r#"const KEY:&str="x"; fn main()->i64 { match "other" { KEY => 0, _ => 42 } }"#,
+    )]);
+    // Boundary of the pattern catalog: an associated constant is not looked
+    // up, so the pattern is refused rather than taken as a binding that
+    // matches every scrutinee. rustc accepts it and gives 0.
+    check_rust_execution_cases(&[(
+        false,
+        r#"struct S;impl S{const KEY:&'static str="x";} fn main()->i64 { match "other" { S::KEY => 42, _ => 0 } }"#,
+    )]);
+}
+
+#[test]
 fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
     check_rust_execution_cases(&[
         (

@@ -162,6 +162,13 @@ fn lookup(
                 usage,
             );
         }
+        if matches!(usage, VariantUse::ValuePattern) {
+            // A qualified path names a variant or a constant. Anything
+            // else, such as an associated constant, which this catalog
+            // does not hold, must not become a binder that matches every
+            // scrutinee.
+            return Err(unsupported("unresolved qualified value pattern"));
+        }
         return Ok(None);
     }
     let Some(name) = path.get_ident().map(ToString::to_string) else {
@@ -208,6 +215,12 @@ fn lookup(
                             }
                             Binding::Conditional => {
                                 return Err(unsupported("ambiguous value pattern"));
+                            }
+                            // A pattern binding may shadow a function, but
+                            // not a static. As a binder it would match every
+                            // scrutinee.
+                            Binding::Static => {
+                                return Err(unsupported("a match binding cannot shadow a static"));
                             }
                             _ => {}
                         }

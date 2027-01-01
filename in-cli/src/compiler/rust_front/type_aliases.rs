@@ -269,6 +269,7 @@ enum Binding {
     Nominal(syn::Generics),
     Generic,
     Value,
+    Static,
     Constant(Rc<(syn::Type, syn::Expr)>),
     Conditional,
     UnknownImport,
@@ -446,7 +447,7 @@ impl Scope {
                     item.ident.to_string(),
                     Binding::Constant(Rc::new(((*item.ty).clone(), (*item.expr).clone()))),
                 )),
-                syn::Item::Static(item) => Some((item.ident.to_string(), Binding::Value)),
+                syn::Item::Static(item) => Some((item.ident.to_string(), Binding::Static)),
                 syn::Item::Use(item) => {
                     let mut leaves = HashMap::new();
                     scope.glob |= imports::import_leaves(
@@ -527,7 +528,10 @@ impl Scope {
                     syn::Item::Static(item) => &item.vis,
                     _ => continue,
                 };
-                let value_only = matches!(&binding, Binding::Value | Binding::Constant(..));
+                let value_only = matches!(
+                    &binding,
+                    Binding::Value | Binding::Static | Binding::Constant(..)
+                );
                 let binding = if presence == Presence::Conditional {
                     if value_only {
                         Binding::Visible(Box::new(Binding::Conditional), visibility.clone())
@@ -2022,7 +2026,11 @@ fn resolve_parts(
         };
         let carries_visibility = matches!(
             &binding,
-            Binding::Alias(..) | Binding::Nominal(..) | Binding::Value | Binding::Constant(..)
+            Binding::Alias(..)
+                | Binding::Nominal(..)
+                | Binding::Value
+                | Binding::Static
+                | Binding::Constant(..)
         ) || (parts.len() == 1
             && matches!(&binding, Binding::Import(..) | Binding::Module(..)));
         let key = (frame.module.clone(), depth, first.clone());
@@ -2039,7 +2047,7 @@ fn resolve_parts(
                 "source type binding depends on unresolved cfg predicates",
             )),
             Binding::UnknownImport => Err(unsupported("import namespace is not proven by source")),
-            Binding::Value => Ok(Resolved::Value),
+            Binding::Value | Binding::Static => Ok(Resolved::Value),
             Binding::Constant(syntax) if parts.len() == 1 && !generic => {
                 Ok(Resolved::Constant(SourceConstant {
                     syntax,
