@@ -53,7 +53,7 @@ fn expression_presence(expr: &syn::Expr) -> Presence {
     };
     attrs_presence(attrs)
 }
-fn impl_item_presence(item: &syn::ImplItem) -> Presence {
+pub(super) fn impl_item_presence(item: &syn::ImplItem) -> Presence {
     match item {
         syn::ImplItem::Const(item) => attrs_presence(&item.attrs),
         syn::ImplItem::Fn(item) => attrs_presence(&item.attrs),
@@ -62,7 +62,7 @@ fn impl_item_presence(item: &syn::ImplItem) -> Presence {
         _ => Presence::Active,
     }
 }
-fn trait_item_presence(item: &syn::TraitItem) -> Presence {
+pub(super) fn trait_item_presence(item: &syn::TraitItem) -> Presence {
     match item {
         syn::TraitItem::Const(item) => attrs_presence(&item.attrs),
         syn::TraitItem::Fn(item) => attrs_presence(&item.attrs),

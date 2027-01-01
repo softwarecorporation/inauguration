@@ -23,14 +23,66 @@ pub(super) struct Index {
     incomplete: bool,
     unmodeled_receivers: HashSet<Identity>,
 }
-struct NestedImpl(bool);
+struct NestedImpl {
+    incomplete: bool,
+    standard_vec: bool,
+}
 impl<'ast> Visit<'ast> for NestedImpl {
+    fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
+        // Block-local modules have no entry in the source catalog.
+        self.incomplete = true;
+    }
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let outer = self.standard_vec;
+        if outer {
+            let items = block.stmts.iter().filter_map(|stmt| match stmt {
+                syn::Stmt::Item(
+                    item @ (syn::Item::Macro(_)
+                    | syn::Item::Use(_)
+                    | syn::Item::Mod(_)
+                    | syn::Item::ExternCrate(_)),
+                ) => Some(item),
+                _ => None,
+            });
+            self.standard_vec = Scope::items(items, None).vec_unbound();
+        }
+        syn::visit::visit_block(self, block);
+        self.standard_vec = outer;
+    }
     fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {
-        self.0 = true;
+        self.incomplete = true;
+    }
+    fn visit_item_trait(&mut self, _: &'ast syn::ItemTrait) {
+        self.incomplete = true;
+    }
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if declarations::impl_item_presence(item) != Presence::Inactive {
+            syn::visit::visit_impl_item(self, item);
+        }
+    }
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if declarations::trait_item_presence(item) != Presence::Inactive {
+            syn::visit::visit_trait_item(self, item);
+        }
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        // The front end lowers literal vec! elements directly. Do not treat
+        // arbitrary token trees (including blocks with local impls) as literals.
+        if self.standard_vec && mac.path.is_ident("vec")
+            && syn::parse::Parser::parse2(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                mac.tokens.clone(),
+            )
+            .is_ok_and(|items| items.iter().all(|item| match item {
+                syn::Expr::Lit(_) => true,
+                syn::Expr::Unary(expr) if matches!(expr.op, syn::UnOp::Neg(_)) => matches!(expr.expr.as_ref(), syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Int(_))),
+                _ => false,
+            }))
+        {
+            return;
+        }
         if !mac.path.is_ident("macro_rules") {
-            self.0 = true;
+            self.incomplete = true;
         }
     }
 }
@@ -62,11 +114,29 @@ impl Index {
         bounds::obligations(self, function, frame)
     }
 
-    pub(super) fn collect(&mut self, items: &[syn::Item], module: &[String], conditional: bool) {
+    pub(super) fn collect(
+        &mut self,
+        items: &[syn::Item],
+        module: &[String],
+        conditional: bool,
+        standard_vec: bool,
+    ) {
+        let mut nested = NestedImpl {
+            incomplete: false,
+            standard_vec,
+        };
         for item in items {
             let presence = item_presence(item);
             if presence == Presence::Inactive {
                 continue;
+            }
+            // The catalog indexes module items itself. Walk their contents
+            // without counting an indexed trait or impl as a local declaration.
+            match item {
+                syn::Item::Mod(_) => {}
+                syn::Item::Trait(item) => syn::visit::visit_item_trait(&mut nested, item),
+                syn::Item::Impl(item) => syn::visit::visit_item_impl(&mut nested, item),
+                _ => nested.visit_item(item),
             }
             match item {
                 syn::Item::Mod(item) if item.content.is_none() => self.incomplete = true,
@@ -122,16 +192,13 @@ impl Index {
                 syn::Item::Impl(item) => {
                     let index = self.implementations.len();
                     for member in &item.items {
-                        if let syn::ImplItem::Fn(method) = member {
-                            if attrs_presence(&method.attrs) != Presence::Inactive {
-                                self.members
-                                    .entry(method.sig.ident.to_string())
-                                    .or_default()
-                                    .push(index);
-                            }
-                            let mut nested = NestedImpl(false);
-                            nested.visit_block(&method.block);
-                            self.incomplete |= nested.0;
+                        if let syn::ImplItem::Fn(method) = member
+                            && attrs_presence(&method.attrs) != Presence::Inactive
+                        {
+                            self.members
+                                .entry(method.sig.ident.to_string())
+                                .or_default()
+                                .push(index);
                         }
                     }
                     self.implementations.push(Implementation {
@@ -144,24 +211,10 @@ impl Index {
                         },
                     });
                 }
-                syn::Item::Fn(item) => {
-                    let mut nested = NestedImpl(false);
-                    nested.visit_block(&item.block);
-                    self.incomplete |= nested.0;
-                }
-                syn::Item::Const(item) => {
-                    let mut nested = NestedImpl(false);
-                    nested.visit_expr(&item.expr);
-                    self.incomplete |= nested.0;
-                }
-                syn::Item::Static(item) => {
-                    let mut nested = NestedImpl(false);
-                    nested.visit_expr(&item.expr);
-                    self.incomplete |= nested.0;
-                }
                 _ => {}
             }
         }
+        self.incomplete |= nested.incomplete;
     }
     fn visible_traits(&self, frame: &Frame) -> Result<HashSet<Identity>, Failure> {
         let module = frame
@@ -223,7 +276,14 @@ impl Index {
         Ok(visible)
     }
 
-    pub(super) fn uncontested_iterator(&self, frame: &Frame) -> bool {
+    pub(super) fn uncontested_iterator(&self, frame: &Frame, usage: CollectionUse) -> bool {
+        // Replacing a call with a slice needs a complete impl index. Inferring
+        // types from a declared pair slice does not replace the iterator call.
+        let methods: &[&str] = match usage {
+            CollectionUse::CopiedPrefix if self.incomplete => return false,
+            CollectionUse::CopiedPrefix => &["iter", "take", "copied", "collect"],
+            CollectionUse::ClonedPairMap => &["iter", "cloned", "collect"],
+        };
         // An anonymous trait import has no path for visible_traits to query.
         if frame
             .locals
@@ -253,10 +313,8 @@ impl Index {
             item.items.iter().all(|member| match member {
                 syn::TraitItem::Fn(method) => {
                     use syn::ext::IdentExt;
-                    !matches!(
-                        method.sig.ident.unraw().to_string().as_str(),
-                        "iter" | "cloned" | "collect"
-                    ) || attrs_presence(&method.attrs) == Presence::Inactive
+                    !methods.contains(&method.sig.ident.unraw().to_string().as_str())
+                        || attrs_presence(&method.attrs) == Presence::Inactive
                 }
                 syn::TraitItem::Macro(_) => false,
                 _ => true,
@@ -1010,6 +1068,31 @@ mod tests {
             .resolve(&syn::parse_str(path).unwrap(), &frame)
     }
     #[test]
+    fn trait_static_dispatch_ignores_only_provably_inactive_members() {
+        let prefix = "struct Row; trait Make { fn value() -> i64; }
+                      impl Make for Row { fn value() -> i64 { 42 } }";
+        for (cfg, inactive) in [
+            ("", false),
+            ("#[cfg(feature = \"other\")]", false),
+            ("#[cfg(any())]", true),
+        ] {
+            let results = ["trait Other", "impl Row"].map(|owner| {
+                let source = format!("{prefix} {owner} {{ {cfg} fn ignored() {{ unknown!(); }} }}");
+                lookup(&source, "Row::value").unwrap()
+            });
+            if inactive {
+                assert_eq!(
+                    results.each_ref().map(|result| result.as_deref().ok()),
+                    [Some("Row::Make::value"); 2]
+                );
+            } else {
+                for result in results {
+                    assert!(!result.unwrap_err().is_invalid(), "{cfg}");
+                }
+            }
+        }
+    }
+    #[test]
     fn derive_uncertainty_includes_unions_and_conditional_attributes() {
         for declaration in [
             "#[derive(Clone,Copy)] union Row{value:i64}",
@@ -1294,7 +1377,13 @@ mod tests {
     }
     #[test]
     fn unexpanded_impl_macros_make_only_claimed_trait_applicability_unowned() {
-        for invocation in ["add!();", "fn helper(){add!();}"] {
+        for invocation in [
+            "add!();",
+            "fn helper(){add!();}",
+            "use other::add as vec; fn helper(){vec![0];}",
+            "fn helper(){use other::add as vec; {vec![0];}}",
+            "macro_rules! vec { (0) => {} } mod child { fn helper(){vec![0];} }",
+        ] {
             let source = format!(
                 "struct Row;trait Make{{fn value()->i64;}}impl Make for Row{{fn value()->i64{{42}}}}macro_rules! add{{()=>{{impl Row{{}}}}}}{invocation}"
             );

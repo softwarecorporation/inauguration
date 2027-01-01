@@ -273,7 +273,7 @@ pub(crate) fn native_param_abi_slots(
                 let mut total = 0usize;
                 for (_, field_ty) in fields {
                     if let Typ::Array(elem) = field_ty.canonical() {
-                        ensure_native_array_field_element(&elem, fn_name)?;
+                        ensure_native_array_field_element(&elem, structs, fn_name)?;
                     }
                     total += count_type_slots(field_ty, structs, fn_name, visited, depth + 1)?;
                 }
@@ -333,7 +333,7 @@ pub(crate) fn native_struct_fields(
                 Ok((name.clone(), field_ty.clone()))
             }
             Typ::Vector(_) => Ok((name.clone(), field_ty.clone())),
-            Typ::Array(elem) => ensure_native_array_field_element(&elem, fn_name)
+            Typ::Array(elem) => ensure_native_array_field_element(&elem, structs, fn_name)
                 .map(|()| (name.clone(), Typ::Array(elem)))
                 .map_err(|_| ()),
             _ => Err(()),
@@ -395,12 +395,17 @@ pub(crate) fn ensure_native_array_element(
     }
 }
 
-/// Array fields use a pointer/length pair; aggregate element layouts remain unsupported.
-pub(crate) fn ensure_native_array_field_element(elem: &Typ, fn_name: &str) -> Result<(), String> {
+pub(crate) fn ensure_native_array_field_element(
+    elem: &Typ,
+    structs: &HashMap<String, Vec<(String, Typ)>>,
+    fn_name: &str,
+) -> Result<(), String> {
     ensure_native_array_element(elem, fn_name, "struct field")?;
-    if !is_native_scalar_type(elem) {
+    if !is_native_scalar_type(elem)
+        && !crate::native_emit::struct_layout::arm_array_field_element(structs, elem)
+    {
         return Err(format!(
-            "native-lower: struct array field requires scalar elements in `{fn_name}`"
+            "native-lower: struct array field requires scalar or flat record elements in `{fn_name}`"
         ));
     }
     Ok(())

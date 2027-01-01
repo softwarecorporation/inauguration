@@ -1417,6 +1417,50 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
 }
 
 #[test]
+fn cargo_binary_preserves_float_payload_from_library_struct_method() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("cargo-float");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'reports'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    let library = src.join("lib.rs");
+    let source = "pub mod coverage {
+            pub struct Report { pub n: f64 }
+            impl Report { pub fn lowered_fraction(&self) -> Option<f64> { Some(self.n) } }
+        }";
+    fs::write(&library, source).unwrap();
+    let entry = src.join("main.rs");
+    fs::write(
+        &entry,
+        "mod tools {
+            use reports::coverage::Report;
+            pub fn render(report: &Report) -> i64 {
+                match report.lowered_fraction() {
+                    Some(fraction) => if fraction * 100.0 == 42.0 { 42 } else { 8 },
+                    None => 9
+                }
+            }
+        }
+        fn answer() -> i64 { tools::render(&reports::coverage::Report { n: 0.42 }) }
+        fn main() { let _ = answer(); }",
+    )
+    .unwrap();
+    let request = default_request(entry, CompileTarget::Jit, Some("answer"), None);
+    let report = compile_owned(&request);
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    fs::write(library, source.replace("pub struct", "pub(crate) struct")).unwrap();
+    let hidden = compile_owned(&request);
+    fs::remove_dir_all(root).unwrap();
+    assert!(!hidden.success && !hidden.execution_started, "{hidden:?}");
+}
+
+#[test]
 fn cargo_binary_uses_its_library_enum_in_signatures_patterns_and_clap() {
     if !super::jit::host_supports_jit() {
         return;
@@ -2465,6 +2509,157 @@ fn rust_box_as_ref_borrows_only_known_records() {
         }
     }
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_collect_copied_prefix_infers_vector_items_and_clamps_take() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn main() -> i64 {
+            const SHOWN: usize = 2;
+            let items = vec![19i64, 23i64, 8i64];
+            let shown = items.iter().take(SHOWN).copied().collect::<Vec<_>>();
+            if shown.len() == 2 { shown[0] + shown[1] } else { 9 }
+        }",
+        ),
+        (
+            true,
+            "fn main() -> i64 {
+            let items = vec![19i64, 23i64];
+            let mut shown = items.iter().take(4).copied().collect::<Vec<_>>();
+            shown[0] = 5;
+            if shown.len() == 2 { items[0] + shown[1] } else { 9 }
+        }",
+        ),
+        (
+            false,
+            "fn main() -> i64 { let items = vec![42i64];
+                let shown = items.iter().take(1u8).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
+            "struct Vec<T> { value: T }
+            fn main() -> i64 { let items = [42i64];
+                let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0] }",
+        ),
+        (
+            false,
+            "fn main() -> i64 { let items = vec![String::from(\"text\")];
+            let shown = items.iter().take(1).copied().collect::<Vec<_>>(); 42 }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_collect_copied_prefix_requires_standard_iter() {
+    let numeric = "trait Local { fn iter(&self) -> i64; }
+        impl Local for Vec<i64> { fn iter(&self) -> i64 { 7 } }";
+    let tail = "trait Local { fn iter(&self) -> std::slice::Iter<'_, i64>; }
+        impl Local for Vec<i64> {
+            fn iter(&self) -> std::slice::Iter<'_, i64> { self[1..].iter() }
+        }";
+    let shadow = "macro_rules! vec { (0) => {
+        trait Local { fn iter(&self) -> i64; }
+        impl Local for [i64; 2] { fn iter(&self) -> i64 { 7 } }
+    }; }";
+    let prefix = "let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0]";
+    for source in [
+        format!("fn main() -> i64 {{ {tail} let items = vec![19i64, 42i64]; {prefix} }}"),
+        format!("fn main() -> i64 {{ {numeric} let items = vec![19i64, 42i64]; {prefix} }}"),
+        format!("fn main() -> i64 {{ {shadow} vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
+        format!("{shadow} fn main() -> i64 {{ vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {numeric} 7 }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {{ {numeric} 7 }} }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ let f = || {{ {numeric} 7 }}; f() }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ const N: i64 = {{ {numeric} 7 }}; }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+    ] {
+        check_rust_refusal(
+            &source,
+            "explicit type argument requires a supported source type",
+            false,
+        );
+    }
+}
+
+#[test]
+fn rust_collect_copied_prefix_accepts_negative_integer_literals() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main() -> i64 {
+        let items = vec![-1i64, 42i64];
+        let shown = items.iter().take(2).copied().collect::<Vec<_>>();
+        if shown[0] == -1i64 { shown[1] } else { 9 }
+    }",
+    )]);
+}
+
+#[test]
+fn rust_grouped_module_imports_preserve_integer_parameter_widths() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "mod native { pub mod arch {
+                 pub struct Emitter;
+                 pub fn load_i64(_rd: u8, value: i64) -> i64 { value }
+             } }
+             mod lower {
+                 use crate::native::arch::{self, Emitter};
+                 pub fn emit() -> i64 { arch::load_i64(1, 0xffff_ffff) - 4294967253i64 }
+             }
+             fn main() -> i64 { lower::emit() }",
+        ),
+        (
+            false,
+            "mod native { pub mod arch { pub fn load(value: u16) -> i64 { 42 } } }
+             mod lower { use crate::native::arch::{self as op};
+                 pub fn emit() -> i64 { op::load(65536) } }
+             fn main() -> i64 { lower::emit() }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_option_self_uses_the_inherent_impl_owner() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum Kind { U32, U64 }
+             impl Kind { fn from_type(ok: bool) -> Option<Self> {
+                 if ok { Some(Self::U32) } else { None }
+             } }
+             fn main() -> i64 {
+                 if Kind::from_type(true).is_some() && Kind::from_type(false).is_none() { 42 } else { 9 }
+             }",
+        ),
+        (
+            true,
+            "struct Row { n: i64 }
+             impl Row { fn relay(value: Option<Self>) -> Option<Self> { value } }
+             fn main() -> i64 {
+                 let Some(row) = Row::relay(Some(Row { n: 42 })) else { return 9; };
+                 row.n
+             }",
+        ),
+        (
+            false,
+            "struct Row { n: i64 } struct Other { n: i64 }
+             impl Row { fn make() -> Option<Self> { Some(Other { n: 42 }) } }
+             fn main() -> i64 { if Row::make().is_some() { 42 } else { 9 } }",
+        ),
+    ]);
 }
 
 #[test]
@@ -5197,6 +5392,65 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
                    *second::<i64>(&a) + size(&a) as i64
                } else { 0 }
            }"#]);
+}
+
+#[test]
+fn rust_optional_shared_slice_preserves_alias_element_widths() {
+    check_rust_execution_cases(&[
+        // Only AArch64 supports slice headers in record fields.
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "type Item = Option<i64>;
+            fn score(resolved: Option<&[Item]>) -> i64 {
+                match resolved { Some(items) => items.len() as i64 + 2, None => 4 }
+            }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { score(None) * 10 + read(&[]) }",
+        ),
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "type Item = Option<i64>;
+            fn score(resolved: Option<&[Item]>) -> i64 {
+                match resolved {
+                    Some(items) => {
+                        if items.len() != 2 { return 8; }
+                        let first = match items[0] { Some(n) => n, None => 0 };
+                        let second = match items[1] { Some(n) => n, None => 0 };
+                        if first == 19 && second == 23 { first + second } else { 7 }
+                    }
+                    None => 9,
+                }
+            }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[Some(19i64), Some(23i64)]) }",
+        ),
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "type Item = i64;
+            fn score(resolved: Option<&[Item]>) -> i64 {
+                match resolved { Some(items) => items[0] + items[1], None => 9 }
+            }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[19i64, 23i64]) }",
+        ),
+        (
+            false,
+            "type Item = u16;
+            fn score(resolved: Option<&[Item]>) -> i64 { 42 }
+            fn read(items: &[u8]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[19u8, 23u8]) }",
+        ),
+        (
+            false,
+            "type Item = i64;
+            fn score(resolved: Option<&mut [Item]>) -> i64 { 42 }
+            fn read(items: &[Item]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[19i64, 23i64]) }",
+        ),
+    ]);
 }
 
 #[test]

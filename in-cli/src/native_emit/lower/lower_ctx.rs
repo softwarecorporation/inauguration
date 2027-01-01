@@ -614,7 +614,7 @@ fn alloc_nested_struct_slots_inner(
                 *abi_idx += 1;
             }
             Typ::Array(elem) => {
-                ensure_native_array_field_element(elem, _fn_name)?;
+                ensure_native_array_field_element(elem, structs, _fn_name)?;
                 // Preserve the scalar array ABI order for aggregate copies and receivers.
                 for suffix in ["ptr", "len"] {
                     let offset = ctx.alloc_slot();
@@ -694,7 +694,7 @@ pub(crate) fn alloc_local_struct_fields(
                 slots.insert(field.clone(), ctx.alloc_slot());
             }
             Typ::Array(elem) => {
-                ensure_native_array_field_element(elem, _fn_name)?;
+                ensure_native_array_field_element(elem, all_structs, _fn_name)?;
                 slots.insert(format!("{field}.ptr"), ctx.alloc_slot());
                 slots.insert(format!("{field}.len"), ctx.alloc_slot());
             }
