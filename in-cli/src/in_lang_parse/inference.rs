@@ -362,15 +362,20 @@ impl<'a> Inference<'a> {
             Expr::StructInit { name, fields } => {
                 let base = self.slot(Some(Typ::Named(name.clone())));
                 for (field, expr) in fields {
+                    // Resolve the declared layout before a literal's elements default to Array.
+                    let before_value = self.rules.len();
                     let value = self.expression(expr, env, owner)?;
-                    self.rules.push((
-                        owner.to_owned(),
-                        Rule::Field {
-                            base,
-                            name: field.clone(),
-                            value,
-                        },
-                    ));
+                    self.rules.insert(
+                        before_value,
+                        (
+                            owner.to_owned(),
+                            Rule::Field {
+                                base,
+                                name: field.clone(),
+                                value,
+                            },
+                        ),
+                    );
                 }
                 return Ok(base);
             }

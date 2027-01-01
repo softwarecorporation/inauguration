@@ -3710,6 +3710,24 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_move_and_borrow_controls_execute_with_the_expected_value() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn take(value:String){} fn main()->i64 {let a=String::from("gone"); let b=String::from("hi"); take({a}); b.len() as i64+40}"#,
+        ),
+        (
+            true,
+            "fn relay(x:&i64)->&i64{x} fn main()->i64{let n=42i64; *relay(&n)}",
+        ),
+        (
+            true,
+            "fn add(x:i64)->i64{x+2} fn main()->i64{let n=40u8; add(n as i64)}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
@@ -4912,6 +4930,70 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
         (
             false,
             r#"struct String{n:usize}fn main()->i64{let x=String{n:1};let s=format!("{x}");42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_format_borrows_span_the_whole_call() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    // Rust borrows each format! argument until every argument has been
+    // evaluated, so a later argument cannot move what an earlier one borrows.
+    for source in [
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let text = format!("{}{}", s, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let r = &s;
+               let text = format!("{}{}", r, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+    ] {
+        check_rust_refusal(
+            source,
+            "format! moves `s` in `main` while an earlier argument still borrows it",
+            false,
+        );
+    }
+    // Formatting borrows, so the String is still readable once the call ends,
+    // also when the call is nested inside a later argument. An owned copy made
+    // before the move is the only formatted value.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main() -> i64 {
+               let s = String::from("hi");
+               let n = 2usize;
+               let text = format!("{}{}", s, n);
+               if text == "hi2" && s == "hi" { 42 } else { 0 }
+           }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let n = 2usize;
+                   let text = format!("{}{}", format!("{}{}", s, n), take(s));
+                   if text == "hi2hi" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let owned = String::from(&s);
+                   let text = format!("{}{}", owned, take(s));
+                   if text == "hihi" { 42 } else { 0 }
+               }"#,
         ),
     ]);
 }

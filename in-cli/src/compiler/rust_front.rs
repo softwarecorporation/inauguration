@@ -35,6 +35,9 @@ mod vector_borrows;
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
+/// Prefix of the binding that holds one explicit `format!` argument from its
+/// evaluation until the call's result has been built.
+pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -5780,7 +5783,7 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             }
             // Explicit arguments run once in source order, before any implicit
             // capture, even when the capture appears first in the template.
-            let name = format!("#format-arg-{}", body.len());
+            let name = format!("{FORMAT_ARGUMENT}{}", body.len());
             let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
             body.push(Stmt::Let(name.clone(), None, format_value(arg)));
             Expr::Ident(name)
