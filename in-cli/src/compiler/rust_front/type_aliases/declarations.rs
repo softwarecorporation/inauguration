@@ -1,4 +1,4 @@
-//! Validate parsed alias declarations independently of executable lowering.
+//! Validate parsed declarations independently of executable lowering.
 use super::*;
 use syn::visit::{self, Visit};
 
@@ -8,7 +8,7 @@ fn node<T>(value: &T) -> usize {
 fn active(attrs: &[syn::Attribute]) -> bool {
     attrs_presence(attrs) == Presence::Active
 }
-fn expression_active(expr: &syn::Expr) -> bool {
+fn expression_presence(expr: &syn::Expr) -> Presence {
     let attrs = match expr {
         syn::Expr::Array(expr) => &expr.attrs,
         syn::Expr::Assign(expr) => &expr.attrs,
@@ -49,26 +49,26 @@ fn expression_active(expr: &syn::Expr) -> bool {
         syn::Expr::Unsafe(expr) => &expr.attrs,
         syn::Expr::While(expr) => &expr.attrs,
         syn::Expr::Yield(expr) => &expr.attrs,
-        _ => return true,
+        _ => return Presence::Active,
     };
-    active(attrs)
+    attrs_presence(attrs)
 }
-fn impl_item_active(item: &syn::ImplItem) -> bool {
+fn impl_item_presence(item: &syn::ImplItem) -> Presence {
     match item {
-        syn::ImplItem::Const(item) => active(&item.attrs),
-        syn::ImplItem::Fn(item) => active(&item.attrs),
-        syn::ImplItem::Type(item) => active(&item.attrs),
-        syn::ImplItem::Macro(item) => active(&item.attrs),
-        _ => true,
+        syn::ImplItem::Const(item) => attrs_presence(&item.attrs),
+        syn::ImplItem::Fn(item) => attrs_presence(&item.attrs),
+        syn::ImplItem::Type(item) => attrs_presence(&item.attrs),
+        syn::ImplItem::Macro(item) => attrs_presence(&item.attrs),
+        _ => Presence::Active,
     }
 }
-fn trait_item_active(item: &syn::TraitItem) -> bool {
+fn trait_item_presence(item: &syn::TraitItem) -> Presence {
     match item {
-        syn::TraitItem::Const(item) => active(&item.attrs),
-        syn::TraitItem::Fn(item) => active(&item.attrs),
-        syn::TraitItem::Type(item) => active(&item.attrs),
-        syn::TraitItem::Macro(item) => active(&item.attrs),
-        _ => true,
+        syn::TraitItem::Const(item) => attrs_presence(&item.attrs),
+        syn::TraitItem::Fn(item) => attrs_presence(&item.attrs),
+        syn::TraitItem::Type(item) => attrs_presence(&item.attrs),
+        syn::TraitItem::Macro(item) => attrs_presence(&item.attrs),
+        _ => Presence::Active,
     }
 }
 
@@ -94,34 +94,38 @@ fn pattern_active(pattern: &syn::Pat) -> bool {
     };
     active(attrs)
 }
-// Both phases traverse precisely the same active parsed syntax; macro tokens remain opaque.
+// Only active syntax owns declarations. An unknown cfg can still supply an impl.
+macro_rules! cfg_visitors {
+    ($mode:ident) => {
+        cfg_visitors!($mode, visit_item, item: syn::Item, item_presence(item));
+        cfg_visitors!($mode, visit_expr, expr: syn::Expr, expression_presence(expr));
+        cfg_visitors!($mode, visit_local, local: syn::Local, attrs_presence(&local.attrs));
+        cfg_visitors!($mode, visit_impl_item, item: syn::ImplItem, impl_item_presence(item));
+        cfg_visitors!($mode, visit_trait_item, item: syn::TraitItem, trait_item_presence(item));
+        cfg_visitors!($mode, visit_arm, arm: syn::Arm, attrs_presence(&arm.attrs));
+    };
+    ($mode:ident, $method:ident, $node:ident: $ty:ty, $presence:expr) => {
+        fn $method(&mut self, $node: &'ast $ty) {
+            match $presence {
+                Presence::Active => visit::$method(self, $node),
+                Presence::Inactive => (),
+                Presence::Conditional => cfg_visitors!(@conditional $mode, self, $method, $node),
+            }
+        }
+    };
+    (@conditional prepare, $this:ident, $method:ident, $node:ident) => { () };
+    (@conditional collect, $this:ident, $method:ident, $node:ident) => {
+        visit::$method($this, $node)
+    };
+    (@conditional validate, $this:ident, $method:ident, $node:ident) => {
+        visit::$method(&mut ConditionalImpls {
+            frame: $this.frame.clone(),
+            obligations: &mut $this.obligations,
+        }, $node)
+    };
+}
 macro_rules! presence_visitors {
     () => {
-        fn visit_item(&mut self, item: &'ast syn::Item) {
-            if item_presence(item) == Presence::Active {
-                visit::visit_item(self, item);
-            }
-        }
-        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-            if expression_active(expr) {
-                visit::visit_expr(self, expr);
-            }
-        }
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if active(&local.attrs) {
-                visit::visit_local(self, local);
-            }
-        }
-        fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-            if impl_item_active(item) {
-                visit::visit_impl_item(self, item);
-            }
-        }
-        fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
-            if trait_item_active(item) {
-                visit::visit_trait_item(self, item);
-            }
-        }
         fn visit_pat(&mut self, pattern: &'ast syn::Pat) {
             if pattern_active(pattern) {
                 visit::visit_pat(self, pattern);
@@ -178,12 +182,86 @@ macro_rules! presence_visitors {
                 visit::visit_foreign_item(self, item);
             }
         }
-        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            if active(&arm.attrs) {
-                visit::visit_arm(self, arm);
-            }
-        }
     };
+}
+
+pub(in crate::compiler::rust_front) fn uses_primitive_namespace(
+    items: &[syn::Item],
+    alias: &syn::Ident,
+) -> bool {
+    use syn::ext::IdentExt;
+    fn starts_with(tree: &syn::UseTree, prefix: &[&str]) -> bool {
+        let Some((first, rest)) = prefix.split_first() else {
+            return true;
+        };
+        match tree {
+            syn::UseTree::Group(group) => group.items.iter().any(|t| starts_with(t, prefix)),
+            syn::UseTree::Path(path) => {
+                path.ident.unraw() == *first && starts_with(&path.tree, rest)
+            }
+            syn::UseTree::Name(name) => rest.is_empty() && name.ident.unraw() == *first,
+            syn::UseTree::Rename(name) => rest.is_empty() && name.ident.unraw() == *first,
+            syn::UseTree::Glob(_) => false,
+        }
+    }
+    struct PrimitiveUse {
+        root: String,
+        shadowed: bool,
+        found: bool,
+    }
+    impl PrimitiveUse {
+        fn shadows(&self, scope: Scope) -> bool {
+            [&self.root, &format!("r#{}", self.root)]
+                .into_iter()
+                .any(|name| scope.bindings.contains_key(name) || scope.imports.contains_key(name))
+        }
+    }
+    impl<'ast> Visit<'ast> for PrimitiveUse {
+        cfg_visitors!(prepare);
+        presence_visitors!();
+        fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+            let outer = self.shadowed;
+            if let Some((_, items)) = &module.content {
+                self.shadowed = self.shadows(Scope::items(items.iter(), None));
+                visit::visit_item_mod(self, module);
+            }
+            self.shadowed = outer;
+        }
+        fn visit_block(&mut self, block: &'ast syn::Block) {
+            let outer = self.shadowed;
+            let items = block.stmts.iter().filter_map(|stmt| match stmt {
+                syn::Stmt::Item(item) => Some(item),
+                _ => None,
+            });
+            self.shadowed |= self.shadows(Scope::items(items, None));
+            visit::visit_block(self, block);
+            self.shadowed = outer;
+        }
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let mut segments = path.segments.iter();
+            self.found |= (!self.shadowed || path.leading_colon.is_some())
+                && segments
+                    .next()
+                    .is_some_and(|s| s.ident.unraw() == self.root)
+                && segments
+                    .next()
+                    .is_some_and(|s| s.ident.unraw() == "primitive");
+            visit::visit_path(self, path);
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            self.found |= (!self.shadowed || item.leading_colon.is_some())
+                && starts_with(&item.tree, &[&self.root, "primitive"]);
+        }
+    }
+    let mut usage = PrimitiveUse {
+        root: alias.to_string(),
+        shadowed: false,
+        found: false,
+    };
+    items.iter().any(|item| {
+        usage.visit_item(item);
+        usage.found
+    })
 }
 
 struct Prepared {
@@ -200,6 +278,12 @@ impl Prepared {
         block: bool,
     ) -> Rc<Scope> {
         let mut scope = Scope::items(items.clone(), (!block).then_some(self.module.as_slice()));
+        if block {
+            scope.declaration_block = Some(self.blocks.len());
+        }
+        if !block && let Some(original) = self.catalog.modules.get(&self.module) {
+            scope.no_implicit_prelude = original.no_implicit_prelude;
+        }
         for item in items {
             let syn::Item::Mod(module) = item else {
                 continue;
@@ -233,6 +317,7 @@ impl Prepared {
 }
 impl<'ast> Visit<'ast> for Prepared {
     presence_visitors!();
+    cfg_visitors!(prepare);
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some((_, items)) = &module.content else {
             return;
@@ -259,13 +344,41 @@ impl<'ast> Visit<'ast> for Prepared {
     }
 }
 
-struct Validator<'a> {
+// Conditional subtrees contribute possible impls, never declaration errors.
+struct ConditionalImpls<'a, 'ast> {
+    frame: Frame,
+    obligations: &'a mut derive_macros::CopyObligations<'ast>,
+}
+impl<'ast> Visit<'ast> for ConditionalImpls<'_, 'ast> {
+    cfg_visitors!(collect);
+    fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+        let frame = self.frame.module(&module.ident.to_string());
+        let outer = std::mem::replace(&mut self.frame, frame);
+        visit::visit_item_mod(self, module);
+        self.frame = outer;
+    }
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let frame = self.frame.block(block);
+        let outer = std::mem::replace(&mut self.frame, frame);
+        visit::visit_block(self, block);
+        self.frame = outer;
+    }
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let _scope = self.frame.generics(&item.generics).enter();
+        self.obligations.conditional_impl(item);
+        visit::visit_item_impl(self, item);
+    }
+}
+
+struct Validator<'a, 'ast> {
     frame: Frame,
     blocks: &'a HashMap<usize, Rc<Scope>>,
     modules: &'a HashMap<usize, Vec<String>>,
     failures: Vec<Failure>,
+    obligations: derive_macros::CopyObligations<'ast>,
+    impl_error: Option<String>,
 }
-impl Validator<'_> {
+impl Validator<'_, '_> {
     fn aliases(&mut self, scope: &Scope) {
         let _scope = self.frame.enter();
         for alias in &scope.aliases {
@@ -290,8 +403,9 @@ macro_rules! generic_visitor {
         }
     };
 }
-impl<'ast> Visit<'ast> for Validator<'_> {
+impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
     presence_visitors!();
+    cfg_visitors!(validate);
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some(path) = self.modules.get(&node(module)) else {
             return;
@@ -346,19 +460,66 @@ impl<'ast> Visit<'ast> for Validator<'_> {
         frame = frame.generics(&function.sig.generics);
         self.scoped(frame, |visitor| visit::visit_item_fn(visitor, function));
     }
-    generic_visitor!(visit_item_impl, syn::ItemImpl, generics);
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        self.scoped(self.frame.generics(&item.generics), |visitor| {
+            if visitor.impl_error.is_none() {
+                let _scope = visitor.frame.enter();
+                visitor.impl_error =
+                    derive_macros::validate_copy_clone_impl(item, &mut visitor.obligations).err();
+            }
+            visit::visit_item_impl(visitor, item);
+        });
+    }
     generic_visitor!(visit_item_trait, syn::ItemTrait, generics);
-    generic_visitor!(visit_item_struct, syn::ItemStruct, generics);
-    generic_visitor!(visit_item_enum, syn::ItemEnum, generics);
-    generic_visitor!(visit_item_union, syn::ItemUnion, generics);
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        self.obligations.declare(
+            &self.frame,
+            &item.ident,
+            &item.generics,
+            &item.attrs,
+            item.fields.iter(),
+        );
+        self.scoped(self.frame.generics(&item.generics), |v| {
+            visit::visit_item_struct(v, item)
+        });
+    }
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        let fields = item
+            .variants
+            .iter()
+            .filter(|v| active(&v.attrs))
+            .flat_map(|v| v.fields.iter());
+        self.obligations.declare(
+            &self.frame,
+            &item.ident,
+            &item.generics,
+            &item.attrs,
+            fields,
+        );
+        self.scoped(self.frame.generics(&item.generics), |v| {
+            visit::visit_item_enum(v, item)
+        });
+    }
+    fn visit_item_union(&mut self, item: &'ast syn::ItemUnion) {
+        self.obligations.declare(
+            &self.frame,
+            &item.ident,
+            &item.generics,
+            &item.attrs,
+            item.fields.named.iter(),
+        );
+        self.scoped(self.frame.generics(&item.generics), |v| {
+            visit::visit_item_union(v, item)
+        });
+    }
     generic_visitor!(visit_item_type, syn::ItemType, generics);
     generic_visitor!(visit_impl_item_fn, syn::ImplItemFn, sig.generics);
     generic_visitor!(visit_trait_item_fn, syn::TraitItemFn, sig.generics);
 }
 
-pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Vec<Failure> {
+pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Result<Vec<Failure>, String> {
     if !active(&file.attrs) || !Frame::root(catalog.clone()).source_is_active() {
-        return vec![];
+        return Ok(vec![]);
     }
     let mut prepared = Prepared {
         catalog: catalog.as_ref().clone(),
@@ -375,14 +536,23 @@ pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Vec<Failure> {
         blocks: &prepared.blocks,
         modules: &prepared.modules,
         failures: vec![],
+        obligations: Default::default(),
+        impl_error: None,
     };
     validator.aliases(&root);
     validator.visit_file(file);
-    validator.failures
+    if let Some(error) = validator.impl_error {
+        return Err(error);
+    }
+    if validator.frame.at_crate_root() {
+        validator.obligations.check()?;
+    }
+    Ok(validator.failures)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::validate_declarations as validate;
     use super::*;
     fn failures(source: &str) -> Vec<Failure> {
         let file = syn::parse_file(source).unwrap();

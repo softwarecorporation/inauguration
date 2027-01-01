@@ -362,15 +362,20 @@ impl<'a> Inference<'a> {
             Expr::StructInit { name, fields } => {
                 let base = self.slot(Some(Typ::Named(name.clone())));
                 for (field, expr) in fields {
+                    // Resolve the declared layout before a literal's elements default to Array.
+                    let before_value = self.rules.len();
                     let value = self.expression(expr, env, owner)?;
-                    self.rules.push((
-                        owner.to_owned(),
-                        Rule::Field {
-                            base,
-                            name: field.clone(),
-                            value,
-                        },
-                    ));
+                    self.rules.insert(
+                        before_value,
+                        (
+                            owner.to_owned(),
+                            Rule::Field {
+                                base,
+                                name: field.clone(),
+                                value,
+                            },
+                        ),
+                    );
                 }
                 return Ok(base);
             }
@@ -476,8 +481,13 @@ impl<'a> Inference<'a> {
                     env.insert(name.clone(), self.slot(Some(ty.clone())));
                 }
                 Stmt::Let(name, ty, init) => {
+                    let literal = matches!(init, Expr::ArrayLit(_));
                     let value = self.expression(init, &env, owner)?;
                     if let Some(ty) = ty {
+                        // A literal has no layout until its destination or elements supply one.
+                        if literal && matches!(ty, Typ::Array(_) | Typ::Vector(_)) {
+                            self.types[value] = Some(ty.clone());
+                        }
                         let binding = self.slot(Some(ty.clone()));
                         self.rules
                             .push((name.clone(), self.assignment(binding, value)));

@@ -4375,6 +4375,65 @@ fn a_static_library_takes_a_float_from_a_word_read_through_a_pointer() {
     assert!(artifact.bytes.starts_with(b"!<arch>\n"));
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn shared_nested_field_of_indexed_record() {
+    use crate::core_ir::rust_references as refs;
+    let mut module = crate::in_lang_parse::parse_in_source(
+        r#"
+struct Inner { Int __discriminant; Int value }
+struct Outer { Int __discriminant; Inner child }
+fn read(child:Inner)->Int { return child.value; }
+fn main()->Int {
+    let a:Outer = Outer { __discriminant: 3, child: Inner { __discriminant: 5, value: 17 } };
+    let b:Outer = Outer { __discriminant: 7, child: Inner { __discriminant: 9, value: 42 } };
+    let rows:[Outer] = [a,b];
+    return read(rows[1].child);
+}
+"#,
+    )
+    .unwrap();
+    let Decl::Function { params, .. } = &mut module.decls[2] else {
+        panic!()
+    };
+    params[0].1 = refs::value_type(refs::SHARED_VALUE, Typ::Named("Inner".into())).unwrap();
+    let Decl::Function { body, .. } = &mut module.decls[3] else {
+        panic!()
+    };
+    let [setup @ .., Stmt::Return(Some(Expr::Call { args, .. }))] = body.as_mut_slice() else {
+        panic!()
+    };
+    // Interpret the projection with read inlined, before introducing the shared borrow.
+    let projection = Expr::Block {
+        body: setup.to_vec(),
+        result: Some(Box::new(Expr::Field {
+            base: Box::new(args[0].clone()),
+            name: "value".into(),
+        })),
+    };
+    let Some(Expr::IntLit(expected)) = crate::lower_core::evaluate_pure_constant(
+        &projection,
+        crate::integer_semantics::IntegerSemantics::Word64,
+    )
+    .unwrap() else {
+        panic!("expected a constant projection")
+    };
+    assert_eq!(expected, 42);
+    args[0] = Expr::Unary {
+        op: refs::SHARED_VALUE.into(),
+        expr: Box::new(args[0].clone()),
+    };
+    let path = temp_executable("indexed-record-borrow");
+    compile_native_executable(&module, "main", &path).unwrap();
+    let output = run_native_exe(&path);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        output.status.code().map(i64::from),
+        Some(expected),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn borrowed_nested_tagged_record_slices_lower_and_preserve_refusals() {
     use crate::core_ir::rust_references;

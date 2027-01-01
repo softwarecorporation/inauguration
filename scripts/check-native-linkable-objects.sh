@@ -55,7 +55,7 @@ int main(void) {
     return a != 8 || b != 9 || c != 30;
 }
 SRC
-env in compile --path "$TMP/alignment.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry standalone --out "$TMP/alignment.o" --json > "$TMP/alignment.json"
+"${IN_BIN:-in}" compile --path "$TMP/alignment.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry standalone --out "$TMP/alignment.o" --json > "$TMP/alignment.json"
 cc -no-pie "$TMP/alignment.c" "$TMP/alignment.S" "$TMP/alignment.o" -o "$TMP/alignment"
 "$TMP/alignment"
 
@@ -69,7 +69,7 @@ extern long answer(void);
 int main(void) { return (int)answer(); }
 SRC
 
-env in compile --path "$TMP/answer.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --out "$TMP/answer.o" --json > "$TMP/answer.json"
+"${IN_BIN:-in}" compile --path "$TMP/answer.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --out "$TMP/answer.o" --json > "$TMP/answer.json"
 
 python3 - "$TMP" <<'PY'
 from pathlib import Path
@@ -114,12 +114,13 @@ long host_adjust(long value) { return value + 1; }
 int main(void) { return (int)answer(); }
 SRC
 for profile in default lean harden; do
-  env in compile --path "$TMP/global.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --profile "$profile" --out "$TMP/global.o" --json > "$TMP/global.json"
+  "${IN_BIN:-in}" compile --path "$TMP/global.in" --target native --target-triple x86_64-unknown-linux-gnu --linkage static-lib --entry answer --profile "$profile" --out "$TMP/global.o" --json > "$TMP/global.json"
   python3 - "$TMP/global.json" <<'PYREPORT'
 import json
 import sys
 report = json.load(open(sys.argv[1]))
-assert report.get("success") and not report.get("degradations"), report
+if report.get("success") is not True or report.get("degradations"):
+    raise SystemExit(str(report))
 PYREPORT
   # These owned object bodies use absolute references rather than PIC.
   cc -no-pie "$TMP/global-harness.c" "$TMP/global.o" -o "$TMP/global-harness"
@@ -211,13 +212,14 @@ int main(void) {
 }
 SRC
 
-env in compile --path "$TMP/floats.in" --target native --target-triple x86_64-unknown-none \
+"${IN_BIN:-in}" compile --path "$TMP/floats.in" --target native --target-triple x86_64-unknown-none \
   --linkage static-lib --profile lean --out "$TMP/floats.o" --json > "$TMP/floats.json"
 python3 - "$TMP/floats.json" <<'PYREPORT'
 import json
 import sys
 report = json.load(open(sys.argv[1]))
-assert report.get("success") and not report.get("degradations"), report
+if report.get("success") is not True or report.get("degradations"):
+    raise SystemExit(str(report))
 PYREPORT
 cc -O1 -ffp-contract=off -static "$TMP/floats-harness.c" "$TMP/floats.o" -o "$TMP/floats-harness"
 "$TMP/floats-harness"
@@ -311,17 +313,19 @@ int main(void) {
 }
 SRC
 
-env in compile --path "$TMP/lends.in" --target native --target-triple x86_64-unknown-none \
+"${IN_BIN:-in}" compile --path "$TMP/lends.in" --target native --target-triple x86_64-unknown-none \
   --linkage static-lib --profile lean --out "$TMP/lends.o" --json > "$TMP/lends.json"
 python3 - "$TMP/lends.json" "$TMP/lends.o" <<'PYREPORT'
 import json
 import subprocess
 import sys
 report = json.load(open(sys.argv[1]))
-assert report.get("success") and not report.get("degradations"), report
+if report.get("success") is not True or report.get("degradations"):
+    raise SystemExit(str(report))
 # Nothing is allocated: the code calls no function outside itself.
-undefined = [line for line in subprocess.run(["nm", sys.argv[2]], capture_output=True, text=True).stdout.splitlines() if line.startswith("                 U ")]
-assert not undefined, undefined
+undefined = subprocess.check_output(["nm", "-u", sys.argv[2]], text=True).strip()
+if undefined:
+    raise SystemExit(f"lends.o has undefined symbols:\n{undefined}")
 PYREPORT
 cc -O1 -ffp-contract=off -static "$TMP/lends-harness.c" "$TMP/lends.o" -o "$TMP/lends-harness"
 "$TMP/lends-harness"
