@@ -5935,6 +5935,14 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
                    if describe(42,2)=="000000000000002a:0002:ffffffffffffffff"{42}else{0}
                }"#,
         ),
+        // An unsuffixed literal has no kind when the format call is resolved.
+        (
+            true,
+            r#"fn main()->i64{
+                   let text=format!("{:04x}",0x2a);
+                   if text=="002a"{42}else{0}
+               }"#,
+        ),
         (
             true,
             r#"fn main()->i64{

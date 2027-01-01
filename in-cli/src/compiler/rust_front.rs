@@ -3536,6 +3536,25 @@ fn rust_integer_literal(value: i64, suffix: &str) -> Expr {
     }
 }
 
+/// A hex format field reads the number itself. An unsuffixed literal has no
+/// kind until the integer pass, which runs after the format call is resolved,
+/// so a nonnegative one takes the helper's unsigned word.
+fn typed_hex_literal(arg: Expr) -> Expr {
+    let Expr::Unary { op, expr } = &arg else {
+        return arg;
+    };
+    if op != "rust-integer-literal" {
+        return arg;
+    }
+    let Expr::IntLit(value) = expr.as_ref() else {
+        return arg;
+    };
+    if *value < 0 {
+        return arg;
+    }
+    rust_integer_literal(*value, "usize")
+}
+
 fn map_type(ty: &syn::Type) -> Typ {
     match ty {
         syn::Type::Path(tp) if tp.qself.is_some() => Typ::Named(ty.to_token_stream().to_string()),
@@ -5865,7 +5884,7 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             // A hex field reads the number itself, not its decimal text, so
             // its temporary holds the raw number.
             let bound = if width.is_some() {
-                arg
+                typed_hex_literal(arg)
             } else {
                 format_value(arg)
             };
