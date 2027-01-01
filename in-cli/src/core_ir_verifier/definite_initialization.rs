@@ -966,6 +966,12 @@ fn expression_result(
                     return Ok(false);
                 }
             }
+            if let Some(mut path) = field_path(base) {
+                // The right side may have moved the record that holds the field.
+                path.push(field.clone());
+                read(&path, state, owner)?;
+                state.access(&path[0], &path[1..], false);
+            }
             if let Some((root, mut fields)) = borrowed_place(base) {
                 if field_path(base).is_some() {
                     fields.push(field.clone());

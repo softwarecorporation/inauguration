@@ -4246,6 +4246,18 @@ fn rust_compound_assignment_to_a_sibling_field_keeps_the_loan() {
         "use of moved or uninitialized `r`",
         false,
     );
+    // The right side may not move the record that holds the field.
+    check_rust_refusal(
+        "struct Inner { n: i64, m: i64 } struct Outer { inner: Inner }
+         fn take(i: Inner) -> i64 { i.n + i.m }
+         fn main() -> i64 {
+             let mut o = Outer { inner: Inner { n: 1, m: 2 } };
+             o.inner.m += take(o.inner);
+             o.inner.m + 41
+         }",
+        "use of moved or uninitialized `o.inner`",
+        false,
+    );
 }
 
 #[test]
