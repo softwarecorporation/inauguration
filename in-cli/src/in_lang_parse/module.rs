@@ -16,11 +16,13 @@ use super::validate::{
     validate_stmt_types,
 };
 use crate::core_ir::{CoreModuleIdentity, Decl, Typ, UnifiedModule};
+use crate::package_extern::AdapterImports;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 struct ParsedInModule {
+    adapters: AdapterImports,
     module: UnifiedModule,
     pending_globals: HashSet<String>,
     empty_brace_fns: HashSet<String>,
@@ -201,6 +203,7 @@ fn parse_module_from_blocks<'a>(
         pending_globals,
         empty_brace_fns,
         package_decls: HashMap::new(),
+        adapters: AdapterImports::default(),
     })
 }
 
@@ -237,6 +240,7 @@ fn parse_in_module_from_items(
         mut module,
         pending_globals,
         empty_brace_fns,
+        mut adapters,
         ..
     } = parse_module_from_blocks(
         items.iter().filter(|(_, text)| is_core_decl_item(text)),
@@ -260,12 +264,13 @@ fn parse_in_module_from_items(
             crate::package_lock::load_package_lock(&lock_root.lock_path).ok()
         });
         for import in &surface.semantic_imports {
-            let decls = crate::package_extern::package_import_decls_for_semantic_import(
+            let decls = crate::package_extern::import_decls(
                 import,
                 &root.root,
                 &manifest,
                 lock.as_ref(),
                 &module.decls,
+                &mut adapters,
             )
             .map_err(|error| format!(".in: use {import}: {error}"))?;
             // Merging files keeps one declaration per package name, so a
@@ -312,6 +317,7 @@ fn parse_in_module_from_items(
         pending_globals,
         package_decls,
         empty_brace_fns,
+        adapters,
     })
 }
 
@@ -321,8 +327,14 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
         mut module,
         mut pending_globals,
         empty_brace_fns,
+        adapters,
         ..
     } = parsed;
+    if adapters.needs_helpers {
+        module
+            .decls
+            .extend(crate::package_runtime::string_adapter_builtins());
+    }
     if module
         .decls
         .iter()
@@ -406,6 +418,23 @@ fn finalize_in_module(parsed: ParsedInModule, require_main: bool) -> Result<Unif
     inline_const_values(&mut module);
     super::record_view::lower(&mut module)?;
     validate_module(&module, require_main)?;
+    if !adapters.reserved_intrinsics.is_empty() {
+        // Check after merging imports so explicit declarations and their aliases win.
+        for name in crate::dep_resolver::collect_externals(&module) {
+            let canonical = name.replace('_', "-");
+            if (adapters.reserved_intrinsics.contains(&name)
+                || adapters.reserved_intrinsics.contains(&canonical))
+                && !module
+                    .decls
+                    .iter()
+                    .any(|decl| matches!(decl, Decl::Function { name, .. } if name == &canonical))
+            {
+                return Err(format!(
+                    ".in: unresolved function call `{name}`: unsupported package adapter"
+                ));
+            }
+        }
+    }
     Ok(module)
 }
 
@@ -621,10 +650,15 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
     // with the package it comes from. Two packages that offer the same name
     // would replace each other silently.
     let mut package_decls = root.package_decls.clone();
+    let mut adapters = root.adapters;
     let mut decls = Vec::new();
     let mut pending_globals = HashSet::new();
     let mut empty_brace_fns = HashSet::new();
     for parsed in files.into_iter().map(|(_, parsed)| parsed) {
+        adapters.needs_helpers |= parsed.adapters.needs_helpers;
+        adapters
+            .reserved_intrinsics
+            .extend(parsed.adapters.reserved_intrinsics);
         for decl in parsed.module.decls {
             let name = declaration_name(&decl).unwrap_or("").to_string();
             if let Some(import) = parsed.package_decls.get(&name) {
@@ -649,6 +683,7 @@ fn parse_in_file_with_imports(path: &Path) -> Result<ParsedInModule, String> {
     empty_brace_fns.extend(root.empty_brace_fns);
     Ok(ParsedInModule {
         module: UnifiedModule::with_identity(decls, identity),
+        adapters,
         pending_globals,
         empty_brace_fns,
         package_decls,

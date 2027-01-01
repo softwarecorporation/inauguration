@@ -6,8 +6,10 @@
       "invoke": {
         "program": "go",
         "args": [
+          "-C",
+          "inauguration-invoke",
           "run",
-          "./inauguration-invoke"
+          "."
         ]
       }
     }

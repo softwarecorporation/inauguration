@@ -9,3 +9,5 @@ path = "src/main.rs"
 
 [dependencies]
 crepuscularity = { path = ".." }
+# 0.1.11 switched to core 0.5, incompatible with Crepuscularity 0.4's TemplateContext.
+crepuscularity-lvgl = ">=0.1.4, <0.1.11"

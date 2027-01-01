@@ -20,7 +20,7 @@ pub struct ResolveResult {
 }
 
 /// Collect unbound function names used as callees or address values.
-fn collect_externals(module: &UnifiedModule) -> Vec<String> {
+pub(crate) fn collect_externals(module: &UnifiedModule) -> Vec<String> {
     let locals: HashSet<_> = module
         .decls
         .iter()

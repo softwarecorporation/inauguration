@@ -376,10 +376,17 @@ require(data.get("symbol_index") == [], "unresolved package import should not cr
 PY
 
 echo "check ecosystem package install and imports"
+ecosystem_sample="apps/package-ecosystem-sample"
 ecosystem_root="$tmp_dir/package-ecosystem-sample"
-cp -R apps/package-ecosystem-sample "$ecosystem_root"
+mkdir "$ecosystem_root"
+cp "$ecosystem_sample/main.in" "$ecosystem_sample/inauguration.package" "$ecosystem_root/"
+cp -R "$ecosystem_sample/adapters" "$ecosystem_root/"
 ecosystem_install_json="$tmp_dir/package-ecosystem-install.json"
-if "${in_cmd[@]}" install --path "$ecosystem_root" --json > "$ecosystem_install_json" 2> "$tmp_dir/package-ecosystem-install.err"; then
+if ! "${in_cmd[@]}" install --path "$ecosystem_root" --json > "$ecosystem_install_json" 2> "$tmp_dir/package-ecosystem-install.err"; then
+  echo "error: ecosystem install failed:" >&2
+  cat "$tmp_dir/package-ecosystem-install.err" >&2
+  exit 1
+fi
 python3 - "$ecosystem_install_json" <<'PY'
 import json
 import sys
@@ -482,22 +489,25 @@ require(data.get("diagnostics") == [], "ecosystem package report unexpectedly ha
 PY
 
 ecosystem_jit_log="$tmp_dir/package-ecosystem-jit.log"
-if "${in_cmd[@]}" execute --verbose "$ecosystem_root/main.in" > "$ecosystem_jit_log" 2>&1; then
-  python3 - "$ecosystem_jit_log" <<'PY'
-import sys
-from pathlib import Path
-
-log = Path(sys.argv[1]).read_text()
-
-def require(condition, message):
-    if not condition:
-        raise SystemExit(message)
-
-require("hono:flask:crepuscularity:fiber" in log, "ecosystem jit did not invoke all four real package exports")
-PY
-else
-  echo "WARNING: ecosystem JIT execution failed; package execution was NOT verified:" >&2
+if ! "${in_cmd[@]}" execute --verbose "$ecosystem_root/main.in" > "$ecosystem_jit_log" 2>&1 ||
+   ! grep -Fxq '[jit] Execution completed with result: String("hono:flask:crepuscularity:fiber")' "$ecosystem_jit_log"; then
+  echo "error: JIT did not return the expected result from all four ecosystem packages:" >&2
   cat "$ecosystem_jit_log" >&2
+  exit 1
+fi
+
+cat > "$ecosystem_root/collision.in" <<'EOF'
+package ecosystem-demo;
+module ecosystem-demo.collision;
+use npm:hono;
+fn hono-greet() -> String { return "local"; }
+fn main() -> String { return hono-greet() + ":" + hono_greet(); }
+EOF
+if ! "${in_cmd[@]}" execute --verbose "$ecosystem_root/collision.in" > "$ecosystem_jit_log" 2>&1 ||
+   ! grep -Fxq '[jit] Execution completed with result: String("local:hono")' "$ecosystem_jit_log"; then
+  echo "error: local hono-greet and imported hono_greet must remain distinct" >&2
+  cat "$ecosystem_jit_log" >&2
+  exit 1
 fi
 
 agent_ecosystem_json="$tmp_dir/package-ecosystem-agent.json"
@@ -519,9 +529,5 @@ require(
     "ecosystem sample should synthesize package extern bindings without INPKG002",
 )
 PY
-else
-  echo "WARNING: ecosystem install failed; install, package imports, JIT execution, and agent checks were NOT verified:" >&2
-  cat "$tmp_dir/package-ecosystem-install.err" >&2
-fi
 
 echo "orchestration compiler checks passed"

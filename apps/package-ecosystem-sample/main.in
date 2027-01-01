@@ -6,5 +6,5 @@ use pip:flask;
 use go:fiber;
 
 fn main() -> String {
-  return hono-greet() + ":" + flask-greet() + ":" + crepuscularity-greet() + ":" + fiber-greet();
+  return hono_greet() + ":" + flask_greet() + ":" + crepuscularity_greet() + ":" + fiber_greet();
 }

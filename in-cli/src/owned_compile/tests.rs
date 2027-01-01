@@ -14395,3 +14395,391 @@ fn main() -> Int { return 1; }
     }
     fs::remove_dir_all(workspace).unwrap();
 }
+
+#[cfg(unix)]
+fn node_available_for_adapter_tests() -> bool {
+    match std::process::Command::new("node").arg("--version").output() {
+        Ok(output) => {
+            assert!(output.status.success(), "node --version failed: {output:?}");
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            assert!(std::env::var_os("CI").is_none(), "node is required in CI");
+            eprintln!("skipping string adapter test: node not found on PATH");
+            false
+        }
+        Err(err) => panic!("failed to run node --version: {err}"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn installed_string_adapters_execute_through_jit_with_arguments_and_errors() {
+    if !node_available_for_adapter_tests() {
+        return;
+    }
+    for (arity, program, arguments, expected) in [
+        (
+            1,
+            "exports.greet = name => { throw new Error('adapter failure'); };",
+            vec!["Ada"],
+            Err("adapter failure"),
+        ),
+        (
+            1,
+            "exports.greet = name => `hello ${name}`;",
+            vec!["Ada"],
+            Ok("hello Ada"),
+        ),
+        (
+            1,
+            "exports.greet = name => `hello ${name}`;",
+            vec!["Lin"],
+            Ok("hello Lin"),
+        ),
+        (
+            1,
+            "exports.greet = name => `hello ${name}`;",
+            vec!["雪\n\"');process.exit(93);//\\"],
+            Ok("hello 雪\n\"');process.exit(93);//\\"),
+        ),
+        (
+            2,
+            "exports.greet = (first, last) => `${last}|${first}`;",
+            vec!["left", "right"],
+            Ok("right|left"),
+        ),
+        (
+            4,
+            "exports.greet = (a, b, c, d) => `${d}|${b}|${c}|${a}`;",
+            vec!["first", "雪", "", "last,\"quoted\""],
+            Ok("last,\"quoted\"|雪||first"),
+        ),
+        (0, "exports.greet = () => 'zero';", vec![], Ok("zero")),
+        (
+            1,
+            "exports.greet = name => `hello ${name}`;",
+            vec![],
+            Err("expects 1 args"),
+        ),
+    ] {
+        let root = temp_path("package-jit-arguments");
+        let vendor = root.join("vendor/demo");
+        fs::create_dir_all(&vendor).unwrap();
+        fs::write(root.join("inauguration.package"), "name: package-argument\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n  npm:unused:\n    version: path:vendor/unused\n    kind: npm\n").unwrap();
+        let unused = root.join("vendor/unused");
+        fs::create_dir_all(&unused).unwrap();
+        fs::write(unused.join("inauguration.adapter.json"), r#"{"exports":[{"symbol":"demo_greet","returns":"string","invoke":{"program":"echo","args":["wrong package"]}}]}"#).unwrap();
+        fs::write(
+            vendor.join("package.json"),
+            r#"{"name":"demo","version":"1.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(vendor.join("index.js"), program).unwrap();
+        let params = vec!["string"; arity];
+        let adapter = serde_json::json!({"exports": [{
+            "symbol": "demo_greet", "params": params, "returns": "string",
+            "invoke": {"program": "node", "args": ["-e",
+                "process.stdout.write(require('./index.js').greet(...JSON.parse(process.argv[1] ?? '[]')))"
+            ]}
+        }]});
+        fs::write(
+            vendor.join("inauguration.adapter.json"),
+            adapter.to_string(),
+        )
+        .unwrap();
+        crate::package_install::install_dependencies(
+            &root,
+            crate::package_install::InstallOptions { offline: true },
+        )
+        .unwrap();
+        let arguments = arguments
+            .iter()
+            .map(|value| serde_json::to_string(value).unwrap())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = root.join("main.in");
+        fs::write(&source, format!("package package-argument;\nmodule package-argument.main;\nuse npm:demo;\nfn main() -> String {{ return demo_greet({arguments}); }}\n")).unwrap();
+        // The host JIT on x86-64 does not exercise AArch64's call staging limit.
+        if expected.is_ok() {
+            let module = crate::in_lang_parse::parse_in_file(&source).unwrap();
+            let lowered = crate::native_emit::lower::lower_module(
+                &module,
+                &resolve_jit_entry(&module, "main"),
+                NativeLinkage::Executable,
+            )
+            .expect("lower string adapter for AArch64");
+            assert!(
+                lowered.degradations.is_empty(),
+                "{:?}",
+                lowered.degradations
+            );
+        }
+        let report = compile_owned(&default_request(
+            source,
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        match expected {
+            Ok(value) => {
+                assert!(report.success, "{report:?}");
+                assert!(report.execution_started, "{report:?}");
+                assert_eq!(report.eval_result, Some(EvalValue::Str(value.into())));
+            }
+            Err(message) => {
+                assert!(!report.success, "{report:?}");
+                assert!(
+                    report
+                        .error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(message),
+                    "{report:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn installed_string_adapters_merge_imports_and_accept_string_metadata() {
+    if !node_available_for_adapter_tests() {
+        return;
+    }
+    let root = temp_path("package-jit-imports");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("inauguration.package"), "name: package-imports\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n  npm:other:\n    version: path:vendor/other\n    kind: npm\n").unwrap();
+    for (name, params, program) in [
+        (
+            "demo",
+            vec!["String"],
+            "process.stdout.write('left ' + JSON.parse(process.argv[1])[0]);",
+        ),
+        ("other", vec![], "process.stdout.write('right');"),
+    ] {
+        let vendor = root.join("vendor").join(name);
+        fs::create_dir_all(&vendor).unwrap();
+        fs::write(vendor.join("inauguration.adapter.json"), serde_json::to_string(&serde_json::json!({"exports":[{"symbol":format!("{name}_greet"),"params":params,"returns":"String","invoke":{"program":"node","args":["-e",program]}}]})).unwrap()).unwrap();
+    }
+    crate::package_install::install_dependencies(
+        &root,
+        crate::package_install::InstallOptions { offline: true },
+    )
+    .unwrap();
+    fs::write(
+        root.join("helper.in"),
+        "use npm:other;\nfn helper()->String{return other_greet();}",
+    )
+    .unwrap();
+    let source = root.join("main.in");
+    fs::write(
+        &source,
+        "import \"./helper.in\";\nuse npm:demo;\nfn main()->String{return demo_greet(helper());}",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success && report.execution_started, "{report:?}");
+    assert_eq!(
+        report.eval_result,
+        Some(EvalValue::Str("left right".into()))
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn installed_string_adapter_rejects_only_unsupported_calls() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("package-jit-mixed-returns");
+    let vendor = root.join("vendor/demo");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::write(
+        root.join("inauguration.package"),
+        "name: mixed\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("inauguration.adapter.json"),
+        r#"{"exports":[
+            {"symbol":"demo_count","params":["string"],"returns":"int","invoke":{"program":"echo","args":["7"]}},
+            {"symbol":"demo_ready","returns":"bool","invoke":{"program":"echo","args":["true"]}},
+            {"symbol":"demo_missing","returns":"int","invoke":{"program":"echo","args":["3"]}},
+            {"symbol":"env-temp-dir","returns":"float","invoke":{"program":"echo","args":["1.5"]}},
+            {"symbol":"env-current-dir","params":["int"],"returns":"string","invoke":{"program":"echo","args":["1"]}},
+            {"symbol":"demo_name","returns":"string","invoke":{"program":"echo","args":["-n","demo"]}}
+        ]}"#,
+    )
+    .unwrap();
+    crate::package_install::install_dependencies(
+        &root,
+        crate::package_install::InstallOptions { offline: true },
+    )
+    .unwrap();
+    let mut metadata = crate::package_runtime::load_installed_metadata(&vendor).unwrap();
+    metadata
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.symbol == "demo_missing")
+        .unwrap()
+        .invoke = None;
+    fs::write(
+        vendor.join(crate::package_install::INSTALLED_PACKAGE_METADATA),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    let manifest = crate::package_manifest::load_package_manifest(&root).unwrap();
+    let decls = crate::package_extern::package_import_decls_for_semantic_import(
+        "npm:demo",
+        &root,
+        &manifest,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        !decls
+            .iter()
+            .any(|decl| matches!(decl, Decl::Function { name, .. } if name == "env-temp-dir")),
+        "float adapter inherited the standard library signature"
+    );
+    let compile = |imports: &str, ret: &str, call: &str| {
+        let source = root.join("main.in");
+        fs::write(
+            &source,
+            format!("{imports}\nfn main()->{ret}{{return {call};}}"),
+        )
+        .unwrap();
+        compile_owned(&default_request(
+            source,
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ))
+    };
+    let name = compile("use npm:demo;", "String", "demo_name()");
+    assert_eq!(
+        name.eval_result,
+        Some(EvalValue::Str("demo".into())),
+        "{name:?}"
+    );
+    fs::write(
+        root.join("helper.in"),
+        "use npm:demo;\nfn helper()->Int{return 1;}",
+    )
+    .unwrap();
+    for (ret, call) in [
+        ("Int", "demo_count(\"Ada\")"),
+        ("Bool", "demo_ready()"),
+        ("Int", "demo_missing()"),
+        ("String", "env-temp-dir()"),
+        ("String", "env_temp_dir()"),
+        ("String", "env-current-dir()"),
+    ] {
+        let report = compile("use npm:demo;", ret, call);
+        assert!(
+            !report.success && !report.execution_started,
+            "{call}: {report:?}"
+        );
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("unresolved function call")),
+            "{report:?}"
+        );
+    }
+    let imported = compile("import \"./helper.in\";", "String", "env_temp_dir()");
+    assert!(
+        !imported.success && !imported.execution_started,
+        "{imported:?}"
+    );
+    let explicit = compile(
+        "import \"./helper.in\";\nfn env-temp-dir()->Int{return 42;}",
+        "Int",
+        "env_temp_dir()",
+    );
+    assert_eq!(
+        explicit.eval_result,
+        Some(EvalValue::Int(42)),
+        "{explicit:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn installed_string_adapter_failure_stops_dependent_effects() {
+    if !node_available_for_adapter_tests() {
+        return;
+    }
+    let root = temp_path("package-jit-failure-effects");
+    let vendor = root.join("vendor/demo");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::write(root.join("inauguration.package"), "name: package-failure\nversion: 0.1.0\ndependencies:\n  npm:demo:\n    version: path:vendor/demo\n    kind: npm\n").unwrap();
+    fs::write(vendor.join("inauguration.adapter.json"), serde_json::to_string(&serde_json::json!({"exports":[
+        {"symbol":"fail","returns":"string","invoke":{"program":"node","args":["-e","throw new Error('first failed');"]}},
+        {"symbol":"consume","params":["string"],"returns":"string","invoke":{"program":"node","args":["-e","require('fs').writeFileSync('continued.txt', process.argv[1]);process.stdout.write('continued');"]}}
+    ]})).unwrap()).unwrap();
+    crate::package_install::install_dependencies(
+        &root,
+        crate::package_install::InstallOptions { offline: true },
+    )
+    .unwrap();
+    let source = root.join("main.in");
+    let marker = root.join("jit-continued.txt");
+    fs::write(&source, format!("use npm:demo;\nfn consume_local(value:String)->String{{write-file({},value);return consume(value);}}\nfn main()->String{{return consume_local(fail());}}", serde_json::to_string(&marker).unwrap())).unwrap();
+    let runtime = crate::package_runtime::collect_package_exports_for_source(&source);
+    let package_marker = PathBuf::from(&runtime["consume"].install_path).join("continued.txt");
+    let report = compile_owned(&default_request(
+        source.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(!report.success, "{report:?}");
+    assert!(
+        report
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("first failed"),
+        "{report:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "dependent JIT function executed after failure"
+    );
+    assert!(
+        !package_marker.exists(),
+        "dependent package executed after failure"
+    );
+    fs::write(
+        &source,
+        format!(
+            "use npm:demo;\nfn consume_local(value:String)->String{{write-file({},value);return consume(value);}}\nfn main()->String{{try{{return consume_local(fail());}}catch _{{return __in_package_invocation_error();}}}}",
+            serde_json::to_string(&marker).unwrap()
+        ),
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        source,
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    assert!(report.success && report.execution_started, "{report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Str(String::new())));
+    assert!(!marker.exists());
+    assert!(!package_marker.exists());
+    fs::remove_dir_all(root).unwrap();
+}

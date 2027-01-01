@@ -716,10 +716,20 @@ impl JitRuntime {
         Some(f64::from_bits(bits as u64))
     }
 
-    /// Error carried by the last invocation, before decoding its return register.
-    pub(crate) fn invocation_error(&self) -> Option<i64> {
+    /// Error (value, type tag) carried by the last invocation, before decoding its return register.
+    pub(crate) fn invocation_error(&self) -> Option<(i64, i64)> {
         let page = self.error_page.as_ref()?;
-        unsafe { (page.ptr.read() != 0).then(|| page.ptr.add(8).cast::<i64>().read()) }
+        // SAFETY: The runtime owns the aligned, zero-initialized 64-byte mapping.
+        // Both words are in bounds, and the exclusive invocation has returned.
+        unsafe {
+            if page.ptr.read() == 0 {
+                return None;
+            }
+            Some((
+                page.ptr.add(8).cast::<i64>().read(),
+                page.ptr.add(16).cast::<i64>().read(),
+            ))
+        }
     }
 
     /// Returns the number of loaded functions.
@@ -2040,7 +2050,7 @@ mod tests {
             .unwrap();
             let rt = runtime_for_module(&module, profile);
             assert_eq!(unsafe { rt.invoke("main", &[]) }, Some(42));
-            assert_eq!(rt.invocation_error(), Some(42));
+            assert_eq!(rt.invocation_error(), Some((42, 1)));
         }
     }
 
@@ -2147,7 +2157,7 @@ mod tests {
         }
         let rt = runtime_for_module(&module, crate::emit_profile::EmitProfile::Default);
         assert_eq!(unsafe { rt.invoke("fail", &[]) }, Some(42));
-        assert_eq!(rt.invocation_error(), Some(42));
+        assert_eq!(rt.invocation_error(), Some((42, 1)));
         assert_eq!(unsafe { rt.invoke("main", &[]) }, Some(7));
         assert_eq!(rt.invocation_error(), None);
     }
@@ -6431,7 +6441,7 @@ fn step(a: f32, b: f32) -> f32 {
                 ] {
                     let rt = runtime_for_module(&module, profile);
                     assert_eq!(unsafe { rt.invoke("main", &[]) }, Some(1), "{source}");
-                    assert_eq!(rt.invocation_error(), Some(1), "{source}");
+                    assert_eq!(rt.invocation_error(), Some((1, 1)), "{source}");
                 }
             }
             for body in [
@@ -6471,12 +6481,12 @@ fn step(a: f32, b: f32) -> f32 {
                             );
                             assert_eq!(
                                 rt.invocation_error(),
-                                (position == 5 && !caught).then_some(1),
+                                (position == 5 && !caught).then_some((1, 1)),
                                 "{source}"
                             );
                             if position == 5 {
                                 assert_eq!(unsafe { rt.invoke("text", &[]) }, Some(0), "{source}");
-                                assert_eq!(rt.invocation_error(), Some(1), "{source}");
+                                assert_eq!(rt.invocation_error(), Some((1, 1)), "{source}");
                             }
                         }
                     }

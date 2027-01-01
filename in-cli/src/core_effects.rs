@@ -274,6 +274,8 @@ pub(crate) fn error_bindings(body: &[Stmt]) -> std::collections::BTreeSet<String
     found
 }
 
+pub(crate) const STRING_ERROR_TAG: i64 = 4;
+
 /// Tags in the native error carrier at +16; +0 is the flag and +8 the value.
 pub(crate) fn error_type_tag(typ: &crate::core_ir::Typ) -> Option<i64> {
     use crate::core_ir::Typ;
@@ -281,7 +283,7 @@ pub(crate) fn error_type_tag(typ: &crate::core_ir::Typ) -> Option<i64> {
         Typ::Int => Some(1),
         Typ::Bool => Some(2),
         Typ::Float => Some(3),
-        Typ::String => Some(4),
+        Typ::String => Some(STRING_ERROR_TAG),
         _ => None,
     }
 }

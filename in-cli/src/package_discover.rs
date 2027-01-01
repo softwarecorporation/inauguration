@@ -17,6 +17,8 @@ pub struct PackageAdapterFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageAdapterExport {
     pub symbol: String,
+    #[serde(default)]
+    pub params: Vec<String>,
     pub returns: String,
     pub invoke: PackageInvokeSpec,
 }
@@ -38,6 +40,7 @@ pub fn discover_installed_package(
             .into_iter()
             .map(|export| PackageExportBinding {
                 symbol: export.symbol,
+                params: export.params,
                 returns: export.returns,
                 invoke: Some(export.invoke),
             })
@@ -101,6 +104,7 @@ fn discover_npm_package(
             };
             Some(PackageExportBinding {
                 symbol: name.clone(),
+                params: Vec::new(),
                 returns: return_label(ret).to_string(),
                 invoke: None,
             })
@@ -129,6 +133,7 @@ fn discover_pypi_package(
     let symbol = format!("{}_greet", sanitize_symbol_component(&package_ref.name));
     Ok(vec![PackageExportBinding {
         symbol,
+        params: Vec::new(),
         returns: "string".to_string(),
         invoke: Some(PackageInvokeSpec {
             program: "python3".to_string(),
@@ -151,6 +156,7 @@ fn discover_cargo_package(
     let symbol = format!("{}_greet", sanitize_symbol_component(&package_ref.name));
     Ok(vec![PackageExportBinding {
         symbol,
+        params: Vec::new(),
         returns: "string".to_string(),
         invoke: Some(PackageInvokeSpec {
             program: "cargo".to_string(),
@@ -175,6 +181,7 @@ fn discover_go_package(
     let symbol = format!("{}_greet", sanitize_symbol_component(&package_ref.name));
     Ok(vec![PackageExportBinding {
         symbol,
+        params: Vec::new(),
         returns: "string".to_string(),
         invoke: Some(PackageInvokeSpec {
             program: "go".to_string(),
@@ -186,6 +193,7 @@ fn discover_go_package(
 fn fallback_binding(package_ref: &PackageRef) -> PackageExportBinding {
     PackageExportBinding {
         symbol: crate::package_install::export_symbol_for(package_ref),
+        params: Vec::new(),
         returns: "void".to_string(),
         invoke: Some(PackageInvokeSpec {
             program: "true".to_string(),
