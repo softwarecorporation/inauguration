@@ -535,6 +535,44 @@ fn a_local_with_a_double_underscore_name_is_not_a_temporary() {
 }
 
 #[test]
+fn text_borrowed_from_a_temporary_may_be_read_inside_its_statement() {
+    // The temporary lives until the end of the statement that created it,
+    // so the text it lends may be read until then.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn make() -> String { String::from("ab") }
+               fn main() -> i64 { let n = (match make().as_str() { "" => "", x => x }).len() as i64; n + 40 }"#,
+        ),
+        (
+            true,
+            r#"fn make() -> String { String::from("ab") }
+               fn main() -> i64 { if (match make().as_str() { "" => "", x => x }).len() == 2 { 42 } else { 0 } }"#,
+        ),
+        (
+            true,
+            r#"fn make() -> String { String::from("ab") }
+               fn main() -> i64 { match make().as_str() { "" => "", x => x }; 42 }"#,
+        ),
+    ]);
+    // Returning the text, or keeping it in a local of an inner block, makes
+    // it outlive the temporary.
+    check_rust_refusals(
+        &[
+            r#"fn make() -> String { String::from("ab") }
+               fn pick() -> &'static str { match make().as_str() { "" => "", x => x } }
+               fn main() -> i64 { pick().len() as i64 }"#,
+            r#"fn make() -> String { String::from("ab") }
+               fn main() -> i64 { let n = { let t = match make().as_str() { "" => "", x => x }; t.len() as i64 }; n }"#,
+        ],
+        &[
+            "text borrowed from a temporary cannot be returned from `pick`",
+            "text borrowed from a temporary is still in use by `t` in `main`",
+        ],
+    );
+}
+
+#[test]
 fn an_owner_may_be_replaced_after_the_last_read_in_an_arm() {
     check_rust_execution_cases(&[(
         true,

@@ -19,6 +19,9 @@ struct State<'a> {
     types: HashMap<String, Typ>,
     moving_calls: Option<&'a HashSet<&'a str>>,
     flow: Flow,
+    // Declared locals and parameters. They outlive the statement that
+    // declares them, unlike a match binding or a name the compiler generates.
+    locals: HashSet<String>,
     // Counts the loans that keep matched text borrowed, so each match in a
     // line of nesting has a holder no other match releases.
     text_holders: usize,
@@ -167,6 +170,14 @@ fn field_type(typ: &Typ, field: &str, facts: &ModuleFacts<'_>) -> Option<Typ> {
 }
 
 impl State<'_> {
+    // A name the compiler generates ends with its statement, so it is not
+    // storage that a later statement can read.
+    fn declare(&mut self, name: &str) {
+        if !name.starts_with('#') {
+            self.locals.insert(name.to_owned());
+        }
+    }
+
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
     fn access(&mut self, source: &str, field: Option<&str>, write: bool) {
@@ -1118,18 +1129,61 @@ fn statements(
     memo: &mut LoopMemo,
 ) -> Result<bool, String> {
     for stmt in body {
-        if !statement(
+        let normal = statement(
             stmt,
             state,
             context,
             owner,
             loop_control.as_deref_mut(),
             memo,
-        )? {
+        )?;
+        // A temporary ends with its statement, whether or not the statement
+        // completes normally.
+        end_statement(owner, state)?;
+        if !normal {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Text borrowed from a temporary may be read until the end of the statement
+/// that created the temporary. Keeping it in a local that outlives that
+/// statement is refused. A match binding and a name the compiler generates end
+/// with the statement too, and so do the loans they hold.
+fn end_statement(owner: &str, state: &mut State) -> Result<(), String> {
+    if let Some(loan) = state
+        .flow
+        .loans
+        .iter()
+        .find(|loan| temporary_loan(loan) && state.locals.contains(&loan.holder))
+    {
+        return Err(format!(
+            "text borrowed from a temporary is still in use by `{}` in `{owner}`",
+            loan.holder
+        ));
+    }
+    state.flow.loans.retain(|loan| !temporary_loan(loan));
+    Ok(())
+}
+
+/// A loan of text borrowed from a value that ends with its statement.
+fn temporary_loan(loan: &Loan) -> bool {
+    loan.source.is_empty() || loan.source.starts_with(crate::core_ir::ARRAY_REPEAT)
+}
+
+/// A binding the expression can evaluate to that borrows text from a
+/// temporary.
+fn temporary_result<'a>(expr: &'a Expr, state: &State) -> Option<&'a str> {
+    let mut names = Vec::new();
+    result_bindings(expr, &mut names);
+    names.into_iter().find(|name| {
+        state
+            .flow
+            .loans
+            .iter()
+            .any(|loan| loan.holder.as_str() == *name && temporary_loan(loan))
+    })
 }
 fn statement(
     stmt: &Stmt,
@@ -1142,6 +1196,7 @@ fn statement(
     match stmt {
         Stmt::Declare(name, typ) => {
             state.types.insert(name.clone(), typ.clone());
+            state.declare(name);
             state.flow.unreadable.insert(name.clone());
             Ok(true)
         }
@@ -1171,6 +1226,7 @@ fn statement(
             if let Some(typ) = typ {
                 state.types.insert(name.clone(), typ);
             }
+            state.declare(name);
             state.flow.unreadable.remove(name);
             Ok(true)
         }
@@ -1202,6 +1258,11 @@ fn statement(
             if let Some(value) = value {
                 if !expression(value, state, context, owner, loop_control, memo)? {
                     return Ok(false);
+                }
+                if temporary_result(value, state).is_some() {
+                    return Err(format!(
+                        "text borrowed from a temporary cannot be returned from `{owner}`"
+                    ));
                 }
                 if state.moving_calls.is_some()
                     && function_sig(context.facts, owner)
@@ -1674,18 +1735,13 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             moving_calls: Some(&moving_calls),
             ..State::default()
         };
+        for (name, _) in params {
+            state.declare(name);
+        }
         let context = context.get_or_init(|| CompletionContext::new(module, &facts));
         if let Err(reason) = statements(body, &mut state, context, name, None, &mut LoopMemo::new())
         {
             failures.push((index, ResolutionFailure::Unsupported(reason).symbol()));
-        } else if state.flow.loans.iter().any(|loan| loan.source.is_empty()) {
-            failures.push((
-                index,
-                ResolutionFailure::Unsupported(
-                    "text borrowed from a temporary is still in use".into(),
-                )
-                .symbol(),
-            ));
         }
     }
     for index in declarations {
