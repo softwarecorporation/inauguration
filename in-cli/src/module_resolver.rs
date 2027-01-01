@@ -172,7 +172,7 @@ mod tests {
         fs::write(dir.join("base.in"), "fn base_fn() -> Int { return 1; }\n").unwrap();
         fs::write(
             dir.join("lib.in"),
-            "use base;\nfn lib_fn() -> Int { return base_fn(); }\n",
+            "use base;\nfn lib_fn() -> Int:\n  return base_fn();\n",
         )
         .unwrap();
         fs::write(
