@@ -107,12 +107,11 @@ fn arguments(
             .iter()
             .map(|argument| match argument {
                 syn::GenericArgument::Type(value) => child(value, frame, active, &mut dependencies),
-                // A lifetime an impl declares for its own self type decides no
-                // layout. Only the Copy and Clone owner query accepts it.
+                // A lifetime an impl names for its own self type, `'static`
+                // included, decides no layout. Only the Copy and Clone owner
+                // query accepts it.
                 syn::GenericArgument::Lifetime(lifetime)
-                    if copy_pattern
-                        && lifetime.ident != "static"
-                        && frame.owns_reference_lifetime(lifetime) =>
+                    if copy_pattern && frame.owns_reference_lifetime(lifetime) =>
                 {
                     Ok(Typ::Generic(format!("'{}", lifetime.ident)))
                 }
@@ -162,7 +161,7 @@ pub(super) fn nominal(
                 syn::GenericParam::Lifetime(_) => !copy_pattern,
                 syn::GenericParam::Const(_) => true,
             }
-    }) || generics.where_clause.is_some()
+    }) || (generics.where_clause.is_some() && !copy_pattern)
     {
         return Err(unsupported(
             "nominal signature arguments have unproven bounds",

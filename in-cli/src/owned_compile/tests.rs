@@ -4142,6 +4142,40 @@ fn rust_manual_copy_impls_are_read_as_copies() {
              fn get(h: Holder) -> i64 { *h.r }
              fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }",
         ),
+    // rustc copies a record whose lifetime is `'static` under each of these
+    // impls, and so must the compiler.
+        (
+            true,
+            "struct Holder<'a> { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl Copy for Holder<'static> {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let h = Holder { r: &20 }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "struct Holder<'a> { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl<'a: 'static> Copy for Holder<'a> {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let h = Holder { r: &20 }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "struct Holder<'a> { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl<'a> Copy for Holder<'a> where 'a: 'static {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let h = Holder { r: &20 }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "struct Holder<'a> where 'a: 'static { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> where 'a: 'static { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl<'a> Copy for Holder<'a> where 'a: 'static {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let h = Holder { r: &20 }; let k = h; get(h) + get(k) + 2 }",
+        ),
         (
             true,
             "use std::clone::Clone;
@@ -4220,22 +4254,50 @@ fn rust_manual_copy_impls_are_read_as_copies() {
     ] {
         check_rust_refusal(source, "use of moved or uninitialized `a`", false);
     }
-    // A bound on the lifetime limits which records the impl covers, so the
-    // impl proves no copy: a record with a shorter lifetime still moves.
+    // rustc limits an impl with a `'static` lifetime to records whose lifetime
+    // is `'static` and refuses these programs. The marker matches a record by
+    // its declaration and cannot see the lifetime of one value, so a record
+    // with a shorter lifetime is copied too: a known gap. Copying a record
+    // that only holds references is harmless.
+    let local_main = "fn get(h: Holder) -> i64 { *h.r }
+        fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }";
     let head = "struct Holder<'a> { r: &'a i64 }
         impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }";
-    let tail = "fn get(h: Holder) -> i64 { *h.r }
-        fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }";
-    for implementation in [
-        "impl<'a> Copy for Holder<'a> where 'a: 'static {}",
-        "impl<'a: 'static> Copy for Holder<'a> {}",
-    ] {
-        check_rust_refusal(
-            &format!("{head}\n{implementation}\n{tail}"),
-            "use of moved or uninitialized `h`",
-            false,
-        );
-    }
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!("{head}\nimpl Copy for Holder<'static> {{}}\n{local_main}"),
+        ),
+        (
+            true,
+            &format!("{head}\nimpl<'a: 'static> Copy for Holder<'a> {{}}\n{local_main}"),
+        ),
+        (
+            true,
+            &format!("{head}\nimpl<'a> Copy for Holder<'a> where 'a: 'static {{}}\n{local_main}"),
+        ),
+    ]);
+    // An impl for one instantiation copies only that instantiation. As the
+    // marker cannot tell instantiations apart, such an impl marks no record,
+    // and a program rustc accepts is refused: a known gap.
+    check_rust_execution_cases(&[(
+        false,
+        "#[derive(Clone)] struct Wrapper<T>(T);
+         impl Copy for Wrapper<i64> {}
+         fn get(w: Wrapper<i64>) -> i64 { w.0 }
+         fn main() -> i64 { let a = Wrapper(20); let b = a; get(a) + get(b) + 2 }",
+    )]);
+    // A manual impl with a type parameter proves no copy. Such an impl can
+    // be bounded to some instantiations, and the marker cannot tell them
+    // apart, so the record still moves although rustc accepts this program.
+    check_rust_refusal(
+        "struct H<'a, T> { r: &'a T }
+         impl<'a, T> Clone for H<'a, T> { fn clone(&self) -> Self { H { r: self.r } } }
+         impl<'a, T> Copy for H<'a, T> {}
+         fn main() -> i64 { let n = 20; let h = H { r: &n }; let k = h; *h.r + *k.r + 2 }",
+        "use of moved or uninitialized `h`",
+        false,
+    );
 }
 
 #[test]

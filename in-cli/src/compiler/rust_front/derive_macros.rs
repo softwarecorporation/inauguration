@@ -446,9 +446,16 @@ fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
 
 impl<'a> CopyObligations<'a> {
     /// The declaration paths of the records with a standard `impl Copy`.
+    /// An impl for one instantiation, such as `Wrapper<i64>`, copies no
+    /// other, so it marks no record.
     pub(super) fn copy_owners(&self) -> HashSet<String> {
         self.copies
             .iter()
+            .filter(|owner| {
+                owner.arguments.iter().all(
+                    |argument| matches!(argument, Typ::Generic(name) if name.starts_with('\'')),
+                )
+            })
             .map(|owner| owner.identity.clone())
             .collect()
     }
@@ -727,16 +734,10 @@ pub(super) fn validate_copy_clone_impl(
             && let Some(owner) = CopyOwner::from_signature(&ty)
         {
             // Bounds on generic impls can defer a diagnostic, never prove a copy.
-            // A bound on a lifetime, or a where clause beside one, limits the
-            // records the impl covers.
-            let conditional = implementation.generics.type_params().next().is_some()
-                || implementation
-                    .generics
-                    .lifetimes()
-                    .any(|lifetime| !lifetime.bounds.is_empty())
-                || (implementation.generics.where_clause.is_some()
-                    && implementation.generics.lifetimes().next().is_some());
-            if !owner.arguments.is_empty() && conditional {
+            // A lifetime bound does not: the record is matched by its
+            // declaration, and a record whose fields borrow is copied alike.
+            if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
+            {
                 obligations.possible_impls.push((owner, name));
             } else if name == "Copy" {
                 obligations.copies.push(owner);
@@ -2936,5 +2937,32 @@ mod tests {
             .join("::");
         assert_eq!(path, "Holder");
         assert!(type_aliases::has_copy_impl(&path));
+    }
+
+    #[test]
+    fn a_lifetime_bound_on_a_copy_impl_still_marks_the_record() {
+        for implementation in [
+            "impl Copy for Holder<'static> {}",
+            "impl<'a: 'static> Copy for Holder<'a> {}",
+            "impl<'a> Copy for Holder<'a> where 'a: 'static {}",
+        ] {
+            let source = format!(
+                "struct Holder<'a> {{ r: &'a i64 }}
+                 impl<'a> Clone for Holder<'a> {{ fn clone(&self) -> Holder<'a> {{ Holder {{ r: self.r }} }} }}
+                 {implementation}
+                 fn main() {{}}"
+            );
+            crate::compiler::rust_front::parse_rust_source(&source).unwrap();
+            assert!(type_aliases::has_copy_impl("Holder"), "{implementation}");
+        }
+    }
+
+    #[test]
+    fn a_copy_impl_for_one_instantiation_marks_no_record() {
+        crate::compiler::rust_front::parse_rust_source(
+            "#[derive(Clone)] struct Wrapper<T>(T); impl Copy for Wrapper<i64> {} fn main() {}",
+        )
+        .unwrap();
+        assert!(!type_aliases::has_copy_impl("Wrapper"));
     }
 }
