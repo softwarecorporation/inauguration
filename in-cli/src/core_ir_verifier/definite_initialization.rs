@@ -307,6 +307,35 @@ impl State<'_> {
         facts: &ModuleFacts<'_>,
     ) {
         let Typ::Named(name) = typ else { return };
+        // A reference stored in a field of a record borrows its source for as
+        // long as the record is read.
+        if let Some(schema) = facts.structs.get(name.as_str())
+            && let Expr::StructInit { fields, .. } = value
+        {
+            for (field, value) in fields {
+                let Some(Typ::Named(field_type)) = schema
+                    .iter()
+                    .find(|(name, _)| name == field)
+                    .map(|(_, typ)| typ)
+                else {
+                    continue;
+                };
+                let Some(view) = rust_references::decode(field_type) else {
+                    continue;
+                };
+                let Some((root, path)) = borrowed_place(value) else {
+                    continue;
+                };
+                self.access(root, &path, view.mutable);
+                self.flow.loans.insert(Loan {
+                    source: root.into(),
+                    fields: path,
+                    holder: holder.into(),
+                    exclusive: view.mutable,
+                });
+            }
+            return;
+        }
         let array = array_borrow(typ);
         let direct = rust_references::decode(name);
         // An option of a tuple holds one loan for each view inside the tuple.
@@ -563,6 +592,37 @@ fn read(path: &[String], state: &State, owner: &str) -> Result<(), String> {
         Ok(())
     }
 }
+// The schema of a record literal the source declares. A record the frontend
+// generates, such as a closure's captures, keeps its own rules.
+fn record_shape(name: &str, facts: &ModuleFacts<'_>) -> Option<Vec<(String, Typ)>> {
+    if name.contains('#') || closure_captures(name) {
+        return None;
+    }
+    facts.structs.get(name).map(|fields| fields.to_vec())
+}
+
+// The elements of a tuple or an array literal.
+fn literal_elements(value: &Expr) -> Option<&[Expr]> {
+    match value {
+        Expr::ArrayLit(items) => Some(items),
+        Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::tuples::VALUE) => {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+// A borrow written as a value, or stored in a field of a record literal.
+fn borrows_a_place(value: &Expr) -> bool {
+    match value {
+        Expr::Unary { op, .. } => rust_references::value_kind(op).is_some(),
+        Expr::StructInit { fields, .. } => fields
+            .iter()
+            .any(|(_, value)| matches!(value, Expr::Unary { op, .. } if rust_references::value_kind(op).is_some())),
+        _ => false,
+    }
+}
+
 fn expression(
     value: &Expr,
     state: &mut State,
@@ -601,10 +661,13 @@ fn expression_result(
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
-                && let Some(shape) = result_fields(name).or_else(|| rust_options::fields(name)) =>
+                && let Some(shape) = result_fields(name)
+                    .or_else(|| rust_options::fields(name))
+                    .or_else(|| record_shape(name, context.facts)) =>
         {
-            // Some(s) and Err(s) transfer s before the next argument runs.
-            for ((_, value), (_, typ)) in fields.iter().zip(shape) {
+            // Some(s) and Err(s) transfer s before the next argument runs,
+            // and so does a field of a record.
+            for (name, value) in fields {
                 if !expression(
                     value,
                     state,
@@ -615,8 +678,10 @@ fn expression_result(
                 )? {
                     return Ok(false);
                 }
-                if consumes_value(&typ, context.facts) {
-                    state.transfer(None, None, value, false, context.facts);
+                if let Some((_, typ)) = shape.iter().find(|(field, _)| field == name)
+                    && consumes_value(typ, context.facts)
+                {
+                    state.transfer(None, Some(typ), value, false, context.facts);
                 }
             }
         }
@@ -879,6 +944,15 @@ fn expression_result(
             });
             if !result? {
                 return Ok(false);
+            }
+            // An element of a tuple or an array literal takes ownership of a
+            // consuming value, as a field of a record does.
+            if state.moving_calls.is_some()
+                && let Some(items) = literal_elements(value)
+            {
+                for item in items {
+                    state.transfer(None, None, item, false, context.facts);
+                }
             }
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
@@ -1526,8 +1600,16 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         let may_own = params.iter().any(|(_, typ)| consumes_value(typ, &facts))
             || body.iter().any(|stmt| match stmt {
                 Stmt::Let(_, Some(typ), _) => consumes_value(typ, &facts),
-                Stmt::Let(_, None, value) => expr_type(value, &facts, &HashMap::new())
-                    .is_some_and(|typ| consumes_value(&typ, &facts)),
+                Stmt::Let(_, None, value) => {
+                    expr_type(value, &facts, &HashMap::new())
+                        .is_some_and(|typ| consumes_value(&typ, &facts))
+                        || literal_elements(value).is_some_and(|items| {
+                            items.iter().any(|item| {
+                                expr_type(item, &facts, &HashMap::new())
+                                    .is_some_and(|typ| consumes_value(&typ, &facts))
+                            })
+                        })
+                }
                 _ => false,
             });
         // A binding of a view records a loan, so a later write to its owner
@@ -1535,7 +1617,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         let may_view = body.iter().any(|stmt| match stmt {
             Stmt::Let(_, Some(typ), _) => holds_view(typ),
             Stmt::Let(_, None, value) | Stmt::Assign(_, value) => {
-                matches!(value, Expr::Unary { op, .. } if rust_references::value_kind(op).is_some())
+                borrows_a_place(value)
                     || expr_type(value, &facts, &HashMap::new()).is_some_and(|typ| holds_view(&typ))
             }
             _ => false,

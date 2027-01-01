@@ -4057,6 +4057,71 @@ fn rust_copy_derive_requires_copy_fields_in_a_record() {
 }
 
 #[test]
+fn rust_literals_take_ownership_of_a_consuming_value() {
+    // rustc refuses each one: the record, tuple or array takes the value out
+    // of its source.
+    for (source, name) in [
+        (
+            "struct Row { n: i64 } struct Outer { inner: Row }
+             fn score(r: &Row) -> i64 { r.n }
+             fn main() -> i64 {
+                 let row = Row { n: 7 };
+                 let saved = &row;
+                 let outer = Outer { inner: row };
+                 score(saved)
+             }",
+            "saved",
+        ),
+        (
+            "struct Row { n: i64 }
+             fn main() -> i64 { let row = Row { n: 7 }; let pair = (row, 1); row.n }",
+            "row",
+        ),
+        (
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s]; s.len() as i64 }",
+            "s",
+        ),
+    ] {
+        check_rust_refusal(
+            source,
+            &format!("use of moved or uninitialized `{name}`"),
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row { n: i64 } struct Outer { inner: Row }
+         fn main() -> i64 { let row = Row { n: 42 }; let outer = Outer { inner: row }; outer.inner.n }",
+    )]);
+}
+
+#[test]
+fn rust_reference_stored_in_a_record_field_holds_a_loan() {
+    let head = "struct Row { n: i64 }
+        struct Holder<'a> { r: &'a Row }
+        fn score(h: &Holder) -> i64 { h.r.n }
+        fn main() -> i64 {
+            let mut row = Row { n: 7 };
+            let h = Holder { r: &row };";
+    // rustc refuses both: the borrowed record is moved or reassigned while
+    // the record that holds the borrow is still read.
+    for (tail, name) in [
+        ("let moved = row; score(&h) }", "h"),
+        ("row = Row { n: 1 }; score(&h) }", "h"),
+    ] {
+        check_rust_refusal(
+            &format!("{head} {tail}"),
+            &format!("use of moved or uninitialized `{name}`"),
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        &format!("{head} if score(&h) == 7 {{ 42 }} else {{ 0 }} }}"),
+    )]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
