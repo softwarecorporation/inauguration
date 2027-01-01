@@ -2085,6 +2085,19 @@ extern "C" {
                 function("g", Some(2))
             ]
         );
+        // The nested kind may follow another attribute after the condition.
+        // A reader that took one attribute after the condition lost this
+        // form.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(a, doc = "x", cfg_attr(b, link_name = "c"))]
+    fn h(a: i64);
+}
+"#
+            ),
+            [function("c", Some(1)), function("h", Some(1))]
+        );
         // A comma inside the condition of libc lies inside a group.
         assert_eq!(
             declared(
@@ -2102,7 +2115,7 @@ extern "C" {
     }
 
     #[test]
-    fn literals_and_macros_in_a_block_extern_are_read_as_rust_reads_them() {
+    fn every_literal_of_a_string_in_a_block_extern_is_read() {
         let declared = super::boot::crate_declarations;
         let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
             name: name.to_owned(),
