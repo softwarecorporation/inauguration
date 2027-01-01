@@ -2829,9 +2829,7 @@ impl TypeChecker {
                     // An unbound method call has no type yet, so an unknown
                     // type here must not end the search for a competing method.
                     let actual = self.expr_type(receiver, facts, env);
-                    let referent = actual
-                        .as_ref()
-                        .and_then(|typ| self_owner(typ).map(str::to_owned));
+                    let referent = actual.as_ref().and_then(self_owner);
                     let own = facts.functions.iter().any(|(target, (params, _))| {
                         let Some((arg, typ)) = params.first() else {
                             return false;
@@ -2850,12 +2848,12 @@ impl TypeChecker {
                             // must not be replaced by the built-in conversion.
                             Some(owner) if string_receiver => {
                                 owner != "Self"
-                                    && !facts.structs.contains_key(owner)
+                                    && !facts.structs.contains_key(&owner)
                                     && rust_references::string_owner(typ)
                             }
                             Some(owner) => actual.as_ref().is_some_and(|actual| {
                                 typ.canonical() == actual.canonical()
-                                    || referent.as_deref() == Some(owner)
+                                    || referent.as_deref() == Some(owner.as_str())
                                     || rust_trait_methods::receiver_rank(actual, typ).is_some()
                             }),
                             // A generic or unknown self type may be the String's own.
@@ -7017,10 +7015,11 @@ fn is_compatible(expected: &Typ, actual: &Typ) -> bool {
 
 /// The nominal owner of a method's `self` type, without its borrow or generic
 /// arguments. None when the type is generic or carries no resolved name.
-fn self_owner(typ: &Typ) -> Option<&str> {
+fn self_owner(typ: &Typ) -> Option<String> {
     let Typ::Named(name) = typ else {
         return None;
     };
+    // A borrow decodes to an owned type, so the owner cannot borrow from it.
     if let Some(reference) = crate::core_ir::rust_references::decode(name) {
         return self_owner(&reference.referent);
     }
@@ -7028,7 +7027,7 @@ fn self_owner(typ: &Typ) -> Option<&str> {
         return None;
     }
     let base = name.split('<').next()?;
-    (!base.is_empty()).then_some(base)
+    (!base.is_empty()).then_some(base.to_owned())
 }
 
 fn is_builtin_fn(name: &str) -> bool {
