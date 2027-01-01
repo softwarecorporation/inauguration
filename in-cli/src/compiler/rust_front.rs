@@ -3271,6 +3271,24 @@ fn rust_integer_path(path: &syn::Path) -> Option<&str> {
     }
 }
 
+fn source_member_owner(path: &syn::ExprPath) -> Option<Typ> {
+    let mut owner = path.path.clone();
+    owner.segments.pop()?;
+    owner.segments.pop_punct();
+    if path.qself.is_some()
+        || owner.segments.is_empty()
+        || (owner.leading_colon.is_some() && owner.segments.len() == 1)
+        || ambiguous_primitive_root(&owner)
+    {
+        return None;
+    }
+    let source = syn::Type::Path(syn::TypePath {
+        qself: None,
+        path: owner,
+    });
+    type_aliases::source_signature_type(&source).ok()
+}
+
 fn rust_integer_constant(path: &syn::Path, call_target: bool) -> Option<String> {
     let mut owner = path.clone();
     let member = owner.segments.pop()?.into_value();
@@ -6215,6 +6233,25 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Call(c) => {
+            // A string literal proves both UTF-8 storage and a static lifetime.
+            // Other AsRef<OsStr> conversions still need ordinary call resolution.
+            if c.args.len() == 1
+                && let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(text),
+                    ..
+                }) = unparenthesized(&c.args[0])
+                && let syn::Expr::Path(path) = unparenthesized(&c.func)
+                && let Some(member) = path.path.segments.last()
+                && member.ident == "new"
+                && matches!(member.arguments, syn::PathArguments::None)
+                && let Some(Typ::Named(name)) = source_member_owner(path)
+                && name == crate::core_ir::source_types::PATH
+            {
+                return Expr::Unary {
+                    op: crate::core_ir::rust_references::PATH_VIEW.into(),
+                    expr: Box::new(Expr::StringLit(text.value())),
+                };
+            }
             let mut callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
             if c.args.is_empty() && matches!(&callee, Expr::Ident(name) if name == STRING_NEW) {
                 return Expr::StringLit(String::new());
@@ -6404,6 +6441,7 @@ fn lower_expr_with_types_inner(
             let pattern = m.method == "starts_with"
                 || m.method == "ends_with"
                 || m.method == "contains"
+                || m.method == "find"
                 || m.method == "strip_prefix"
                 || m.method == "strip_suffix"
                 || m.method == "split_once"

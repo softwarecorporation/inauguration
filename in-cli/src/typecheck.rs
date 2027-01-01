@@ -1106,7 +1106,7 @@ impl TypeChecker {
             &|value, env| closure_inference::argument_type(self, value, facts, env),
             &|_, _| Some(()),
         )?;
-        if inferred_snapshot {
+        if inferred_snapshot || returns.iter().any(crate::core_ir::source_types::path_view) {
             // Canonical carriers erase both borrowed results and integer widths.
             let typ = returns.first()?;
             return returns
@@ -2708,6 +2708,15 @@ impl TypeChecker {
                 if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
                 {
                     *expr = args.remove(0);
+                } else if let [Expr::Call { callee, args }] = args.as_mut_slice()
+                    && matches!(callee.as_ref(), Expr::Ident(method) if core_ir::receiver_name(method) == Some("display"))
+                    && let [path] = args.as_slice()
+                    && self
+                        .expr_type(path, facts, env)
+                        .as_ref()
+                        .is_some_and(core_ir::source_types::path_view)
+                {
+                    *expr = args.remove(0);
                 } else {
                     *name = ResolutionFailure::Unsupported(
                         "Rust format! requires a proven text or usize operand".into(),
@@ -2817,7 +2826,7 @@ impl TypeChecker {
                 };
             } else if let Some(
                 method @ ("starts_with" | "ends_with" | "contains" | "strip_prefix"
-                | "strip_suffix" | "split_once" | "rsplit_once"),
+                | "strip_suffix" | "split_once" | "rsplit_once" | "find"),
             ) = core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
@@ -2830,8 +2839,14 @@ impl TypeChecker {
                         "Rust str::{method} requires one borrowed string or character literal"
                     ))
                     .symbol();
-                } else if matches!(method, "split_once" | "rsplit_once") {
-                    let typ = rust_options::typ(rust_options::split_pair());
+                } else if matches!(method, "split_once" | "rsplit_once" | "find") {
+                    use crate::compiler::rust_front::integer_parse::{FIND, SPLIT_ONCE};
+                    let (helper, payload) = if method == "find" {
+                        (FIND, Typ::Named("#rust-integer-usize".into()))
+                    } else {
+                        (SPLIT_ONCE, rust_options::split_pair())
+                    };
+                    let typ = rust_options::typ(payload);
                     if context.destination()
                         && let Some(failure) =
                             rust_generics::proven_operator_result_failure(&typ, expected)
@@ -2844,8 +2859,16 @@ impl TypeChecker {
                                 expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
                             };
                         }
+                        // Staging a range receiver can spill the pattern too. Keep
+                        // the character's UTF-8 spelling borrowed across that spill.
+                        if name.starts_with(core_ir::RUST_CHAR_PATTERN) {
+                            args[1] = Expr::Unary {
+                                op: rust_references::SHARED_VALUE.into(),
+                                expr: Box::new(std::mem::replace(&mut args[1], Expr::UnitLit)),
+                            };
+                        }
                         args.push(Expr::BoolLit(method == "rsplit_once"));
-                        *name = crate::compiler::rust_front::integer_parse::SPLIT_ONCE.into();
+                        *name = helper.into();
                     }
                     return ResolvedValue {
                         typ: Some(typ),
@@ -6242,6 +6265,12 @@ impl TypeChecker {
                     }
                 };
                 Some(crate::core_ir::rust_arrays::typ(element, length))
+            }
+            Expr::Unary { op, .. } if op == crate::core_ir::rust_references::PATH_VIEW => {
+                crate::core_ir::rust_references::value_type(
+                    crate::core_ir::rust_references::SHARED_VALUE,
+                    Typ::Named(crate::core_ir::source_types::PATH.into()),
+                )
             }
             Expr::Unary { op, expr }
                 if op == crate::core_ir::rust_references::SHARED_VALUE

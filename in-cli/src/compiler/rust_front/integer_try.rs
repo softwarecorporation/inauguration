@@ -8,21 +8,7 @@ const OR: &str = "#rust-try-from-or:";
 
 // A type alias to Result<u8, E> has u8 return storage, but is not a u8 owner.
 pub(super) fn integer_owner(path: &syn::ExprPath) -> Option<String> {
-    let mut owner = path.path.clone();
-    owner.segments.pop()?;
-    owner.segments.pop_punct();
-    if path.qself.is_some()
-        || owner.segments.is_empty()
-        || (owner.leading_colon.is_some() && owner.segments.len() == 1)
-        || ambiguous_primitive_root(&owner)
-    {
-        return None;
-    }
-    let source = syn::Type::Path(syn::TypePath {
-        qself: None,
-        path: owner,
-    });
-    let Typ::Named(name) = type_aliases::source_signature_type(&source).ok()? else {
+    let Typ::Named(name) = source_member_owner(path)? else {
         return None;
     };
     rust_integer_type_name(&name).map(str::to_owned)

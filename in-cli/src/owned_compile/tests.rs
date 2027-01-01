@@ -4982,6 +4982,40 @@ fn rust_index_parsing_retains_the_target_width_and_eager_option_argument() {
 }
 
 #[test]
+fn rust_stored_result_ok_propagates_only_the_success_value() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn read(value:Result<i64,i64>)->Option<i64>{let n=value.ok()?;Some(n+1)}
+           fn main()->i64{if read(Err(41)).is_none(){read(Ok(41)).unwrap_or(3)}else{0}}"#,
+    )]);
+}
+
+#[test]
+fn rust_stored_result_ok_moves_string_errors() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn once(r:Result<i64,String>)->Option<i64>{let a=r.ok()?;Some(a+21)}
+               fn main()->i64{once(Ok(21)).unwrap_or(0)}"#,
+        ),
+        (
+            false,
+            r#"fn twice(r:Result<i64,String>)->Option<i64>{let a=r.ok()?;let b=r.ok()?;Some(a+b)}
+               fn main()->i64{twice(Ok(21)).unwrap_or(0)}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_stored_result_ok_preserves_copy_reuse() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn twice(r:Result<i64,i64>)->Option<i64>{let a=r.ok()?;let b=r.ok()?;Some(a+b)}
+           fn main()->i64{twice(Ok(21)).unwrap_or(0)}"#,
+    )]);
+}
+
+#[test]
 fn rust_result_ok_catches_the_receiver_but_not_its_arguments() {
     check_rust_execution_cases(&[
         (
@@ -5746,6 +5780,117 @@ fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
             r#"fn view<'a>(s:&'a str)->Option<&'a str>{s.lines().next()}
                fn leak(s:&str)->Option<&'static str>{view(s)}
                fn main()->i64{if leak("text").is_some(){42}else{7}}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_and_then_preserves_borrowed_strip_results_for_format() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn render(code:&str)->String {
+                   let trimmed=code.trim();
+                   if let Some(inner)=trimmed.strip_prefix("print(").and_then(|rest|rest.strip_suffix(')')) {
+                       return format!("print {}",inner.trim());
+                   }
+                   trimmed.to_string()
+               }
+               fn main()->i64{
+                   if render(" print( π ) ")=="print π" && render("print(x")=="print(x" && render("x)")=="x)" {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let x="a".strip_prefix("b").and_then(|s|s.strip_suffix(1));42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_format_displays_standard_paths_without_normalizing() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn render(label:&str,path:&Path)->String {format!("{label} mismatch for {}",path.display())}
+               fn main()->i64{
+                   if render("checksum",Path::new("dir//π file"))=="checksum mismatch for dir//π file"{42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::Path;
+               fn show(p:&Path)->String{format!("{}",p.display())}
+               fn main()->i64{let base=||Path::new(".");if show(base())=="."{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=format!("{}","file".display());42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=format!("{}",std::path::Path::new("file"));42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let s=format!("{}",std::path::Path::new(1).display());42}"#,
+        ),
+        (
+            false,
+            r#"fn take(_: &str)->i64{42} fn main()->i64{take(std::path::Path::new("file"))}"#,
+        ),
+        (
+            false,
+            r#"fn take(p:&std::path::Path)->i64{let s=format!("{}",p.display());42} fn main()->i64{take("file")}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_find_borrows_range_receivers_for_search() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn locate(inner:&str,pos:usize)->usize{
+               let rest=&inner[pos..];
+               let Some(rel)=rest.find("fn ") else{return 0;};
+               let start=pos+rel;
+               let Some(open)=inner[start..].find('{') else{return 0;};
+               start+open
+           }
+           fn main()->i64{
+               locate("π fn x{",2) as i64+35
+           }"#,
+    )]);
+}
+
+#[test]
+fn rust_str_find_propagates_byte_offsets_and_absence() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn offset(line:&str)->Option<usize>{
+                   let rest=line.strip_prefix("sil ")?;
+                   let at=rest.find('@')?;
+                   Some(at+1)
+               }
+               fn main()->i64{
+                   let n=match offset("sil π@@"){Some(i)=>i as i64,None=>0};
+                   if offset("sil missing").is_none() && offset("@").is_none(){n+39}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn position(s:&str,p:&str)->Option<usize>{s.find(p)}
+               fn main()->i64{
+                   let n=match position("αββ","β"){Some(i)=>i as i64,None=>9};
+                   match position("",""){Some(i)=>n+40+i as i64,None=>0}
+               }"#,
+        ),
+        (false, r#"fn main()->i64{let bad="abc".find(1);42}"#),
+        (
+            false,
+            r#"fn bad(s:&str)->Option<u32>{s.find('a')}fn main()->i64{let x=bad("a");42}"#,
         ),
     ]);
 }
