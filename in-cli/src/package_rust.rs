@@ -1715,7 +1715,7 @@ mod tests {
             entry(0x40, "R_X86_64_PLT32", base + 8, "bridge"),
         ]
         .join("\n");
-        let mut text = vec![0u8; 0x50];
+        let mut text = vec![0u8; 0x60];
         // A call rel32 ends in E8. A call through the table ends in FF 15.
         text[0x0F] = 0xE8;
         text[0x1E] = 0xFF;

@@ -486,12 +486,22 @@ pub(super) fn live_references(
         if value.bytes().any(|byte| byte != b'0') {
             continue;
         }
+        let index = usize::try_from(at.saturating_sub(base)).ok();
         // Three bytes before the displacement and three after it.
-        let called = usize::try_from(at.saturating_sub(base))
-            .ok()
-            .and_then(|at| at.checked_sub(3))
+        let called = index
+            .and_then(|index| index.checked_sub(3))
             .and_then(|start| text.get(start..start + 10))
             .is_some_and(holds_a_call);
+        let around = index
+            .and_then(|index| text.get(index.saturating_sub(8)..index + 8))
+            .map(|bytes| {
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
         if called {
             calls
                 .entry(name.to_owned())
@@ -502,7 +512,7 @@ pub(super) fn live_references(
             other
                 .entry(name.to_owned())
                 .or_default()
-                .insert(format!("{kind} at {at:#x}"));
+                .insert(format!("{kind} at {at:#x}, bytes {around}"));
         }
     }
     (calls, other)
