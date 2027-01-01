@@ -520,7 +520,7 @@ imul r11, r11, 10
 add rax, r11
 ret
 ASM
-cat > "$tmp/provider-frame.asm" <<'ASM'
+cat > "$tmp/providerframe.asm" <<'ASM'
 bits 64
 mov rax, rsp
 and rax, 15
@@ -553,7 +553,7 @@ hooks = [b'wide-hook-7', b'wide-hook-8', b'wide-hook-9', b'wide-hook-10', b'fram
 assert sorted(sites) == hooks, sites
 # Play the loader: each provider follows the image, which starts at its base.
 at = entry - 64 + len(image)
-for name, path in zip(hooks, ['provider7.bin', 'provider8.bin', 'provider9.bin', 'provider10.bin', 'provider-frame.bin']):
+for name, path in zip(hooks, ['provider7.bin', 'provider8.bin', 'provider9.bin', 'provider10.bin', 'providerframe.bin']):
     site = sites[name]
     assert image[64+site] == 0xe8, (name, site)
     code = open(sys.argv[3] + '/' + path, 'rb').read()
