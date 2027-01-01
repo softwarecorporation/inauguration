@@ -1087,6 +1087,22 @@ fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
 }
 
 #[test]
+fn rust_discarded_initializer_runs_in_order_when_fields_match_declaration() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        static mut TRACE: i64 = 0;
+        fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
+        fn main() -> i64 {
+            Pair { first: record(4), second: record(2) };
+            unsafe { TRACE }
+        }
+    "#,
+    )]);
+}
+
+#[test]
 fn rust_discarded_initializer_keeps_named_aggregate_fields() {
     check_rust_execution_cases(&[(
         true,
