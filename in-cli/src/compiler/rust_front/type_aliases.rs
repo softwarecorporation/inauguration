@@ -2764,7 +2764,17 @@ fn source_constructor(path: &syn::Path) -> Option<Typ> {
     Some(source)
 }
 
-pub(super) fn standard_collection(owner: &syn::Path, constructor: &str, methods: &[&str]) -> bool {
+#[derive(Clone, Copy)]
+pub(super) enum CollectionUse {
+    CopiedPrefix,
+    ClonedPairMap,
+}
+
+pub(super) fn standard_collection(owner: &syn::Path, usage: CollectionUse) -> bool {
+    let constructor = match usage {
+        CollectionUse::CopiedPrefix => "#rust-source-signature:std:vec:Vec",
+        CollectionUse::ClonedPairMap => "#rust-source-signature:std:collections:HashMap",
+    };
     matches!(source_constructor(owner), Some(Typ::Named(name)) if name == constructor)
         && current().is_some_and(|frame| {
             frame.catalog.owns_crate_root
@@ -2772,7 +2782,7 @@ pub(super) fn standard_collection(owner: &syn::Path, constructor: &str, methods:
                 && frame
                     .catalog
                     .trait_statics
-                    .uncontested_iterator(&frame, methods)
+                    .uncontested_iterator(&frame, usage)
         })
 }
 
