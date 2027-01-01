@@ -4109,6 +4109,24 @@ fn rust_result_ok_propagates_from_associated_calls_and_method_bodies() {
                fn main()->i64{let a=Reader{n:32};let b=Reader{n:0};let x:Option<i64>=a.read();let y:Option<i64>=b.read();x.unwrap_or(0)+y.unwrap_or(9)}"#,
         ),
         (
+            true,
+            r#"struct Reader { n:i64 }
+               struct Other { n:i64 }
+               fn parse(n:i64)->Result<i64,i64>{if n>0{Ok(n)}else{Err(9)}}
+               impl Reader { fn read(&self)->Option<i64>{let v=parse(self.n).ok()?;Some(v+1)} }
+               impl Other { fn read(&self)->i64{self.n} }
+               fn score()->Option<i64>{let r=Reader{n:41};let v=r.read()?;Some(v)}
+               fn main()->i64{score().unwrap_or(0)+{let r=Reader{n:0};r.read().unwrap_or(0)}}"#,
+        ),
+        (
+            true,
+            r#"struct Reader { n:i64 }
+               fn parse(n:i64)->Result<i64,i64>{if n>0{Ok(n)}else{Err(9)}}
+               impl Reader { fn get(&self)->Option<i64>{let v=parse(self.n).ok()?;Some(v+1)} }
+               fn score()->Option<i64>{let r=Reader{n:41};let v=r.get()?;Some(v)}
+               fn main()->i64{score().unwrap_or(0)+{let r=Reader{n:0};r.get().unwrap_or(0)}}"#,
+        ),
+        (
             false,
             r#"struct Pattern { n:i64 } impl Pattern { fn parse()->i64{42} }
                fn read()->Option<i64>{Some(Pattern::parse().ok()?)}

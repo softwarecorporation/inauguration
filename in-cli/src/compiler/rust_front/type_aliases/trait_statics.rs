@@ -25,52 +25,58 @@ pub(super) struct Index {
 }
 
 impl Frame {
-    // Dot lookup still checks the call. Only a unique concrete getter on the
-    // exact record can supply a source return type before that lookup runs.
+    // Dot lookup still checks the call. Only one concrete getter on this
+    // record can supply a source return type before that lookup runs. Another
+    // type may own a method of the same name.
     pub(in super::super) fn getter_result(&self, owner: &str, name: &str) -> Option<Typ> {
         let index = &self.catalog.trait_statics;
-        let Some([id]) = index.members.get(name).map(Vec::as_slice) else {
-            return None;
-        };
-        let record = &index.implementations[*id];
-        if index.incomplete
-            || index.default_members.contains(name)
-            || record.module != self.module
-            || record.presence != Presence::Active
-            || record.item.trait_.is_some()
-            || constrained(&record.item.generics)
-        {
+        if index.incomplete || index.default_members.contains(name) {
             return None;
         }
-        let syn::Type::Path(path) = record.item.self_ty.as_ref() else {
-            return None;
-        };
-        let Ok(Some((identity, false))) = nominal(&path.path, self) else {
-            return None;
-        };
-        if identity.join("::") != owner || index.unmodeled_receivers.contains(&identity) {
-            return None;
-        }
-        record.item.items.iter().find_map(|item| {
-            let syn::ImplItem::Fn(method) = item else {
-                return None;
-            };
-            let sig = &method.sig;
-            if sig.ident == name
-                && attrs_presence(&method.attrs) == Presence::Active
-                && ordinary_signature(sig)
-                && sig.inputs.len() == 1
-                && let Some(receiver) = sig.receiver()
-                && receiver.reference.is_some()
-                && receiver.mutability.is_none()
-                && receiver.colon_token.is_none()
-                && let syn::ReturnType::Type(_, output) = &sig.output
+        let mut selected = None;
+        for id in index.members.get(name)? {
+            let record = &index.implementations[*id];
+            if record.module != self.module
+                || record.presence != Presence::Active
+                || record.item.trait_.is_some()
+                || constrained(&record.item.generics)
             {
-                source_signatures::source_type(output, self).ok()
-            } else {
-                None
+                continue;
             }
-        })
+            let syn::Type::Path(path) = record.item.self_ty.as_ref() else {
+                continue;
+            };
+            let Ok(Some((identity, false))) = nominal(&path.path, self) else {
+                continue;
+            };
+            if identity.join("::") != owner || index.unmodeled_receivers.contains(&identity) {
+                continue;
+            }
+            let source = record.item.items.iter().find_map(|item| {
+                let syn::ImplItem::Fn(method) = item else {
+                    return None;
+                };
+                let sig = &method.sig;
+                if sig.ident == name
+                    && attrs_presence(&method.attrs) == Presence::Active
+                    && ordinary_signature(sig)
+                    && sig.inputs.len() == 1
+                    && let Some(receiver) = sig.receiver()
+                    && receiver.reference.is_some()
+                    && receiver.mutability.is_none()
+                    && receiver.colon_token.is_none()
+                    && let syn::ReturnType::Type(_, output) = &sig.output
+                {
+                    source_signatures::source_type(output, self).ok()
+                } else {
+                    None
+                }
+            })?;
+            if selected.replace(source).is_some() {
+                return None;
+            }
+        }
+        selected
     }
 }
 

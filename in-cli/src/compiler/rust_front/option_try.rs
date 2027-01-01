@@ -916,6 +916,34 @@ impl Lowering<'_> {
         ))))
     }
 
+    // Only a copy-scalar Option from one concrete shared getter is a carrier.
+    // Callers that already walked the arguments reuse this without walking them again.
+    fn record_getter(&mut self, expr: &Expr, locals: &Locals) -> Option<Carrier> {
+        let Expr::Call { callee, args } = expr else {
+            return None;
+        };
+        let Expr::Ident(name) = callee.as_ref() else {
+            return None;
+        };
+        let [Expr::Ident(local)] = args.as_slice() else {
+            return None;
+        };
+        let Carrier::Record(owner) = locals.get(local)? else {
+            return None;
+        };
+        let method = crate::core_ir::receiver_name(name)?;
+        let frame = type_aliases::current()?;
+        let source = frame.getter_result(owner, method)?;
+        if source_result(&source).is_some() {
+            return None;
+        }
+        let runtime = collections::storage(&source)?;
+        let Carrier::Owned(Some(payload)) = Carrier::from_type(&runtime) else {
+            return None;
+        };
+        rust_options::copy_scalar(&payload).then_some(Carrier::Owned(Some(payload)))
+    }
+
     fn expression(&mut self, expr: &mut Expr, locals: &Locals) -> Carrier {
         if let Some(index) = self.parse_index(expr, locals, false) {
             return index;
@@ -1127,29 +1155,48 @@ impl Lowering<'_> {
             for arg in rest.iter_mut() {
                 self.expression(arg, locals);
             }
-            return match (owner, method) {
+            let record_method = matches!(
+                (&owner, method),
+                (Carrier::Record(_), "get" | "first" | "len" | "find")
+            );
+            let intrinsic = match (&owner, method) {
                 (Carrier::Text(_) | Carrier::SharedSlice(_), "len") if rest.is_empty() => {
-                    // The length intrinsics return a machine word. Preserve
-                    // usize for the scoped operand check after method lookup.
-                    *expr = Expr::Unary {
-                        op: "rust-integer-value-usize".into(),
-                        expr: Box::new(std::mem::replace(expr, Expr::UnitLit)),
-                    };
-                    Carrier::Integer("#rust-integer-usize".into())
+                    Some(Carrier::Integer("#rust-integer-usize".into()))
                 }
-                (Carrier::SharedSlice(item), "get" | "first") => Carrier::Owned(Some(item)),
-                (Carrier::Text(_), "find") if rest.len() == 1 => {
-                    Carrier::Owned(Some(Typ::Named("#rust-integer-usize".into())))
+                (Carrier::SharedSlice(item), "get" | "first") => {
+                    Some(Carrier::Owned(Some(item.clone())))
                 }
-                (Carrier::Text(_), "trim") => Carrier::Text(rust_references::shared_str()),
+                (Carrier::Text(_), "find") if rest.len() == 1 => Some(Carrier::Owned(Some(
+                    Typ::Named("#rust-integer-usize".into()),
+                ))),
+                (Carrier::Text(_), "trim") => Some(Carrier::Text(rust_references::shared_str())),
                 (Carrier::Text(_), "split_once" | "rsplit_once") => {
-                    Carrier::Owned(Some(rust_options::split_pair()))
+                    Some(Carrier::Owned(Some(rust_options::split_pair())))
                 }
                 (Carrier::Text(_), "strip_prefix" | "strip_suffix") => {
-                    Carrier::Owned(Some(rust_references::shared_str()))
+                    Some(Carrier::Owned(Some(rust_references::shared_str())))
                 }
-                _ => Carrier::Other,
+                _ => None,
             };
+            let length = matches!(
+                (&owner, method),
+                (Carrier::Text(_) | Carrier::SharedSlice(_), "len")
+            ) && rest.is_empty();
+            drop(owner);
+            if record_method {
+                // The arguments are already walked. Prove the concrete getter
+                // after this pattern releases its mutable borrow.
+                return self.record_getter(expr, locals).unwrap_or(Carrier::Other);
+            }
+            if length {
+                // The length intrinsics return a machine word. Preserve usize
+                // for the scoped operand check after method lookup.
+                *expr = Expr::Unary {
+                    op: "rust-integer-value-usize".into(),
+                    expr: Box::new(std::mem::replace(expr, Expr::UnitLit)),
+                };
+            }
+            return intrinsic.unwrap_or(Carrier::Other);
         }
         if let Some(owner) = rust_options::integer_bound(expr) {
             return Carrier::Integer(owner.into());
@@ -1298,28 +1345,20 @@ impl Lowering<'_> {
             }
             return Carrier::Record(name.clone());
         }
-        if let Expr::Call { callee, args } = expr
+        if let Expr::Call { callee, .. } = expr
             && let Expr::Ident(name) = callee.as_ref()
         {
-            if let [Expr::Ident(local)] = args.as_slice()
-                && let Some(Carrier::Record(owner)) = locals.get(local)
-                && let Some(method) = crate::core_ir::receiver_name(name)
-                && let Some(frame) = type_aliases::current()
-                && let Some(source) = frame.getter_result(owner, method)
-                && source_result(&source).is_none()
-                && let Some(runtime) = collections::storage(&source)
-                && let Carrier::Owned(Some(payload)) = Carrier::from_type(&runtime)
-                && rust_options::copy_scalar(&payload)
-            {
-                return Carrier::Owned(Some(payload));
+            let called = name.clone();
+            if let Some(carrier) = self.record_getter(expr, locals) {
+                return carrier;
             }
-            if matches!(name.as_str(), rust_options::SOME | rust_options::NONE)
-                || integer_try::produces_option(name)
+            if matches!(called.as_str(), rust_options::SOME | rust_options::NONE)
+                || integer_try::produces_option(&called)
             {
                 return Carrier::Owned(None);
             }
-            if !locals.contains_key(name)
-                && let Some((carrier, _)) = self.signatures.get(name)
+            if !locals.contains_key(&called)
+                && let Some((carrier, _)) = self.signatures.get(&called)
             {
                 return carrier.clone();
             }
