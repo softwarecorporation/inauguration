@@ -127,7 +127,8 @@ fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
 }
 
 /// The place whose text an expression reads: a borrow, or a range of a
-/// String. An expression that reads no place borrows a temporary.
+/// String, each of which may wrap the other. An expression that reads no
+/// place borrows a temporary.
 fn text_place(expr: &Expr) -> Option<&Expr> {
     let Expr::Call { callee, args } = expr else {
         return Some(expr);
@@ -137,14 +138,14 @@ fn text_place(expr: &Expr) -> Option<&Expr> {
     };
     if name == crate::core_ir::BORROW {
         return match args.as_slice() {
-            [place] => Some(place),
+            [place] => text_place(place),
             _ => None,
         };
     }
     match name.as_str() {
         crate::core_ir::rust_arrays::SLICE
         | crate::core_ir::rust_arrays::SLICE_INCLUSIVE
-        | crate::core_ir::rust_arrays::SLICE_FROM => args.first(),
+        | crate::core_ir::rust_arrays::SLICE_FROM => args.first().and_then(text_place),
         _ => None,
     }
 }
