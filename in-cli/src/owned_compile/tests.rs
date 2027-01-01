@@ -1154,13 +1154,13 @@ fn rust_generic_record_parameter_without_a_return_layout() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn rust_generic_record_returns_refuse_unsubstituted_nested_field() {
+fn rust_generic_record_returns_nested_field() {
     check_native_record(
         "struct Inner<T>{v:T}
         struct Outer<T>{inner:Inner<T>}
         fn make()->Outer<i64>{Outer{inner:Inner{v:7}}}
         fn main()->i64{let o=make();o.inner.v}",
-        Err("x86_64-lower: struct argument needs a known scalar-field layout"),
+        Ok(7),
     );
 }
 

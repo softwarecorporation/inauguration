@@ -1109,6 +1109,57 @@ fn rename_calls_in_expr(expr: &mut Expr, name_map: &HashMap<String, String>) {
     }
 }
 
+fn substitute_record_argument(
+    typ: &Typ,
+    parameters: &[String],
+    arguments: &[&str],
+    instances: &mut Vec<String>,
+) -> Option<Typ> {
+    match typ {
+        Typ::Generic(parameter) => {
+            let index = parameters.iter().position(|item| item == parameter)?;
+            let argument = arguments[index];
+            if argument.ends_with('>') {
+                instances.push(argument.to_string());
+            }
+            Some(Typ::Named(argument.into()).canonical())
+        }
+        Typ::Named(name) => {
+            let (base, args) = name.strip_suffix('>')?.split_once('<')?;
+            let mut depth = 0;
+            let mut changed = false;
+            let mut rendered = String::new();
+            for argument in args.split(|ch| {
+                match ch {
+                    '<' | '(' | '[' | '{' => depth += 1,
+                    '>' | ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+                ch == ',' && depth == 0
+            }) {
+                if !rendered.is_empty() {
+                    rendered.push_str(", ");
+                }
+                let argument = argument.trim();
+                let substituted = parameters
+                    .iter()
+                    .position(|parameter| parameter == argument)
+                    .map(|index| arguments[index])
+                    .unwrap_or(argument);
+                changed |= substituted != argument;
+                rendered.push_str(substituted);
+            }
+            if depth != 0 || !changed {
+                return None;
+            }
+            let specialized = format!("{base}<{rendered}>");
+            instances.push(specialized.clone());
+            Some(Typ::Named(specialized).canonical())
+        }
+        _ => None,
+    }
+}
+
 fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>> {
     let mut structs: HashMap<String, Vec<(String, Typ)>> = module
         .decls
@@ -1137,7 +1188,7 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
                     if let Typ::Named(name) = typ
                         && name.ends_with('>')
                     {
-                        instances.push(name.as_str());
+                        instances.push(name.clone());
                     }
                 }
             }
@@ -1145,11 +1196,11 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
         }
     }
     while let Some(instance) = instances.pop() {
-        if structs.contains_key(instance) {
+        if structs.contains_key(&instance) {
             continue;
         }
         let Some(&(type_params, fields)) =
-            declarations.get(super::lower::base_struct_name(instance))
+            declarations.get(super::lower::base_struct_name(&instance))
         else {
             continue;
         };
@@ -1182,15 +1233,12 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
         }
         let mut schema = fields.clone();
         for (_, typ) in &mut schema {
-            if let Typ::Generic(parameter) = typ
-                && let Some(index) = type_params.iter().position(|p| p == parameter)
-            {
-                let argument = types[index];
-                if argument.ends_with('>') {
-                    instances.push(argument);
-                }
-                *typ = Typ::Named(argument.into()).canonical();
-            }
+            let Some(written) =
+                substitute_record_argument(typ, type_params, &types, &mut instances)
+            else {
+                continue;
+            };
+            *typ = written;
         }
         structs.insert(instance.into(), schema);
     }
