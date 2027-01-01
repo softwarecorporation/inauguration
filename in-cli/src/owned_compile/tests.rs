@@ -4804,6 +4804,34 @@ fn rust_direct_record_results_transfer_success_and_discard_only_the_error() {
 }
 
 #[test]
+fn rust_direct_record_results_bind_errors_without_a_wildcard_caller() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Ok(A{n:42})}
+             fn main()->i64{match plan(){Ok(v)=>v.n,Err(e)=>e}}",
+        ),
+        (
+            true,
+            "struct A{n:i64,enabled:bool}
+             fn plan(ok:bool)->Result<A,i64>{if !ok{return Err(23);}Ok(A{n:19,enabled:true})}
+             fn read(ok:bool)->i64{match plan(ok){Err(e)=>e,Ok(v)=>if v.enabled{v.n}else{0}}}
+             fn main()->i64{read(true)+read(false)}",
+        ),
+        (
+            true,
+            r#"struct A{n:i64}fn plan()->Result<A,String>{Err(String::from("fail"))}
+               fn main()->i64{match plan(){Ok(v)=>v.n,Err(e)=>if e=="fail"{42}else{0}}}"#,
+        ),
+        (
+            false,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Ok(A{n:42})}
+             fn main()->i64{match plan(){Ok(v)=>{let moved=v;v.n},Err(e)=>e}}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
     check_rust_execution_cases(&[
         (

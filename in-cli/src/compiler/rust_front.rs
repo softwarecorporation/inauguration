@@ -334,7 +334,6 @@ fn lower_file_items_at(
     let function_names = crate::core_bindings::module_names(&module.decls);
     let mut result_patterns = HashSet::new();
     let mut captured = HashSet::new();
-    let mut record_targets = HashSet::new();
     let mut checked_callers = HashMap::new();
     for declaration in &mut module.decls {
         let caller = match declaration {
@@ -390,17 +389,9 @@ fn lower_file_items_at(
             }
             if let Expr::Call { callee, args } = expr
                 && let Expr::Ident(target) = callee.as_ref()
+                && args.iter().any(stored_results::constructor)
             {
-                if args.iter().any(stored_results::constructor) {
-                    result_patterns.insert(target.clone());
-                }
-                if args
-                    .iter()
-                    .any(|arg| option_try::method_args(arg, "as_deref").is_some())
-                {
-                    record_targets
-                        .insert(target.strip_prefix("crate::").unwrap_or(target).to_owned());
-                }
+                result_patterns.insert(target.clone());
             }
             if let Expr::Ident(name) = expr {
                 if let Some(target) = name
@@ -409,9 +400,6 @@ fn lower_file_items_at(
                     .or_else(|| name.strip_prefix(stored_results::CAPTURE))
                     .or_else(|| name.strip_prefix(stored_results::CAPTURE_DISCARD_ERR))
                 {
-                    if name.starts_with(stored_results::CAPTURE_DISCARD_ERR) {
-                        record_targets.insert(target.to_owned());
-                    }
                     if name.starts_with(stored_results::CAPTURE)
                         || name.starts_with(stored_results::CAPTURE_DISCARD_ERR)
                     {
@@ -451,8 +439,8 @@ fn lower_file_items_at(
             }
         });
     }
-    if !record_targets.is_empty() && owns_crate_root && !type_aliases::linked_crate() {
-        stored_results::mark_record_results(file, &mut module.decls, &access, &record_targets);
+    if owns_crate_root && !type_aliases::linked_crate() {
+        stored_results::mark_record_results(file, &mut module.decls, &access);
     }
     if !result_patterns.is_empty() {
         resolve_result_patterns(module, &access, &result_patterns);
@@ -4529,6 +4517,7 @@ fn resolve_result_patterns(
 ) {
     // The runtime return type alone cannot distinguish Result<T, E> from T.
     let mut parameters = HashMap::new();
+    let mut record_owners = HashSet::new();
     let payloads: HashMap<_, _> = module
         .decls
         .iter()
@@ -4560,6 +4549,9 @@ fn resolve_result_patterns(
             let success = collections::storage(&payload)?;
             let record = body.iter().any(record_result_marker).then_some(ret);
             let discard_err = source_direct_result(&signature.result, record).is_some() && success == *ret;
+            if discard_err && let Some(Typ::Named(owner)) = record {
+                record_owners.insert(owner.clone());
+            }
             (success == *ret
                 || (success == Typ::String
                     && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
@@ -4569,6 +4561,16 @@ fn resolve_result_patterns(
                         (success, collections::storage(&signature.result), discard_err),
                     )
                 })
+        })
+        .collect();
+    let records: HashMap<_, _> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            Decl::Struct { name, fields, .. } if record_owners.contains(name) => {
+                Some((name.clone(), fields.clone()))
+            }
+            _ => None,
         })
         .collect();
     let destinations = |target: &str| {
@@ -4607,11 +4609,18 @@ fn resolve_result_patterns(
             }
         }
         if let Some(target) = marker.strip_prefix(stored_results::CAPTURE) {
-            if let Some((_, Some(typ), _)) = payloads.get(target)
+            if let Some((success, Some(typ), direct)) = payloads.get(target)
                 && let [call] = args.as_slice()
                 && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
-                && let Some(stored) =
-                    stored_results::capture(call.clone(), typ, destinations(target))
+                && let Some(stored) = stored_results::capture(
+                    call.clone(),
+                    typ,
+                    destinations(target),
+                    match success {
+                        Typ::Named(owner) if *direct => records.get(owner).map(Vec::as_slice),
+                        _ => None,
+                    },
+                )
             {
                 *expr = stored;
             } else {

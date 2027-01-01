@@ -59,24 +59,19 @@ pub(super) fn mark_record_results(
     file: &syn::File,
     decls: &mut [Decl],
     access: &function_access::FunctionAccessFacts,
-    targets: &HashSet<String>,
 ) {
     use crate::core_ir::rust_references::{receiver_identity, receiver_nominal_identity};
     use type_aliases::Presence;
 
-    // Include forwarding functions with the same success owner, but don't
-    // change the move policy for unrelated records in the module.
+    // The declaration determines the move policy, independent of its callers.
     let mut owners: HashSet<_> = decls
         .iter()
         .filter_map(|decl| {
-            let Decl::Function {
-                name, ret, body, ..
-            } = decl
-            else {
+            let Decl::Function { ret, body, .. } = decl else {
                 return None;
             };
             let Typ::Named(owner) = ret else { return None };
-            if !targets.contains(name) || owner.starts_with('#') || owner.contains("::") {
+            if owner.starts_with('#') || owner.contains("::") {
                 return None;
             }
             source_direct_result(&source_signature(body)?.result, Some(ret))?;
@@ -214,11 +209,28 @@ pub(super) fn payloads(typ: &Typ) -> Option<(Typ, Typ)> {
     Some((success.clone(), error.clone()))
 }
 
-fn record(typ: &Typ, ok: bool, value: Expr) -> Option<Expr> {
+fn record(typ: &Typ, ok: bool, value: Expr, schema: Option<&[(String, Typ)]>) -> Option<Expr> {
     let Typ::Named(name) = typ else { return None };
-    let (success, error) = payloads(typ)?;
+    let (success, error) = if schema.is_some() {
+        let fields = collections::result_fields(name)?;
+        (fields[1].1.clone(), fields[2].1.clone())
+    } else {
+        payloads(typ)?
+    };
     let (left, right) = if ok {
         (value, enums::zero(&error)?)
+    } else if let (Some(fields), Typ::Named(owner)) = (schema, &success) {
+        let fields = fields
+            .iter()
+            .map(|(name, typ)| Some((name.clone(), enums::zero(typ)?)))
+            .collect::<Option<_>>()?;
+        (
+            Expr::StructInit {
+                name: owner.clone(),
+                fields,
+            },
+            value,
+        )
     } else {
         (enums::zero(&success)?, value)
     };
@@ -240,26 +252,46 @@ pub(super) fn materialize(value: &mut Expr, typ: &Typ) {
             typ,
             matches!(callee.as_ref(), Expr::Ident(name) if name == OK),
             arg.clone(),
+            None,
         )
     {
         *value = stored;
     }
 }
 
-pub(super) fn capture(mut call: Expr, typ: &Typ, destinations: &[Option<Typ>]) -> Option<Expr> {
+pub(super) fn capture(
+    mut call: Expr,
+    typ: &Typ,
+    destinations: &[Option<Typ>],
+    schema: Option<&[(String, Typ)]>,
+) -> Option<Expr> {
     let mut body = stage_result_arguments(&mut call, destinations);
     let name = "#rust-returned-result";
     // A catch binding is a Core pattern, so its name must be valid there but
     // impossible to spell as a Rust identifier.
     let caught = "rust-caught-error";
     body.push(Stmt::Declare(name.into(), typ.clone()));
+    let mut success = Vec::new();
+    if schema.is_some() {
+        // Only a successful call initializes the record. Do not embed a
+        // fallible record call in an ordinary struct constructor.
+        let slot = "#rust-returned-success";
+        let Typ::Named(shape) = typ else { return None };
+        success.push(Stmt::Declare(
+            slot.into(),
+            collections::result_fields(shape)?[1].1.clone(),
+        ));
+        success.push(Stmt::Assign(slot.into(), call));
+        call = Expr::Ident(slot.into());
+    }
+    success.push(Stmt::Assign(name.into(), record(typ, true, call, schema)?));
     body.push(Stmt::Try {
-        body: vec![Stmt::Assign(name.into(), record(typ, true, call)?)],
+        body: success,
         catches: vec![CatchArm {
             pattern: caught.into(),
             body: vec![Stmt::Assign(
                 name.into(),
-                record(typ, false, Expr::Ident(caught.into()))?,
+                record(typ, false, Expr::Ident(caught.into()), schema)?,
             )],
         }],
     });
