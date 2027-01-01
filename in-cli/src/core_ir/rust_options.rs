@@ -255,6 +255,23 @@ pub(crate) fn slice_view(receiver: &Typ) -> Option<Typ> {
     rust_references::value_type(rust_references::SHARED_VALUE, *element)
 }
 
+// Propagation needs the element borrow before record schemas are available.
+// The actual lookup below still requires the schema to construct a None slot.
+pub(crate) fn lookup_view(receiver: &Typ) -> Option<Typ> {
+    slice_view(receiver).or_else(|| {
+        let view = reference(receiver)?;
+        let Typ::Array(element) = view.referent else {
+            return None;
+        };
+        if view.mutable || !matches!(*element, Typ::Named(_)) {
+            return None;
+        }
+        let item = rust_references::value_type(rust_references::SHARED_VALUE, *element)?;
+        rust_references::aggregate_referent(&item)?;
+        Some(item)
+    })
+}
+
 pub(crate) fn slice_lookup(
     receiver: &Typ,
     method: &str,
@@ -264,21 +281,12 @@ pub(crate) fn slice_lookup(
     if !matches!((method, args.len()), ("first", 1) | ("get", 2)) {
         return None;
     }
-    let item = slice_view(receiver).or_else(|| {
-        let view = reference(receiver)?;
-        let Typ::Array(element) = view.referent else {
-            return None;
-        };
-        let Typ::Named(owner) = element.as_ref() else {
-            return None;
-        };
-        if view.mutable || schema(owner).is_none() {
-            return None;
-        }
-        let item = rust_references::value_type(rust_references::SHARED_VALUE, *element)?;
-        rust_references::aggregate_referent(&item)?;
-        Some(item)
-    })?;
+    let item = lookup_view(receiver)?;
+    if let Some(Typ::Named(owner)) = rust_references::aggregate_referent(&item)
+        && schema(&owner).is_none()
+    {
+        return None;
+    }
     let inactive = zero(&item, schema, &mut Default::default())?;
     let Typ::Named(name) = typ(item) else {
         return None;
@@ -878,10 +886,15 @@ pub(crate) fn destination_failure(
         } else {
             reference(actual).is_some_and(|src| {
                 dst.mutable && !src.mutable
+                    || matches!(&src.referent, Typ::Named(name) if super::source_types::is_path(name))
                     || dst.referent == Typ::String
                         && matches!(src.referent, Typ::Named(name) if name == super::source_types::STR)
             })
         }
+    } else if reference(expected).is_some_and(
+        |dst| matches!(&dst.referent, Typ::Named(name) if super::source_types::is_path(name)),
+    ) {
+        super::string_view(actual)
     } else {
         text_option(expected)
             && reference(expected).is_none_or(|dst| {

@@ -2956,6 +2956,9 @@ fn expr_type(expr: &Expr, facts: &ModuleFacts<'_>, env: &HashMap<String, Typ>) -
             crate::core_ir::rust_boxes::value_type(op, &expr_type(expr, facts, env)?)
         }
         Expr::Unary { op, expr, .. } => match op.as_str() {
+            crate::core_ir::rust_references::PATH_BUFFER => (expr_type(expr, facts, env)?
+                == Typ::String)
+                .then(|| Typ::Named(crate::core_ir::source_types::PATH_BUF.into())),
             "!" => Some(Typ::Bool),
             "bool-to-int" | "float-to-int" => Some(Typ::Int),
             op if crate::core_ir::integer_float_cast_spec(op).is_some()

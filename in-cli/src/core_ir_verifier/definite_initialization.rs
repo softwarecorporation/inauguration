@@ -317,7 +317,7 @@ impl State<'_> {
         }
         if array.is_none()
             && field.is_none()
-            && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
+            && !self.types.get(root).is_some_and(owns_storage)
             && !matches!(self.types.get(root), Some(Typ::Named(ty))
             if rust_references::decode(ty).is_some_and(|r| r.mutable))
         {
@@ -951,13 +951,10 @@ fn statement(
                     && function_sig(context.facts, owner)
                         .is_some_and(|sig| rust_references::has_reference_proof(sig.ret))
                     && let Some(root) = crate::core_opt::place_root(value)
-                    && (matches!(state.types.get(root), Some(Typ::String | Typ::Vector(_)))
+                    && (state.types.get(root).is_some_and(owns_storage)
                         || state.flow.loans.iter().any(|loan| {
                             loan.holder == root
-                                && matches!(
-                                    state.types.get(&loan.source),
-                                    Some(Typ::String | Typ::Vector(_))
-                                )
+                                && state.types.get(&loan.source).is_some_and(owns_storage)
                         }))
                 {
                     return Err(format!(
@@ -1297,6 +1294,11 @@ fn statement(
     }
 }
 
+fn owns_storage(typ: &Typ) -> bool {
+    matches!(typ, Typ::Vector(_) | Typ::String)
+        || matches!(typ, Typ::Named(name) if name == crate::core_ir::source_types::PATH_BUF)
+}
+
 fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     fn copy_payload(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
         match typ {
@@ -1316,8 +1318,11 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
             _ => false,
         }
     }
+    if owns_storage(typ) {
+        return true;
+    }
     let Typ::Named(name) = typ else {
-        return matches!(typ, Typ::Vector(_) | Typ::String);
+        return false;
     };
     if let Some(payload) = rust_options::payload(name) {
         return !copy_payload(&payload, facts);
@@ -1397,7 +1402,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
                     || facts
                         .functions
                         .get(name.as_str())
-                        .is_some_and(|sig| matches!(sig.ret, Typ::Vector(_) | Typ::String))
+                        .is_some_and(|sig| owns_storage(sig.ret))
             })
         {
             continue;

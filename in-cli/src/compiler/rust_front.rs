@@ -5732,7 +5732,14 @@ fn lower_expr_in_position(
             args: Vec::new(),
         };
     }
-    let out = lower_expr_with_types_inner(expr, local_types, position);
+    // Keep call-resolution temporaries off the stack of every other expression.
+    // Both paths must reach the structural limit even on a debug test stack.
+    let out = match expr {
+        syn::Expr::Call(_) | syn::Expr::MethodCall(_) => {
+            lower_call_expr(expr, local_types, position)
+        }
+        _ => lower_expr_with_types_inner(expr, local_types, position),
+    };
     EXPR_DEPTH.with(|d| d.set(depth));
     out
 }
@@ -5859,13 +5866,332 @@ fn direct_float_literal_cast(
     })
 }
 
+fn lower_call_expr(
+    expr: &syn::Expr,
+    local_types: &mut HashMap<String, String>,
+    position: ExprPosition,
+) -> Expr {
+    let fallible_result = matches!(position, ExprPosition::Fallible);
+    match expr {
+        syn::Expr::Call(c) => {
+            if c.args.len() == 1
+                && let syn::Expr::Path(path) = unparenthesized(&c.func)
+                && path.qself.is_none()
+                && path.path.segments.len() >= 2
+                && !(path.path.leading_colon.is_some() && path.path.segments.len() == 2)
+                && !ambiguous_primitive_root(&path.path)
+                && let Some(member) = path.path.segments.last()
+                && (member.ident == "new" || member.ident == "from")
+                && matches!(member.arguments, syn::PathArguments::None)
+            {
+                use crate::core_ir::{rust_references, source_types};
+                let mut owner = path.path.clone();
+                owner.segments.pop();
+                owner.segments.pop_punct();
+                let source = syn::Type::Path(syn::TypePath {
+                    qself: None,
+                    path: owner,
+                });
+                if let Ok(Typ::Named(name)) = type_aliases::source_signature_type(&source) {
+                    // A literal proves both UTF-8 storage and a static lifetime.
+                    if name == source_types::PATH
+                        && member.ident == "new"
+                        && let syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(text),
+                            ..
+                        }) = unparenthesized(&c.args[0])
+                    {
+                        return Expr::Unary {
+                            op: rust_references::PATH_VIEW.into(),
+                            expr: Box::new(Expr::StringLit(text.value())),
+                        };
+                    }
+                    if name == source_types::PATH_BUF
+                        && member.ident == "from"
+                        && type_aliases::current()
+                            .is_some_and(|frame| frame.standard_conversion("from"))
+                    {
+                        return Expr::Call {
+                            callee: Box::new(Expr::Ident(rust_references::PATH_BUFFER.into())),
+                            args: vec![lower_expr_with_types(&c.args[0], local_types)],
+                        };
+                    }
+                }
+            }
+            let mut callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
+            if c.args.is_empty() && matches!(&callee, Expr::Ident(name) if name == STRING_NEW) {
+                return Expr::StringLit(String::new());
+            }
+            if c.args.len() != 1
+                && let Expr::Ident(name) = &mut callee
+                && name
+                    .strip_suffix("::from")
+                    .and_then(crate::core_ir::rust_integer_type_name)
+                    .is_some()
+            {
+                *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "primitive From requires exactly one argument".into(),
+                )
+                .symbol();
+            }
+            if !fallible_result
+                && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
+            {
+                return integer_parse::unmaterialized_result();
+            }
+            let args: Vec<Expr> = c
+                .args
+                .iter()
+                .map(|a| stored_results::argument(a, local_types))
+                .collect();
+            if let Expr::Ident(name) = &callee {
+                let short = name.rsplit("::").next().unwrap_or(name);
+                if short == "exit"
+                    || name.ends_with("process::exit")
+                    || name == "std::process::exit"
+                {
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident("process-exit".into())),
+                        args,
+                    };
+                }
+                if name == "std::env::args" || (short == "args" && name.contains("env")) {
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident("env-args".into())),
+                        args,
+                    };
+                }
+            }
+            Expr::Call {
+                callee: Box::new(callee),
+                args,
+            }
+        }
+        syn::Expr::MethodCall(m) => {
+            if let Some(value) = integer_try::consumer(m, local_types) {
+                return value;
+            }
+            // Only a direct Result return supplies the target for `.into()`.
+            // Keep the lexical trait proof until we know the receiver and E.
+            if fallible_result
+                && m.method == "ok_or_else"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Closure(f) = unparenthesized(&m.args[0])
+                && f.asyncness.is_none()
+                && f.inputs.is_empty()
+                && matches!(f.output, syn::ReturnType::Default)
+                && let Some(error) = literal_string_error(&f.body, local_types)
+            {
+                return Expr::Call {
+                    callee: Box::new(Expr::Ident(option_try::INTO_ERROR.into())),
+                    args: vec![lower_expr_with_types(&m.receiver, local_types), error],
+                };
+            }
+            // Resolve the item in its lexical scope before lowering the
+            // receiver. A nominal type named String can provide its own from.
+            let map_item = if m.method == "map"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
+            {
+                Some(item)
+            } else {
+                None
+            };
+            if let Some(item) = map_item
+                && item.qself.is_some()
+                && let Some(symbol) = type_aliases::resolve_str_callback(item)
+            {
+                return Expr::Call {
+                    callee: Box::new(Expr::Ident(option_try::MAP_TRAIT.into())),
+                    args: vec![
+                        lower_expr_with_types(&m.receiver, local_types),
+                        Expr::Ident(format!("{}{symbol}", option_try::STR_CALLBACK)),
+                    ],
+                };
+            }
+            if let Some(item) = map_item
+                && item.qself.is_none()
+                && item.path.segments.len() > 1
+                && let mut owner = item.path.clone()
+                && let Some(member) = owner.segments.pop()
+                && matches!(member.value().arguments, syn::PathArguments::None)
+                && !ambiguous_primitive_root(&owner)
+                && !(owner.leading_colon.is_some() && owner.segments.len() == 1)
+                && let Ok(Some(typ)) = type_aliases::resolve_value_owner(&owner)
+            {
+                let method = member.value().ident.to_string();
+                let str_owner =
+                    matches!(&typ, Typ::Named(name) if name == crate::core_ir::source_types::STR);
+                let target = match method.as_str() {
+                    "trim" if str_owner => Some(option_try::MAP_TRIM),
+                    "from" if typ == Typ::String => Some(option_try::MAP_OWNED),
+                    "to_owned" | "to_string" if str_owner => Some(option_try::MAP_OWNED),
+                    _ => None,
+                };
+                if let Some(target) = target
+                    && (target == option_try::MAP_TRIM
+                        || type_aliases::current()
+                            .is_some_and(|frame| frame.standard_conversion(&method)))
+                {
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(target.into())),
+                        args: vec![lower_expr_with_types(&m.receiver, local_types)],
+                    };
+                }
+            }
+            if let Some(call) = integer_parse::decimal_call(m, local_types)
+                .or_else(|| integer_parse::map_error(m, local_types))
+            {
+                return if fallible_result {
+                    call
+                } else {
+                    integer_parse::unmaterialized_result()
+                };
+            }
+            if m.method == "ok" && m.args.is_empty() && m.turbofish.is_none() {
+                let receiver = unparenthesized(&m.receiver);
+                let candidate = match receiver {
+                    syn::Expr::Call(_) => Some(lower_fallible_expr(receiver, local_types)),
+                    syn::Expr::MethodCall(parse) => integer_parse::decimal_call(parse, local_types),
+                    _ => None,
+                };
+                if let Some(call) = candidate {
+                    if matches!(&call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == integer_parse::U64_PARSE))
+                    {
+                        return catch_result_call(
+                            call,
+                            &[],
+                            Typ::Named("#rust-integer-u64".into()),
+                            None,
+                        );
+                    }
+                    let name = match result_call_target(receiver, local_types) {
+                        Some(target) => format!("{RESULT_OK}{target}"),
+                        None => format!("{}ok", crate::core_ir::METHOD_PREFIX),
+                    };
+                    return Expr::Call {
+                        callee: Box::new(Expr::Ident(name)),
+                        args: vec![call],
+                    };
+                }
+            }
+            if m.method == "iter" {
+                let receiver = match unparenthesized(&m.receiver) {
+                    syn::Expr::Reference(r) if r.mutability.is_none() => unparenthesized(&r.expr),
+                    other => other,
+                };
+                if let syn::Expr::Index(index) = receiver
+                    && matches!(unparenthesized(&index.index), syn::Expr::Range(_))
+                {
+                    if !m.args.is_empty() || m.turbofish.is_some() {
+                        return Expr::Ident(
+                            crate::core_ir::type_proofs::ResolutionFailure::Invalid(
+                                "slice iter takes no arguments or type arguments".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
+                    return Expr::Unary {
+                        op: crate::core_ir::rust_references::ITER_SHARED.into(),
+                        expr: Box::new(lower_expr_in_position(
+                            receiver,
+                            local_types,
+                            ExprPosition::SharedPlace,
+                        )),
+                    };
+                }
+            }
+            let mut args = Vec::with_capacity(m.args.len() + 1);
+            let pattern = m.method == "starts_with"
+                || m.method == "ends_with"
+                || m.method == "contains"
+                || m.method == "find"
+                || m.method == "strip_prefix"
+                || m.method == "strip_suffix"
+                || m.method == "split_once"
+                || m.method == "rsplit_once";
+            let shared = m.method == "len"
+                || m.method == "is_empty"
+                || m.method == "join"
+                || m.method == "to_vec"
+                || m.method == "trim"
+                || m.method == "replace"
+                || pattern
+                || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
+            args.push(if shared {
+                lower_expr_in_position(&m.receiver, local_types, ExprPosition::SharedPlace)
+            } else {
+                lower_expr_with_types(&m.receiver, local_types)
+            });
+            let prefix = if pattern
+                && m.args.len() == 1
+                && let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Char(ch),
+                    ..
+                }) = unparenthesized(&m.args[0])
+                && ch.suffix().is_empty()
+            {
+                // Only a proven str receiver may consume the UTF-8 spelling.
+                args.push(Expr::StringLit(ch.value().to_string()));
+                crate::core_ir::RUST_CHAR_PATTERN
+            } else if m.method == "and_then"
+                && m.turbofish.is_none()
+                && m.args.len() == 1
+                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
+                && let Some(member) = item.path.segments.last()
+                && member.ident == "checked_neg"
+                && matches!(member.arguments, syn::PathArguments::None)
+                && let Some(kind) = integer_try::integer_owner(item)
+                && kind.starts_with('i')
+            {
+                // Preserve the lexical owner until the receiver's Option payload is known.
+                args.push(Expr::Ident(format!("#rust-integer-{kind}::checked_neg")));
+                crate::core_ir::METHOD_PREFIX
+            } else {
+                args.extend(
+                    m.args
+                        .iter()
+                        .map(|arg| lower_expr_with_types(arg, local_types)),
+                );
+                crate::core_ir::METHOD_PREFIX
+            };
+            let mut name = format!("{prefix}{}", m.method);
+            if prefix == crate::core_ir::METHOD_PREFIX
+                && let Some(root) = crate::core_opt::place_root(&args[0])
+                && local_types
+                    .get(&format!("{LENGTH_LOCAL}{root}"))
+                    .is_some_and(|mode| mode == "mut")
+            {
+                name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
+            }
+            // Rust accepts an empty turbofish and a late-bound lifetime on slice::iter.
+            let callee = match &m.turbofish {
+                Some(arguments)
+                    if arguments.args.iter().any(|arg| {
+                        m.method != "iter" || !matches!(arg, syn::GenericArgument::Lifetime(_))
+                    }) =>
+                {
+                    explicit_generic_target(name, arguments)
+                }
+                _ => Expr::Ident(name),
+            };
+            Expr::Call {
+                callee: Box::new(callee),
+                args,
+            }
+        }
+        _ => unreachable!("call dispatch requires a call expression"),
+    }
+}
+
 fn lower_expr_with_types_inner(
     expr: &syn::Expr,
     local_types: &mut HashMap<String, String>,
     position: ExprPosition,
 ) -> Expr {
     let call_target = matches!(position, ExprPosition::Callee);
-    let fallible_result = matches!(position, ExprPosition::Fallible);
     match expr {
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) if matches!(i.suffix(), "f32" | "f64") => {
@@ -6212,270 +6538,6 @@ fn lower_expr_with_types_inner(
                 },
                 body,
                 captures: vec![],
-            }
-        }
-        syn::Expr::Call(c) => {
-            let mut callee = lower_expr_in_position(&c.func, local_types, ExprPosition::Callee);
-            if c.args.is_empty() && matches!(&callee, Expr::Ident(name) if name == STRING_NEW) {
-                return Expr::StringLit(String::new());
-            }
-            if c.args.len() != 1
-                && let Expr::Ident(name) = &mut callee
-                && name
-                    .strip_suffix("::from")
-                    .and_then(crate::core_ir::rust_integer_type_name)
-                    .is_some()
-            {
-                *name = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "primitive From requires exactly one argument".into(),
-                )
-                .symbol();
-            }
-            if !fallible_result
-                && matches!(&callee, Expr::Ident(name) if name == integer_parse::U64_PARSE)
-            {
-                return integer_parse::unmaterialized_result();
-            }
-            let args: Vec<Expr> = c
-                .args
-                .iter()
-                .map(|a| stored_results::argument(a, local_types))
-                .collect();
-            if let Expr::Ident(name) = &callee {
-                let short = name.rsplit("::").next().unwrap_or(name);
-                if short == "exit"
-                    || name.ends_with("process::exit")
-                    || name == "std::process::exit"
-                {
-                    return Expr::Call {
-                        callee: Box::new(Expr::Ident("process-exit".into())),
-                        args,
-                    };
-                }
-                if name == "std::env::args" || (short == "args" && name.contains("env")) {
-                    return Expr::Call {
-                        callee: Box::new(Expr::Ident("env-args".into())),
-                        args,
-                    };
-                }
-            }
-            Expr::Call {
-                callee: Box::new(callee),
-                args,
-            }
-        }
-        syn::Expr::MethodCall(m) => {
-            if let Some(value) = integer_try::consumer(m, local_types) {
-                return value;
-            }
-            // Only a direct Result return supplies the target for `.into()`.
-            // Keep the lexical trait proof until we know the receiver and E.
-            if fallible_result
-                && m.method == "ok_or_else"
-                && m.turbofish.is_none()
-                && m.args.len() == 1
-                && let syn::Expr::Closure(f) = unparenthesized(&m.args[0])
-                && f.asyncness.is_none()
-                && f.inputs.is_empty()
-                && matches!(f.output, syn::ReturnType::Default)
-                && let Some(error) = literal_string_error(&f.body, local_types)
-            {
-                return Expr::Call {
-                    callee: Box::new(Expr::Ident(option_try::INTO_ERROR.into())),
-                    args: vec![lower_expr_with_types(&m.receiver, local_types), error],
-                };
-            }
-            // Resolve the item in its lexical scope before lowering the
-            // receiver. A nominal type named String can provide its own from.
-            let map_item = if m.method == "map"
-                && m.turbofish.is_none()
-                && m.args.len() == 1
-                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
-            {
-                Some(item)
-            } else {
-                None
-            };
-            if let Some(item) = map_item
-                && item.qself.is_some()
-                && let Some(symbol) = type_aliases::resolve_str_callback(item)
-            {
-                return Expr::Call {
-                    callee: Box::new(Expr::Ident(option_try::MAP_TRAIT.into())),
-                    args: vec![
-                        lower_expr_with_types(&m.receiver, local_types),
-                        Expr::Ident(format!("{}{symbol}", option_try::STR_CALLBACK)),
-                    ],
-                };
-            }
-            if let Some(item) = map_item
-                && item.qself.is_none()
-                && item.path.segments.len() > 1
-                && let mut owner = item.path.clone()
-                && let Some(member) = owner.segments.pop()
-                && matches!(member.value().arguments, syn::PathArguments::None)
-                && !ambiguous_primitive_root(&owner)
-                && !(owner.leading_colon.is_some() && owner.segments.len() == 1)
-                && let Ok(Some(typ)) = type_aliases::resolve_value_owner(&owner)
-            {
-                let method = member.value().ident.to_string();
-                let str_owner =
-                    matches!(&typ, Typ::Named(name) if name == crate::core_ir::source_types::STR);
-                let target = match method.as_str() {
-                    "trim" if str_owner => Some(option_try::MAP_TRIM),
-                    "from" if typ == Typ::String => Some(option_try::MAP_OWNED),
-                    "to_owned" | "to_string" if str_owner => Some(option_try::MAP_OWNED),
-                    _ => None,
-                };
-                if let Some(target) = target
-                    && (target == option_try::MAP_TRIM
-                        || type_aliases::current()
-                            .is_some_and(|frame| frame.standard_conversion(&method)))
-                {
-                    return Expr::Call {
-                        callee: Box::new(Expr::Ident(target.into())),
-                        args: vec![lower_expr_with_types(&m.receiver, local_types)],
-                    };
-                }
-            }
-            if let Some(call) = integer_parse::decimal_call(m, local_types)
-                .or_else(|| integer_parse::map_error(m, local_types))
-            {
-                return if fallible_result {
-                    call
-                } else {
-                    integer_parse::unmaterialized_result()
-                };
-            }
-            if m.method == "ok" && m.args.is_empty() && m.turbofish.is_none() {
-                let receiver = unparenthesized(&m.receiver);
-                let candidate = match receiver {
-                    syn::Expr::Call(_) => Some(lower_fallible_expr(receiver, local_types)),
-                    syn::Expr::MethodCall(parse) => integer_parse::decimal_call(parse, local_types),
-                    _ => None,
-                };
-                if let Some(call) = candidate {
-                    if matches!(&call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == integer_parse::U64_PARSE))
-                    {
-                        return catch_result_call(
-                            call,
-                            &[],
-                            Typ::Named("#rust-integer-u64".into()),
-                            None,
-                        );
-                    }
-                    let name = match result_call_target(receiver, local_types) {
-                        Some(target) => format!("{RESULT_OK}{target}"),
-                        None => format!("{}ok", crate::core_ir::METHOD_PREFIX),
-                    };
-                    return Expr::Call {
-                        callee: Box::new(Expr::Ident(name)),
-                        args: vec![call],
-                    };
-                }
-            }
-            if m.method == "iter" {
-                let receiver = match unparenthesized(&m.receiver) {
-                    syn::Expr::Reference(r) if r.mutability.is_none() => unparenthesized(&r.expr),
-                    other => other,
-                };
-                if let syn::Expr::Index(index) = receiver
-                    && matches!(unparenthesized(&index.index), syn::Expr::Range(_))
-                {
-                    if !m.args.is_empty() || m.turbofish.is_some() {
-                        return Expr::Ident(
-                            crate::core_ir::type_proofs::ResolutionFailure::Invalid(
-                                "slice iter takes no arguments or type arguments".into(),
-                            )
-                            .symbol(),
-                        );
-                    }
-                    return Expr::Unary {
-                        op: crate::core_ir::rust_references::ITER_SHARED.into(),
-                        expr: Box::new(lower_expr_in_position(
-                            receiver,
-                            local_types,
-                            ExprPosition::SharedPlace,
-                        )),
-                    };
-                }
-            }
-            let mut args = Vec::with_capacity(m.args.len() + 1);
-            let pattern = m.method == "starts_with"
-                || m.method == "ends_with"
-                || m.method == "contains"
-                || m.method == "strip_prefix"
-                || m.method == "strip_suffix"
-                || m.method == "split_once"
-                || m.method == "rsplit_once";
-            let shared = m.method == "len"
-                || m.method == "is_empty"
-                || m.method == "join"
-                || m.method == "to_vec"
-                || m.method == "trim"
-                || m.method == "replace"
-                || pattern
-                || (m.method == "to_string" && m.args.is_empty() && m.turbofish.is_none());
-            args.push(if shared {
-                lower_expr_in_position(&m.receiver, local_types, ExprPosition::SharedPlace)
-            } else {
-                lower_expr_with_types(&m.receiver, local_types)
-            });
-            let prefix = if pattern
-                && m.args.len() == 1
-                && let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Char(ch),
-                    ..
-                }) = unparenthesized(&m.args[0])
-                && ch.suffix().is_empty()
-            {
-                // Only a proven str receiver may consume the UTF-8 spelling.
-                args.push(Expr::StringLit(ch.value().to_string()));
-                crate::core_ir::RUST_CHAR_PATTERN
-            } else if m.method == "and_then"
-                && m.turbofish.is_none()
-                && m.args.len() == 1
-                && let syn::Expr::Path(item) = unparenthesized(&m.args[0])
-                && let Some(member) = item.path.segments.last()
-                && member.ident == "checked_neg"
-                && matches!(member.arguments, syn::PathArguments::None)
-                && let Some(kind) = integer_try::integer_owner(item)
-                && kind.starts_with('i')
-            {
-                // Preserve the lexical owner until the receiver's Option payload is known.
-                args.push(Expr::Ident(format!("#rust-integer-{kind}::checked_neg")));
-                crate::core_ir::METHOD_PREFIX
-            } else {
-                args.extend(
-                    m.args
-                        .iter()
-                        .map(|arg| lower_expr_with_types(arg, local_types)),
-                );
-                crate::core_ir::METHOD_PREFIX
-            };
-            let mut name = format!("{prefix}{}", m.method);
-            if prefix == crate::core_ir::METHOD_PREFIX
-                && let Some(root) = crate::core_opt::place_root(&args[0])
-                && local_types
-                    .get(&format!("{LENGTH_LOCAL}{root}"))
-                    .is_some_and(|mode| mode == "mut")
-            {
-                name.push_str(crate::core_ir::METHOD_MUTABLE_PLACE);
-            }
-            // Rust accepts an empty turbofish and a late-bound lifetime on slice::iter.
-            let callee = match &m.turbofish {
-                Some(arguments)
-                    if arguments.args.iter().any(|arg| {
-                        m.method != "iter" || !matches!(arg, syn::GenericArgument::Lifetime(_))
-                    }) =>
-                {
-                    explicit_generic_target(name, arguments)
-                }
-                _ => Expr::Ident(name),
-            };
-            Expr::Call {
-                callee: Box::new(callee),
-                args,
             }
         }
         syn::Expr::Unary(u)
@@ -8924,6 +8986,18 @@ mod expression_depth_tests {
             found
         }
         assert!(contains_depth_marker(&lowered));
+        assert_eq!(EXPR_DEPTH.with(|value| value.get()), 0);
+        let mut nested: syn::Expr = syn::parse_str("value").unwrap();
+        for _ in 0..45 {
+            let mut method: syn::ExprMethodCall = syn::parse_str("P::parse(x).ok()").unwrap();
+            let syn::Expr::Call(call) = method.receiver.as_mut() else {
+                unreachable!()
+            };
+            call.args[0] = nested;
+            nested = syn::Expr::MethodCall(method);
+        }
+        let calls = lower_expr_with_types(&nested, &mut HashMap::new());
+        assert!(contains_depth_marker(&calls));
         assert_eq!(EXPR_DEPTH.with(|value| value.get()), 0);
         let shallow: syn::Expr = syn::parse_str("42i64").unwrap();
         assert!(!contains_depth_marker(&lower_expr_with_types(
