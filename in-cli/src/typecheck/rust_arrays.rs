@@ -844,20 +844,27 @@ pub(super) fn finish_value_with_actual(
             constrain_result(expr, result, facts, env);
         }
     } else if let Some(expected) = expected {
-        report(
-            expr,
-            if scalar(expected) || matches!(expected, Typ::Vector(_) | Typ::String | Typ::Void) {
-                ResolutionFailure::Invalid(
-                    "fixed-array value does not match its destination type".into(),
-                )
-            } else {
-                ResolutionFailure::Unsupported(
-                    "fixed-array destination identity is unresolved".into(),
-                )
-            },
-            facts,
-            policy,
-        );
+        let proof = if scalar(expected)
+            || matches!(expected, Typ::Vector(_) | Typ::String | Typ::Void)
+        {
+            ResolutionFailure::Invalid(
+                "fixed-array value does not match its destination type".into(),
+            )
+        } else {
+            ResolutionFailure::Unsupported("fixed-array destination identity is unresolved".into())
+        };
+        if policy == ResolvePolicy::RustFixedArrays
+            && matches!(expected, Typ::Named(name) if name == crate::compiler::rust_front::FIXED_ARRAY_FIELD)
+        {
+            // Keep the layout refusal, but leave the initializer visible to
+            // the move proof. A field can contain either `[&local]` or `[&20]`.
+            *expr = Expr::Block {
+                body: vec![crate::core_ir::Stmt::Expr(Expr::Ident(proof.symbol()))],
+                result: Some(Box::new(std::mem::replace(expr, Expr::UnitLit))),
+            };
+        } else {
+            report(expr, proof, facts, policy);
+        }
         return Some(expected.clone());
     }
     // Every fresh element participates, rather than trusting ArrayLit's first item.

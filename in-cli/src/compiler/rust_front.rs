@@ -35,6 +35,7 @@ mod vector_borrows;
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
+pub(crate) const FIXED_ARRAY_FIELD: &str = "#unsupported-rust-fixed-array-struct-value";
 /// Prefix of the binding that holds one explicit `format!` argument from its
 /// evaluation until the call's result has been built.
 pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
@@ -2196,7 +2197,7 @@ fn rust_struct_field_type(typ: &syn::Type) -> Typ {
         }
     }
     if fixed_value(typ) {
-        Typ::Named("#unsupported-rust-fixed-array-struct-value".into())
+        Typ::Named(FIXED_ARRAY_FIELD.into())
     } else {
         map_type(typ)
     }
@@ -2588,6 +2589,7 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 Some(&ret),
             ));
             mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+            mark_static_parameters(&f.sig, &params, &mut body);
             if i.trait_.is_none()
                 && i.generics.params.is_empty()
                 && i.generics.where_clause.is_none()
@@ -2816,6 +2818,32 @@ fn binding_type(ty: &syn::Type) -> Typ {
     runtime
 }
 
+// Keep the lifetime on the binding, not its runtime type. Lexical renaming
+// then distinguishes this parameter from a local that shadows it.
+fn mark_static_parameters(sig: &syn::Signature, params: &[(String, Typ)], body: &mut Vec<Stmt>) {
+    for (arg, (name, _)) in sig.inputs.iter().zip(params) {
+        let ty = match arg {
+            syn::FnArg::Typed(input) => &input.ty,
+            syn::FnArg::Receiver(receiver) => &receiver.ty,
+        };
+        if let syn::Type::Reference(reference) = ty.as_ref()
+            && reference.mutability.is_none()
+            && reference
+                .lifetime
+                .as_ref()
+                .is_some_and(|lt| lt.ident == "static")
+        {
+            body.insert(
+                0,
+                Stmt::Expr(Expr::Unary {
+                    op: crate::core_ir::rust_references::STATIC_PARAMETER.into(),
+                    expr: Box::new(Expr::Ident(name.clone())),
+                }),
+            );
+        }
+    }
+}
+
 // Keep the lifetime proof for a direct return before map_type erases it.
 // A guard may also return a tied input, but not a local or a different call.
 fn mark_option_reborrow(
@@ -2979,6 +3007,7 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
         body.insert(0, failure);
     }
     mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+    mark_static_parameters(&f.sig, &params, &mut body);
     match signature {
         Ok(signature) => body.insert(
             0,

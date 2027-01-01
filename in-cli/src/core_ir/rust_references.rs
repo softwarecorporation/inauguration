@@ -12,6 +12,8 @@ pub(crate) const COPY_ENUM: &str = "#rust-copy-enum";
 /// after `self` name the fields whose borrows must be 'static to permit a copy.
 pub(crate) const COPY_RECORD: &str = "#rust-copy-record";
 pub(crate) const STATIC_COPY_FIELD: &str = "#static-";
+/// An input binding with an explicit shared 'static lifetime, before ABI erasure.
+pub(crate) const STATIC_PARAMETER: &str = "#rust-static-parameter";
 pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
 // A direct Result call uses an error slot. Its text carrier is not an owned
 // String until `?` propagates the error or a handler selects the success arm.

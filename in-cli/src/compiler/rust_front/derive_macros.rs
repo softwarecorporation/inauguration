@@ -993,7 +993,26 @@ fn copy_requirements(
 /// as a private operation on this exact nominal owner, where the move proof
 /// reads it. Lowering never calls it.
 pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<Decl> {
+    // A restricted lifetime can occur inside an array, tuple or type argument.
+    struct FieldBorrows<'a> {
+        required: Vec<&'a syn::Lifetime>,
+        found: bool,
+    }
+    impl Visit<'_> for FieldBorrows<'_> {
+        fn visit_lifetime(&mut self, lifetime: &syn::Lifetime) {
+            self.found |= self.required.contains(&lifetime);
+        }
+    }
     let required = copy_requirements(&item.ident, &item.generics, &item.attrs, file)?;
+    let mut borrows = FieldBorrows {
+        required: item
+            .generics
+            .lifetimes()
+            .enumerate()
+            .filter_map(|(i, p)| required.contains(&i).then_some(&p.lifetime))
+            .collect(),
+        found: false,
+    };
     let owner = &item.ident;
     let mut params = vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))];
     // Each field keeps the name the struct declaration gave it: a
@@ -1007,16 +1026,13 @@ pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<De
                 Some(ident) => ident.to_string(),
                 None => format!("_{index}"),
             };
-            if let syn::Type::Reference(reference) = &field.ty
-                && let Some(lifetime) = &reference.lifetime
-                && let Some(slot) = item
-                    .generics
-                    .lifetimes()
-                    .position(|p| p.lifetime == *lifetime)
-                && required.contains(&slot)
-            {
-                let prefix = crate::core_ir::rust_references::STATIC_COPY_FIELD;
-                params.push((format!("{prefix}{name}"), map_type(&field.ty)));
+            if !borrows.required.is_empty() {
+                borrows.found = false;
+                borrows.visit_type(&field.ty);
+                if borrows.found {
+                    let prefix = crate::core_ir::rust_references::STATIC_COPY_FIELD;
+                    params.push((format!("{prefix}{name}"), map_type(&field.ty)));
+                }
             }
             let read = Expr::Field {
                 base: Box::new(Expr::Ident("self".into())),

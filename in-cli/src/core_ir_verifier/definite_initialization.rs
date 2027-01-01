@@ -19,7 +19,8 @@ struct Loan {
 #[derive(Clone, Default)]
 struct State<'a> {
     types: HashMap<String, Typ>,
-    moving_calls: Option<&'a HashSet<&'a str>>,
+    // Calls that need a transfer check, with any 'static argument positions.
+    moving_calls: Option<&'a HashMap<&'a str, Vec<usize>>>,
     flow: Flow,
 }
 
@@ -110,13 +111,19 @@ fn mutable_record(typ: &Typ) -> bool {
         .is_some_and(|r| r.mutable && matches!(r.referent, Typ::Named(_))))
 }
 
-// A view is a reference, or an option or a tuple that holds one.
+// A view is a reference, or an option, tuple or array that holds one.
 fn holds_view(typ: &Typ) -> bool {
+    if let Typ::Array(element) = typ {
+        return holds_view(element);
+    }
     let Typ::Named(name) = typ else {
         return false;
     };
     if rust_references::decode(name).is_some() {
         return true;
+    }
+    if let Some(array) = crate::core_ir::rust_arrays::decode(name) {
+        return holds_view(&array.element);
     }
     if let Some(payload) = rust_options::payload(name) {
         return holds_view(&payload);
@@ -277,8 +284,48 @@ impl State<'_> {
                 else_expr,
                 ..
             } => self.static_borrow(then_expr, facts) && self.static_borrow(else_expr, facts),
+            Expr::Block {
+                result: Some(tail), ..
+            } => self.static_borrow(tail, facts),
+            _ if let Some(items) = literal_elements(value) => {
+                items.iter().all(|item| self.static_borrow(item, facts))
+            }
             _ => promotable(value, facts),
         }
+    }
+
+    // A field write constrains the same lifetime as the record initializer.
+    // Writing a different field cannot discharge that constraint.
+    fn write_projection(
+        &mut self,
+        root: &str,
+        fields: &[String],
+        value: &Expr,
+        facts: &ModuleFacts<'_>,
+    ) {
+        if self.moving_calls.is_some() && !self.static_borrow(value, facts) {
+            // A write through `&mut h` constrains h, even after the alias dies.
+            let sources = self.flow.loans.iter().filter_map(|loan| {
+                (loan.holder == root && loan.exclusive && loan.fields.is_empty())
+                    .then_some(loan.source.as_str())
+            });
+            for source in std::iter::once(root).chain(sources) {
+                let Some(typ) = self.types.get(source) else {
+                    continue;
+                };
+                let required = match fields.first() {
+                    Some(field) => static_copy_fields(typ, facts).iter().any(|(param, _)| {
+                        param.strip_prefix(rust_references::STATIC_COPY_FIELD)
+                            == Some(field.as_str())
+                    }),
+                    None => holds_view(typ),
+                };
+                if required {
+                    self.flow.short_borrows.insert(source.to_owned());
+                }
+            }
+        }
+        self.access(root, fields, true);
     }
 
     // A binding takes ownership of its initializer's result, not of every
@@ -376,7 +423,7 @@ impl State<'_> {
                                 .is_none_or(|(_, value)| !self.static_borrow(value, facts))
                         })
                     } else {
-                        (!required.is_empty() || rust_references::shared_view(typ))
+                        (!required.is_empty() || holds_view(typ))
                             && !self.static_borrow(value, facts)
                     };
                     if short {
@@ -826,9 +873,9 @@ fn expression_result(
         }
         Expr::Call { callee, args }
             if let Expr::Ident(name) = callee.as_ref()
-                && state
+                && let Some(required) = state
                     .moving_calls
-                    .is_some_and(|calls| calls.contains(name.as_str())) =>
+                    .and_then(|calls| calls.get(name.as_str())) =>
         {
             let signature = context.facts.functions[name.as_str()];
             let mut exclusive = HashSet::new();
@@ -856,6 +903,12 @@ fn expression_result(
                     memo,
                 )? {
                     return Ok(false);
+                }
+                if required.contains(&index) && !state.static_borrow(arg, context.facts) {
+                    return Err(format!(
+                        "argument {} of `{name}` requires a 'static borrow",
+                        index + 1
+                    ));
                 }
                 let Some(typ) = parameter else {
                     continue;
@@ -1182,7 +1235,13 @@ fn expression_result(
                 && mutates_place(name)
                 && let Some((root, field)) = args.first().and_then(borrowed_place)
             {
-                state.access(root, &field, true);
+                if name == crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
+                    && let [_, _, item] = args.as_slice()
+                {
+                    state.write_projection(root, &field, item, context.facts);
+                } else {
+                    state.access(root, &field, true);
+                }
             }
         }
     }
@@ -1336,7 +1395,7 @@ fn statement(
                     .loans
                     .retain(|loan| loan.holder != *name && loan.source != *name);
                 let typ = state.types.get(name).cloned();
-                state.flow.short_borrows.remove(name);
+                // Reassignment replaces the value, not the binding's lifetime.
                 state.transfer(Some(name), typ.as_ref(), value, false, context.facts)?;
             }
             state.flow.moved_fields.retain(|path| path[0] != *name);
@@ -1488,7 +1547,7 @@ fn statement(
             }
             if let Some((root, mut fields)) = borrowed_place(base) {
                 fields.push(name.clone());
-                state.access(root, &fields, true);
+                state.write_projection(root, &fields, value, context.facts);
             }
             Ok(normal)
         }
@@ -1513,7 +1572,7 @@ fn statement(
                 state.transfer(None, Some(&typ), value, false, context.facts)?;
             }
             if let Some((root, field)) = borrowed_place(base) {
-                state.access(root, &field, true);
+                state.write_projection(root, &field, value, context.facts);
             }
             Ok(true)
         }
@@ -1769,24 +1828,44 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
 /// providers are still present. A move cancels initialization until assignment.
 pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
     use crate::core_ir::type_proofs::ResolutionFailure;
+    // A function may rely on a 'static input only if its callers supply one.
+    // Collect the markers before walking any body, including forward calls.
+    let mut static_params = HashMap::<_, Vec<usize>>::new();
+    for decl in &mut module.decls {
+        if let Decl::Function {
+            name, params, body, ..
+        } = decl
+        {
+            body.retain(|stmt| {
+                if let Stmt::Expr(Expr::Unary { op, expr }) = stmt
+                    && op == rust_references::STATIC_PARAMETER
+                    && let Expr::Ident(param) = expr.as_ref()
+                    && let Some(slot) = params.iter().position(|(p, _)| p == param)
+                {
+                    static_params.entry(name.clone()).or_default().push(slot);
+                    return false;
+                }
+                true
+            });
+        }
+    }
     let option_views = module.decls.iter().any(|decl| {
         matches!(decl, Decl::Struct { name, .. } if rust_options::payload(name)
             .is_some_and(|typ| rust_references::has_reference_proof(&typ)))
     });
     let facts = module_type_facts(module);
-    let moving_calls: HashSet<_> = facts
+    let moving_calls: HashMap<_, _> = facts
         .functions
         .iter()
         .filter_map(|(&name, signature)| {
-            signature
-                .params
-                .iter()
-                .any(|(_, typ)| {
+            let required = static_params.remove(name).unwrap_or_default();
+            (!required.is_empty()
+                || signature.params.iter().any(|(_, typ)| {
                     needs_transfer(typ, &facts)
                         || array_borrow(typ) == Some(true)
                         || mutable_record(typ)
-                })
-                .then_some(name)
+                }))
+            .then_some((name, required))
         })
         .collect();
     let context = std::cell::OnceCell::new();
@@ -1841,7 +1920,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             && !may_view
             && !used.iter().any(|name| {
                 name.starts_with("#option-try-")
-                    || moving_calls.contains(name.as_str())
+                    || moving_calls.contains_key(name.as_str())
                     || mutates_place(name)
                     || matches!(
                         name.as_str(),
@@ -1862,8 +1941,11 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             moving_calls: Some(&moving_calls),
             ..State::default()
         };
-        for (param, typ) in params {
-            if rust_references::shared_view(typ) || !static_copy_fields(typ, &facts).is_empty() {
+        let required = moving_calls.get(name.as_str());
+        for (index, (param, typ)) in params.iter().enumerate() {
+            if (holds_view(typ) || !static_copy_fields(typ, &facts).is_empty())
+                && !required.is_some_and(|slots| slots.contains(&index))
+            {
                 state.flow.short_borrows.insert(param.clone());
             }
         }

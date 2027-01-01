@@ -4422,6 +4422,98 @@ fn rust_manual_copy_impls_are_read_as_copies() {
     );
 }
 
+const STATIC_COPY_HOLDER: &str = "struct Holder<'a> { r: &'a i64 }
+    impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+    impl Copy for Holder<'static> {}";
+
+#[test]
+fn rust_static_copy_accepts_a_static_reference_parameter() {
+    let score =
+        "fn score(r: &'static i64) -> i64 { let h = Holder { r }; let k = h; *h.r + *k.r + 2 }";
+    check_rust_execution_cases(&[(
+        true,
+        &format!("{STATIC_COPY_HOLDER} {score} fn main() -> i64 {{ score(&20) }}"),
+    )]);
+    check_rust_refusal(
+        &format!("{STATIC_COPY_HOLDER} {score} fn main() -> i64 {{ let n = 20; score(&n) }}"),
+        "argument 1 of `score` requires a 'static borrow",
+        false,
+    );
+    check_rust_refusal(
+        &format!(
+            "{STATIC_COPY_HOLDER}
+             fn score(r: &i64) -> i64 {{ let h = Holder {{ r }}; let k = h; *h.r + *k.r + 2 }}
+             fn main() -> i64 {{ score(&20) }}"
+        ),
+        "Copy of `Holder` requires a 'static borrow",
+        false,
+    );
+}
+
+#[test]
+fn rust_static_copy_checks_a_reassigned_field() {
+    for write in [
+        "h.r = &n;",
+        "let p = &mut h; p.r = &n;",
+        "h.r = &n; h = Holder { r: &20 };",
+    ] {
+        check_rust_refusal(
+            &format!(
+                "{STATIC_COPY_HOLDER}
+                 fn main() -> i64 {{ let n = 20; let mut h = Holder {{ r: &10 }};
+                     {write} let k = h; *h.r + *k.r + 2 }}"
+            ),
+            "Copy of `Holder` requires a 'static borrow",
+            false,
+        );
+    }
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!(
+                "{STATIC_COPY_HOLDER}
+             fn main() -> i64 {{ let mut h = Holder {{ r: &10 }};
+                 h.r = &20; let k = h; *h.r + *k.r + 2 }}"
+            ),
+        ),
+        (
+            true,
+            "#[derive(Clone)] struct Holder<'a, 'b> { r: &'a i64, s: &'b i64 }
+            impl<'b> Copy for Holder<'static, 'b> {}
+            fn main() -> i64 { let n = 22; let mut h = Holder { r: &20, s: &10 };
+                h.s = &n; let k = h; *h.r + *k.s }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_static_copy_checks_references_inside_an_array_field() {
+    let head = "struct Holder<'a> { r: [&'a i64; 1] }
+        impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+        impl Copy for Holder<'static> {}";
+    for init in [
+        "let h = Holder { r: [&n] };",
+        "let refs = [&n]; let h = Holder { r: refs };",
+    ] {
+        check_rust_refusal(
+            &format!(
+                "{head} fn main() -> i64 {{ let n = 20; {init} let k = h; *h.r[0] + *k.r[0] + 2 }}"
+            ),
+            "Copy of `Holder` requires a 'static borrow",
+            false,
+        );
+    }
+    // A promoted element satisfies the lifetime. Fixed-array record storage
+    // is still unsupported, independently of the Copy proof.
+    check_rust_refusal(
+        &format!(
+            "{head} fn main() -> i64 {{ let h = Holder {{ r: [&20] }}; let k = h; *h.r[0] + *k.r[0] + 2 }}"
+        ),
+        "fixed-array destination identity is unresolved",
+        false,
+    );
+}
+
 #[test]
 fn rust_compound_assignment_to_a_sibling_field_keeps_the_loan() {
     let head = "struct Inner { n: i64, m: i64 } struct Outer { inner: Inner }";
