@@ -343,20 +343,10 @@ fn nim_discard(src: &[u8], node: Node<'_>) -> bool {
     node.kind() == "expression_statement" && node_txt(src, node) == "discard"
 }
 
-fn nim_discard_operand(src: &[u8], nodes: &[Node<'_>], index: usize) -> Option<bool> {
-    let node = nodes[index];
-    if index == 0
-        || !nim_discard(src, nodes[index - 1])
-        || !nim_attached_operand(src, nodes[index - 1], node)
-    {
-        return Some(false);
-    }
-    // The grammar also parses bare identifiers as calls without arguments.
-    let value = node.child_by_field_name("value")?;
-    (node.kind() == "expression_statement"
-        && value.kind() == "call"
-        && value.child_by_field_name("arguments").is_some())
-    .then_some(true)
+fn nim_discard_operand(src: &[u8], nodes: &[Node<'_>], index: usize) -> bool {
+    index > 0
+        && nim_discard(src, nodes[index - 1])
+        && nim_attached_operand(src, nodes[index - 1], nodes[index])
 }
 
 fn nim_proc_body(
@@ -413,9 +403,6 @@ fn nim_proc_body(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, child) in children.iter().copied().enumerate() {
-        let Some(discarded) = nim_discard_operand(src, &children, index) else {
-            return unsupported("discard-operand");
-        };
         if nim_discard(src, child) {
             continue;
         }
@@ -554,7 +541,7 @@ fn nim_proc_body(
                     nim_result_expr(value, result_shadowed);
                 }
                 let typ = nim_prepare_expr(value, facts, &env);
-                if discarded {
+                if nim_discard_operand(src, &children, index) {
                     if matches!(typ, None | Some(Typ::Void)) {
                         return unsupported("discard-operand");
                     }
@@ -742,10 +729,44 @@ mod tests {
             "proc main(result:int): int =\n  result\n",
         ] {
             let declarations = parse(source);
-            assert!(
-                matches!(&declarations[0],Decl::Function{body,..} if matches!(&body[0],Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")))
-            );
+            let Decl::Function { body, .. } = &declarations[0] else {
+                panic!("{source}")
+            };
+            match source {
+                "proc main(): int = discard 42\n" | "proc main(): int =\n  discard\n    42\n" => {
+                    assert_eq!(
+                        body.as_slice(),
+                        [
+                            Stmt::Let("#nim-result".into(), Some(Typ::Int), Expr::IntLit(0)),
+                            Stmt::Expr(Expr::IntLit(42)),
+                            Stmt::Return(Some(Expr::Ident("#nim-result".into()))),
+                        ],
+                        "{source}"
+                    )
+                }
+                _ => assert!(
+                    matches!(&body[0], Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")),
+                    "{source}"
+                ),
+            }
         }
+    }
+
+    #[test]
+    fn nim_discard_preserves_explicit_result_assignment() {
+        let declarations = parse("proc main(): int =\n  discard 42\n  result = 7\n");
+        let Decl::Function { body, .. } = &declarations[0] else {
+            panic!()
+        };
+        assert_eq!(
+            body.as_slice(),
+            [
+                Stmt::Let("#nim-result".into(), Some(Typ::Int), Expr::IntLit(0)),
+                Stmt::Expr(Expr::IntLit(42)),
+                Stmt::Assign("#nim-result".into(), Expr::IntLit(7)),
+                Stmt::Return(Some(Expr::Ident("#nim-result".into()))),
+            ]
+        );
     }
 }
 
@@ -1150,7 +1171,6 @@ fn nim_auto_return(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, node) in children.iter().copied().enumerate() {
-        let discarded = nim_discard_operand(src, &children, index)?;
         if nim_discard(src, node) {
             continue;
         }
@@ -1222,7 +1242,7 @@ fn nim_auto_return(
             }
             Stmt::Expr(value) => {
                 let actual = nim_known_type(&value, facts, &env)?;
-                if discarded {
+                if nim_discard_operand(src, &children, index) {
                     if actual == Typ::Void {
                         return None;
                     }
@@ -1828,6 +1848,19 @@ mod grouping_tests {
             "{source}: {module:?}"
         );
         module
+    }
+    #[test]
+    fn discarded_expressions_do_not_supply_the_implicit_result() {
+        executes("proc main(): int = discard 42\n", 0);
+        executes("proc main(): int =\n  discard\n    42\n", 0);
+        executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
+        executes("proc main(): int =\n  let x = 42\n  discard x\n", 0);
+        for expr in ["(f())", "f() + 1"] {
+            executes(
+                &format!("proc f(): int = 41\nproc main(): int =\n  discard {expr}\n"),
+                0,
+            );
+        }
     }
     fn executes(source: &str, expected: i64) {
         let module = crate::typecheck::normalize_module(
