@@ -116,6 +116,8 @@ grammar trees still refuse before execution. A call opener must remain on the
 same physical line as its callee; newlines inside opened arguments remain valid.
 Procedure and function parameter openers likewise stay on their name line,
 separated by spaces rather than tabs; opened parameter lists may span lines.
+The standalone `discard` statement does nothing and preserves `result`.
+`discard` with an operand remains unsupported.
 
 Lua local initializers admit closed integer literal/group trees using `+`, `-`,
 `*` and unary integer negation. They fold with Lua's signed 64-bit wrapping

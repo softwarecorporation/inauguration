@@ -850,6 +850,64 @@ fn polyglot_ruby_escaped_update() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_d_benchmark_answer() {
+    native_benchmark_answer("d");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_clojure_benchmark_answer() {
+    native_benchmark_answer("clj");
+}
+
+#[cfg(feature = "parse-extended")]
+fn native_benchmark_answer(extension: &str) {
+    let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../apps/polyglot-sample/sample.{extension}"));
+    let out = std::env::temp_dir().join(format!("in-{extension}-answer-{}", std::process::id()));
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_in"));
+    compile
+        .args([
+            "compile", "--target", "native", "--entry", "answer", "--path",
+        ])
+        .arg(sample)
+        .arg("--out")
+        .arg(&out);
+    #[cfg(target_os = "macos")]
+    compile.args(["--linkage", "static-lib"]);
+    assert!(compile.status().unwrap().success());
+    #[cfg(target_os = "linux")]
+    let status = Command::new(&out).status().unwrap();
+    #[cfg(target_os = "macos")]
+    let status = {
+        let lib = out.with_extension("dylib");
+        assert!(
+            Command::new("cc")
+                .arg("-shared")
+                .arg(format!("-Wl,-force_load,{}", out.display()))
+                .arg("-o")
+                .arg(&lib)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = Command::new("python3")
+            .args([
+                "-c",
+                "import ctypes,sys; sys.exit(ctypes.CDLL(sys.argv[1]).answer())",
+            ])
+            .arg(&lib)
+            .status()
+            .unwrap();
+        std::fs::remove_file(lib).unwrap();
+        status
+    };
+    std::fs::remove_file(out).unwrap();
+    assert_eq!(status.code(), Some(42));
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn nim_discard_runs_calls_once_and_preserves_result() {
     let path = std::env::temp_dir().join(format!("discard{}.nim", std::process::id()));
     std::fs::write(
@@ -888,6 +946,38 @@ proc answer(): int =
     let report: serde_json::Value =
         serde_json::from_str(stdout.strip_prefix("17\n23\n").unwrap()).unwrap();
     assert_eq!(report["eval_result"]["Int"], 42);
+}
+
+#[test]
+fn invalid_source_utf8_seed_build_reports_path_and_byte() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("in-seed-utf8-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("seed.in");
+    let out = root.join("program");
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_in"))
+            .env_remove("IN_PARSER")
+            .args(["build", "--path"])
+            .arg(&path)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    fs::write(&path, b"// \xce\xbb\xff").unwrap();
+    let invalid = build();
+    assert!(!invalid.status.success() && !out.exists());
+    let error = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        error.contains(path.to_str().unwrap()) && error.contains("byte 5: invalid UTF-8"),
+        "{invalid:?}"
+    );
+    fs::write(&path, "// λ界\nfn main() -> Int { return 42; }").unwrap();
+    let valid = build();
+    assert!(valid.status.success(), "{valid:?}");
+    assert_eq!(Command::new(&out).status().unwrap().code(), Some(42));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(feature = "parse-extended")]
@@ -1118,7 +1208,6 @@ fn polyglot_kotlin_abstract_receiver() {
     );
 }
 
-#[cfg(feature = "parse-extended")]
 #[test]
 fn scalar_compound_assignments_keep_the_previous_value() {
     let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
@@ -2986,5 +3075,39 @@ fn c_projection_rejects_invalid_complement_operands_before_writing_source() {
             "{result:?}"
         );
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn build_uses_foreign_manifest_entry() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("in-foreign-entry-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("entry.rs"),
+        "pub fn answer()->i64{42} fn main()->i64{7}",
+    )
+    .unwrap();
+    let manifest = root.join("inauguration.foreign.toml");
+    std::fs::write(
+        &manifest,
+        "[project]\nname=\"entry-test\"\nentry=\"answer\"\n[[sources]]\npath=\"entry.rs\"\n",
+    )
+    .unwrap();
+    let binary = root.join("result");
+    let build = Command::new(env!("CARGO_BIN_EXE_in"))
+        .arg("build")
+        .arg("--path")
+        .arg(&manifest)
+        .arg("--out")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(Command::new(&binary).status().unwrap().code(), Some(42));
     std::fs::remove_dir_all(root).unwrap();
 }
