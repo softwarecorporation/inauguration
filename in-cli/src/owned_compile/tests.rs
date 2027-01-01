@@ -6743,49 +6743,75 @@ fn internal_contains_preserves_each_backends_byte_policy_across_frontends() {
     if !super::jit::host_supports_jit() {
         return;
     }
-    // The second byte of é is not UTF-8 on its own. AArch64 searches raw
-    // bytes; the x86-64 hosted wrapper rejects an invalid UTF-8 needle.
-    let expected = i32::from(cfg!(target_arch = "aarch64"));
-    for (extension, typ) in [("rs", "i64"), ("in", "Int")] {
-        let path = temp_path(&format!("internal-contains.{extension}"));
-        fs::write(
-            &path,
-            format!(
-                r#"fn main() -> {typ} {{
-            let part = __inrt_str_substr("éabc", 1, 1);
-            if __inrt_str_contains("éabc", part) {{ return 1; }}
+    // Splitting é leaves invalid UTF-8 in the needle or the haystack.
+    // AArch64 matches bytes; x86-64 rejects either invalid operand.
+    let byte_match = i32::from(cfg!(target_arch = "aarch64"));
+    for (slice, predicate, expected) in [
+        (
+            r#""éabc", 1, 1"#,
+            r#"__inrt_str_contains("éabc", part)"#,
+            byte_match,
+        ),
+        (
+            r#""abé", 0, 3"#,
+            r#"__inrt_str_starts_with(part, "ab")"#,
+            byte_match,
+        ),
+        // Starting at byte 1, three bytes end in "ab"; four include the final c.
+        (r#""éabc", 1, 3"#, r#"__inrt_str_ends_with(part, "abc")"#, 0),
+        (
+            r#""éabc", 1, 4"#,
+            r#"__inrt_str_ends_with(part, "abc")"#,
+            byte_match,
+        ),
+    ] {
+        for (extension, typ) in [("rs", "i64"), ("in", "Int")] {
+            let path = temp_path(&format!("internal-predicate.{extension}"));
+            fs::write(
+                &path,
+                format!(
+                    r#"fn main() -> {typ} {{
+            let part = __inrt_str_substr({slice});
+            if {predicate} {{ return 1; }}
             return 0;
         }}"#
-            ),
-        )
-        .unwrap();
-        let report = compile_owned(&default_request(
-            path.clone(),
-            CompileTarget::Jit,
-            Some("main"),
-            None,
-        ));
-        assert!(report.success, "{extension}: {report:?}");
-        assert_eq!(
-            report.eval_result,
-            Some(EvalValue::Int(i64::from(expected))),
-            "{extension}"
-        );
-        let out = temp_path("internal-contains-native");
-        let native = compile_owned(&default_request(
-            path.clone(),
-            CompileTarget::Native,
-            Some("main"),
-            Some(out.clone()),
-        ));
-        assert!(native.success, "{extension}: {native:?}");
-        assert_eq!(
-            std::process::Command::new(&out).status().unwrap().code(),
-            Some(expected),
-            "{extension}"
-        );
-        fs::remove_file(out).unwrap();
-        fs::remove_file(path).unwrap();
+                ),
+            )
+            .unwrap();
+            let report = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            assert!(
+                report.success,
+                "{extension} {slice} {predicate}: {report:?}"
+            );
+            assert_eq!(
+                report.eval_result,
+                Some(EvalValue::Int(i64::from(expected))),
+                "{extension} {slice} {predicate}"
+            );
+            let out = temp_path("internal-predicate-native");
+            let native = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Native,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                native.success,
+                "{extension} {slice} {predicate}: {native:?}"
+            );
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(expected),
+                "{extension} {slice} {predicate}"
+            );
+            fs::remove_file(out).unwrap();
+            fs::remove_file(path).unwrap();
+        }
     }
 }
 
