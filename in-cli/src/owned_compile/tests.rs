@@ -3974,6 +3974,53 @@ fn rust_nested_field_borrows_leave_sibling_fields_available() {
 }
 
 #[test]
+fn rust_copy_records_are_read_as_copies() {
+    // A record that derives Copy is a copy when it is used by value, however
+    // the proof that publishes its copy function is spelled.
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone, Copy)] struct Point { x: i64 }
+             fn get(p: Point) -> i64 { p.x }
+             fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+        (
+            true,
+            "#[derive(Clone, Copy)] struct Holder<'a> { r: &'a i64 }
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "use std::clone::Clone;
+             #[derive(Clone, Copy)] struct P { x: i64 }
+             fn get(p: P) -> i64 { p.x }
+             fn main() -> i64 { let a = P { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+        (
+            true,
+            "#[derive(core::clone::Clone, core::marker::Copy)] struct P { x: i64 }
+             fn get(p: P) -> i64 { p.x }
+             fn main() -> i64 { let a = P { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+        (
+            true,
+            "#[derive(Clone, Copy)] enum Op { Add(i64), Sub(i64) }
+             fn apply(o: Op) -> i64 { match o { Op::Add(n) => n, Op::Sub(n) => -n } }
+             fn main() -> i64 { let a = Op::Add(5); let b = a; apply(a) + apply(b) + 32 }",
+        ),
+    ]);
+    // A record that does not derive Copy still moves.
+    check_rust_refusal(
+        "#[derive(Clone)] struct Point { x: i64 }
+         fn get(p: Point) -> i64 { p.x }
+         fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        "use of moved or uninitialized `a`",
+        false,
+    );
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

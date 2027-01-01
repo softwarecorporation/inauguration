@@ -867,18 +867,32 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
     })
 }
 
-/// A struct that derives or implements Copy reads as a copy. Its proof is the
-/// proof for a fieldless enum of the same name: the same derives and the same
-/// impls decide. Carry it as a private operation on this exact nominal owner,
-/// where the move proof reads it. Lowering never calls it.
-pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<Decl> {
-    let owner = &item.ident;
+/// Whether a declaration asks for the standard `Copy` derive by name and may
+/// still lack a copy function: the proof for it declines generics, qualified
+/// derive paths and files that import `Copy`, `Clone` or `derive`. Such a
+/// record must not be treated as a move, so it gets the marker instead.
+fn asks_for_copy(
+    item: &syn::Ident,
+    generics: &syn::Generics,
+    attrs: &[syn::Attribute],
+    file: &syn::File,
+) -> bool {
     let mut probe: syn::ItemEnum = syn::parse_quote! {
-        enum #owner {}
+        enum #item {}
     };
-    probe.attrs = item.attrs.clone();
-    probe.generics = item.generics.clone();
-    enum_copy(&probe, file)?;
+    probe.attrs = attrs.to_vec();
+    probe.generics = generics.clone();
+    enum_copy(&probe, file).is_some() || may_derive(attrs, "Copy")
+}
+
+/// A struct that derives or implements Copy reads as a copy. Carry the proof
+/// as a private operation on this exact nominal owner, where the move proof
+/// reads it. Lowering never calls it.
+pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<Decl> {
+    if !asks_for_copy(&item.ident, &item.generics, &item.attrs, file) {
+        return None;
+    }
+    let owner = &item.ident;
     // Each field keeps the name the struct declaration gave it: a
     // tuple-struct field is named by its position, a unit struct has none.
     let fields = item
@@ -904,6 +918,50 @@ pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<De
         body: vec![Stmt::Return(Some(Expr::StructInit {
             name: owner.to_string(),
             fields,
+        }))],
+        type_params: vec![],
+    })
+}
+
+/// An enum with data that derives or implements Copy reads as a copy too. Its
+/// copy function exists only for a fieldless enum, so this marker carries the
+/// proof instead. Lowering never calls it.
+pub(super) fn data_enum_copy(
+    item: &syn::ItemEnum,
+    file: &syn::File,
+    decls: &[Decl],
+) -> Option<Decl> {
+    if item
+        .variants
+        .iter()
+        .all(|variant| matches!(variant.fields, syn::Fields::Unit))
+    {
+        return None;
+    }
+    if !asks_for_copy(&item.ident, &item.generics, &item.attrs, file) {
+        return None;
+    }
+    let owner = &item.ident;
+    let declared = owner.to_string();
+    let Some(Decl::Struct { name, .. }) = decls
+        .iter()
+        .find(|decl| matches!(decl, Decl::Struct { name, .. } if name == &declared))
+    else {
+        return None;
+    };
+    Some(Decl::Function {
+        name: format!("{name}::{}", crate::core_ir::rust_references::COPY_RECORD),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(name.clone()),
+        body: vec![Stmt::Return(Some(Expr::StructInit {
+            name: name.clone(),
+            fields: vec![(
+                "__discriminant".into(),
+                Expr::Field {
+                    base: Box::new(Expr::Ident("self".into())),
+                    name: "__discriminant".into(),
+                },
+            )],
         }))],
         type_params: vec![],
     })
