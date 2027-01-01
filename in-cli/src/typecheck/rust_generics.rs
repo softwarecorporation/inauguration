@@ -2053,6 +2053,7 @@ mod implicit_argument_tests {
                 mod ir {{ #[derive(Clone)] pub enum Typ {{ Number, Text }} }}
                 use crate::ir::Typ;
                 use std::collections::{{HashMap, HashSet}};
+                fn is_text(value: Typ) -> bool {{ matches!(value, Typ::Text) }}
                 fn consume(map: &{expected}, mut visit: impl FnMut(&mut i64)) {{}}
                 fn prepare(params: &[(String, Typ)]) {{
                     let mut env: HashMap<_, _> = params.iter().cloned().collect();

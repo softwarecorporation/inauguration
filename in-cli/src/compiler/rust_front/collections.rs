@@ -1,6 +1,7 @@
 //! Source collection types and concrete storage for ordered maps and stored Results.
 use super::*;
 use crate::core_ir::rust_references as references;
+use type_aliases::CollectionUse;
 
 const MAP: &str = "#rust-btree-map:";
 const RESULT: &str = "#rust-stored-result:";
@@ -63,11 +64,7 @@ pub(super) fn copied_prefix(
             .segments
             .iter()
             .any(|part| !matches!(part.arguments, syn::PathArguments::None))
-        || !type_aliases::standard_collection(
-            &owner,
-            "#rust-source-signature:std:vec:Vec",
-            &["iter", "take", "copied", "collect"],
-        )
+        || !type_aliases::standard_collection(&owner, CollectionUse::CopiedPrefix)
     {
         return None;
     }
@@ -194,11 +191,7 @@ pub(super) fn infer_cloned_pair_maps(function: &mut syn::ItemFn) -> bool {
                     .segments
                     .iter()
                     .any(|part| !matches!(part.arguments, syn::PathArguments::None))
-                || !type_aliases::standard_collection(
-                    &owner,
-                    "#rust-source-signature:std:collections:HashMap",
-                    &["iter", "cloned", "collect"],
-                )
+                || !type_aliases::standard_collection(&owner, CollectionUse::ClonedPairMap)
                 || !pair.elems.iter().all(|field| {
                     match type_aliases::source_signature_type(field) {
                         Ok(Typ::Bool) => true,

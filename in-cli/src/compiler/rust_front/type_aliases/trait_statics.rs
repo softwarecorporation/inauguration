@@ -276,10 +276,14 @@ impl Index {
         Ok(visible)
     }
 
-    pub(super) fn uncontested_iterator(&self, frame: &Frame, methods: &[&str]) -> bool {
-        if self.incomplete {
-            return false;
-        }
+    pub(super) fn uncontested_iterator(&self, frame: &Frame, usage: CollectionUse) -> bool {
+        // Replacing a call with a slice needs a complete impl index. Inferring
+        // types from a declared pair slice does not replace the iterator call.
+        let methods: &[&str] = match usage {
+            CollectionUse::CopiedPrefix if self.incomplete => return false,
+            CollectionUse::CopiedPrefix => &["iter", "take", "copied", "collect"],
+            CollectionUse::ClonedPairMap => &["iter", "cloned", "collect"],
+        };
         // An anonymous trait import has no path for visible_traits to query.
         if frame
             .locals
