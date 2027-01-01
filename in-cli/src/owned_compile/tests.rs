@@ -5891,6 +5891,8 @@ fn rust_pathbuf_projections_keep_only_the_selected_loan() {
         "let t=(&p,1i64); let r=t.0;",
         "let t=(&p,1i64); let (r,n)=t;",
         "let h=Holder{path:&p}; let r=h.path;",
+        "let h=Holder{path:&p}; let r=&**h.path;",
+        "let t=(&p,1i64); let r=&**t.0;",
     ] {
         check_rust_refusal(
             &format!(
@@ -5914,6 +5916,31 @@ fn rust_pathbuf_projections_keep_only_the_selected_loan() {
                if format!("{}",r.display())=="second" {42} else {0}
            }"#,
     )]);
+}
+
+#[test]
+fn rust_pathbuf_projected_loans_ignore_shadowed_owner_moves() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let h=Holder{path:&p};
+                   {let p=PathBuf::from("b"); let moved=p;}
+                   if format!("{}",h.path.display())=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let t=(&p,1i64);
+                   {let p=PathBuf::from("b"); let moved=p;}
+                   if format!("{}",t.0.display())=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
 }
 
 #[test]

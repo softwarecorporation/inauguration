@@ -261,7 +261,7 @@ impl State<'_> {
                 if let Some(dest) = dest
                     && let Expr::Ident(alias) = base.as_ref() =>
             {
-                self.project_loans(dest, alias, name);
+                self.project_loans(dest, None, alias, name);
             }
             Expr::Ident(source)
                 if self.types.get(source).is_some_and(|t| {
@@ -283,7 +283,13 @@ impl State<'_> {
         }
     }
 
-    fn project_loans(&mut self, holder: &str, alias: &str, field: &str) {
+    fn project_loans(
+        &mut self,
+        holder: &str,
+        holder_field: Option<&str>,
+        alias: &str,
+        field: &str,
+    ) {
         let copies: Vec<_> = self
             .flow
             .loans
@@ -291,7 +297,7 @@ impl State<'_> {
             .filter(|loan| loan.holder == alias && loan.holder_field.as_deref() == Some(field))
             .map(|loan| Loan {
                 holder: holder.into(),
-                holder_field: None,
+                holder_field: holder_field.map(str::to_owned),
                 ..loan.clone()
             })
             .collect();
@@ -353,6 +359,16 @@ impl State<'_> {
             view.mutable
         };
         let source = match value {
+            // A projected Path view reborrows the shared PathBuf stored in
+            // the field. It does not borrow the field's storage itself.
+            Expr::Unary { op, expr }
+                if op == rust_references::PATH_VIEW
+                    && let Expr::Field { base, name } = expr.as_ref()
+                    && let Expr::Ident(alias) = base.as_ref() =>
+            {
+                self.project_loans(holder, holder_field, alias, name);
+                return;
+            }
             Expr::Unary { op, expr }
                 if direct.is_some()
                     && (rust_references::value_kind(op).is_some()
@@ -913,7 +929,7 @@ fn pattern_state<'a>(
             } else if let MatchPattern::StructPat { fields, .. } = &pattern {
                 for (field, binding) in fields {
                     if matches!(binding, MatchPattern::IdentPat(id) if id == &name) {
-                        result.project_loans(&name, alias, field);
+                        result.project_loans(&name, None, alias, field);
                     }
                 }
             } else if let MatchPattern::TuplePat(items) = &pattern
@@ -931,7 +947,7 @@ fn pattern_state<'a>(
                 if let Some((field, _)) =
                     crate::core_ir::tuples::let_field(typ, slot as i64, suffix)
                 {
-                    result.project_loans(&name, alias, &field);
+                    result.project_loans(&name, None, alias, &field);
                 }
             }
         }
