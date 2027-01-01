@@ -6213,7 +6213,7 @@ fn lower_expr_with_types_inner(
         .unwrap_or_else(|| {
             Expr::Ident(
                 crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
-                    "Rust format! requires a literal template with plain or lowercase hex fields",
+                    "Rust format! requires a literal template with plain captures or {} arguments",
                 ),
             )
         }),
