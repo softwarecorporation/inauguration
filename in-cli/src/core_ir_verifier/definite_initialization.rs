@@ -1420,6 +1420,14 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
 /// providers are still present. A move cancels initialization until assignment.
 pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
     use crate::core_ir::type_proofs::ResolutionFailure;
+    #[cfg(test)]
+    for decl in &module.decls {
+        if let Decl::Function { name, body, .. } = decl
+            && name == "main"
+        {
+            eprintln!("LOAN_IR {body:?}");
+        }
+    }
     let mut static_results = HashSet::new();
     for decl in &mut module.decls {
         if let Decl::Function { name, body, .. } = decl

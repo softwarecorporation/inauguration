@@ -20743,3 +20743,77 @@ fn main() -> Int { return 1; }
     }
     fs::remove_dir_all(workspace).unwrap();
 }
+
+#[test]
+fn rust_pathbuf_loan_probe4() {
+    for (case, body) in [
+        (
+            "double",
+            r#"let r=&p;let copy=&**r;let text=format!("{}",copy.display());if text=="dir"{42}else{0}"#,
+        ),
+        (
+            "double_move",
+            r#"let r=&p;let copy=&**r;let moved=p;let text=format!("{}",copy.display());if text=="dir"{42}else{0}"#,
+        ),
+        (
+            "shadow_field",
+            r#"let h=Holder{path:&p};{let p=PathBuf::from("b");let moved=p;}if format!("{}",h.path.display())=="dir"{42}else{0}"#,
+        ),
+        (
+            "shadow_tuple",
+            r#"let t=(&p,1i64);{let p=PathBuf::from("b");let moved=p;}if format!("{}",t.0.display())=="dir"{42}else{0}"#,
+        ),
+        (
+            "let_else",
+            r#"let opt=Some(&p);let Some(r)=opt else{return 0;};let copy=r;let moved=p;if format!("{}",copy.display())=="dir"{42}else{0}"#,
+        ),
+        (
+            "let_else_valid",
+            r#"let opt=Some(&p);let Some(r)=opt else{return 0;};let copy=r;if format!("{}",copy.display())=="dir"{42}else{0}"#,
+        ),
+        (
+            "match",
+            r#"let q=PathBuf::from("alt");let opt=Some(&p);let r=match opt{Some(x)=>x,None=>&q};let moved=p;if format!("{}",r.display())=="dir"{42}else{0}"#,
+        ),
+        (
+            "match_valid",
+            r#"let q=PathBuf::from("alt");let opt=Some(&p);let r=match opt{Some(x)=>x,None=>&q};if format!("{}",r.display())=="dir"{42}else{0}"#,
+        ),
+        (
+            "tuple_match",
+            r#"let t=(&p,1i64);let text=match t{(x,_)=>{let moved=p;format!("{}",x.display())},_=>String::new()};if text=="dir"{42}else{0}"#,
+        ),
+        (
+            "tuple_match_valid",
+            r#"let t=(&p,1i64);let text=match t{(x,_)=>format!("{}",x.display()),_=>String::new()};if text=="dir"{42}else{0}"#,
+        ),
+    ] {
+        let source = format!(
+            r#"use std::path::PathBuf; struct Holder<'a>{{path:&'a PathBuf}} fn main()->i64{{let p=PathBuf::from("dir");{body}}}"#
+        );
+        let path = temp_path("probe.rs");
+        let out = temp_path("probe-out");
+        fs::write(&path, &source).unwrap();
+        eprintln!("CASE {case}");
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        let status = report.success.then(|| {
+            std::process::Command::new(&out)
+                .status()
+                .unwrap()
+                .to_string()
+        });
+        eprintln!(
+            "PROBE {case} {} {status:?} {:?}",
+            report.success, report.error
+        );
+        if out.exists() {
+            fs::remove_file(out).unwrap();
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
