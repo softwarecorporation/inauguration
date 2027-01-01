@@ -108,6 +108,30 @@ pub(super) fn variant_fields(variant: &syn::Variant) -> impl Iterator<Item = (St
     })
 }
 
+// An opaque standard error has a known source identity but no owned ABI.
+// Keep its tag reserved, without inventing a slot or a way to construct it.
+fn opaque_error(owner: &str, variant: &syn::Variant) -> bool {
+    let syn::Fields::Unnamed(fields) = &variant.fields else {
+        return false;
+    };
+    if fields.unnamed.len() != 1 {
+        return false;
+    }
+    let field = &fields.unnamed[0];
+    let Some((frame, declared)) = type_aliases::enum_declaration(owner) else {
+        return false;
+    };
+    if frame.in_library()
+        || !frame.source_is_active()
+        || !declared.item.generics.params.is_empty()
+        || type_aliases::attrs_presence(&field.attrs) != type_aliases::Presence::Active
+    {
+        return false;
+    }
+    let _scope = frame.enter();
+    matches!(type_aliases::source_signature_type(&field.ty), Ok(Typ::Named(name)) if name == "#rust-source-signature:std:io:Error")
+}
+
 pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
     let name = item.ident.to_string();
     let mut fields = vec![("__discriminant".into(), Typ::Int)];
@@ -122,9 +146,12 @@ pub(super) fn declarations(item: &syn::ItemEnum) -> Option<Vec<Decl>> {
         let enum_name = &item.ident;
         let member = &variant.ident;
         let path = syn::parse_quote!(#enum_name::#member);
-        let (_, _, tag) = type_aliases::enum_variant(&path)?;
+        let (owner, _, tag) = type_aliases::enum_variant(&path)?;
         if !tags.insert(tag) {
             return None;
+        }
+        if opaque_error(&owner, variant) {
+            continue;
         }
         let payload = variant_fields(variant)
             .map(|(field, typ)| (format!("{member}_{field}"), typ))
@@ -372,6 +399,16 @@ fn lower_pattern(
                 .join(",")
         ));
     }
+    let mut payload = payload;
+    if opaque_error(&owner, &variant) {
+        if !matches!(pattern, syn::Pat::TupleStruct(pat) if matches!(pat.elems.first(), Some(syn::Pat::Wild(_))))
+        {
+            return Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "cannot bind an opaque std::io::Error payload".into(),
+            ));
+        }
+        payload.clear();
+    }
     // Only the source catalog knows the closed set of variants. Keep the last
     // arm's owner and bindings but omit its redundant discriminant test.
     let mut tag = tag.to_string();
@@ -426,6 +463,14 @@ pub(super) fn path_value(path: &syn::Path, call_target: bool) -> Option<Expr> {
         }
     }
     if matches!(variant.fields, syn::Fields::Unnamed(_)) {
+        if opaque_error(&owner, &variant) {
+            return Some(Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "constructing std::io::Error requires owned payload storage".into(),
+                )
+                .symbol(),
+            ));
+        }
         return Some(Expr::Ident(format!("{owner}::{}", variant.ident)));
     }
     if call_target || matches!(variant.fields, syn::Fields::Named(_)) {

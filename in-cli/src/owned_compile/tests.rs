@@ -259,6 +259,54 @@ fn rust_fieldless_matches_cover_only_active_unguarded_variants_of_one_enum() {
 }
 
 #[test]
+fn rust_enum_inactive_io_error_keeps_owned_variants_and_refuses_opaque_values() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Error { Message(String), Io(std::io::Error) }
+               fn plan(fail: bool) -> Result<i64, String> {
+                   if fail { return Err("missing".to_string()); }
+                   Ok(19)
+               }
+               fn execute(fail: bool) -> Result<i64, Error> {
+                   let n = plan(fail).map_err(Error::Message)?;
+                   Ok(n)
+               }
+               fn main() -> i64 {
+                   let a = match execute(true) { Ok(_) => 0, Err(_) => 23 };
+                   match execute(false) { Ok(n) => a + n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"enum Error { Empty, Io(std::io::Error), Message(String) }
+               fn score(e: Error) -> i64 {
+                   match e { Error::Io(_) => 0, Error::Message(s) => s.len() as i64, Error::Empty => 39 }
+               }
+               fn main() -> i64 { score(Error::Empty) + score(Error::Message("πx".to_string())) }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String), Io(std::io::Error) }
+               fn main() -> i64 { let e = Error::Io(42); 42 }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String), Io(std::io::Error) }
+               fn main() -> i64 {
+                   match Error::Message(String::new()) { Error::Io(n) => n, _ => 42 }
+               }"#,
+        ),
+        (
+            true,
+            r#"mod std { pub mod io { pub type Error = i64; } }
+               enum Error { Message(String), Io(std::io::Error) }
+               fn main() -> i64 { match Error::Io(42) { Error::Io(n) => n, _ => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_enum_option_fields_preserve_typed_none_and_inactive_slots() {
     check_rust_execution_cases(&[
         (
