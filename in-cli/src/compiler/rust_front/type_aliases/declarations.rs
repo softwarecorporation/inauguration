@@ -121,6 +121,7 @@ macro_rules! cfg_visitors {
     (@conditional validate, $this:ident, $method:ident, $node:ident) => {
         visit::$method(&mut ConditionalImpls {
             frame: $this.frame.clone(),
+            modules: $this.modules,
             obligations: &mut $this.obligations,
         }, $node)
     };
@@ -284,7 +285,11 @@ impl Prepared {
             let syn::Item::Mod(module) = item else {
                 continue;
             };
-            if item_presence(item) != Presence::Active || module.content.is_none() {
+            let presence = item_presence(item);
+            if presence == Presence::Inactive
+                || (!block && presence == Presence::Conditional)
+                || module.content.is_none()
+            {
                 continue;
             }
             let mut path = self.module.clone();
@@ -313,7 +318,8 @@ impl Prepared {
 }
 impl<'ast> Visit<'ast> for Prepared {
     presence_visitors!();
-    cfg_visitors!(prepare);
+    // Possible implementations need the same lexical module paths as active ones.
+    cfg_visitors!(collect);
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         let Some((_, items)) = &module.content else {
             return;
@@ -343,12 +349,16 @@ impl<'ast> Visit<'ast> for Prepared {
 // Conditional subtrees contribute possible impls, never declaration errors.
 struct ConditionalImpls<'a, 'ast> {
     frame: Frame,
+    modules: &'a HashMap<usize, Vec<String>>,
     obligations: &'a mut derive_macros::CopyObligations<'ast>,
 }
 impl<'ast> Visit<'ast> for ConditionalImpls<'_, 'ast> {
     cfg_visitors!(collect);
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
-        let frame = self.frame.module(&module.ident.to_string());
+        let mut frame = self.frame.module(&module.ident.to_string());
+        if let Some(path) = self.modules.get(&node(module)) {
+            frame.module.clone_from(path);
+        }
         let outer = std::mem::replace(&mut self.frame, frame);
         visit::visit_item_mod(self, module);
         self.frame = outer;

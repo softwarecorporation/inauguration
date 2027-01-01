@@ -697,6 +697,27 @@ fn rust_copy_cfg_inactive_arm() {
 }
 
 #[test]
+fn rust_copy_followup_conditional_local_module() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct S; impl Copy for S {} mod m { pub struct S; }
+         fn f() { #[cfg(not(flag))] mod m {
+             use super::S;
+             impl Clone for S { fn clone(&self) -> Self { S } }
+         } }",
+    )
+    .unwrap();
+    check_rust_refusal(
+        "struct S; impl Copy for S {} mod m { use super::S; }
+         fn f() { #[cfg(not(flag))] mod m {
+             struct S;
+             impl Clone for S { fn clone(&self) -> Self { S } }
+         } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_cfg_unrelated_owner() {
     check_rust_refusal(
         "struct S; struct Other; impl Copy for S {} #[cfg(not(flag))] impl Clone for Other { fn clone(&self)->Self { Other } }",
