@@ -6347,6 +6347,41 @@ fn rust_nested_option_try_returns_from_the_enclosing_function() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"struct Config { dir: Option<String> }
+               impl Config {
+                   fn size(&self) -> Option<usize> {
+                       let trimmed = self.dir.as_deref()?.trim();
+                       Some(trimmed.len())
+                   }
+               }
+               fn main() -> i64 {
+                   let empty = Config { dir: None };
+                   let set = Config { dir: Some(String::from(" bin ")) };
+                   let bias = match empty.size() { None => 39, Some(_) => 1 };
+                   match set.size() { Some(n) => bias + n as i64, None => 7 }
+               }"#,
+        ),
+        (
+            false,
+            r#"struct Config { dir: Option<String> }
+               impl Config {
+                   fn size(&self) -> Option<usize> { let dir = self.dir?; Some(dir.len()) }
+               }
+               fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
+        ),
+        (
+            false,
+            r#"struct Config { dir: Option<String> }
+               impl Config {
+                   fn size(&self) -> Option<usize> {
+                       let dir: &String = self.dir.as_deref()?;
+                       Some(dir.len())
+                   }
+               }
+               fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
+        ),
+        (
+            true,
             r#"fn convert(v: Option<i64>) -> Option<f64> {
                    let n = v?;
                    Some(n as f64)
