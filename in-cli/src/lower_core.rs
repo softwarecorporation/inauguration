@@ -3267,7 +3267,7 @@ mod tests {
                 ],
             ),
         ] {
-            let mut module = crate::in_lang_parse::parse_in_source(&format!(
+            let mut module = crate::in_lang_parse::parse_in_library_source(&format!(
                 "struct Point {{ Int x }}\nstruct Wrapper {{ Point b }}\n{source}"
             ))
             .unwrap();
