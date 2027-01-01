@@ -273,11 +273,13 @@ enum Binding {
     UnknownImport,
     Duplicate,
 }
-const LOWERED_MACROS: [(&str, &str); 4] = [
+const LOWERED_MACROS: [(&str, &str); 6] = [
     ("vec", "r#vec"),
     ("format", "r#format"),
     ("println", "r#println"),
     ("eprintln", "r#eprintln"),
+    ("assert", "r#assert"),
+    ("assert_eq", "r#assert_eq"),
 ];
 type MacroSet = [bool; LOWERED_MACROS.len()];
 
@@ -302,7 +304,6 @@ struct Scope {
     glob_sources: Vec<(Vec<String>, bool, Presence, syn::Visibility)>,
     conditional: bool,
     no_implicit_prelude: bool,
-    may_shadow_assert: bool,
     may_shadow_macro: MacroSet,
     unexpanded_items: bool,
     unknown_trait_items: bool,
@@ -310,15 +311,16 @@ struct Scope {
     imports_try_from: bool,
 }
 impl Scope {
+    fn macro_unbound(&self, i: usize) -> bool {
+        let (name, raw) = LOWERED_MACROS[i];
+        !self.may_shadow_macro[i]
+            && !self.glob
+            && !self.imports.contains_key(name)
+            && !self.imports.contains_key(raw)
+    }
+
     fn standard_macros(&self, inherited: MacroSet) -> MacroSet {
-        std::array::from_fn(|i| {
-            let (name, raw) = LOWERED_MACROS[i];
-            inherited[i]
-                && !self.may_shadow_macro[i]
-                && !self.glob
-                && !self.imports.contains_key(name)
-                && !self.imports.contains_key(raw)
-        })
+        std::array::from_fn(|i| inherited[i] && self.macro_unbound(i))
     }
 
     fn import_sources(
@@ -394,7 +396,6 @@ impl Scope {
                 syn::Item::ExternCrate(item) => may_import(&item.attrs),
                 _ => false,
             };
-            scope.may_shadow_assert |= shadows("assert", "r#assert");
             for (shadow, (name, raw)) in scope.may_shadow_macro.iter_mut().zip(LOWERED_MACROS) {
                 *shadow |= shadows(name, raw);
             }
@@ -701,7 +702,7 @@ impl Catalog {
             .any(|attr| attr.path().is_ident("no_core") || attr.path().is_ident("cfg_attr"))
             && let Some(root) = modules.get_mut(&Vec::new())
         {
-            Rc::make_mut(root).may_shadow_assert = true;
+            Rc::make_mut(root).may_shadow_macro.fill(true);
         }
         let library = library.and_then(|(name, source)| {
             let root = vec![name.to_string()];
@@ -923,25 +924,26 @@ impl Frame {
             locals: vec![],
         }
     }
-    pub(super) fn standard_assert(&self) -> bool {
+    pub(super) fn standard_macro(&self, path: &syn::Path) -> bool {
         if !self.catalog.owns_crate_root || !self.source_is_active() || !self.implicit_prelude() {
             return false;
         }
-        // Textual macro definitions reach descendants; ordinary imports do
-        // not. Neither a local value nor a function named `assert` shadows it.
-        let unbound = |scope: &Rc<Scope>| {
-            !scope.may_shadow_assert
-                && !scope.glob
-                && !scope.imports.contains_key("assert")
-                && !scope.imports.contains_key("r#assert")
+        let Some(index) = LOWERED_MACROS
+            .iter()
+            .position(|(name, _)| path.is_ident(*name))
+        else {
+            return false;
         };
+        // Textual macro definitions reach descendants; ordinary imports do
+        // not. Functions and values occupy a separate namespace.
+        let unbound = |scope: &Rc<Scope>| scope.macro_unbound(index);
         self.locals.iter().all(unbound)
             && self.catalog.modules.get(&self.module).is_some_and(unbound)
             && (0..self.module.len()).all(|i| {
                 self.catalog
                     .modules
                     .get(&self.module[..i])
-                    .is_some_and(|scope| !scope.may_shadow_assert)
+                    .is_some_and(|scope| !scope.may_shadow_macro[index])
             })
     }
     pub(super) fn source_is_active(&self) -> bool {
@@ -1013,7 +1015,7 @@ impl Frame {
         }
     }
     pub(super) fn block(&self, block: &syn::Block) -> Self {
-        let mut scope = Scope::items(
+        let scope = Scope::items(
             block.stmts.iter().filter_map(|stmt| {
                 if let syn::Stmt::Item(item) = stmt {
                     Some(item)
@@ -1023,12 +1025,20 @@ impl Frame {
             }),
             None,
         );
-        scope.may_shadow_assert |= block.stmts.iter().any(|stmt| {
-            matches!(stmt, syn::Stmt::Macro(m) if !m.mac.path.is_ident("assert")
-                && attrs_presence(&m.attrs) != Presence::Inactive)
-        });
         let mut frame = self.clone();
         frame.locals.push(Rc::new(scope));
+        for stmt in &block.stmts {
+            if let syn::Stmt::Macro(m) = stmt
+                && attrs_presence(&m.attrs) != Presence::Inactive
+                && !frame.standard_macro(&m.mac.path)
+            {
+                // An unknown expansion can introduce further macro bindings.
+                Rc::make_mut(frame.locals.last_mut().unwrap())
+                    .may_shadow_macro
+                    .fill(true);
+                break;
+            }
+        }
         frame
     }
     pub(super) fn generics(&self, generics: &syn::Generics) -> Self {

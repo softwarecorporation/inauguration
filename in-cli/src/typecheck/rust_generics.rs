@@ -1988,6 +1988,33 @@ mod implicit_argument_tests {
     }
 
     #[test]
+    fn rust_macro_index_keeps_pair_inference_with_assert() {
+        check_pair_macro("assert!(n == 40)");
+    }
+
+    #[test]
+    fn rust_macro_index_keeps_pair_inference_with_assert_eq() {
+        check_pair_macro("assert_eq!(n, 40)");
+    }
+
+    fn check_pair_macro(invocation: &str) {
+        let module = source_module(&format!(
+            "use std::collections::HashMap;
+             fn choose<T>(map: &HashMap<u8, u16>, a: T, b: T) -> i64 {{ 40 }}
+             fn prepare(rows: &[(u8, u16)]) -> i64 {{
+                 let env: HashMap<_, _> = rows.iter().cloned().collect();
+                 choose(&env, 7i64, 42i64)
+             }}
+             fn main() -> i64 {{ let n = prepare(&[(1u8, 2u16)]); {invocation}; n + 2 }}"
+        ))
+        .unwrap();
+        assert_eq!(
+            collected_map(&module),
+            &Typ::Named("HashMap<u8, u16>".into())
+        );
+    }
+
+    #[test]
     fn rust_format_index_keeps_cloned_pair_inference() {
         let module = source_module(
             r#"use std::collections::HashMap;

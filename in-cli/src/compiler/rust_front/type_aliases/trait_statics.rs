@@ -1354,6 +1354,7 @@ mod tests {
             "use other::add as vec; fn helper(){vec![0];}",
             "fn helper(){use other::add as vec; {vec![0];}}",
             "macro_rules! vec { (0) => {} } mod child { fn helper(){vec![0];} }",
+            "impl Row { fn helper(&self) { macro_rules! format { () => { impl Row {} }; } format!(); } }",
         ] {
             let source = format!(
                 "struct Row;trait Make{{fn value()->i64;}}impl Make for Row{{fn value()->i64{{42}}}}macro_rules! add{{()=>{{impl Row{{}}}}}}{invocation}"

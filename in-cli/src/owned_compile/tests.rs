@@ -5649,10 +5649,53 @@ fn rust_assert_checks_unsigned_multiples_without_duplicating_effects() {
 }
 
 #[test]
+fn rust_macro_index_shadowed_calls_emit_no_prelude_operations() {
+    use crate::core_ir::{Expr, Stmt};
+    for name in ["println", "eprintln", "vec", "format"] {
+        let module = crate::compiler::rust_front::parse_rust_source(&format!(
+            "macro_rules! {name} {{ ($($t:tt)*) => {{}}; }} fn main() -> i64 {{ {name}!(\"hello\"); 42 }}"
+        )).unwrap();
+        let body = module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Function { name, body, .. } if name == "main" => Some(body.as_slice()),
+                _ => None,
+            })
+            .unwrap();
+        let Some((Stmt::Return(Some(Expr::IntLit(42))), prefix)) = body.split_last() else {
+            panic!("{name}: {body:?}");
+        };
+        assert!(
+            prefix
+                .iter()
+                .all(|stmt| matches!(stmt, Stmt::Expr(Expr::Ident(_)))),
+            "{name}: {body:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_macro_index_boundary_hidden_inherent_impl() {
+    check_rust_refusal(
+        "struct Row; trait Make { fn value() -> i64; }
+         impl Make for Row { fn value() -> i64 { 42 } }
+         impl Row { fn helper(&self) {
+             macro_rules! format { () => { impl Row { fn value() -> i64 { 7 } } }; }
+             format!();
+         } }
+         fn main() -> i64 { if Row::value() == 7 { 42 } else { 9 } }",
+        "trait associated function applicability is not fully owned by this source",
+        false,
+    );
+}
+
+#[test]
 fn rust_format_index_keeps_qualified_str_callbacks() {
-    check_rust_execution_cases(&[(
-        true,
-        r#"trait Labeled { fn label(&self) -> String { format!("x") } }
+    check_rust_execution_cases(&[(true, FORMAT_CALLBACK)]);
+}
+
+const FORMAT_CALLBACK: &str = r#"trait Labeled { fn label(&self) -> String { format!("x") } }
            trait Alt { fn trim(&self)->&str; }
            impl Alt for str { fn trim(&self)->&str { "wrong" } }
            mod chosen {
@@ -5664,8 +5707,33 @@ fn rust_format_index_keeps_qualified_str_callbacks() {
                    Some(t)=>if t=="tag" {42} else {5}, None=>7
                }
            }
-           fn main()->i64 { custom(Some("  λπ\n")) }"#,
+           fn main()->i64 { custom(Some("  λπ\n")) }"#;
+
+#[test]
+fn rust_macro_index_vec_shadow_leaves_format_independent() {
+    check_rust_execution_cases(&[(
+        true,
+        &format!("macro_rules! vec {{ () => {{}}; }} {FORMAT_CALLBACK}"),
     )]);
+}
+
+#[test]
+fn rust_macro_index_boundary_unresolved_format_imports() {
+    for imports in [
+        "mod m {} use m::*;",
+        "#[macro_use] mod defs { macro_rules! quiet { ($($t:tt)*) => {}; } }",
+    ] {
+        let source = format!("{imports} {FORMAT_CALLBACK}");
+        let module = crate::compiler::rust_front::parse_rust_source(&source).unwrap();
+        assert!(module.decls.iter().any(|decl| matches!(decl,
+            Decl::Function { name, params, .. } if name == "custom" && matches!(params.as_slice(),
+                [(_, Typ::Named(ty))] if crate::core_ir::rust_options::payload(ty).is_some()))));
+        check_rust_refusal(
+            &source,
+            "no implementation in this module provides method `map` for type `in-rust-option-",
+            false,
+        );
+    }
 }
 
 #[test]

@@ -5017,7 +5017,7 @@ fn lower_block_inner_with_types_go(
                         continue;
                     }
                     if presence == type_aliases::Presence::Active
-                        && type_aliases::current().is_some_and(|frame| frame.standard_assert())
+                        && type_aliases::current().is_some_and(|frame| frame.standard_macro(&m.mac.path))
                         && let Ok(args) = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
                             .parse2(m.mac.tokens.clone())
                         && args.len() == 1
@@ -6064,6 +6064,20 @@ fn lower_expr_with_types_inner(
             ),
             array.elems.len(),
         ),
+        syn::Expr::Macro(mac)
+            if ["vec", "println", "eprintln", "format"]
+                .iter()
+                .any(|name| mac.mac.path.is_ident(*name))
+                && !type_aliases::current()
+                    .is_some_and(|frame| frame.standard_macro(&mac.mac.path)) =>
+        {
+            Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(&format!(
+                    "unresolved standard Rust {}! macro",
+                    mac.mac.path.segments[0].ident
+                )),
+            )
+        }
         syn::Expr::Macro(mac) if mac.mac.path.is_ident("vec") => {
             syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
                 .parse2(mac.mac.tokens.clone())
