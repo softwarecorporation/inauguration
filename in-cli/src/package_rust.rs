@@ -1669,7 +1669,8 @@ mod tests {
         // GNU nm lists a symbol that a `.symver` directive gives a default
         // version under `name@@version`. The linker binds the name without
         // the version to it.
-        let counts = super::boot::symbols_of("liba.a[first.o]: hook@@V1 T 0 5\n");
+        // A symbol under an alias has no size in the listing.
+        let counts = super::boot::symbols_of("liba.a[first.o]: hook@@V1 T 0 \n");
         let names: Vec<String> = counts.keys().cloned().collect();
         assert_eq!(names, ["hook".to_owned()]);
         assert_eq!(counts["hook"], 1);
@@ -1697,7 +1698,7 @@ mod tests {
     fn the_live_references_of_a_linked_image_are_read() {
         // The relocations that a link with `--emit-relocs` keeps. A symbol of
         // the image has an address; one that nothing defines has none.
-        let listed = "\nRelocation section '.rela.text' at offset 0x26a0 contains 5 entries:\n    Offset          Info           Type           Sym. Value    Sym. Name + Addend\n0000000000401011  000f00000004 R_X86_64_PLT32     0000000000401090 bridge - 4\n0000000000401051  001200000004 R_X86_64_PLT32     0000000000000000 provider - 4\n0000000000401059  00100000000b R_X86_64_32S      0000000000000000 data_cell + 0\n\nRelocation section '.rela.eh_frame' at offset 0x2718 contains 4 entries:\n";
+        let listed = "\nRelocation section '.rela.text' at offset 0x26a0 contains 5 entries:\n    Offset          Info           Type           Sym. Value    Sym. Name + Addend\n000000401011  000f00000004 R_X86_64_PLT32     0000000000401090 bridge - 4\n000000401051  001200000004 R_X86_64_PLT32     0000000000000000 provider - 4\n000000401059  00100000000b R_X86_64_32S      0000000000000000 data_cell + 0\n\nRelocation section '.rela.eh_frame' at offset 0x2718 contains 4 entries:\n";
         let live = super::boot::live_references(listed);
         assert_eq!(live.len(), 2, "{live:?}");
         assert_eq!(

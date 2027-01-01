@@ -449,7 +449,14 @@ pub(super) fn live_references(listed: &str) -> BTreeMap<String, BTreeSet<String>
         else {
             continue;
         };
-        if offset.len() == 16 && kind.starts_with("R_X86_64_") && value == "0000000000000000" {
+        // The width of the columns differs between versions of the tool.
+        let hexadecimal =
+            |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if hexadecimal(offset)
+            && kind.starts_with("R_X86_64_")
+            && hexadecimal(value)
+            && !value.bytes().any(|byte| byte != b'0')
+        {
             live.entry(name.to_owned())
                 .or_default()
                 .insert(kind.to_owned());
@@ -484,10 +491,14 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
 pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
     let mut providers: HashMap<String, BTreeSet<String>> = HashMap::new();
     for line in listed.lines() {
-        // `archive[member]: name type value size`. A member of an archive
-        // with spaces in its path is every field before the name.
+        // `archive[member]: name type value`, with a size for most symbols.
+        // A member of an archive with spaces in its path is every field up to
+        // the one that ends in the colon.
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let [members @ .., name, kind, _, _] = fields.as_slice() else {
+        let Some(member) = fields.iter().position(|field| field.ends_with(':')) else {
+            continue;
+        };
+        let (Some(name), Some(kind)) = (fields.get(member + 1), fields.get(member + 2)) else {
             continue;
         };
         if !matches!(*kind, "T" | "W") {
@@ -497,7 +508,7 @@ pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
         providers
             .entry(plain.to_owned())
             .or_default()
-            .insert(members.join(" "));
+            .insert(fields[..=member].join(" "));
     }
     providers
         .into_iter()
