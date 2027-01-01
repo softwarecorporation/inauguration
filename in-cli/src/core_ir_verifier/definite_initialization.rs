@@ -974,9 +974,16 @@ fn expression_result(
                 && let Expr::Call { callee, args } = value
                 && let Expr::Ident(name) = callee.as_ref()
                 && mutates_place(name)
-                && let Some((root, field)) = args.first().and_then(borrowed_place)
+                && let Some((root, mut fields)) = args.first().and_then(borrowed_place)
             {
-                state.access(root, &field, true);
+                // A compound assignment to a field names its base and its
+                // field in two arguments, so the field belongs to the place.
+                if name == crate::core_ir::FIELD_MODIFY_VALUE_FIRST
+                    && let Some(Expr::StringLit(field)) = args.get(1)
+                {
+                    fields.push(field.clone());
+                }
+                state.access(root, &fields, true);
             }
         }
     }

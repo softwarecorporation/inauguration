@@ -4156,6 +4156,40 @@ fn rust_manual_copy_impls_are_read_as_copies() {
 }
 
 #[test]
+fn rust_compound_assignment_to_a_sibling_field_keeps_the_loan() {
+    let head = "struct Inner { n: i64, m: i64 } struct Outer { inner: Inner }";
+    // rustc accepts this: `o.inner.m += 5` writes a sibling of `o.inner.n`.
+    check_rust_execution_cases(&[(
+        true,
+        &format!(
+            "{head}
+             fn main() -> i64 {{
+                 let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                 let r = &mut o.inner.n;
+                 o.inner.m += 5;
+                 let y = *r;
+                 y + o.inner.m + 34
+             }}"
+        ),
+    )]);
+    // The borrowed field itself still conflicts.
+    check_rust_refusal(
+        &format!(
+            "{head}
+             fn main() -> i64 {{
+                 let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                 let r = &mut o.inner.n;
+                 o.inner.n += 5;
+                 let y = *r;
+                 y + 41
+             }}"
+        ),
+        "use of moved or uninitialized `r`",
+        false,
+    );
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
