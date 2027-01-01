@@ -965,11 +965,18 @@ fn pattern_loans(
         };
         let root_type = state.types.get(root);
         let (owned, other) = match (root_type, field, matches!(place, Expr::Index { .. })) {
-            // An element borrows the whole container.
-            (Some(container), _, true) => {
-                let element = match container {
-                    Typ::Vector(element) | Typ::Array(element) => Some((**element).clone()),
-                    Typ::Named(name) => {
+            // An element borrows the whole container. The container is the
+            // indexed place's own type, so an element of a field is found
+            // through the field chain.
+            (Some(root), _, true) => {
+                let container = place_fields(place)
+                    .iter()
+                    .fold(Some(root.clone()), |typ, field| {
+                        typ.and_then(|typ| field_type(&typ, field, facts))
+                    });
+                let element = match &container {
+                    Some(Typ::Vector(element) | Typ::Array(element)) => Some((**element).clone()),
+                    Some(Typ::Named(name)) => {
                         crate::core_ir::rust_arrays::decode(name).map(|array| array.element)
                     }
                     _ => None,

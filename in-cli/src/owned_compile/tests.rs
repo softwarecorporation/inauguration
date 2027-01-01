@@ -689,6 +689,21 @@ fn a_range_of_a_string_borrows_the_string() {
 }
 
 #[test]
+fn an_element_of_a_container_field_borrows_that_field() {
+    // An element borrows its whole container, found through the field chain.
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Outer{items:Vec<String>}
+           fn main() -> i64 { let mut o = Outer { items: vec![String::from("ab")] }; match o.items[0].as_str() { "" => 0, t => { let n = t.len() as i64; o.items.clear(); n + 40 } } }"#,
+    )]);
+    check_rust_refusals(
+        &[r#"struct Outer{items:Vec<String>}
+           fn main() -> i64 { let mut o = Outer { items: vec![String::from("ab")] }; match o.items[0].as_str() { "" => 0, t => { o.items.clear(); t.len() as i64 + 40 } } }"#],
+        &["use of moved or uninitialized `t` in `main`"],
+    );
+}
+
+#[test]
 fn an_owner_may_be_replaced_after_the_last_read_in_an_arm() {
     check_rust_execution_cases(&[(
         true,
