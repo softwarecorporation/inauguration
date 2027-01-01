@@ -669,7 +669,12 @@ impl Lower {
                 } else {
                     self.expr(arg, out);
                 }
-                if receiver != Some(index) || !is_addressable(arg) {
+                // A string literal already names static storage. Saving it as a
+                // temporary would turn a borrowed pattern into an owned String,
+                // which a borrowed parameter must refuse.
+                if (receiver != Some(index) || !is_addressable(arg))
+                    && !matches!(arg, Expr::StringLit(_))
+                {
                     let literal_vector = index == 1 && matches!(arg, Expr::ArrayLit(_));
                     *arg = self.save(arg.clone(), out);
                     if literal_vector
