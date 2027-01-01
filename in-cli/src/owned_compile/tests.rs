@@ -352,6 +352,850 @@ fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
 }
 
 #[test]
+fn invalid_source_utf8_reports_the_byte_after_a_multibyte_prefix() {
+    for name in ["bad.in", "bad.rs"] {
+        let path = temp_path(name);
+        fs::write(&path, b"// \xce\xbb\xe2\x82").unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(!report.success && !report.execution_started);
+        assert_eq!(report.reason_code.as_deref(), Some("frontend-read-failed"));
+        assert_eq!(report.reason.as_deref(), Some("byte 5: invalid UTF-8"));
+    }
+}
+
+#[test]
+fn invalid_source_utf8_identifies_rust_file_and_import() {
+    let dir = temp_path("rust-utf8");
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("main.rs");
+    let child = dir.join("child.rs");
+    fs::write(&root, "mod child; fn main(){child::run();}").unwrap();
+    fs::write(&child, b"// \xce\xbb\xff").unwrap();
+    for (path, context) in [(&child, "read"), (&root, "read Rust module")] {
+        let error = crate::compiler::rust_front::parse_rust_file(path).unwrap_err();
+        assert_eq!(
+            error,
+            format!("{context} {}: byte 5: invalid UTF-8", child.display())
+        );
+    }
+    fs::write(&child, "// λ界\npub fn run(){}").unwrap();
+    for path in [&child, &root] {
+        crate::compiler::rust_front::parse_rust_file(path).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_source_utf8_identifies_in_import() {
+    let dir = temp_path("in-utf8");
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("main.in");
+    let child = dir.join("child.in");
+    fs::write(
+        &root,
+        "import \"child.in\";\nfn main() -> Int { return answer(); }",
+    )
+    .unwrap();
+    fs::write(&child, b"// \xce\xbb\xff").unwrap();
+    let error = crate::in_lang_parse::parse_in_file(&root).unwrap_err();
+    assert_eq!(error, format!("{}: byte 5: invalid UTF-8", child.display()));
+    fs::write(&child, "// λ界\nfn answer() -> Int { return 42; }").unwrap();
+    crate::in_lang_parse::parse_in_file(&root).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
+    let path = temp_path("refusal.rs");
+    fs::write(&path, source).unwrap();
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        let out = temp_path("refusal-native");
+        let report = compile_owned(&default_request(
+            path.clone(),
+            target,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        let code = if declaration {
+            "frontend-parse-failed"
+        } else if target == CompileTarget::Jit {
+            "jit-failed"
+        } else {
+            "native-lowering-failed"
+        };
+        assert!(
+            !report.success && !report.execution_started && !out.exists(),
+            "{source}: {report:?}"
+        );
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some(code),
+            "{source}: {report:?}"
+        );
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .is_some_and(|s| s.contains(diagnostic)),
+            "{source}: {report:?}"
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rust_clone_declaration_valid_receivers_and_results() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum E{A} impl Clone for E{fn clone(self: &Self)->E{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} type Alias=E; impl Clone for E{fn clone(&self)->Alias{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} impl Clone for E{fn clone<'a>(&'a self)->Self{E::A}} fn main()->i64{42}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_clone_declaration_bool_result() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(&self)->bool{true}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_unit_result() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(&self)->(){}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_typed_mutable_receiver() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{fn clone(self: &mut Self)->Self{E::A}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_clone_declaration_missing_member() {
+    check_rust_refusal(
+        "enum E{A} impl Clone for E{} fn main(){}",
+        "standard Clone requires a clone method",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_unsafe_copy() {
+    check_rust_refusal(
+        "mod child { #[derive(Clone)] enum E{A} unsafe impl Copy for E{} } fn main(){}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_invalid_clone() {
+    check_rust_refusal(
+        "mod child { enum E{A} impl Clone for E{unsafe fn clone(&self)->Self{E::A}} } fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_declaration_imports_and_shadowing() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "mod child { trait Clone {} enum E{A} impl Clone for E{} } fn main()->i64{42}",
+        ),
+        (
+            true,
+            "mod child { trait Copy {} enum E{A} impl Copy for E{} } fn main()->i64{42}",
+        ),
+        (
+            true,
+            "mod child { #[derive(Clone)] enum E{A} impl Copy for E{} } fn main()->i64{42}",
+        ),
+    ]);
+    // Control: explicit trait aliases were already resolved before plain prelude names.
+    check_rust_refusal(
+        "mod child { use core::marker::Copy as Duplicate; #[derive(Clone)] enum E{A} unsafe impl Duplicate for E{} } fn main(){}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_unrelated_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; mod unrelated { pub mod primitive { pub struct T; } } use unrelated::primitive::T; pub fn f() { let _ = T; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_inactive_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate self as core; #[cfg(any())] use core::primitive::u8; pub fn probe() {}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_shadowed_primitive_import() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as core; mod m { mod core { pub mod primitive { pub struct T; } } use core::primitive::T; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_standard_crate() {
+    crate::compiler::rust_front::parse_rust_source(
+        "extern crate r#core; #[derive(Clone)] struct S; impl core::marker::Copy for S {}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_standard_clone_alias() {
+    check_rust_refusal(
+        "extern crate r#core as c; struct S; impl c::clone::Clone for S { fn clone(&self) -> bool { false } }",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_raw_extern() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; pub mod clone { pub trait Clone { fn clone(&self)->bool; } } struct S; impl ::r#core::clone::Clone for S { fn clone(&self)->bool { false } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_plain_extern() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as core; pub mod clone { pub trait Clone { fn clone(&self)->bool; } } struct S; impl ::core::clone::Clone for S { fn clone(&self)->bool { false } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_raw_extern_copy() {
+    crate::compiler::rust_front::parse_rust_source("extern crate self as r#core; pub mod marker { pub trait Copy {} } struct S; impl ::core::marker::Copy for S {}").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_block() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_local() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] let _ = { impl Clone for S { fn clone(&self)->Self { S } } }; }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} impl S { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_default_method() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} trait A { #[cfg(not(flag))] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_arm() {
+    crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f(){match true { #[cfg(not(flag))] true=>{impl Clone for S{fn clone(&self)->Self{S}}} _=>{} }}").unwrap();
+}
+
+#[test]
+fn rust_copy_cfg_inactive_block() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f() { #[cfg(any())] { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_method() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] impl S { #[cfg(any())] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_local() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f() { #[cfg(any())] let _ = { impl Clone for S { fn clone(&self)->Self { S } } }; }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_default_method() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] trait A { #[cfg(any())] fn f() { impl Clone for S { fn clone(&self)->Self { S } } } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_inactive_arm() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} #[cfg(not(flag))] fn f(){match true { #[cfg(any())] true=>{impl Clone for S{fn clone(&self)->Self{S}}} _=>{} }}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_unrelated_owner() {
+    check_rust_refusal(
+        "struct S; struct Other; impl Copy for S {} #[cfg(not(flag))] impl Clone for Other { fn clone(&self)->Self { Other } }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_cfg_nested_parameters() {
+    crate::compiler::rust_front::parse_rust_source("#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<((T,T),T)>{} #[derive(Clone)] struct Outer(Inner<((i64,i64),i64)>); impl Copy for Outer{} fn main(){}").unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<((T,T),T)>{} #[derive(Clone)] struct Outer(Inner<((i64,i64),u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_conditional() {
+    for source in [
+        "struct S; #[cfg(flag)] impl Clone for S{fn clone(&self)->Self{S}} #[cfg(not(flag))] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(flag)] mod a{impl Clone for crate::S{fn clone(&self)->Self{crate::S}}} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] mod a{impl Clone for super::S{fn clone(&self)->Self{super::S}}} fn main(){}",
+        "struct S; impl Copy for S{} #[cfg(not(flag))] fn f(){impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+    ] {
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    }
+}
+
+#[test]
+fn rust_copy_last_inactive() {
+    check_rust_refusal(
+        "struct S; #[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl Copy for S{} #[cfg(flag)] fn f(){#[cfg(any())] impl Clone for S{fn clone(&self)->Self{S}}} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_raw_trait() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct S; impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+    )
+    .unwrap();
+    check_rust_refusal(
+        "use core::clone::r#Clone as r#Dup; struct S; impl Dup for S{fn clone(&self)->bool{false}} fn main(){}",
+        "invalid standard Clone signature",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl core::marker::r#Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_raw_shadow() {
+    check_rust_refusal(
+        "struct S; trait r#Clone{fn clone(&self)->Self;} impl r#Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "struct S; impl Copy for S{} mod local{pub trait r#Clone{fn clone(&self)->Self;}} fn main(){use crate::local::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_last_repeated_parameter() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,i64)>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T:Copy> Copy for Inner<(T,T)>{} #[derive(Clone)] struct Outer(Inner<(i64,u8)>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_lifetime() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct Inner<T>(T); impl<'a> Clone for Inner<&'a i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_uncertain_fixed_lifetime() {
+    check_rust_refusal(
+        "struct Inner<T>(T); impl Clone for Inner<&'static i64>{fn clone(&self)->Self{loop{}}} impl Copy for Inner<&i64>{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_empty_glob() {
+    crate::compiler::rust_front::parse_rust_source(
+        "use ::std::clone::Clone; mod empty{} struct S; impl Copy for S{} fn main(){use crate::empty::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+    ).unwrap();
+    for source in [
+        "struct S; impl Copy for S{} fn main(){use core::clone::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "mod names{pub use core::clone::Clone as Dup;} struct S; impl Copy for S{} impl names::Dup for S{fn clone(&self)->Self{S}} fn main(){}",
+        "struct S; impl Copy for S{} impl std::prelude::v1::Clone for S{fn clone(&self)->Self{S}} fn main(){}",
+    ] {
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    }
+    check_rust_refusal(
+        "use ::std::clone::Clone; mod empty{} struct S; fn main(){use crate::empty::*; impl Clone for S{fn clone(&self)->bool{true}}}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_shadow_glob() {
+    check_rust_refusal(
+        "use ::std::clone::Clone; mod local{pub trait Clone{fn clone(&self)->Self;}} struct S; impl Copy for S{} fn main(){use crate::local::*; impl Clone for S{fn clone(&self)->Self{S}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_uncertain_generic_pattern() {
+    crate::compiler::rust_front::parse_rust_source(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T> Copy for Inner<&T>{} #[derive(Clone)] struct Outer(Inner<&'static i64>); impl Copy for Outer{} fn main(){}",
+    ).unwrap();
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl<T> Copy for Inner<&T>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_nearest_trait() {
+    crate::compiler::rust_front::parse_rust_source(
+        "use std::clone::Clone; enum E { A } fn main() { trait Clone {} impl Clone for E {} }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_lexical_shadow_is_not_evidence() {
+    check_rust_execution_cases(&[(
+        true,
+        "enum E{A} impl Copy for E{} fn main()->i64{use core::clone::Clone as Dup; impl Dup for E{fn clone(&self)->Self{E::A}} 42}",
+    )]);
+    check_rust_refusal(
+        "use std::clone::Clone; enum E{A} impl Copy for E{} fn main(){trait Clone{fn clone(&self)->Self;} impl Clone for E{fn clone(&self)->Self{E::A}}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_nested_module() {
+    crate::compiler::rust_front::parse_rust_source(
+        "enum E { A } impl Copy for E {} fn main() { mod nested { impl Clone for crate::E { fn clone(&self) -> Self { Self::A } } } }",
+    ).unwrap();
+}
+
+#[test]
+fn rust_copy_lexical_nested_invalid_member() {
+    check_rust_refusal(
+        "enum E{A} fn main(){mod nested{impl Clone for crate::E{fn clone(&self)->bool{true}}}}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_local_owner() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main()->i64{#[derive(Clone)] struct S; impl Copy for S{} 42}",
+    )]);
+    check_rust_refusal(
+        "fn main(){struct S; impl Copy for S{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone)] struct S; fn main(){struct S; impl Copy for S{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_lexical_applied_field() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone,Copy)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "#[derive(Clone)] struct Inner<T>(T); impl Copy for Inner<i64>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone)] struct Inner<T>(T); impl Copy for Inner<u8>{} #[derive(Clone)] struct Outer(Inner<i64>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+    check_rust_refusal(
+        "#[derive(Clone,Copy)] struct Inner<T>(T); #[derive(Clone)] struct Outer(Inner<String>); impl Copy for Outer{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_block_clone() {
+    crate::compiler::rust_front::parse_rust_source(
+        "enum E { A } impl Copy for E {} fn main() { impl Clone for E { fn clone(&self) -> Self { E::A } } }",
+    ).unwrap();
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} fn main(){trait Clone{} impl Clone for E{}}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_block_invalid_member() {
+    check_rust_execution_cases(&[(
+        true,
+        "enum E{A} fn main()->i64{#[cfg(any())] impl Clone for E{} 42}",
+    )]);
+    check_rust_refusal(
+        "enum E{A} fn main(){impl Clone for E{fn clone(&self)->bool{false}}}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_struct_clone() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] struct S; impl Copy for S{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "struct S; impl Copy for S{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_union_clone() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] union U{n:i64} impl Copy for U{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "union U{n:i64} impl Copy for U{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_struct_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] struct S(i64); impl Copy for S{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] struct S(String); impl Copy for S{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_array_element() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] enum E{A([i64;1])} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum E{A([String;1])} impl Copy for E{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_named_field() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone,Copy)] enum Inner{A} #[derive(Clone)] enum E{A(Inner)} impl Copy for E{} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "#[derive(Clone)] enum Inner{A} #[derive(Clone)] enum E{A(Inner)} impl Copy for E{} impl Copy for Inner{} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum Inner{A} #[derive(Clone)] enum E{A(Inner)} impl Copy for E{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_disabled_derive() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[cfg_attr(all(),derive(Clone))] enum E{A} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[cfg_attr(any(),derive(Clone))] enum E{A} impl Copy for E{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_scope_unrelated_attribute() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[cfg_attr(all(),allow(dead_code),derive(Clone))] enum E{A} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[cfg_attr(all(),allow(dead_code))] enum E{A} impl Copy for E{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_declaration_missing_clone() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "enum E{A} impl Copy for E{} impl Clone for E{fn clone(&self)->Self{E::A}} fn main()->i64{42}",
+        ),
+        (
+            true,
+            "enum E{A} impl Copy for E{} mod child{impl Clone for super::E{fn clone(&self)->Self{super::E::A}}} fn main()->i64{42}",
+        ),
+    ]);
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+    check_rust_refusal(
+        "enum E{A} impl Copy for E{} mod child{#[derive(Clone)] enum E{A}} fn main(){}",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_declaration_non_copy_field() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] enum E{A(i64)} impl Copy for E{} fn main()->i64{42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum E{A(String)} impl Copy for E{} fn main(){}",
+        "standard Copy requires Copy fields",
+        true,
+    );
+}
+
+#[test]
+fn rust_invalid_standard_impls_fail_without_a_copy_use() {
+    check_rust_execution_cases(&[(
+        true,
+        "#[derive(Clone)] enum Flag{On} impl Copy for Flag{} fn main()->i64{let _=Flag::On;42}",
+    )]);
+    check_rust_refusal(
+        "#[derive(Clone)] enum Flag{On} unsafe impl Copy for Flag{} fn main(){let _=Flag::On;}",
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+    check_rust_refusal(
+        "enum Flag{On} impl Clone for Flag{unsafe fn clone(&self)->Self{Flag::On}} fn main(){let _=Flag::On;}",
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        static mut TRACE: i64 = 0;
+        fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
+        fn main() -> i64 {
+            Pair { second: record(4), first: record(2) };
+            unsafe { TRACE }
+        }
+    "#,
+    )]);
+}
+
+#[test]
+fn rust_discarded_initializer_keeps_named_aggregate_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        fn main() -> i64 {
+            let kept = Pair { second: 2, first: 4 };
+            Pair { first: 7, second: 9 };
+            kept.first * 10 + kept.second
+        }
+    "#,
+    )]);
+}
+
+#[test]
+fn rust_enum_copy_refuses_unsafe_impl() {
+    check_rust_refusal(
+        r#"#[derive(Clone)] enum Flag { On }
+           unsafe impl core::marker::Copy for Flag {}
+           impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
+           fn main() -> i64 { Flag::On.read() }"#,
+        "unsafe impl of safe standard trait `Copy`",
+        true,
+    );
+}
+
+#[test]
+fn rust_enum_copy_requires_a_valid_clone_signature() {
+    for signature in ["fn clone(&'_ self)", "fn clone<'a>(&'a self)"] {
+        let source = format!(
+            "enum Flag {{ On }} impl Clone for Flag {{ {signature} -> Self {{ Flag::On }} }}
+             impl Copy for Flag {{}}
+             impl Flag {{ fn take(self) -> i64 {{ 42 }} fn read(&self) -> i64 {{ self.take() }} }}
+             fn main() -> i64 {{ Flag::On.read() }}"
+        );
+        check_rust_execution_cases(&[(true, &source)]);
+    }
+    check_rust_refusal(
+        r#"enum Flag { On }
+           impl Clone for Flag { unsafe fn clone(&self) -> Self { Flag::On } }
+           impl core::marker::Copy for Flag {}
+           impl Flag { fn take(self) -> i64 { 42 } fn read(&self) -> i64 { self.take() } }
+           fn main() -> i64 { Flag::On.read() }"#,
+        "invalid standard Clone signature",
+        true,
+    );
+}
+
+#[test]
+fn rust_nested_copy_uses_crate_and_module_extern_bindings() {
+    for (prefix, local, root, valid) in [
+        ("", "", "std", true),
+        ("#![no_std]", "", "std", false),
+        ("#![no_std] extern crate std;", "", "std", true),
+        (
+            "#![no_std] extern crate std as library;",
+            "",
+            "library",
+            true,
+        ),
+        ("#![no_std]", "extern crate std;", "std", true),
+        ("#![no_std]", "extern crate std;", "::std", false),
+    ] {
+        let source = format!(
+            "{prefix} mod child {{ {local} #[derive(Clone)] enum Flag {{ On }}
+            impl {root}::marker::Copy for Flag {{}}
+            impl Flag {{ fn take(self)->i64{{42}} fn read(&self)->i64{{self.take()}} }}
+            pub fn run()->i64{{Flag::On.read()}} }} fn main()->i64{{child::run()}}"
+        );
+        if valid {
+            check_rust_execution_cases(&[(true, &source)]);
+        } else {
+            check_rust_refusal(
+                &source,
+                "through a reference without a proven Copy implementation",
+                false,
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_enum_copy_requires_an_available_crate_under_no_std() {
+    for (prefix, root, accepted) in [
+        ("", "core", true),
+        ("extern crate std;", "std", true),
+        ("extern crate std as library;", "library", true),
+        ("extern crate std as library;", "std", false),
+        ("", "std", false),
+    ] {
+        let source = format!(
+            "#![no_std] {prefix} #[derive(Clone)] enum Flag {{ On }}
+             impl {root}::marker::Copy for Flag {{}}
+             impl Flag {{ fn take(self) -> i64 {{ 42 }} fn read(&self) -> i64 {{ self.take() }} }}
+             fn main() -> i64 {{ Flag::On.read() }}"
+        );
+        if accepted {
+            check_rust_execution_cases(&[(true, &source)]);
+        } else {
+            check_rust_refusal(
+                &source,
+                "through a reference without a proven Copy implementation",
+                false,
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_borrowed_enum_calls_copy_only_proven_values_after_receiver_lookup() {
     check_rust_execution_cases(&[
         (
@@ -517,6 +1361,14 @@ fn rust_derived_enum_clone_preserves_the_active_variant_and_requires_source_proo
             "{source}: {report:?}"
         );
     }
+
+    check_rust_execution_cases(&[(
+        true,
+        r#"mod core {} use std::fmt::Debug as Clone;
+           #[derive(::core::clone::Clone)] enum Flag { On, Off }
+           fn duplicate(x: &Flag) -> Flag { x.clone() }
+           fn main() -> i64 { match duplicate(&Flag::On) { Flag::On => 42, _ => 9 } }"#,
+    )]);
 
     for declaration in [
         "enum Flag { On, Off }",
@@ -2780,6 +3632,24 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_move_and_borrow_controls_execute_with_the_expected_value() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn take(value:String){} fn main()->i64 {let a=String::from("gone"); let b=String::from("hi"); take({a}); b.len() as i64+40}"#,
+        ),
+        (
+            true,
+            "fn relay(x:&i64)->&i64{x} fn main()->i64{let n=42i64; *relay(&n)}",
+        ),
+        (
+            true,
+            "fn add(x:i64)->i64{x+2} fn main()->i64{let n=40u8; add(n as i64)}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
@@ -3951,6 +4821,14 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn main()->i64{
+                   let mut text="old";
+                   let out=format!("{text}{}", { text="new"; "!" });
+                   if out=="new!" {42}else{0}
+               }"#,
+        ),
+        (
+            true,
             r#"const PREFIX:&str="array-copy:";
                fn operation(count:usize)->String{format!("{PREFIX}{count}")}
                fn main()->i64{
@@ -3974,6 +4852,70 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
         (
             false,
             r#"struct String{n:usize}fn main()->i64{let x=String{n:1};let s=format!("{x}");42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_format_borrows_span_the_whole_call() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    // Rust borrows each format! argument until every argument has been
+    // evaluated, so a later argument cannot move what an earlier one borrows.
+    for source in [
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let text = format!("{}{}", s, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let r = &s;
+               let text = format!("{}{}", r, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+    ] {
+        check_rust_refusal(
+            source,
+            "format! moves `s` in `main` while an earlier argument still borrows it",
+            false,
+        );
+    }
+    // Formatting borrows, so the String is still readable once the call ends,
+    // also when the call is nested inside a later argument. An owned copy made
+    // before the move is the only formatted value.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main() -> i64 {
+               let s = String::from("hi");
+               let n = 2usize;
+               let text = format!("{}{}", s, n);
+               if text == "hi2" && s == "hi" { 42 } else { 0 }
+           }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let n = 2usize;
+                   let text = format!("{}{}", format!("{}{}", s, n), take(s));
+                   if text == "hi2hi" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let owned = String::from(&s);
+                   let text = format!("{}{}", owned, take(s));
+                   if text == "hihi" { 42 } else { 0 }
+               }"#,
         ),
     ]);
 }
@@ -4884,6 +5826,413 @@ fn rust_and_then_preserves_borrowed_strip_results_for_format() {
 }
 
 #[test]
+fn rust_format_displays_buffers_from_borrowed_text() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn show(text:&str)->String{let path=PathBuf::from(text);format!("read {}",path.display())}
+               fn main()->i64{if show("dir//π")=="read dir//π"{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let p=std::path::PathBuf::from(1);let s=format!("{}",p.display());42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_pathbuf_static_results_do_not_borrow_the_argument() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::{Path, PathBuf};
+               fn fixed(_: &PathBuf) -> &'static Path { Path::new("fixed") }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let r=fixed(&p); let moved=p;
+                   if format!("{}",r.display())=="fixed" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::{Path, PathBuf};
+               fn fixed(_: &PathBuf) -> &'static Path { Path::new("fixed") }
+               fn main()->i64 {
+                   let mut p=PathBuf::from("dir"); let r=fixed(&p); p=PathBuf::from("new");
+                   if format!("{}{}",r.display(),p.display())=="fixednew" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn label(_: &PathBuf) -> &'static str { "dir" }
+               fn main()->i64 {
+                   let p=PathBuf::from("other"); let r=label(&p); let moved=p;
+                   if format!("{}",r)=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+    // Elision ties the result to the argument even if the body returns a literal.
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn label(_: &PathBuf) -> &str { "dir" }
+           fn main()->i64 {
+               let p=PathBuf::from("other"); let r=label(&p); let moved=p;
+               if format!("{}",r)=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `r`",
+        false,
+    );
+}
+
+#[test]
+fn rust_pathbuf_projections_keep_only_the_selected_loan() {
+    for binding in [
+        "let t=(&p,1i64); let r=t.0;",
+        "let t=(&p,1i64); let (r,n)=t;",
+        "let h=Holder{path:&p}; let r=h.path;",
+        "let h=Holder{path:&p}; let r=&**h.path;",
+        "let t=(&p,1i64); let r=&**t.0;",
+        "let holder=Holder{path:&p}; let h=&holder; let r=&**h.path;",
+        "let h=Holder{path:&p}; let h2=Holder{path:h.path}; let r=&**h2.path;",
+        "let t=(Holder{path:&p},1i64); let r=&**t.0.path;",
+        "let opt=Some(Holder{path:&p}); let Some(h)=opt else{return 0;}; let r=&**h.path;",
+    ] {
+        check_rust_refusal(
+            &format!(
+                r#"use std::path::PathBuf;
+                struct Holder<'a> {{ path: &'a PathBuf }}
+                fn main()->i64 {{
+                    let p=PathBuf::from("dir"); {binding} let moved=p;
+                    if format!("{{}}",r.display())=="dir" {{42}} else {{0}}
+                }}"#
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           struct Holder<'a> { path: &'a PathBuf }
+           fn main()->i64 {
+               let mut p=PathBuf::from("dir"); let holder=Holder{path:&p}; let h=&holder;
+               let r=&**h.path; p=PathBuf::from("new");
+               if format!("{}",r.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `r`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("first"); let q=PathBuf::from("second");
+               let pair=(&p,&q); let r=pair.1; let moved=p;
+               if format!("{}",r.display())=="second" {42} else {0}
+           }"#,
+    )]);
+}
+
+#[test]
+fn rust_pathbuf_projected_loans_ignore_shadowed_owner_moves() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let h=Holder{path:&p}; let r=&**h.path;
+                   {let p=PathBuf::from("b"); let moved=p;}
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let t=(&p,1i64); let r=&**t.0;
+                   {let p=PathBuf::from("b"); let moved=p;}
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_pathbuf_projection_borrows_original_owner_until_last_use() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let h=Holder{path:&p}; let r=&**h.path;
+                   let text=format!("{}",r.display()); let moved=p;
+                   if text=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let q=PathBuf::from("new");
+                   let mut h=Holder{path:&p}; let r=&**h.path; h.path=&q;
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let q=PathBuf::from("other");
+                   let t=(Holder{path:&p},Holder{path:&q}); let r=&**t.0.path; let moved=q;
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_pathbuf_let_else_preserves_payload_loan() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let opt=Some(&p);
+               let Some(r)=opt else{return 0;};let copy=r;
+               if format!("{}",copy.display())=="dir"{42}else{0}}"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let opt=Some(&p);
+               let Some(r)=opt else{return 0;};let copy=r;let moved=p;
+               if format!("{}",copy.display())=="dir"{42}else{0}}"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+}
+
+#[test]
+fn rust_pathbuf_match_preserves_both_returned_loans() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let q=PathBuf::from("alt");
+               let opt=Some(&p);let r=match opt{Some(x)=>x,None=>&q};
+               if format!("{}",r.display())=="dir"{42}else{0}}"#,
+    )]);
+    for owner in ["p", "q"] {
+        check_rust_refusal(
+            &format!(
+                r#"use std::path::PathBuf;
+               fn main()->i64{{let p=PathBuf::from("dir");let q=PathBuf::from("alt");
+                   let opt=Some(&p);let r=match opt{{Some(x)=>x,None=>&q}};let moved={owner};
+                   if format!("{{}}",r.display())=="dir"{{42}}else{{0}}}}"#
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+}
+
+#[test]
+fn rust_pathbuf_tuple_match_preserves_selected_loan() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let t=(&p,1i64);
+               let text=match t{(x,_)=>format!("{}",x.display()),_=>String::new()};
+               if text=="dir"{42}else{0}}"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let t=(&p,1i64);
+               let text=match t{(x,_)=>{let moved=p;format!("{}",x.display())},_=>String::new()};
+               if text=="dir"{42}else{0}}"#,
+        "use of moved or uninitialized `x`",
+        false,
+    );
+}
+
+#[test]
+fn rust_pathbuf_reborrow_preserves_display_and_owner() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&**r;
+               let text=format!("{}",copy.display()); let moved=p;
+               if text=="dir" {42} else {0}
+           }"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&**r; let moved=p;
+               if format!("{}",copy.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&*r;
+               let text=format!("{}",copy.display()); let moved=p;
+               if text=="dir" {42} else {0}
+           }"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&*r; let moved=p;
+               if format!("{}",copy.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+}
+
+#[test]
+fn rust_format_path_buffer_moves_but_display_only_borrows() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    for (binding, body, invalidated) in [
+        (
+            "let p",
+            r#"let r = &p; let moved = p; format!("{}", r.display())"#,
+            Some("r"),
+        ),
+        (
+            "let p",
+            r#"let moved = p; format!("{}", p.display())"#,
+            Some("p"),
+        ),
+        (
+            "let p: PathBuf",
+            r#"let moved = p; format!("{}", p.display())"#,
+            Some("p"),
+        ),
+        (
+            "let p",
+            r#"let r = &p; let copy = r; let moved = p; format!("{}", copy.display())"#,
+            Some("copy"),
+        ),
+        (
+            "let mut p",
+            r#"let r = &p; let copy = r; p = PathBuf::from("new"); format!("{}", copy.display())"#,
+            Some("copy"),
+        ),
+        (
+            "let p",
+            r#"let first = format!("{}", p.display()); format!("{}", p.display())"#,
+            None,
+        ),
+        (
+            "let owned",
+            r#"let p = &owned; let copy = p; format!("{}", p.display())"#,
+            None,
+        ),
+        (
+            "let p",
+            r#"let moved = p; format!("{}", moved.display())"#,
+            None,
+        ),
+        (
+            "let p",
+            r#"let r = &p; let first = format!("{}", r.display()); let moved = p; first"#,
+            None,
+        ),
+    ] {
+        let source = format!(
+            r#"use std::path::PathBuf;
+               fn render()->String {{
+                   {binding} = PathBuf::from("dir");
+                   {body}
+               }}
+               fn main()->i64 {{ if render() == "dir" {{ 42 }} else {{ 0 }} }}"#
+        );
+        let path = temp_path("path-buffer-move.rs");
+        let out = temp_path("path-buffer-native");
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert_eq!(
+            report.success,
+            invalidated.is_none(),
+            "{source}: {report:?}"
+        );
+        assert!(!report.execution_started);
+        if let Some(name) = invalidated {
+            assert!(!out.exists());
+            let diagnostic = format!("use of moved or uninitialized `{name}`");
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(&diagnostic)),
+                "{source}: {report:?}"
+            );
+        } else {
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(42),
+                "{source}"
+            );
+            fs::remove_file(out).unwrap();
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rust_first_propagates_borrowed_record_fields() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"struct Item { value:i64 }
+           fn read(items:&[Item])->Option<i64>{let item=items.first()?;Some(item.value)}
+           fn score(items:&[Item])->i64{match read(items){Some(n)=>n,None=>11}}
+           fn main()->i64{score(&[Item{value:31},Item{value:9}])+score(&[])}"#,
+    )]);
+}
+
+#[test]
+fn rust_pathbuf_display_resolves_after_closure_lifting() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn main()->i64{let fallback=||Path::new(".");let path=fallback();
+                   if format!("{}",path.display())=="."{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("custom")}}
+               fn main()->i64{let fallback=||Path{n:1};let path=fallback();
+                   if format!("{}",path.display())=="custom"{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("direct")}}
+               fn main()->i64{let path=Path{n:1};
+                   if format!("{}",path.display())=="direct"{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"struct Path{n:i64} fn main()->i64{let fallback=||Path{n:1};let path=fallback();
+                   let text=format!("{}",path.display());42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_displays_standard_paths_without_normalizing() {
     check_rust_execution_cases(&[
         (
@@ -5575,6 +6924,11 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
     if !super::jit::host_supports_jit() {
         return;
     }
+    check_rust_refusal(
+        "struct S{n:i64}impl S{fn read(&self,ref x:Option<i64>)->Option<i64>{let v=x?;Some(v)}}fn main(){let s=S{n:0};let v=s.read(Some(42i64));}",
+        "Option ? requires an owned Option operand and Option return",
+        false,
+    );
     for (source, expected) in [
         (
             r#"
@@ -5655,6 +7009,14 @@ fn rust_option_try_returns_none_before_effects_and_preserves_owners() {
         (
             "fn read(ref x:Option<usize>)->Option<usize>{let v=x?;Some(v)}fn main(){let v=read(Some(42usize));}",
             None,
+        ),
+        (
+            "struct S{n:i64}impl S{fn read(&self,ref x:i64)->i64{42}}fn main()->i64{S{n:0}.read(1)}",
+            Some(EvalValue::Int(42)),
+        ),
+        (
+            "struct S{n:i64}impl S{fn read(&self,ref x:i64)->i64{*x+1}}fn main()->i64{S{n:0}.read(41)}",
+            Some(EvalValue::Int(42)),
         ),
         (
             "fn read(x:Option<usize>)->Option<usize>{let ref y=x;let v=y?;Some(v)}fn main(){let v=read(Some(42usize));}",
@@ -19444,6 +20806,49 @@ int main(void) { return probe() != EXPECTED; }
         }
     }
     fs::remove_dir_all(&folder).unwrap();
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn native_cache_tracks_the_effective_package_entry() {
+    let folder = temp_path("package-entry");
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("call.in");
+    let out = folder.join("program");
+    fs::write(
+        &source,
+        "fn answer() -> Int { return 42; }\nfn main() -> Int { return 7; }\n",
+    )
+    .unwrap();
+    let build = |entry: &str, override_entry: Option<&str>, expected, cache_hit| {
+        fs::write(
+            folder.join("inauguration.package"),
+            format!("name: sample\nversion: 0.1.0\nentry: {entry}\n"),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            source.clone(),
+            CompileTarget::Native,
+            override_entry,
+            Some(out.clone()),
+        ));
+        assert!(report.success, "{report:?}");
+        assert_eq!(
+            std::process::Command::new(&out).status().unwrap().code(),
+            Some(expected),
+            "{report:?}"
+        );
+        assert_eq!(report.cache_hit, cache_hit, "{report:?}");
+    };
+    build("answer", None, 42, false);
+    build("answer", None, 42, true);
+    build("main", None, 7, false);
+    build("main", Some("answer"), 42, false);
+    build("answer", Some("answer"), 42, true);
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

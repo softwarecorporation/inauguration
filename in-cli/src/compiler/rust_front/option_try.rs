@@ -56,7 +56,7 @@ impl Carrier {
             Self::Owned(Some(payload))
         } else if let Some((success, error)) = stored_results::payloads(typ) {
             Self::StoredResult(success, error)
-        } else if let Some(item) = rust_options::slice_view(typ) {
+        } else if let Some(item) = rust_options::lookup_view(typ) {
             Self::SharedSlice(item)
         } else if let Some(reference) = rust_references::decode(name)
             && let Typ::Named(owner) = &reference.referent
@@ -1553,13 +1553,14 @@ impl Lowering<'_> {
                             });
                             carrier = payload.as_ref().map_or(Carrier::Other, Carrier::from_type);
                         } else {
-                            body.push(Stmt::Expr(Expr::Ident(
+                            // Do not pass the rejected operand on as the payload of `?`.
+                            *value = Expr::Ident(
                                 ResolutionFailure::Unsupported(
                                     "Option ? requires an owned Option operand and Option return"
                                         .into(),
                                 )
                                 .symbol(),
-                            )));
+                            );
                             carrier = Carrier::Other;
                         }
                     } else if propagates && self.check_error {
