@@ -753,6 +753,19 @@ mod tests {
     }
 
     #[test]
+    fn nim_parenthesized_discard_is_not_guessed_as_a_tail_value() {
+        // The grammar groups `discard (f())` as a call named `discard`.
+        let declarations = parse("proc f(): int = 41\nproc main(): int =\n  discard (f())\n");
+        let Decl::Function { body, .. } = &declarations[1] else {
+            panic!()
+        };
+        assert_eq!(
+            body.as_slice(),
+            [Stmt::Expr(Expr::Ident("#unsupported-nim-tail-type".into()))]
+        );
+    }
+
+    #[test]
     fn nim_discard_preserves_explicit_result_assignment() {
         let declarations = parse("proc main(): int =\n  discard 42\n  result = 7\n");
         let Decl::Function { body, .. } = &declarations[0] else {
@@ -1855,12 +1868,10 @@ mod grouping_tests {
         executes("proc main(): int =\n  discard\n    42\n", 0);
         executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
         executes("proc main(): int =\n  let x = 42\n  discard x\n", 0);
-        for expr in ["(f())", "f() + 1"] {
-            executes(
-                &format!("proc f(): int = 41\nproc main(): int =\n  discard {expr}\n"),
-                0,
-            );
-        }
+        executes(
+            "proc f(): int = 41\nproc main(): int =\n  discard f() + 1\n",
+            0,
+        );
     }
     fn executes(source: &str, expected: i64) {
         let module = crate::typecheck::normalize_module(
