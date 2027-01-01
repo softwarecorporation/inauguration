@@ -1102,6 +1102,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn roundtrip_answer_code_layout() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let code = vec![
             0x48, 0xC7, 0xC0, 0x3C, 0x00, 0x00, 0x00, 0x48, 0xC7, 0xC7, 0x2A, 0x00, 0x00, 0x00,
             0x0F, 0x05,
@@ -1110,17 +1119,22 @@ mod tests {
             code,
             entry_offset: 0,
         };
-        let path = std::path::PathBuf::from("/tmp/inauguration-elf-roundtrip");
+        let pid = std::process::id();
+        let dir = (0..100)
+            .find_map(|attempt| {
+                let path = std::env::temp_dir().join(format!("inauguration-elf-{pid}-{attempt}"));
+                match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => Some(TempDir(path)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("cannot create ELF test directory: {e}"),
+                }
+            })
+            .expect("no unused ELF test directory");
+        let path = dir.0.join("answer");
         let mut out = Vec::new();
         write_executable(&exe, &mut out);
-        std::fs::write(&path, &out).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::native_emit::write_executable_file(&path, &out).unwrap();
         let status = std::process::Command::new(&path).status().expect("run");
-        match status.code() {
-            Some(42) => {}
-            other => panic!("unexpected native exit {other:?}"),
-        }
-        let _ = std::fs::remove_file(path);
+        assert_eq!(status.code(), Some(42));
     }
 }
