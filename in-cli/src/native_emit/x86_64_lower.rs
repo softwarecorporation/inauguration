@@ -1109,55 +1109,74 @@ fn rename_calls_in_expr(expr: &mut Expr, name_map: &HashMap<String, String>) {
     }
 }
 
+fn split_type_arguments(args: &str) -> Option<Vec<&str>> {
+    let mut depth = 0;
+    let mut types = Vec::new();
+    let mut start = 0;
+    for (offset, ch) in args.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                types.push(args[start..offset].trim());
+                start = offset + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    types.push(args[start..].trim());
+    Some(types)
+}
+
+fn render_substituted_type(
+    name: &str,
+    parameters: &[String],
+    arguments: &[&str],
+    instances: &mut Vec<String>,
+) -> Option<String> {
+    if let Some(index) = parameters.iter().position(|parameter| parameter == name) {
+        let argument = arguments[index];
+        if argument.ends_with('>') {
+            instances.push(argument.to_string());
+        }
+        return Some(argument.to_string());
+    }
+    let (base, args) = name.strip_suffix('>')?.split_once('<')?;
+    let mut changed = false;
+    let mut rendered = String::new();
+    for argument in split_type_arguments(args)? {
+        if !rendered.is_empty() {
+            rendered.push_str(", ");
+        }
+        let substituted =
+            render_substituted_type(argument, parameters, arguments, instances).unwrap_or(argument);
+        changed |= substituted != argument;
+        rendered.push_str(&substituted);
+    }
+    if !changed {
+        return None;
+    }
+    let specialized = format!("{base}<{rendered}>");
+    instances.push(specialized.clone());
+    Some(specialized)
+}
+
 fn substitute_record_argument(
     typ: &Typ,
     parameters: &[String],
     arguments: &[&str],
     instances: &mut Vec<String>,
 ) -> Option<Typ> {
-    match typ {
-        Typ::Generic(parameter) => {
-            let index = parameters.iter().position(|item| item == parameter)?;
-            let argument = arguments[index];
-            if argument.ends_with('>') {
-                instances.push(argument.to_string());
-            }
-            Some(Typ::Named(argument.into()).canonical())
-        }
-        Typ::Named(name) => {
-            let (base, args) = name.strip_suffix('>')?.split_once('<')?;
-            let mut depth = 0;
-            let mut changed = false;
-            let mut rendered = String::new();
-            for argument in args.split(|ch| {
-                match ch {
-                    '<' | '(' | '[' | '{' => depth += 1,
-                    '>' | ')' | ']' | '}' => depth -= 1,
-                    _ => {}
-                }
-                ch == ',' && depth == 0
-            }) {
-                if !rendered.is_empty() {
-                    rendered.push_str(", ");
-                }
-                let argument = argument.trim();
-                let substituted = parameters
-                    .iter()
-                    .position(|parameter| parameter == argument)
-                    .map(|index| arguments[index])
-                    .unwrap_or(argument);
-                changed |= substituted != argument;
-                rendered.push_str(substituted);
-            }
-            if depth != 0 || !changed {
-                return None;
-            }
-            let specialized = format!("{base}<{rendered}>");
-            instances.push(specialized.clone());
-            Some(Typ::Named(specialized).canonical())
-        }
-        _ => None,
-    }
+    let name = match typ {
+        Typ::Generic(parameter) => parameter.as_str(),
+        Typ::Named(name) => name.as_str(),
+        _ => return None,
+    };
+    render_substituted_type(name, parameters, arguments, instances)
+        .map(|specialized| Typ::Named(specialized).canonical())
 }
 
 fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>> {
@@ -1209,17 +1228,11 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
         };
         // Nominal arguments retain Rust spelling, including nested commas
         // and whitespace between a unary minus and its integer literal.
-        let mut depth = 0;
-        let types: Vec<_> = args
-            .split(|ch| {
-                match ch {
-                    '<' | '(' | '[' | '{' => depth += 1,
-                    '>' | ')' | ']' | '}' => depth -= 1,
-                    _ => {}
-                }
-                ch == ',' && depth == 0
-            })
-            .map(str::trim)
+        let Some(arguments) = split_type_arguments(args) else {
+            continue;
+        };
+        let types: Vec<_> = arguments
+            .into_iter()
             .filter(|arg| {
                 arg.strip_prefix('-')
                     .unwrap_or(arg)
@@ -1228,7 +1241,7 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
                     .is_err()
             })
             .collect();
-        if depth != 0 || types.len() != type_params.len() {
+        if types.len() != type_params.len() {
             continue;
         }
         let mut schema = fields.clone();

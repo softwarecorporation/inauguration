@@ -1166,6 +1166,19 @@ fn rust_generic_record_returns_nested_field() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_returns_distinct_nested_parameters() {
+    check_native_record(
+        "struct Leaf<T>{v:T}
+        struct Inner<T>{leaf:Leaf<T>}
+        struct Pair<T,U>{left:T,right:Inner<U>}
+        fn make()->Pair<i64,bool>{Pair{left:30,right:Inner{leaf:Leaf{v:true}}}}
+        fn main()->i64{let p=make();p.left+(if p.right.leaf.v {12} else {0})}",
+        Ok(42),
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn rust_generic_record_returns_refuse_reference_argument() {
     check_native_record(
         "struct Pair<T>{a:T,b:T}
