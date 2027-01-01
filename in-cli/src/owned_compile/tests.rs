@@ -14615,6 +14615,7 @@ fn installed_string_adapter_rejects_only_unsupported_calls() {
             {"symbol":"demo_ready","returns":"bool","invoke":{"program":"echo","args":["true"]}},
             {"symbol":"demo_missing","returns":"int","invoke":{"program":"echo","args":["3"]}},
             {"symbol":"env-temp-dir","returns":"float","invoke":{"program":"echo","args":["1.5"]}},
+            {"symbol":"env-current-dir","params":["int"],"returns":"string","invoke":{"program":"echo","args":["1"]}},
             {"symbol":"demo_name","returns":"string","invoke":{"program":"echo","args":["-n","demo"]}}
         ]}"#,
     )
@@ -14651,11 +14652,11 @@ fn installed_string_adapter_rejects_only_unsupported_calls() {
             .any(|decl| matches!(decl, Decl::Function { name, .. } if name == "env-temp-dir")),
         "float adapter inherited the standard library signature"
     );
-    let compile = |ret: &str, call: &str| {
+    let compile = |imports: &str, ret: &str, call: &str| {
         let source = root.join("main.in");
         fs::write(
             &source,
-            format!("use npm:demo;\nfn main()->{ret}{{return {call};}}"),
+            format!("{imports}\nfn main()->{ret}{{return {call};}}"),
         )
         .unwrap();
         compile_owned(&default_request(
@@ -14665,18 +14666,26 @@ fn installed_string_adapter_rejects_only_unsupported_calls() {
             None,
         ))
     };
-    let name = compile("String", "demo_name()");
+    let name = compile("use npm:demo;", "String", "demo_name()");
     assert_eq!(
         name.eval_result,
         Some(EvalValue::Str("demo".into())),
         "{name:?}"
     );
+    fs::write(
+        root.join("helper.in"),
+        "use npm:demo;\nfn helper()->Int{return 1;}",
+    )
+    .unwrap();
     for (ret, call) in [
         ("Int", "demo_count(\"Ada\")"),
         ("Bool", "demo_ready()"),
         ("Int", "demo_missing()"),
+        ("String", "env-temp-dir()"),
+        ("String", "env_temp_dir()"),
+        ("String", "env-current-dir()"),
     ] {
-        let report = compile(ret, call);
+        let report = compile("use npm:demo;", ret, call);
         assert!(
             !report.success && !report.execution_started,
             "{call}: {report:?}"
@@ -14689,6 +14698,21 @@ fn installed_string_adapter_rejects_only_unsupported_calls() {
             "{report:?}"
         );
     }
+    let imported = compile("import \"./helper.in\";", "String", "env_temp_dir()");
+    assert!(
+        !imported.success && !imported.execution_started,
+        "{imported:?}"
+    );
+    let explicit = compile(
+        "import \"./helper.in\";\nfn env-temp-dir()->Int{return 42;}",
+        "Int",
+        "env_temp_dir()",
+    );
+    assert_eq!(
+        explicit.eval_result,
+        Some(EvalValue::Int(42)),
+        "{explicit:?}"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

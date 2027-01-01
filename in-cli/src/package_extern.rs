@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -122,19 +123,25 @@ pub fn package_import_decls_for_semantic_import(
     lock: Option<&PackageLock>,
     caller_decls: &[Decl],
 ) -> Result<Vec<Decl>, String> {
-    let mut string_adapter = false;
+    let mut adapters = AdapterImports::default();
     let mut decls = import_decls(
         import,
         package_root,
         manifest,
         lock,
         caller_decls,
-        &mut string_adapter,
+        &mut adapters,
     )?;
-    if string_adapter {
+    if adapters.needs_helpers {
         decls.extend(crate::package_runtime::string_adapter_builtins());
     }
     Ok(decls)
+}
+
+#[derive(Default)]
+pub(crate) struct AdapterImports {
+    pub needs_helpers: bool,
+    pub reserved_intrinsics: HashSet<String>,
 }
 
 // When merging files, the caller adds the helpers once for the entire graph.
@@ -144,7 +151,7 @@ pub(crate) fn import_decls(
     manifest: &PackageManifest,
     lock: Option<&PackageLock>,
     caller_decls: &[Decl],
-    string_adapter: &mut bool,
+    adapters: &mut AdapterImports,
 ) -> Result<Vec<Decl>, String> {
     let Some((dependency_key, dependency)) = resolved_dependency(import, manifest) else {
         return Ok(Vec::new());
@@ -178,6 +185,15 @@ pub(crate) fn import_decls(
         .retain(|key, _| key == &dependency_key);
     let runtimes =
         crate::package_runtime::collect_package_exports_for_manifest(package_root, &imported, lock);
+    // Bindings omit unsupported parameters; runtimes omit missing invocations.
+    // Neither omission should give a built-in the package's name.
+    adapters.reserved_intrinsics.extend(
+        runtimes
+            .keys()
+            .chain(bindings.iter().map(|binding| &binding.name))
+            .filter(|name| crate::core_ir_verifier::is_intrinsic(name))
+            .cloned(),
+    );
     let mut decls = Vec::with_capacity(bindings.len());
     for binding in &bindings {
         let Some(runtime) = runtimes.get(&binding.name) else {
@@ -195,7 +211,7 @@ pub(crate) fn import_decls(
             );
             continue;
         }
-        *string_adapter = true;
+        adapters.needs_helpers = true;
         decls.push(decl);
     }
     Ok(decls)
