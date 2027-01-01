@@ -1,19 +1,22 @@
 use super::*;
 use crate::core_ir::{Decl, Typ, UnifiedModule};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::jit::resolve_jit_entry;
 use super::util::artifact_stem;
 
 fn temp_path(name: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
-        "inauguration-owned-compile-{}-{}-{name}",
+        "inauguration-owned-compile-{}-{}-{}-{name}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ))
 }
 
@@ -1182,6 +1185,22 @@ fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
         fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
         fn main() -> i64 {
             Pair { second: record(4), first: record(2) };
+            unsafe { TRACE }
+        }
+    "#,
+    )]);
+}
+
+#[test]
+fn rust_discarded_initializer_runs_in_order_when_fields_match_declaration() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        static mut TRACE: i64 = 0;
+        fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
+        fn main() -> i64 {
+            Pair { first: record(4), second: record(2) };
             unsafe { TRACE }
         }
     "#,
