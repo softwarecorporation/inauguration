@@ -1,19 +1,22 @@
 use super::*;
 use crate::core_ir::{Decl, Typ, UnifiedModule};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::jit::resolve_jit_entry;
 use super::util::artifact_stem;
 
 fn temp_path(name: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
-        "inauguration-owned-compile-{}-{}-{name}",
+        "inauguration-owned-compile-{}-{}-{}-{name}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ))
 }
 
