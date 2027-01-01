@@ -296,12 +296,20 @@ struct Scope {
     conditional: bool,
     no_implicit_prelude: bool,
     may_shadow_assert: bool,
+    may_shadow_vec: bool,
     unexpanded_items: bool,
     unknown_trait_items: bool,
     conversion_members: HashSet<String>,
     imports_try_from: bool,
 }
 impl Scope {
+    fn vec_unbound(&self) -> bool {
+        !self.may_shadow_vec
+            && !self.glob
+            && !self.imports.contains_key("vec")
+            && !self.imports.contains_key("r#vec")
+    }
+
     fn import_sources(
         &mut self,
         tree: &syn::UseTree,
@@ -367,14 +375,16 @@ impl Scope {
                     attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
                 })
             };
-            scope.may_shadow_assert |= match item {
+            let shadows = |name: &str, raw: &str| match item {
                 syn::Item::Macro(item) => item.ident.as_ref().is_none_or(|id| {
-                    id == "assert" || id == "r#assert" || !item.mac.path.is_ident("macro_rules")
+                    id == name || id == raw || !item.mac.path.is_ident("macro_rules")
                 }),
                 syn::Item::Mod(item) => may_import(&item.attrs),
                 syn::Item::ExternCrate(item) => may_import(&item.attrs),
                 _ => false,
             };
+            scope.may_shadow_assert |= shadows("assert", "r#assert");
+            scope.may_shadow_vec |= shadows("vec", "r#vec");
             let named = match item {
                 syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
                     scope.unexpanded_items = true;
@@ -588,10 +598,10 @@ impl Catalog {
             modules: &mut HashMap<Vec<String>, Rc<Scope>>,
             conditional: bool,
             no_implicit_prelude: bool,
+            inherits_vec: bool,
             mut trait_statics: Option<&mut trait_statics::Index>,
         ) {
-            let mut scope = if let Some(index) = trait_statics.as_deref_mut() {
-                index.collect(items, &module, conditional);
+            let mut scope = if trait_statics.is_some() {
                 Scope::items(items.iter(), Some(&module))
             } else {
                 // Index the sibling's module paths and nominal receiver types.
@@ -609,6 +619,17 @@ impl Catalog {
             scope.enums = derive_macros::enum_items(items);
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
+            // Textual macro definitions reach child modules, imports do not.
+            let inherits_vec =
+                inherits_vec && !conditional && !no_implicit_prelude && !scope.may_shadow_vec;
+            if let Some(index) = trait_statics.as_deref_mut() {
+                index.collect(
+                    items,
+                    &module,
+                    conditional,
+                    inherits_vec && scope.vec_unbound(),
+                );
+            }
             modules.insert(module.clone(), Rc::new(scope));
             for source_item in items {
                 let presence = item_presence(source_item);
@@ -628,6 +649,11 @@ impl Catalog {
                                 .attrs
                                 .iter()
                                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
+                        inherits_vec
+                            && !item
+                                .attrs
+                                .iter()
+                                .any(|attr| attr.path().is_ident("cfg_attr")),
                         trait_statics.as_deref_mut(),
                     );
                 }
@@ -643,6 +669,12 @@ impl Catalog {
             file.attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
+            owns_crate_root
+                && !file.attrs.iter().any(|attr| {
+                    attr.path().is_ident("no_core")
+                        || attr.path().is_ident("no_std")
+                        || attr.path().is_ident("cfg_attr")
+                }),
             Some(&mut trait_statics),
         );
         if file
@@ -664,6 +696,7 @@ impl Catalog {
                 root,
                 &mut modules,
                 attrs_presence(&source.attrs) != Presence::Active,
+                false,
                 false,
                 None,
             );
@@ -2678,7 +2711,17 @@ fn source_constructor(path: &syn::Path) -> Option<Typ> {
     Some(source)
 }
 
-pub(super) fn standard_collection(owner: &syn::Path, constructor: &str, methods: &[&str]) -> bool {
+#[derive(Clone, Copy)]
+pub(super) enum CollectionUse {
+    CopiedPrefix,
+    ClonedPairMap,
+}
+
+pub(super) fn standard_collection(owner: &syn::Path, usage: CollectionUse) -> bool {
+    let constructor = match usage {
+        CollectionUse::CopiedPrefix => "#rust-source-signature:std:vec:Vec",
+        CollectionUse::ClonedPairMap => "#rust-source-signature:std:collections:HashMap",
+    };
     matches!(source_constructor(owner), Some(Typ::Named(name)) if name == constructor)
         && current().is_some_and(|frame| {
             frame.catalog.owns_crate_root
@@ -2686,7 +2729,7 @@ pub(super) fn standard_collection(owner: &syn::Path, constructor: &str, methods:
                 && frame
                     .catalog
                     .trait_statics
-                    .uncontested_iterator(&frame, methods)
+                    .uncontested_iterator(&frame, usage)
         })
 }
 
