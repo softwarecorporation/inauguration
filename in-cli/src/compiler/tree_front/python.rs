@@ -174,7 +174,10 @@ fn python_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
             }
             None
         })
-        .map(|t| Typ::Named(node_txt(src, t).trim().to_string()))
+        .map(|t| match node_txt(src, t).trim() {
+            "None" => Typ::Void,
+            name => Typ::Named(name.to_string()),
+        })
         .unwrap_or(Typ::Void);
     let plist = n.child_by_field_name("parameters")?;
     let mut params = simple_param_names(src, plist);
@@ -240,6 +243,13 @@ fn simple_param_names<'a>(src: &[u8], plist: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn python_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if !body.has_error()
+        && body
+            .named_children(&mut body.walk())
+            .all(|child| child.is_extra() || child.kind() == "pass_statement")
+    {
+        return vec![Stmt::Return(None)];
+    }
     ast_body(src, body, PYTHON_AST)
 }
 

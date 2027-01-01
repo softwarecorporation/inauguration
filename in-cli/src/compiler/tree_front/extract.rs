@@ -668,7 +668,7 @@ fn d_return_value(body: &str) -> Option<i32> {
     Some(product)
 }
 
-fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
+fn clojure_body<'a>(name: &str, source: &'a str) -> Option<&'a str> {
     let header = source
         .strip_prefix("(defn ")
         .or_else(|| source.strip_prefix("(defn- "))?;
@@ -688,9 +688,10 @@ fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
         }
         args = chars.as_str().trim_start();
     }
-    let body = args.strip_prefix("[]")?;
-    let value = body.strip_suffix(')')?;
-    let value = value.trim();
+    Some(args.strip_prefix("[]")?.strip_suffix(')')?.trim())
+}
+
+fn clojure_return_value(value: &str) -> Option<i64> {
     let value = value.strip_suffix('N').unwrap_or(value);
     let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
     let (digits, radix) = if let Some(hex) = digits
@@ -727,10 +728,20 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
             let body = body.strip_suffix('}')?;
             i64::from(d_return_value(body)?)
         }
-        ParserId::Clojure => clojure_return_value(name, source)?,
+        ParserId::Clojure => clojure_return_value(clojure_body(name, source)?)?,
         _ => return None,
     };
     Some(Expr::IntLit(value))
+}
+
+fn empty_definition(name: String) -> Decl {
+    Decl::Function {
+        name,
+        params: vec![],
+        ret: Typ::Void,
+        body: vec![Stmt::Return(None)],
+        type_params: vec![],
+    }
 }
 
 fn textual_fn(name: String, body_src: &str) -> Decl {
@@ -845,6 +856,16 @@ fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String>
                         body: vec![Stmt::Return(Some(value))],
                         type_params: vec![],
                     },
+                    None if d
+                        && form.split_once('{').is_some_and(|(header, body)| {
+                            header.split_whitespace().next() == Some("void") && body.trim() == "}"
+                        }) =>
+                    {
+                        empty_definition(name)
+                    }
+                    None if !d && matches!(clojure_body(&name, form), Some("" | "nil")) => {
+                        empty_definition(name)
+                    }
                     None => textual_fn(name, ""),
                 };
                 decls.push(decl);
@@ -954,7 +975,39 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
     let mut decls = Vec::new();
     for (idx, (name, start)) in headers.iter().enumerate() {
         let end = headers.get(idx + 1).map(|(_, n)| *n).unwrap_or(lines.len());
-        decls.push(textual_fn(name.clone(), &slice_lines(&lines, *start, end)));
+        let body = slice_lines(&lines, *start, end);
+        let header = lines.get(*start).copied().unwrap_or_default().trim();
+        let empty = match id {
+            ParserId::Odin | ParserId::Hare => {
+                let form = lines[*start..end].join("\n");
+                form.split_once('{').is_some_and(|(signature, rest)| {
+                    let Some((_, result)) = signature.rsplit_once(')') else {
+                        return false;
+                    };
+                    matches!(result.trim(), "" | "void =") && matches!(rest.trim(), "}" | "};")
+                })
+            }
+            ParserId::VbNet => {
+                header.to_lowercase().starts_with("sub ")
+                    && body.trim().eq_ignore_ascii_case("end sub")
+            }
+            ParserId::Fortran => {
+                let lower = header.to_lowercase();
+                let kind = lower.split_whitespace().next().unwrap_or_default();
+                let end = body.trim().to_lowercase();
+                matches!(kind, "subroutine" | "program")
+                    && (end == "end"
+                        || end == format!("end {kind}")
+                        || end == format!("end {kind} {}", name.to_lowercase()))
+            }
+            ParserId::Cobol => body.trim().eq_ignore_ascii_case("procedure division."),
+            _ => false,
+        };
+        decls.push(if empty {
+            empty_definition(name.clone())
+        } else {
+            textual_fn(name.clone(), &body)
+        });
     }
 
     if decls.is_empty() {
@@ -2516,6 +2569,22 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn textual_empty_definitions_return_without_a_value() {
+        for (id, source) in [
+            (ParserId::D, "void main() {}"),
+            (ParserId::Clojure, "(defn main [] nil)"),
+            (ParserId::Odin, "main :: proc() {}"),
+            (ParserId::Hare, "export fn main() void = {\n};"),
+            (ParserId::VbNet, "Sub main()\nEnd Sub"),
+            (ParserId::Fortran, "program main\nend program main"),
+            (ParserId::Cobol, "PROGRAM-ID. MAIN.\nPROCEDURE DIVISION."),
+        ] {
+            let module = parse_textual_polyglot_module(id, source).unwrap();
+            assert_eq!(main_body(&module), &[Stmt::Return(None)], "{id:?}");
+        }
+    }
+
+    #[test]
     fn actual_empty_definition_bodies_are_not_external_declarations() {
         for (id, source) in [
             (ParserId::Go, "package main\nfunc main() {}"),
@@ -3049,18 +3118,12 @@ class X {
     }
 
     #[test]
-    fn extract_zig_empty_main_body_stays_empty() {
-        let src = "pub fn main() void {}\n";
+    fn extract_zig_empty_definition_is_not_an_extern() {
+        let src = "extern fn external() void;\npub fn main() void {}\n";
         let m = parse_lang(try_lang_for(ParserId::Zig).unwrap(), src, extract_zig).expect("ok");
-        match m
-            .decls
-            .iter()
-            .find(|d| matches!(d, Decl::Function { name, .. } if name == "main"))
-            .expect("main")
-        {
-            Decl::Function { body, .. } => assert!(body.is_empty(), "{body:?}"),
-            _ => panic!("expected function"),
-        }
+        assert_eq!(main_body(&m), &[Stmt::Return(None)]);
+        assert!(m.decls.iter().any(|decl| matches!(decl,
+            Decl::Function { name, body, .. } if name == "external" && body.is_empty())));
     }
 
     #[test]

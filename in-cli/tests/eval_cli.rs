@@ -5,6 +5,27 @@
 
 use std::process::Command;
 
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_empty_entries_build() {
+    let mut failures = Vec::new();
+    for extension in ["v", "py", "php", "zig", "d", "clj"] {
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../apps/polyglot-sample/sample.{extension}"));
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .env_remove("IN_PARSER")
+            .args(["build", "--path"])
+            .arg(&sample)
+            .args(["--module-id", "App"])
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            failures.push(format!("{}: {output:?}", sample.display()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[cfg(all(feature = "parse-extended", target_os = "linux"))]
 mod textual_returns {
     use super::Command;
