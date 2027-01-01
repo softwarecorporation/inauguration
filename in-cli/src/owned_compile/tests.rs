@@ -3728,6 +3728,28 @@ fn rust_sibling_field_reads_keep_a_mutable_field_loan() {
 }
 
 #[test]
+fn rust_annotated_optional_borrow_keeps_the_reference_loan() {
+    // With an annotation `Some(r)` still borrows through `r`, so a later
+    // vector mutation ends it, as it does without the annotation.
+    for saved in [
+        "let saved: Option<&mut u8> = Some(r);",
+        "let mut saved: Option<&mut u8> = None; saved = Some(r);",
+    ] {
+        check_rust_refusal(
+            &format!(
+                "fn main() -> i64 {{ let mut v = vec![42u8]; let r = &mut v[0]; {saved} v.push(7); if saved.is_some() {{ 42 }} else {{ 0 }} }}"
+            ),
+            "use of moved or uninitialized `saved`",
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        "fn main() -> i64 { let mut v = vec![42u8]; let r = &mut v[0]; let saved: Option<&mut u8> = Some(r); if saved.is_some() { 42 } else { 0 } }",
+    )]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
