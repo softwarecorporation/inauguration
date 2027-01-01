@@ -165,6 +165,32 @@ pub(super) fn mark_record_results(
             proven.insert(name);
         }
     }
+    // Core reserves `Any` for unknown types. Give the proven Rust declaration
+    // an unspellable identity before constructing any Result storage shapes.
+    if proven.remove("Any") {
+        const OWNER: &str = "#rust-record-Any";
+        let associated = |name: &str| {
+            name.strip_prefix("Any::")
+                .map(|item| format!("{OWNER}::{item}"))
+        };
+        crate::core_bindings::rewrite_nominal_names(
+            decls,
+            &|name| (name == "Any").then(|| OWNER.to_owned()),
+            &associated,
+        );
+        for decl in decls.iter_mut() {
+            if let Decl::Struct { name, .. } = decl
+                && name == "Any"
+            {
+                *name = OWNER.into();
+            } else if let Decl::Function { name, .. } = decl
+                && let Some(target) = associated(name)
+            {
+                *name = target;
+            }
+        }
+        proven.insert(OWNER.into());
+    }
     for decl in decls {
         if let Decl::Function {
             name,

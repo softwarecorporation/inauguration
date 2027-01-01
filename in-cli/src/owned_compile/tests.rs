@@ -4832,6 +4832,28 @@ fn rust_direct_record_results_bind_errors_without_a_wildcard_caller() {
 }
 
 #[test]
+fn rust_direct_record_results_distinguish_any_from_unknown_types() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Any{n:i64}
+            fn plan()->Result<Any,i64>{Ok(Any{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            true,
+            "struct Any{n:i64}fn plan()->Result<Any,i64>{Ok(Any{n:42})}
+             fn main()->i64{match plan(){Ok(v)=>v.n,Err(e)=>e}}",
+        ),
+        (
+            false,
+            "struct Any{n:i64}struct Other{n:i64}fn plan()->Result<Any,i64>{Ok(Other{n:42})}
+             fn main()->i64{match plan(){Ok(v)=>v.n,Err(e)=>e}}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
     check_rust_execution_cases(&[
         (
@@ -4851,12 +4873,6 @@ fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
             false,
             "struct A{n:i64}
             fn plan()->Result<A,i64>{let v=A{n:42};Ok(&v)}
-            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
-        ),
-        (
-            false,
-            "struct Any{n:i64}
-            fn plan()->Result<Any,i64>{Ok(Any{n:42})}
             fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
         ),
         (
