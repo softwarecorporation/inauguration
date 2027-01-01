@@ -3690,6 +3690,34 @@ fn native_c_header_long_follows_the_target_abi() {
 }
 
 #[test]
+fn named_imports_reject_incompatible_c_headers_before_writing_objects() {
+    let dir = temp_path("named-header");
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.in");
+    let out = dir.join("answer.obj");
+    fs::write(&source, "use lib;\nfn answer() -> Int { return 42; }\n").unwrap();
+    fs::write(dir.join("lib.in"), "import \"./graphics.h\";\n").unwrap();
+    fs::write(dir.join("graphics.h"), "long negative(void);\n").unwrap();
+    let mut request = default_request(source, CompileTarget::Native, None, Some(out.clone()));
+    request.linkage = NativeLinkage::StaticLib;
+    request.profile = EmitProfile::Lean;
+    request.target_triple = Some("x86_64-pc-windows-msvc".into());
+
+    let report = compile_owned(&request);
+    let wrote_object = out.exists();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        !report.success && !wrote_object,
+        "wrote_object={wrote_object}: {report:?}"
+    );
+    let error = report.error.unwrap();
+    assert!(
+        error.contains("negative") && error.contains("long") && error.contains("Windows"),
+        "{error}"
+    );
+}
+
+#[test]
 fn native_executable_emits_windows_pe_exe_file() {
     let source_path = temp_path("windows-executable.in");
     let out_path = temp_path("windows-executable.exe");

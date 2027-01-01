@@ -420,11 +420,12 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             }
             Err(e) => {
                 if request.debug {
-                    eprintln!("[import] warning: {e}");
+                    eprintln!("[import] error: {e}");
                 }
                 report.reason_code = Some("import-resolution-failed".to_string());
                 report.reason = Some(e.clone());
                 report.error = Some(e);
+                return finalize_report(report, started, &cwd, &frontend_hash);
             }
         }
     }
