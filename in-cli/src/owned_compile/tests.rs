@@ -5623,6 +5623,43 @@ fn rust_split_once_preserves_both_views_and_overlapping_matches() {
 }
 
 #[test]
+fn a_split_on_a_chained_receiver_keeps_its_literal_pattern() {
+    // trim() lends a view of its receiver, so a split chained on it borrows
+    // the same text as a split on a name and its pair stays readable.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn pair(t:&str)->Option<i64>{let (a,b)=t.trim().split_once('{')?;Some(1)}
+               fn main()->i64{pair("ab{cd").unwrap_or(0)+41}"#,
+        ),
+        (
+            true,
+            r#"fn pair(t:&str)->Option<i64>{
+                   let (a,b)=t.trim().split_once('{')?;
+                   Some((a.len()*10+b.len()) as i64)
+               }
+               fn main()->i64{pair("abcd{ef").unwrap_or(0)}"#,
+        ),
+        (
+            true,
+            r#"fn pair(t:&str)->Option<i64>{
+                   let s=t.trim();
+                   let (a,b)=s.split_once('{')?;
+                   Some((a.len()*10+b.len()) as i64)
+               }
+               fn main()->i64{pair("abcd{ef").unwrap_or(0)}"#,
+        ),
+        // The String to_string() returns is dropped at the end of its
+        // statement, so the pair it lent cannot be read after it.
+        (
+            false,
+            r#"fn pair(t:&str)->Option<i64>{let (a,b)=t.to_string().split_once('{')?;Some(a.len() as i64)}
+               fn main()->i64{pair("ab{cd").unwrap_or(0)}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_replace_preserves_text_boundaries_evaluation_order_and_method_identity() {
     check_rust_execution_cases(&[
         (
