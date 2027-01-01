@@ -298,6 +298,15 @@ fn polyglot_kotlin_field_writes_never_return_stale_values() {
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_kotlin_unused_fields_do_not_block_functions() {
+    for classes in [
+        "class Node { var value: Int = 0; var next: Node? = null }",
+        "class Node { val name = \"in\" }\nclass Holder { var next: Node? = null }",
+    ] {
+        let source = format!("{classes}\nfun answer(): Int {{ return 7 }}");
+        let (ok, report) = polyglot_report("unused-class.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 7);
+    }
     for field in [
         "val name: String = \"in\"",
         "val value: Int = 1",

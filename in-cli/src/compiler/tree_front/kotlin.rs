@@ -135,11 +135,33 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     // Scope resolution has already qualified local classes. An unsupported
     // layout only blocks lowering if the file uses that class.
     collect_kinds(root, &["call_expression", "user_type"], &mut nodes);
-    let referenced: HashSet<_> = nodes
-        .drain(..)
-        .filter_map(|node| node.named_child(0))
-        .map(|name| node_txt(src, name))
-        .collect();
+    let mut dependencies = HashMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for node in nodes.drain(..) {
+        let Some(name) = node.named_child(0) else {
+            continue;
+        };
+        let name = node_txt(src, name);
+        if let Some(owner) = std::iter::successors(node.parent(), |p| p.parent())
+            .find(|p| p.kind() == "class_declaration")
+            .and_then(|class| class.child_by_field_name("name"))
+        {
+            dependencies
+                .entry(node_txt(src, owner))
+                .or_default()
+                .push(name);
+        } else {
+            pending.push(name);
+        }
+    }
+    let mut referenced = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if referenced.insert(name)
+            && let Some(children) = dependencies.remove(name)
+        {
+            pending.extend(children);
+        }
+    }
     collect_kinds(
         root,
         &["class_declaration", "function_declaration"],
