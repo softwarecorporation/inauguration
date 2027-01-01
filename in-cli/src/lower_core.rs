@@ -3230,6 +3230,63 @@ mod tests {
     }
 
     #[test]
+    fn desugar_closure_captures_field_store_paths_and_nested_receivers() {
+        let point = Typ::Named("Point".into());
+        for (source, expected) in [
+            (
+                "fn set(a: Wrapper, v: Int) -> void {
+                     let update = fn() { a.b.x = v; };
+                     update();
+                 }",
+                vec![vec![
+                    ("a".into(), Typ::Named("Wrapper".into())),
+                    ("v".into(), Typ::Int),
+                ]],
+            ),
+            (
+                "fn set(points: [Point], v: Int) -> void {
+                     let update = fn() { points[0].x = v; };
+                     update();
+                 }",
+                vec![vec![
+                    ("points".into(), Typ::Array(Box::new(point.clone()))),
+                    ("v".into(), Typ::Int),
+                ]],
+            ),
+            (
+                "fn set(point: Point) -> void {
+                     let outer = fn(v: Int) {
+                         let inner = fn() { point.x = v; };
+                         inner();
+                     };
+                     outer(42);
+                 }",
+                vec![
+                    vec![("point".into(), point.clone()), ("v".into(), Typ::Int)],
+                    vec![("point".into(), point)],
+                ],
+            ),
+        ] {
+            let mut module = crate::in_lang_parse::parse_in_source(&format!(
+                "struct Point {{ Int x }}\nstruct Wrapper {{ Point b }}\n{source}"
+            ))
+            .unwrap();
+            desugar_module(&mut module);
+            let environments: Vec<_> = module
+                .decls
+                .into_iter()
+                .filter_map(|decl| match decl {
+                    Decl::Struct { name, fields, .. } if name.ends_with("_captures") => {
+                        Some(fields)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(environments, expected, "{source}");
+        }
+    }
+
+    #[test]
     fn desugar_closure_captures_two_vars() {
         let module = UnifiedModule {
             identity: Default::default(),

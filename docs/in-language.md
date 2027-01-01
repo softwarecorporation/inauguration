@@ -562,6 +562,10 @@ fn main() -> Int {
 
 `for i in 0..8 { … }` is recognized where the front supports bounded ranges.
 
+### Closure captures
+
+The JIT rejects a call such as `let update = fn() { point.x = 42; }; update();` when `point` is an outer local record. Captures must be stable, read-only scalar snapshots, so the call never runs and the caller observes no result.
+
 ### Raw native function pointers
 
 `invoke-native(pointer)`, `invoke-native1(pointer, value)`, and `invoke-native2(pointer, first, second)` call a nonthrowing native function with zero, one, or two `Int` parameters and an `Int` result. Underscore spellings are aliases. Target and arguments are evaluated once, left to right.
