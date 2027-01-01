@@ -3735,6 +3735,39 @@ fn rust_forwarded_mutable_alias_keeps_the_record_loan() {
 }
 
 #[test]
+fn rust_sibling_field_reads_keep_a_mutable_field_loan() {
+    let head = "struct Buffer { bytes: Vec<u8>, extra: Vec<u8> }
+        fn apply(mut a: Buffer) -> i64 {
+            let first = &mut a.bytes[0];";
+    // rustc accepts: `extra` and `bytes` are disjoint fields.
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!(
+                "{head} let n = a.extra.len(); let x = *first; x as i64 + n as i64 }}
+                 fn main() -> i64 {{ apply(Buffer {{ bytes: vec![39u8], extra: vec![7u8, 7u8, 7u8] }}) }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head} a.extra = vec![1u8, 1u8]; let x = *first; x as i64 + a.extra.len() as i64 }}
+                 fn main() -> i64 {{ apply(Buffer {{ bytes: vec![40u8], extra: vec![7u8] }}) }}"
+            ),
+        ),
+    ]);
+    // The borrowed field itself stays exclusive until its last use.
+    check_rust_refusal(
+        &format!(
+            "{head} let n = a.bytes.len(); let x = *first; x as i64 + n as i64 }}
+             fn main() -> i64 {{ apply(Buffer {{ bytes: vec![42u8], extra: vec![7u8] }}) }}"
+        ),
+        "use of moved or uninitialized `first`",
+        false,
+    );
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

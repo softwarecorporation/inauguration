@@ -498,12 +498,14 @@ fn expression_result(
             read(std::slice::from_ref(name), state, owner)?;
             state.access(name, None, false);
         }
-        Expr::Field { .. }
-            if !state.flow.moved_fields.is_empty()
-                && let Some(path) = field_path(value) =>
-        {
-            read(&path, state, owner)?;
-            state.access(&path[0], None, false);
+        // Reading one field leaves the loans on its siblings alone.
+        Expr::Field { .. } if let Some((root, field)) = borrowed_place(value) => {
+            if let Some(path) = field_path(value) {
+                read(&path, state, owner)?;
+            } else {
+                read(std::slice::from_ref(&root.to_string()), state, owner)?;
+            }
+            state.access(root, field, false);
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
@@ -1054,10 +1056,9 @@ fn statement(
             Ok(join(state, &normal))
         }
         Stmt::FieldAssign { base, name, value } => {
+            // Reading the old field leaves the loans on its siblings alone.
             let mut target = None;
-            if !state.flow.moved_fields.is_empty()
-                && let Some(mut path) = field_path(base)
-            {
+            if let Some(mut path) = field_path(base) {
                 path.push(name.clone());
                 // Writing a field restores it, but its parent must still exist.
                 if state.flow.unreadable.contains(&path[0])
@@ -1069,7 +1070,7 @@ fn statement(
                 {
                     read(&path, state, owner)?;
                 }
-                state.access(&path[0], None, false);
+                state.access(&path[0], Some(&path[1]), false);
                 target = Some(path);
             } else if !expression(
                 base,
