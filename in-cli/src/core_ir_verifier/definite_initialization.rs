@@ -126,6 +126,29 @@ fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
     }
 }
 
+/// The place whose text an expression reads: a borrow, or a range of a
+/// String. An expression that reads no place borrows a temporary.
+fn text_place(expr: &Expr) -> Option<&Expr> {
+    let Expr::Call { callee, args } = expr else {
+        return Some(expr);
+    };
+    let Expr::Ident(name) = callee.as_ref() else {
+        return None;
+    };
+    if name == crate::core_ir::BORROW {
+        return match args.as_slice() {
+            [place] => Some(place),
+            _ => None,
+        };
+    }
+    match name.as_str() {
+        crate::core_ir::rust_arrays::SLICE
+        | crate::core_ir::rust_arrays::SLICE_INCLUSIVE
+        | crate::core_ir::rust_arrays::SLICE_FROM => args.first(),
+        _ => None,
+    }
+}
+
 /// The fields from a place's root to its leaf, outermost first.
 fn place_fields(expr: &Expr) -> Vec<&str> {
     let mut fields = Vec::new();
@@ -931,14 +954,8 @@ fn pattern_loans(
     if let Expr::Unary { op, expr } = scrutinee
         && op == crate::core_ir::rust_references::SHARED_VALUE
     {
-        let place = match expr.as_ref() {
-            Expr::Call { callee, args }
-                if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
-                    && let [place] = args.as_slice() =>
-            {
-                place
-            }
-            other => other,
+        let Some(place) = text_place(expr) else {
+            return Ok(Vec::new());
         };
         if matches!(place, Expr::StringLit(_)) {
             return Ok(Vec::new());
@@ -1000,15 +1017,29 @@ fn pattern_loans(
     // A reference created in this function lends the loans of its owner,
     // including an owner reached through a field. Only a reference with no
     // local owner, such as a parameter, lends nothing.
-    let Some((root, _)) = borrowed_place(scrutinee) else {
-        return Ok(Vec::new());
-    };
+    if let Some((root, _)) = borrowed_place(scrutinee) {
+        return Ok(state
+            .flow
+            .loans
+            .iter()
+            .filter(|loan| loan.holder == root)
+            .cloned()
+            .collect());
+    }
+    // A value that is itself a match, a conditional or a block result lends
+    // the loans of every binding it can evaluate to. That value has no name
+    // of its own, so a match holds these loans under its own holder.
+    let mut names = Vec::new();
+    result_bindings(scrutinee, &mut names);
     Ok(state
         .flow
         .loans
         .iter()
-        .filter(|loan| loan.holder == root)
-        .cloned()
+        .filter(|loan| names.contains(&loan.holder.as_str()))
+        .map(|loan| Loan {
+            holder: String::new(),
+            ..loan.clone()
+        })
         .collect())
 }
 
@@ -1023,9 +1054,9 @@ fn borrowed_from_temporary(scrutinee: &Expr, state: &State, facts: &ModuleFacts<
     {
         return false;
     }
-    match borrowed_place(expr) {
+    match text_place(expr).and_then(borrowed_place) {
         None => true,
-        Some((root, _)) => root.starts_with("#array-repeat-"),
+        Some((root, _)) => root.starts_with(crate::core_ir::ARRAY_REPEAT),
     }
 }
 

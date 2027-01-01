@@ -573,6 +573,36 @@ fn text_borrowed_from_a_temporary_may_be_read_inside_its_statement() {
 }
 
 #[test]
+fn a_match_result_as_scrutinee_lends_its_bindings_loans() {
+    // The inner match can evaluate to a binding that borrows `s`, so each
+    // binding of the outer match borrows `s` as well.
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main() -> i64 { let s = String::from("ab"); let v = match (match s.as_str() { "x" => "y", t => t }) { "" => "", u => u }; v.len() as i64 + 40 }"#,
+    )]);
+    check_rust_refusals(
+        &[
+            r#"fn main() -> i64 { let s = String::from("ab"); let v = match (match s.as_str() { "x" => "y", t => t }) { "" => "", u => u }; let moved = s; v.len() as i64 }"#,
+        ],
+        &["use of moved or uninitialized `v` in `main`"],
+    );
+}
+
+#[test]
+fn a_range_of_a_string_borrows_the_string() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main() -> i64 { let mut s = String::from("ab"); let v = match &s[1..] { "" => "", t => t }; v.len() as i64 + 41 }"#,
+    )]);
+    check_rust_refusals(
+        &[
+            r#"fn main() -> i64 { let mut s = String::from("ab"); let v = match &s[1..] { "" => "", t => t }; s = String::from("x"); v.len() as i64 }"#,
+        ],
+        &["use of moved or uninitialized `v` in `main`"],
+    );
+}
+
+#[test]
 fn an_owner_may_be_replaced_after_the_last_read_in_an_arm() {
     check_rust_execution_cases(&[(
         true,
