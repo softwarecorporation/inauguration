@@ -4,7 +4,10 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 IN="${IN_BIN:-$DIR/../in-cli/target/release/in}"
-BUILD_DIR="${BUILD_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/in-freestanding-check.XXXXXX")}"
+BUILD_ROOT="${BUILD_DIR:-${TMPDIR:-/tmp}}"
+mkdir -p -- "$BUILD_ROOT"
+BUILD_DIR=$(mktemp -d "$BUILD_ROOT/in-freestanding-check.XXXXXX")
+trap 'rm -rf -- "$BUILD_DIR"' EXIT
 
 PASS=0
 FAIL=0
@@ -20,8 +23,6 @@ check() {
     fi
 }
 
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
 TRAMPOLINE="$BUILD_DIR/trampoline.bin"
 python3 - "$TRAMPOLINE" <<'PY'
 import struct, sys

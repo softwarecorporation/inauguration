@@ -1,8 +1,11 @@
 import { crepusRenderer } from "@tschk/crepus-moonshine";
 import type { RenderContext, Renderer } from "@tschk/moonshine-framework";
 import { headHtml } from "./head";
+import { benchmarkHtml } from "./benchmarks";
 
 function wrapDocument(html: string): string {
+  // Crepus lowers table elements to divs. Preserve native table semantics here.
+  html = html.replace("<span>BENCHMARK_TABLE</span>", () => benchmarkHtml);
   const htmlIdx = html.indexOf("<html>");
   const headIdx = html.indexOf("<head>");
 
