@@ -8077,6 +8077,39 @@ fn rust_generic_vector_argument_reports_conflicting_element_types() {
 }
 
 #[test]
+fn rust_option_extension_reaches_the_vector_lowering_boundary() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let path = temp_path("option-extension.rs");
+    fs::write(
+        &path,
+        "fn item()->Option<i64>{Some(42i64)}
+         fn main()->i64{let mut xs=Vec::new();xs.extend(item());xs[0]}",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_file(path).unwrap();
+    if report.success {
+        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+    } else {
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some("verify-unresolved-symbol")
+        );
+        assert_eq!(
+            report.reason.as_deref(),
+            Some("unresolved function call `Vec::extend` in `main`")
+        );
+    }
+}
+
+#[test]
 fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
     check_rust_execution_cases(&[
         (true, "fn emit(n:i64,out:&mut Vec<i64>,base:i64){if n>0{emit(n-1,out,base);}out.push(base+n);}

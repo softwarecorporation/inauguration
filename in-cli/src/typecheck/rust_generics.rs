@@ -2159,7 +2159,7 @@ mod implicit_argument_tests {
         }
     }
     #[test]
-    fn option_extension_supplies_the_element_type_before_generic_slice_coercion() {
+    fn option_extension_inference_stops_at_the_generic_slice_view_boundary() {
         for (item, invalid) in [("i64", false), ("u64", true)] {
             let source = format!(
                 "fn item()->Option<{item}>{{Some(42{item})}}
@@ -2175,6 +2175,15 @@ mod implicit_argument_tests {
                 invalid,
                 "{source}: {proofs:?}"
             );
+            if !invalid {
+                assert_eq!(
+                    &proofs["main"],
+                    &ResolutionFailure::Unsupported(
+                        "generic slice coercion requires source-owned sequence views".into()
+                    ),
+                    "{source}: {proofs:?}"
+                );
+            }
         }
     }
 
