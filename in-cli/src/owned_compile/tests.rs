@@ -556,30 +556,29 @@ fn a_string_pattern_search_with_a_method_on_string_is_refused() {
 }
 
 #[test]
-fn a_text_comparison_does_not_take_the_built_in_as_str() {
+fn an_as_str_call_is_not_replaced_by_the_built_in_borrow() {
     // Boundary of method binding: a program's own as_str on String replaces
-    // the built-in borrow, but the compiler cannot bind it yet. The
-    // comparison lowered `s.as_str()` to the String itself and compared
-    // that, which gave false where rustc runs the program's method and
-    // gives 42. The comparison is refused instead, like a text match.
+    // the built-in borrow in every position. The compiler cannot bind that
+    // method yet, so each call is refused rather than resolved to the
+    // built-in borrow, which gave a different answer from rustc's.
+    let own = r#"trait Own{fn as_str(self)->&'static str;}
+           impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
+           "#;
+    let sources = [
+        format!(r#"{own}fn main()->i64{{let s=String::from("ab");if s.as_str()=="own"{{42}}else{{0}}}}"#),
+        format!(r#"{own}fn main()->i64{{let s=String::from("ab");if "own"==s.as_str(){{42}}else{{0}}}}"#),
+        format!(r#"{own}fn main()->i64{{let s=String::from("ab");let t=s.as_str();if t=="own"{{42}}else{{0}}}}"#),
+        format!(r#"{own}fn main()->i64{{let s=String::from("ab");if s.as_str().len()==3{{42}}else{{0}}}}"#),
+    ]
+    .map(String::as_str);
     check_rust_refusals(
-        &[
-            r#"trait Own{fn as_str(self)->&'static str;}
-               impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
-               fn main()->i64{let s=String::from("ab");if s.as_str()=="own"{42}else{0}}"#,
-            r#"trait Own{fn as_str(self)->&'static str;}
-               impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
-               fn main()->i64{let s=String::from("ab");if "own"==s.as_str(){42}else{0}}"#,
-        ],
-        &[
-            "a defined as_str method on a String cannot yet be called for a text comparison",
-            "a defined as_str method on a String cannot yet be called for a text comparison",
-        ],
+        &sources,
+        &["a defined as_str method on a String cannot yet be called"; 4],
     );
-    // Without such a method the comparison reads the lent text.
+    // Without such a method the built-in borrow is kept.
     check_rust_execution_cases(&[(
         true,
-        r#"fn main()->i64{let s=String::from("own");if s.as_str()=="own"{42}else{0}}"#,
+        r#"fn main()->i64{let s=String::from("own");let t=s.as_str();if t=="own" && s.as_str().len()==3{42}else{0}}"#,
     )]);
 }
 

@@ -2076,27 +2076,6 @@ impl TypeChecker {
                             values: None,
                         };
                     }
-                    // A program's own as_str on String cannot be bound yet.
-                    // Comparing the String itself would silently take the
-                    // built-in borrow, so refuse the comparison as a text
-                    // match is refused.
-                    let own_as_str = |operand: &Expr| {
-                        matches!(operand, Expr::Call { callee, args }
-                            if matches!(callee.as_ref(), Expr::Ident(name)
-                                if crate::core_ir::receiver_name(name) == Some("as_str"))
-                                && args.len() == 1)
-                    };
-                    if string_self_method(facts, "as_str") && (own_as_str(lhs) || own_as_str(rhs)) {
-                        let failure = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                            "a defined as_str method on a String cannot yet be called for a text comparison".into(),
-                        );
-                        *expr = Expr::Ident(failure.symbol());
-                        return ResolvedValue {
-                            typ: Some(failure.typ()),
-                            c_kind: None,
-                            values: None,
-                        };
-                    }
                     if !std::ptr::eq(x, lhs.as_ref()) || !std::ptr::eq(y, rhs.as_ref()) {
                         let equal = Expr::Call {
                             callee: Box::new(Expr::Ident("str-eq".into())),
@@ -2722,6 +2701,32 @@ impl TypeChecker {
             *name = crate::core_ir::type_proofs::ResolutionFailure::unsupported_symbol(
                 "Rust range indexing requires source-owned slice views",
             );
+        }
+        // A program's own as_str on String replaces the built-in borrow in
+        // every position. The compiler cannot bind that method yet, so the
+        // call is refused rather than resolved to the built-in borrow, which
+        // gave a different answer from rustc's.
+        if matches!(
+            policy,
+            ResolvePolicy::RustGenericArguments | ResolvePolicy::RustCallables { lower: false, .. }
+        ) && let Expr::Call { callee, .. } = expr
+            && let Expr::Ident(name) = callee.as_ref()
+            && crate::core_ir::receiver_name(name) == Some("as_str")
+            && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
+            && crate::core_ir::rust_references::string_owner(receiver)
+            && string_self_method(facts, "as_str")
+        {
+            *expr = Expr::Ident(
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "a defined as_str method on a String cannot yet be called".into(),
+                )
+                .symbol(),
+            );
+            return ResolvedValue {
+                typ: value_type,
+                c_kind: None,
+                values: None,
+            };
         }
         // Generic calls need the shared str proof before source types are erased.
         // A generic receiver may only become concrete after specialization.
