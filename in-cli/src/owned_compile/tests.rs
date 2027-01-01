@@ -2766,6 +2766,29 @@ fn rust_option_text_only_requires_borrows_on_live_payloads() {
 }
 
 #[test]
+fn rust_option_vector_propagation_preserves_the_element_type() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "fn bytes(has:bool)->Option<Vec<u8>>{if has{Some(vec![42u8,11])}else{None}}
+             fn first(has:bool)->Option<u8>{let v=bytes(has)?;Some(v[0])}
+             fn main()->i64{if first(false).is_some(){return 1;}
+                 match first(true){Some(n)=>n as i64,None=>2}}",
+        ),
+        (
+            false,
+            "fn first(v:Option<Vec<u16>>)->Option<u8>{let bytes=v?;Some(bytes[0])}
+             fn main()->i64{let _=first(None);42}",
+        ),
+        (
+            false,
+            "fn first(v:&Option<Vec<u8>>)->Option<u8>{let bytes=v?;Some(bytes[0])}
+             fn main()->i64{let _=first(&None);42}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_payloads_preserve_reference_depth_and_string_ownership() {
     if !super::jit::host_supports_jit() {
         return;
@@ -3084,6 +3107,41 @@ fn rust_vector_word_appends_evaluate_once_and_grow_the_callers_header() {
 #[test]
 fn rust_slice_extension_preserves_the_source_and_updates_the_owner() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn write(out:&mut Vec<u8>,name:&str){
+                   out.push(name.len() as u8);out.extend_from_slice(name.as_bytes());
+               }
+               fn main()->i64{let mut v=Vec::<u8>::with_capacity(1);
+                   write(&mut v,"π\0*");write(&mut v,"");
+                   if v.len()==6 && v[0]==4 && v[1]==207 && v[2]==128 && v[3]==0 && v[5]==0
+                       {v[4] as i64}else{1}}"#,
+        ),
+        (false, r#"fn main()->i64{let mut v=Vec::<i8>::new();let s="*";v.extend_from_slice(s.as_bytes());42}"#),
+        (false, r#"fn main()->i64{let v=Vec::<u8>::new();let s="*";v.extend_from_slice(s.as_bytes());42}"#),
+        (false, r#"fn main()->i64{let mut v=Vec::<u8>::new();let s=42usize;v.extend_from_slice(s.as_bytes());42}"#),
+        (
+            true,
+            "fn emit(v:&mut Vec<u8>,n:u8){v.extend_from_slice(&[0x0f,n,0xff]);}
+             fn main()->i64{let mut v=vec![0x66u8];emit(&mut v,42);v.extend_from_slice(&[]);
+                 if v.len()==4 && v[0]==0x66 && v[1]==15 && v[3]==255 {v[2] as i64}else{7}}",
+        ),
+        (
+            true,
+            "fn main()->i64{let mut v=Vec::<f64>::with_capacity(1);v.push(-8.25);
+                 v.extend_from_slice(&[0.5,7.0,42.75]);
+                 if v[0]==-8.25 && v[1]==0.5 && v[2]==7.0 && v[3]==42.75 {42}else{2}}",
+        ),
+        (
+            true,
+            "fn main()->i64{let mut v:Vec<u8>=vec![40];v.extend_from_slice(&[v[0],v.len() as u8]);
+                 (v[1]+v[2]+1) as i64}",
+        ),
+        (false, "fn main()->i64{let v:Vec<u8>=vec![];v.extend_from_slice(&[42]);42}"),
+        (false, "fn main()->i64{let mut v:Vec<u8>=vec![];v.extend_from_slice(&[1,42i8]);42}"),
+        (false, "fn main()->i64{let mut v:Vec<u8>=vec![];v.extend_from_slice(&[256]);42}"),
+        (false, "fn main()->i64{let mut v:Vec<u8>=vec![];v.extend_from_slice([42]);42}"),
+        (false, "fn main()->i64{let mut v=vec![42u8];let x=&v[0];v.extend_from_slice(&[1]);*x as i64}"),
         (
             true,
             "struct Emitter{bytes:Vec<u8>}
@@ -3538,6 +3596,42 @@ fn rust_checked_i64_binary_methods_guard_bounds_and_divisors() {
 }
 
 #[test]
+fn rust_option_trimmed_views_do_not_outlive_their_owner() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Config { repo_slug: Option<String> }
+               impl Config {
+                   fn text(&self) -> String {
+                       let raw = self.repo_slug.as_deref().unwrap_or("").trim();
+                       if raw.is_empty() { return "fallback".to_string(); }
+                       raw.to_string()
+                   }
+               }
+               fn main() -> i64 {
+                   let a = Config { repo_slug: Some(String::from(" π ")) };
+                   let b = Config { repo_slug: None };
+                   if a.text() == "π" && b.text() == "fallback" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"fn stale(x:&Option<String>)->&'static str{
+                   let raw=x.as_deref().unwrap_or("").trim(); if raw.is_empty(){return "";} raw
+               }
+               fn main()->i64{let _=stale(&None);42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{
+                   let raw=Some(String::from(" tmp ")).as_deref().unwrap_or("").trim();
+                   if raw.is_empty(){0}else{42}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     check_rust_execution_cases(&[
         (
@@ -3599,13 +3693,20 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
 }
 
 fn check_rust_execution_cases(cases: &[(bool, &str)]) {
-    if !super::jit::host_supports_jit() {
-        return;
-    }
+    let targets = [
+        (CompileTarget::Jit, super::jit::host_supports_jit()),
+        (
+            CompileTarget::Native,
+            crate::native_emit::lower::host_supports_native_subset(),
+        ),
+    ];
     for &(valid, source) in cases {
         let path = temp_path("execution.rs");
         fs::write(&path, source).unwrap();
-        for target in [CompileTarget::Jit, CompileTarget::Native] {
+        for (target, available) in targets {
+            if !available {
+                continue;
+            }
             let out = temp_path("execution-native");
             let report = compile_owned(&default_request(
                 path.clone(),
@@ -4546,6 +4647,314 @@ fn rust_borrowed_text_consumers_require_the_source_result_destination() {
 }
 
 #[test]
+fn rust_direct_record_results_transfer_success_and_discard_only_the_error() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Plan { dual: bool, n: i64 }
+             fn plan(h: Option<&str>) -> Result<Plan, i64> { Ok(Plan { dual: h.is_some(), n: 42 }) }
+             fn main() -> i64 { match plan(None) { Ok(v) => { let moved = v; if moved.dual { 9 } else { moved.n } }, Err(_) => 8 } }",
+        ),
+        (
+            true,
+            "struct ResolvedEmit { dual: bool }
+             fn plan(h: Option<&str>) -> Result<ResolvedEmit, String> { Ok(ResolvedEmit { dual: h.is_some() }) }
+             fn load(h: Option<String>) -> Result<i64, String> {
+                 let v = plan(h.as_deref())?;
+                 Ok(if !v.dual { 42 } else { 9 })
+             }
+             fn main() -> i64 { match load(None) { Ok(n) => n, Err(_) => 8 } }",
+        ),
+        (
+            true,
+            r#"struct ResolvedEmit { dual: bool }
+               fn plan(h: Option<&str>) -> Result<ResolvedEmit, String> { Ok(ResolvedEmit { dual: h.is_some() }) }
+               fn pass(h: Option<String>) -> Result<ResolvedEmit, String> { plan(h.as_deref()) }
+               fn rewrap(h: Option<String>) -> Result<ResolvedEmit, String> { let v = plan(h.as_deref())?; Ok(v) }
+               fn load(h: Option<String>) -> Result<i64, String> {
+                   let v = plan(h.as_deref())?;
+                   Ok(if v.dual { 12 } else { 10 })
+               }
+               fn main() -> i64 {
+                   let a = match pass(None) { Ok(v) => if !v.dual { 9 } else { 1 }, Err(_) => 2 };
+                   let b = match rewrap(Some(String::from("rp"))) { Ok(v) => if v.dual { 11 } else { 1 }, Err(_) => 3 };
+                   let c = match load(None) { Ok(n) => n, Err(_) => 4 };
+                   let d = match load(Some(String::from("rp"))) { Ok(n) => n, Err(_) => 5 };
+                   if a == 9 && b == 11 && c == 10 && d == 12 { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"struct Plan { amount: i64 }
+               fn plan(h:Option<&str>)->Result<Plan,String>{
+                   if h.is_none() { return Err(String::from("missing")); }
+                   Ok(Plan { amount: 22 })
+               }
+               fn pass(h:Option<String>)->Result<Plan,String>{plan(h.as_deref())}
+               fn load(h:Option<String>)->Result<i64,String>{let v=plan(h.as_deref())?;Ok(v.amount)}
+               fn main()->i64{
+                   let a=match pass(None){Err(_)=>10,Ok(_)=>1};
+                   let b=match load(None){Ok(_)=>2,Err(e)=>if e=="missing" {10}else{3}};
+                   match pass(Some(String::from("ok"))){Ok(v)=>a+b+v.amount,Err(_)=>4}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_direct_record_results_require_nominal_error_layout_and_move_proofs() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            "struct A{n:i64}struct B{n:i64}
+            fn plan(h:Option<&str>)->Result<A,String>{Ok(A{n:42})}
+            fn pass(h:Option<String>)->Result<B,String>{plan(h.as_deref())}
+            fn main()->i64{match pass(None){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}struct B{n:i64}
+            fn plan()->Result<A,String>{Ok(B{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan()->Result<A,i64>{let v=A{n:42};Ok(&v)}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct Any{n:i64}
+            fn plan()->Result<Any,i64>{Ok(Any{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan(h:Option<&str>)->Result<A,u8>{Ok(A{n:42})}
+            fn load(h:Option<String>)->Result<i64,i64>{let v=plan(h.as_deref())?;Ok(v.n)}
+            fn main()->i64{match load(None){Ok(v)=>v,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan(h:Option<&str>)->Result<A,i64>{Ok(A{n:42})}
+            fn pass(h:Option<String>)->Result<A,u8>{plan(h.as_deref())}
+            fn main()->i64{match pass(None){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            r#"struct A{n:i64}
+            fn plan()->Result<A,String>{if false{return Err("borrowed");}Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}"#,
+        ),
+        (
+            false,
+            r#"struct A{n:i64}
+            fn plan()->Result<A,&'static str>{Err("borrowed")}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan(h:Option<&str>)->Result<A,String>{Ok(A{n:42})}
+            fn pass(h:Option<String>)->Result<A,String>{let moved=h;plan(h.as_deref())}
+            fn main()->i64{match pass(None){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let moved=v;v.n},Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn take(v:A)->i64{v.n}
+            fn plan(h:Option<&str>)->Result<A,String>{Ok(A{n:42})}
+            fn load(h:Option<String>)->Result<i64,String>{let v=plan(h.as_deref())?;take(v);Ok(v.n)}
+            fn main()->i64{match load(None){Ok(v)=>v,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let moved=Some(v);v.n},Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Err(42)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(e)=>e}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{let r=plan();match plan(){Ok(_)=>r.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(_)=>plan().n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}async fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        // A record taken out of a field of a holder moves the holder.
+        (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h.a;h.a.n},Err(_)=>1}}",
+        ),
+        // A holder that contains a record moves with it.
+        (
+            false,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};let moved=h;h.a.n},Err(_)=>1}}",
+            ),
+            // A holder stays readable while nothing is taken out of it.
+            (
+            true,
+            "struct A{n:i64}struct H{a:A}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let h=H{a:v};h.a.n},Err(_)=>1}}",
+            ),
+            // A record two holders deep moves the binding that holds the outer one.
+            (
+            false,
+            "struct A{n:i64}struct H{a:A}struct O{h:H}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>{let o=O{h:H{a:v}};let moved=o.h;o.h.a.n},Err(_)=>1}}",
+            ),
+        (
+            false,
+            "struct A{n:&'static str}fn plan()->Result<A,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+        (
+            false,
+            "struct A{n:Result<bool,i64>}fn plan()->Result<A,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+        (
+            false,
+            "struct A<T>{n:T}fn plan()->Result<A<i64>,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+        (
+            false,
+            "struct A{n:i64}impl Drop for A{fn drop(&mut self){}}
+            fn plan()->Result<A,i64>{Ok(A{n:42})}
+            fn main()->i64{match plan(){Ok(v)=>v.n,Err(_)=>1}}",
+        ),
+        (
+            false,
+            "struct A{a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,i:i64}
+            fn plan()->Result<A,i64>{Err(1)}
+            fn main()->i64{match plan(){Ok(_)=>1,Err(_)=>42}}",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_checked_string_errors_keep_the_conversion_and_propagation_boundaries() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn next(n:u8)->Result<u8,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow".to_string())?;Ok(b)
+               }
+               fn main()->i64{match next(255){Ok(_)=>0,Err(msg)=>if msg=="overflow"{42}else{1}}}"#,
+        ),
+        (
+            false,
+            r#"fn next(n:u8)->Result<u8,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow"tag.to_string())?;Ok(b)
+               }
+               fn main()->i64{match next(255){Ok(_)=>0,Err(msg)=>if msg=="overflow"{42}else{1}}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range"tag)?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range"tag.to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|#[unknown] "range")?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            true,
+            r#"fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"too large".to_string())?;
+                   let value=b.checked_add(1).ok_or_else(||"overflow".to_string())?;
+                   Ok(value)
+               }
+               fn main()->i64{
+                   let a=match byte(39){Ok(n)=>n as i64,Err(_)=>0};
+                   let b=match byte(255){Err(msg)=>if msg=="overflow"{1}else{0},Ok(_)=>0};
+                   match byte(256){Err(msg)=>if msg=="too large"{a+b+1}else{0},Ok(_)=>3}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn signed(n:i64)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range")?;Ok(b)
+               }
+               fn main()->i64{
+                   let a=match signed(40){Ok(n)=>n as i64,Err(_)=>1};
+                   match signed(-1){Err(s)=>if s=="range"{a+2}else{0},Ok(_)=>3}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn byte(n:usize)->Result<u16,String>{
+                   let b=u8::try_from(n).map_err(|_|"range".to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(42){Ok(n)=>n as i64,Err(_)=>1}}"#,
+        ),
+        (
+            false,
+            r#"fn word()->Result<usize,u8>{Ok(42)}
+               fn byte()->Result<u8,String>{
+                   let b=u8::try_from(word()).map_err(|_|"bad".to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(){Ok(n)=>n as i64,Err(_)=>1}}"#,
+        ),
+        (
+            false,
+            r#"trait Other{fn to_string(self)->String;}
+               impl Other for &str{fn to_string(self)->String{String::new()}}
+               fn byte(n:usize)->Result<u8,String>{
+                   let b=u8::try_from(n).map_err(|_|"range".to_string())?;Ok(b)
+               }
+               fn main()->i64{match byte(256){Ok(_)=>0,Err(_)=>42}}"#,
+        ),
+        (
+            false,
+            r#"fn next(n:u64)->Result<u64,String>{
+                   let b=n.checked_add(1).ok_or_else(||"overflow".into())?;Ok(b)
+               }
+               fn main()->i64{match next(41){Ok(n)=>n as i64,Err(_)=>1}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_scalar_string_results_discard_wildcard_errors_and_validate_every_error_path() {
     check_rust_execution_cases(&[
         (
@@ -5181,6 +5590,54 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
 }
 
 #[test]
+fn rust_character_array_search_uses_one_text_receiver() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn separator(name:&str)->bool{name.contains(['/', '\\'])}
+                    fn main()->i64{
+                        let s="πa\0z";
+                        if separator("a/b") && separator("b\\c") && !separator("abc")
+                            && s.starts_with(['x','π']) && s.ends_with(['z','π'])
+                            && s.contains(['x','q','\0']) && !s.starts_with(['z','a'])
+                            && !s.ends_with(['a','π']) {42}else{1}
+                    }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                        let mut calls=0;
+                        let result={calls+=1;"abc"}.contains(['x','b']);
+                        if result && calls==1 {42}else{1}
+                    }"#,
+        ),
+        (
+            true,
+            r#"fn has_delimiter(s:String)->i64 {
+                    let found=s.contains([',',';']);
+                    if found && !s.ends_with([',',';']) && s.len()==3 {42}else{1}
+                }
+                fn main()->i64{has_delimiter(String::from("a;b"))}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let n:i64="abc".contains(['a','c']);42}"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let _="abc".contains(['a',"bc"]);42}"#,
+        ),
+        (false, r#"fn main()->i64{let _="abc".contains('a','b');42}"#),
+        (
+            false,
+            r#"trait Check{fn contains(&self,p:[char;2])->bool;}
+                    impl Check for String{fn contains(&self,p:[char;2])->bool{false}}
+                    fn main()->i64{let s="abc".to_string();if s.contains(['a','x']){42}else{7}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_borrowed_slices_preserve_lengths_and_element_values() {
     let mut sources = vec![
         "const NAMES:&[&str]=&[\"four\",\"π\"];fn main()->i64{(NAMES[0].len()*10+NAMES[1].len())as i64}",
@@ -5808,6 +6265,41 @@ fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
 #[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
+        (
+            true,
+            r##"mod methods {
+                    const PREFIX:&str="#receiver-method:";
+                    const MUTABLE:&str="#mutable-place";
+                    pub fn name(s:&str)->Option<&str>{
+                        let method=s.strip_prefix(PREFIX)?;
+                        Some(method.strip_suffix(MUTABLE).unwrap_or(method))
+                    }
+                }
+                fn main()->i64{
+                    let a=match methods::name("#receiver-method:π#mutable-place"){Some(t)=>t=="π",None=>false};
+                    let b=match methods::name("#receiver-method:calm"){Some(t)=>t=="calm",None=>false};
+                    if a && b && methods::name("ordinary").is_none(){42}else{0}
+                }"##,
+        ),
+        (
+            false,
+            r#"fn name(s:&str)->Option<&str>{Some(s)}
+               mod methods {
+                   pub fn name(s:&str)->Option<&'static str>{
+                       let rest=s.strip_prefix("a")?;
+                       Some(rest.strip_suffix("b").unwrap_or(rest))
+                   }
+               }
+               fn main()->i64{let _=methods::name("abc");42}"#,
+        ),
+        (
+            false,
+            r#"fn leak<'a>(s:&'a str,other:&str)->Option<&'a str>{
+                   let rest=s.strip_prefix("a")?;
+                   Some(rest.strip_suffix("b").unwrap_or(other))
+               }
+               fn main()->i64{let _=leak("abc","abc");42}"#,
+        ),
         (
             true,
             r#"fn parse_base(value:&str)->i64 {
@@ -8038,6 +8530,18 @@ fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
         (true, "fn put(out:&mut Vec<u8>,n:u8){out.push(n);}fn relay(x:u8,v:&mut Vec<u8>){put(v,x);}
                 fn bytes()->Vec<u8>{let mut v=Vec::with_capacity(1);relay(19,&mut v);relay(23,&mut v);v}
                 fn main()->i64{let v=bytes();(v[0]+v[1])as i64}"),
+        (true, "fn put(v:&mut Vec<u8>,n:u8){v.push(n);}
+                fn section(v:&mut Vec<u8>,id:u8,src:&[u8]){v.push(id);put(v,src.len() as u8);v.extend_from_slice(src);}
+                fn main()->i64{let mut v=Vec::<u8>::with_capacity(1);let src=[0u8,42,255];
+                    section(&mut v,7,&src);section(&mut v,9,&[]);
+                    if v.len()==7 && v[0]==7 && v[1]==3 && v[2]==0 && v[4]==255
+                       && v[5]==9 && v[6]==0 && src[1]==42 {v[3] as i64}else{1}}"),
+        (false, "fn add(v:&mut Vec<u8>,src:&[u8]){v.extend_from_slice(src);}
+                 fn main()->i64{let mut v=vec![42u8];add(&mut v,&v[..]);42}"),
+        (false, "fn add(v:&mut Vec<u8>,src:&[u8]){v.extend_from_slice(src);}
+                 fn main()->i64{let mut v=vec![42u8];add(&mut v,&[2i8]);42}"),
+        (false, "fn add(v:&mut Vec<u8>,src:&[u8]){v.extend_from_slice(src);}
+                 fn main()->i64{let mut v=vec![42u8];add(&mut v,[2u8]);42}"),
         (true, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
                 fn main()->i64{let mut v=vec![20i64];let n=fill(&mut v);v.push(n);v[0]+v[1]+v[2]}"),
         (true, "fn fill(v:&mut Vec<i64>)->i64{v.push(1);21}
@@ -9860,7 +10364,10 @@ fn substring_builtin_copies_bytes_and_checks_ranges() {
 }
 
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 fn native_vectors_construct_grow_and_preserve_fields() {
     for text in [
         "fn fill(v:&mut Vec<i64>) {let mut n=1;while n<=16 {v.push(n);n+=1;}}
@@ -9935,7 +10442,10 @@ fn native_vector_runtime_refuses_invalid_headers_and_failed_allocations() {
 }
 
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 fn native_vector_clones_preserve_independent_storage_and_returns() {
     for text in [
         "fn main()->i64{let v=vec![42];v.clone().clear();v[0]}",
@@ -19096,6 +19606,13 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
     for source in [
         "struct Row{compatible:bool,hit:bool}fn main()->i64{let rows=[Row{compatible:true,hit:false},Row{compatible:false,hit:true},Row{compatible:true,hit:true}];let n=rows.iter().filter(|m| m.compatible).count();if n as f64==2.0f64 && rows.iter().filter(|m:&&Row| m.hit&&!m.compatible).count()==1usize{42}else{7}}",
         "struct Row{compatible:bool,ms:u64,hit:bool}fn main()->i64{let rows=vec![Row{hit:true,ms:8,compatible:false},Row{compatible:true,ms:4,hit:false},Row{compatible:false,hit:false,ms:2},Row{ms:1,hit:false,compatible:true}];let n=rows.iter().filter(|m|m.compatible).count();let hits=rows.iter().filter(|m|m.hit).count();if n==2usize && hits==1usize{42}else{7}}",
+        "struct Row { valid: bool, size: u64 }
+         fn main() -> i64 {
+             let items = vec![Row { valid: false, size: 98 }, Row { valid: true, size: 40 }];
+             let n = items.iter().filter(|x| x.valid).count();
+             let total = items.len();
+             if n as f64 / total as f64 == 0.5f64 && items[n].size == 40 { 42 } else { 9 }
+         }",
         "fn main()->i64{let rows=vec![1,2];let n=rows.iter().count();if n as f64==2.0f64{42}else{7}}",
         "fn size(a:&[i64])->f32{a.iter().count() as f32}fn main()->i64{if size(&[5,3,9])==3.0f32{42}else{7}}",
         "fn main()->i64{let a=[4u8,9,2,1];((&a).iter().count()*10+a[1..3].iter().count()) as i64}",
@@ -20413,4 +20930,575 @@ fn main() -> Int { return 1; }
         assert_eq!(plain.wide_externs, linked.wide_externs);
     }
     fs::remove_dir_all(workspace).unwrap();
+}
+
+/// Link a program of a package with local crates, as `in build` does, in a
+/// folder of its own. Each crate has a package name, its source and the name
+/// of its library, or none for the name of the package. Returns the folder of
+/// the package, or the complaint of the compiler or of the linker.
+fn host_link(crates: &[(&str, &str, &str)], program: &str, name: &str) -> Result<PathBuf, String> {
+    let folder = temp_path(name);
+    let _ = fs::remove_dir_all(&folder);
+    let mut manifest = String::from("name: sample\nversion: 0.1.0\ndependencies:\n");
+    for (name, source, library) in crates {
+        fs::create_dir_all(folder.join(name).join("src")).unwrap();
+        let library = if library.is_empty() {
+            String::new()
+        } else {
+            format!("[lib]\nname = \"{library}\"\n")
+        };
+        fs::write(
+            folder.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{library}"
+            ),
+        )
+        .unwrap();
+        fs::write(folder.join(name).join("src/lib.rs"), source).unwrap();
+        manifest +=
+            &format!("  {name}:\n    kind: rust\n    version: 0.1.0\n    source: path:./{name}\n");
+    }
+    fs::write(folder.join("inauguration.package"), manifest).unwrap();
+    let source = folder.join("main.in");
+    fs::write(&source, program).unwrap();
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source)?;
+    let package = package.ok_or("the package depends on no crate of Rust")?;
+    for _ in 0..2 {
+        // A second link, as a second build does, must need nothing new.
+        let mut request =
+            default_request(source.clone(), CompileTarget::Native, Some("main"), None);
+        let lock = package.prepare(&mut request)?;
+        let report = compile_owned(&request);
+        if !report.success {
+            return Err(report.error.or(report.reason).unwrap_or_default());
+        }
+        package.link(&request, &lock, &folder.join("demo"), false, &report)?;
+    }
+    Ok(folder)
+}
+
+fn exit_code(executable: &Path) -> Option<i32> {
+    std::process::Command::new(executable)
+        .status()
+        .unwrap()
+        .code()
+}
+
+#[test]
+fn hosted_link_refuses_a_symbol_that_two_dependencies_export() {
+    let first = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 11 }\n";
+    let second = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 42 }\n";
+    let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n";
+    let error = host_link(
+        &[("first", first, ""), ("second", second, "")],
+        program,
+        "hosted-link-two-providers",
+    )
+    .expect_err("a binding cannot choose between two exports of `shared`");
+    assert!(error.contains("defines `shared` twice"), "{error}");
+}
+
+#[test]
+fn hosted_link_ignores_a_function_that_is_not_an_export() {
+    // The second crate has a function of that name with the Rust calling
+    // convention. Its symbol is mangled, so it does not export `shared`.
+    let export = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 11 }\n";
+    let mangled = "pub fn shared(x: u64) -> u64 { x + 42 }\n";
+    let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(31); }\n";
+    let folder = host_link(
+        &[("first", export, ""), ("second", mangled, "")],
+        program,
+        "hosted-link-mangled",
+    )
+    .unwrap();
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_a_binding_whose_export_has_another_arity() {
+    let export = "#[no_mangle]\npub extern \"C\" fn rust_add(x: i64, y: i64) -> i64 { x + y }\n";
+    let program =
+        "extern c fn rust_add(x: Int) -> Int;\nfn main() -> Int { return rust_add(19); }\n";
+    let error = host_link(&[("adder", export, "")], program, "hosted-link-other-arity")
+        .expect_err("a binding of one argument cannot call an export of two");
+    assert!(
+        error.contains("export `rust_add` of dependency `adder` does not match its binding"),
+        "{error}"
+    );
+}
+
+#[test]
+fn hosted_link_checks_a_crate_whose_library_has_another_name() {
+    let export = "#[no_mangle]\npub extern \"C\" fn rust_add(x: i64, y: i64) -> i64 { x + y }\n";
+    let program =
+        "extern c fn rust_add(x: Int) -> Int;\nfn main() -> Int { return rust_add(19); }\n";
+    let error = host_link(
+        &[("adder", export, "math")],
+        program,
+        "hosted-link-library-name",
+    )
+    .expect_err("a library of another name exports no less");
+    assert!(
+        error.contains("export `rust_add` of dependency `adder` does not match its binding"),
+        "{error}"
+    );
+}
+
+#[test]
+fn hosted_link_refuses_an_export_that_returns_nothing_for_an_int_result() {
+    for (export, program) in [
+        (
+            "#[no_mangle]\npub extern \"C\" fn answer(x: i64) {}\n",
+            "extern c fn answer(x: Int) -> Int;\nfn main() -> Int { return answer(1); }\n",
+        ),
+        (
+            "#[no_mangle]\npub extern \"C\" fn answer(x: i64) -> i64 { x }\n",
+            "extern c fn answer(x: Int) -> Void;\nfn main() -> Int { answer(1); return 42; }\n",
+        ),
+    ] {
+        let error = host_link(&[("first", export, "")], program, "hosted-link-result-kind")
+            .expect_err("no result is not a whole number");
+        assert!(
+            error.contains("export `answer` of dependency `first` does not match its binding"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn hosted_link_keeps_the_convention_of_each_export_it_checked() {
+    let plain = "#[no_mangle]\npub extern \"C\" fn answer(x: i64) -> i64 { x + 41 }\n";
+    let unwinding = "#[no_mangle]\npub extern \"C-unwind\" fn again(x: u64) -> u64 { x }\n";
+    let program = "extern c fn answer(x: Int) -> Int;\nextern c fn again(x: Int) -> Int;\nfn main() -> Int { return answer(again(1)); }\n";
+    let folder = host_link(
+        &[("first", plain, ""), ("second", unwinding, "")],
+        program,
+        "hosted-link-mixed",
+    )
+    .unwrap();
+    // Each bridge of the package calls its export with the convention rustc
+    // named, so that a later build compiles no Rust.
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(
+        library.contains(
+            "extern \"C\" fn in_bridge0_answer(p0: i64) -> i64 { in_call_c1(dep0::answer, InInt::new(p0)) }"
+        ),
+        "{library}"
+    );
+    assert!(
+        library.contains(
+            "extern \"C-unwind\" fn in_bridge1_again(p0: i64) -> i64 { in_call_u1(dep1::again, InInt::new(p0)) }"
+        ),
+        "{library}"
+    );
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_calls_the_export_that_rustc_checked() {
+    // A module of the crate exports `total`. The root of the crate re-exports
+    // another function of that name, whose symbol is mangled.
+    let export = "mod hidden {\n    #[no_mangle]\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 1\n    }\n}\npub use checked::total;\nmod checked {\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 41\n    }\n}\n";
+    let program = "extern c fn total(x: Int) -> Int;\nfn main() -> Int { return total(1); }\n";
+    let folder = host_link(
+        &[("first", export, "")],
+        program,
+        "hosted-link-checked-item",
+    )
+    .unwrap();
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_a_symbol_that_two_libraries_of_one_name_export() {
+    // Cargo identifies each dependency by its package, although both
+    // libraries have the name `same`.
+    let first = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 11 }\n";
+    let second = "#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 { x + 42 }\n";
+    let program = "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n";
+    let error = host_link(
+        &[("first", first, "same"), ("second", second, "same")],
+        program,
+        "hosted-link-two-library-names",
+    )
+    .expect_err("a binding cannot choose between two exports of `shared`");
+    assert!(error.contains("defines `shared` twice"), "{error}");
+}
+
+#[test]
+fn hosted_link_leaves_a_symbol_defined_only_in_a_module_unchecked() {
+    // The first build calls a bridge to an export the crate states at its
+    // root. The crate then keeps the symbol in a module only, where rustc
+    // cannot name it. The next build calls the raw symbol. That binding is
+    // not checked, which is an explicit exception.
+    let folder = temp_path("hosted-link-no-bridge-left");
+    let _ = fs::remove_dir_all(&folder);
+    let sources = folder.join("first/src");
+    fs::create_dir_all(&sources).unwrap();
+    fs::write(
+        folder.join("first/Cargo.toml"),
+        "[package]\nname = \"first\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: sample\nversion: 0.1.0\ndependencies:\n  first:\n    kind: rust\n    version: 0.1.0\n    source: path:./first\n",
+    )
+    .unwrap();
+    let source = folder.join("main.in");
+    fs::write(
+        &source,
+        "extern c fn total(x: Int) -> Int;\nfn main() -> Int { return total(1); }\n",
+    )
+    .unwrap();
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source).unwrap();
+    let package = package.unwrap();
+    let link = |request: &OwnedCompileRequest| {
+        let mut request = request.clone();
+        let lock = package.prepare(&mut request).unwrap();
+        let report = compile_owned(&request);
+        assert!(report.success, "{report:?}");
+        package
+            .link(&request, &lock, &folder.join("demo"), false, &report)
+            .unwrap();
+        report
+    };
+    let request = default_request(source, CompileTarget::Native, Some("main"), None);
+    fs::write(
+        sources.join("lib.rs"),
+        "#[no_mangle]\npub extern \"C\" fn total(x: i64) -> i64 { x + 41 }\n",
+    )
+    .unwrap();
+    // The crate states the export at its root, so the program calls a bridge.
+    link(&request);
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    // The crate keeps the symbol in a module and no longer states it at its
+    // root. The raw symbol still resolves.
+    fs::write(
+        sources.join("lib.rs"),
+        "mod hidden {\n    #[no_mangle]\n    pub extern \"C\" fn total(x: i64) -> i64 {\n        x + 41\n    }\n}\n",
+    )
+    .unwrap();
+    link(&request);
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    // No bridge leads to a symbol that no dependency states at its root.
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(!library.contains("in_bridge"), "{library}");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn hosted_link_keeps_a_bridge_apart_from_a_name_of_the_program() {
+    // The program defines a function with the name that the bridge to `total`
+    // would otherwise take. A call to `total` must still reach the crate.
+    let export = "#[no_mangle]\npub extern \"C\" fn total(x: i64) -> i64 { x + 41 }\n";
+    let program = "extern c fn total(x: Int) -> Int;\nfn in_bridge0_total(x: Int) -> Int { return 7; }\nfn main() -> Int { return total(1); }\n";
+    let folder = host_link(&[("first", export, "")], program, "hosted-link-bridge-name").unwrap();
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(!library.contains("fn in_bridge0_total("), "{library}");
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_names_the_convention_of_an_export_that_returns_nothing() {
+    // rustc reports a function that returns nothing without a result.
+    let export = "#[no_mangle]\npub extern \"C-unwind\" fn answer(x: i64) {}\n";
+    let program =
+        "extern c fn answer(x: Int) -> Void;\nfn main() -> Int { answer(1); return 42; }\n";
+    let folder = host_link(
+        &[("first", export, "")],
+        program,
+        "hosted-link-nothing-unwinding",
+    )
+    .unwrap();
+    let library = fs::read_to_string(folder.join(".build/rust/lib.rs")).unwrap();
+    assert!(
+        library.contains("extern \"C-unwind\" fn in_bridge0_answer(p0: i64) {"),
+        "{library}"
+    );
+    assert_eq!(exit_code(&folder.join("demo")), Some(42));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_an_export_that_returns_nothing_across_a_panic() {
+    // The export returns nothing with a panic allowed across it. rustc
+    // reports it without a result, which must still be seen as a mismatch.
+    let export = "#[no_mangle]\npub extern \"C-unwind\" fn answer(x: i64) {}\n";
+    let program = "extern c fn answer(x: Int) -> Int;\nfn main() -> Int { return answer(1); }\n";
+    let error = host_link(
+        &[("first", export, "")],
+        program,
+        "hosted-link-nothing-for-int",
+    )
+    .expect_err("a function that returns nothing does not match a binding with a result");
+    assert!(
+        error.contains("export `answer` of dependency `first` does not match its binding"),
+        "{error}"
+    );
+}
+
+/// A package with a local crate that depends on two versions of one package.
+fn two_versions(name: &str) -> (PathBuf, crate::package_rust::RustPackage) {
+    let folder = temp_path(name);
+    let _ = fs::remove_dir_all(&folder);
+    for (dir, version, result) in [("old", "0.1.0", 1), ("new", "0.2.0", 2)] {
+        fs::create_dir_all(folder.join(dir).join("src")).unwrap();
+        fs::write(
+            folder.join(dir).join("Cargo.toml"),
+            format!("[package]\nname = \"shared\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            folder.join(dir).join("src/lib.rs"),
+            format!("#[no_mangle]\npub extern \"C\" fn shared(x: i64) -> i64 {{ x + {result} }}\n"),
+        )
+        .unwrap();
+    }
+    for dir in ["first", "second"] {
+        let version = if dir == "first" { "old" } else { "new" };
+        fs::create_dir_all(folder.join(dir).join("src")).unwrap();
+        fs::write(
+            folder.join(dir).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies.shared]\npath = \"../{version}\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(folder.join(dir).join("src/lib.rs"), "pub fn anchor() {}\n").unwrap();
+    }
+    let source = folder.join("main.in");
+    fs::write(
+        &source,
+        "extern c fn shared(x: Int) -> Int;\nfn main() -> Int { return shared(1); }\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: sample\nversion: 0.1.0\ndependencies:\n  first:\n    kind: rust\n    version: 0.1.0\n    source: path:./first\n  second:\n    kind: rust\n    version: 0.1.0\n    source: path:./second\n",
+    )
+    .unwrap();
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source).unwrap();
+    let package = package.unwrap();
+    (folder, package)
+}
+
+#[test]
+fn hosted_link_refuses_a_symbol_that_two_versions_of_one_package_define() {
+    // Neither direct dependency states `shared` at its root. Cargo compiled
+    // two versions of the package that define it, and the linker would
+    // choose between them.
+    let (folder, package) = two_versions("hosted-link-two-versions");
+    let mut request = default_request(
+        folder.join("main.in"),
+        CompileTarget::Native,
+        Some("main"),
+        None,
+    );
+    let lock = package.prepare(&mut request).unwrap();
+    let report = compile_owned(&request);
+    assert!(report.success, "{report:?}");
+    let error = package
+        .link(&request, &lock, &folder.join("demo"), false, &report)
+        .expect_err("a binding cannot choose between two versions of one package");
+    // The message carries the identifier of each package as Cargo writes it,
+    // which holds the folder and the version of a package of a path.
+    assert!(
+        error.contains("`shared` is defined by")
+            && error.contains("/old#")
+            && error.contains("0.1.0")
+            && error.contains("/new#")
+            && error.contains("0.2.0"),
+        "{error}"
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn hosted_link_refuses_a_declaration_that_mismatches_a_packed_wrapper() {
+    // The package generates `in_bytes_adder_answer` with two parameters.
+    let folder = temp_path("hosted-link-wrapper-arity");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("adder/src")).unwrap();
+    fs::write(
+        folder.join("adder/Cargo.toml"),
+        "[package]\nname = \"adder\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("adder/src/lib.rs"),
+        "pub fn answer(bytes: &[u8]) -> u32 { if bytes == [0xF7] { 14 } else { 42 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: sample\nversion: 0.1.0\ndependencies:\n  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n    build:\n      bytes-u32: answer\n",
+    )
+    .unwrap();
+    let source = folder.join("main.in");
+    fs::write(
+        &source,
+        "extern c fn in_bytes_adder_answer(word: Int) -> Int;\nfn main() -> Int { return in_bytes_adder_answer(1); }\n",
+    )
+    .unwrap();
+    let (_, package) = crate::package_rust::RustPackage::resolve(&source).unwrap();
+    let package = package.unwrap();
+    let mut request = default_request(source, CompileTarget::Native, Some("main"), None);
+    let lock = package.prepare(&mut request).unwrap();
+    let report = compile_owned(&request);
+    assert!(report.success, "{report:?}");
+    let error = package
+        .link(&request, &lock, &folder.join("demo"), false, &report)
+        .expect_err("a wrapper of the package is called with the parameters it has");
+    assert!(
+        error.contains("binding `in_bytes_adder_answer` does not match the wrapper"),
+        "{error}"
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// True when rustc has the standard library of the freestanding target, so
+/// that a crate can be built for it on this machine. The directory that rustc
+/// names already ends in `lib`; it must hold the library of `core`.
+///
+/// The machine of a developer may lack the target, and a test that needs it
+/// then does nothing. A runner of continuous integration installs the target,
+/// and the test fails there when it is missing, so that the runner cannot
+/// pass a test that did not run.
+fn freestanding_target_is_installed() -> bool {
+    let output = std::process::Command::new("rustc")
+        .args([
+            "--target",
+            "x86_64-unknown-none",
+            "--print",
+            "target-libdir",
+        ])
+        .output();
+    let installed = match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8(output.stdout).ok().is_some_and(|dir| {
+                std::fs::read_dir(dir.trim_end()).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        name.starts_with("libcore-") && name.ends_with(".rlib")
+                    })
+                })
+            })
+        }
+        _ => false,
+    };
+    if !installed && std::env::var_os("CI").is_some() {
+        panic!(
+            "rustc has no standard library for x86_64-unknown-none; a runner of continuous \
+             integration installs it with `rustup target add x86_64-unknown-none`"
+        );
+    }
+    installed
+}
+
+#[test]
+fn sci_package_calls_keep_the_calls_of_their_loader() {
+    if !freestanding_target_is_installed() {
+        return;
+    }
+    let folder = temp_path("sci-package-loader-calls");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("adder/src")).unwrap();
+    fs::write(
+        folder.join("adder/Cargo.toml"),
+        "[package]\nname = \"adder\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("adder/src/lib.rs"),
+        "#![no_std]\n#[no_mangle]\npub extern \"C\" fn rust_add(x: i64, y: i64) -> i64 { x + y }\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("inauguration.package"),
+        "name: kernel\nversion: 0.1.0\ndependencies:\n  adder:\n    kind: rust\n    version: 0.1.0\n    source: path:./adder\n",
+    )
+    .unwrap();
+    let source = folder.join("library.inx");
+    fs::write(
+        &source,
+        "extern c fn rust_add(x: Int, y: Int) -> Int;\nextern c fn host_hook(x: Int) -> Int;\nrust { fn add(x: i64, y: i64) -> i64 { rust_add(x, y) } }\nfn lib-entry(x: Int) -> Int { return add(x, host_hook(1)); }\n",
+    )
+    .unwrap();
+    let mut request = default_request(source, CompileTarget::Native, Some("lib-entry"), None);
+    request.emit = Some(OwnedEmit::Sci { base: 0x100fc0 });
+    request.target_triple = Some("x86_64-unknown-none".to_string());
+    let out = folder.join("library.sci");
+    request.out = Some(out.clone());
+    let report = compile_owned(&request);
+    assert!(report.success, "{report:?}");
+    let image = fs::read(&out).unwrap();
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    // An SCI image exports every function that its program defines, and a
+    // function of a Rust region is one of them.
+    // The order of the exports is no part of the image's contract.
+    let mut names = sci_names(&image, exports, exported);
+    names.sort();
+    assert_eq!(names, ["add".to_owned(), "lib-entry".to_owned()]);
+    // The export of the archive is linked. The call that only the loader
+    // can supply stays a call placeholder in the text and is the only
+    // import of the image.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["host_hook".to_owned()]
+    );
+    let site = sci_sites(&image, imports, imported)[0] as usize;
+    assert_eq!(image[64 + site], 0xE8);
+    assert_eq!(&image[65 + site..69 + site], [0; 4]);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
+/// its version, its entry, its size, the number of its exports, the place of
+/// its table of exports, the number of its imports and the place of its table
+/// of imports.
+fn parse_sci_header(image: &[u8]) -> [u64; 8] {
+    let field = |at: usize| {
+        u64::from_le_bytes(
+            image[at..at + 8]
+                .try_into()
+                .expect("a field of the SCI header"),
+        )
+    };
+    assert_eq!(field(0), 0x5343490000000002, "the magic of an SCI v2 image");
+    [
+        field(0),
+        field(8),
+        field(16),
+        field(24),
+        field(32),
+        field(40),
+        field(48),
+        field(56),
+    ]
+}
+
+/// The places of the calls of the records of a table of imports.
+fn sci_sites(image: &[u8], table: u64, count: u64) -> Vec<u64> {
+    (0..count as usize)
+        .map(|index| {
+            let at = table as usize + 16 * index;
+            u64::from_le_bytes(image[at + 8..at + 16].try_into().unwrap())
+        })
+        .collect()
+}
+
+fn sci_names(image: &[u8], table: u64, count: u64) -> Vec<String> {
+    (0..count as usize)
+        .map(|index| {
+            let at = table as usize + 16 * index;
+            let name = u64::from_le_bytes(image[at..at + 8].try_into().unwrap()) as usize;
+            let end = name + image[name..].iter().position(|byte| *byte == 0).unwrap();
+            String::from_utf8_lossy(&image[name..end]).into_owned()
+        })
+        .collect()
 }

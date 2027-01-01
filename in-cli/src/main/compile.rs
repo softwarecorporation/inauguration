@@ -414,7 +414,7 @@ fn cmd_emit_boot(
         None
     };
     let (mut code, mut table_bytes, mut data) = if let Some(package) = &package {
-        let kernel = inauguration::compiler::mir_lower::lower_x86_boot_module(
+        let mut kernel = inauguration::compiler::mir_lower::lower_x86_boot_module(
             &module,
             entry_name,
             "x86_64-unknown-none",
@@ -423,7 +423,7 @@ fn cmd_emit_boot(
         .map_err(|e| InError::Message(format!("lower: {e}")))?;
         let table = build_boot_export_table(&kernel.exports);
         let (code, data) = package
-            .link_boot(&kernel, table.len())
+            .link_boot(&mut kernel, table.len(), &module)
             .map_err(InError::Message)?;
         (code, table, data)
     } else {

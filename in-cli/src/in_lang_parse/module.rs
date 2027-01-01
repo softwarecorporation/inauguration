@@ -522,10 +522,11 @@ pub(crate) fn parse_in_with_foreign(
     path: &Path,
     source: &str,
     foreign: Vec<Decl>,
+    require_main: bool,
 ) -> Result<UnifiedModule, String> {
     let mut parsed = parse_in_module_without_validation(source, Some(path))?;
     parsed.module.decls.splice(0..0, foreign);
-    finalize_in_module(parsed, true)
+    finalize_in_module(parsed, require_main)
 }
 
 /// Imported, foreign and generated declarations precede the root's own `.in` declarations.
@@ -721,7 +722,7 @@ fn read_source(path: &Path) -> Result<String, String> {
 
 /// Read a `.in` file and parse to core IR.
 pub fn parse_in_file(path: &Path) -> Result<UnifiedModule, String> {
-    parse_in_with_foreign(path, &read_source(path)?, Vec::new())
+    parse_in_with_foreign(path, &read_source(path)?, Vec::new(), true)
 }
 
 pub fn parse_in_library_file(path: &Path) -> Result<UnifiedModule, String> {

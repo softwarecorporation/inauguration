@@ -25,6 +25,8 @@ cat > "$tmp/adder/src/lib.rs" <<'EOF'
 #![no_std]
 #[no_mangle]
 pub extern "C" fn rust_add(x: i64, y: i64) -> i64 { x + y }
+#[no_mangle]
+pub extern "C" fn shared(x: i64) -> i64 { x + 11 }
 EOF
 cat > "$tmp/kernel.in" <<'EOF'
 extern c fn rust_add(x: Int, y: Int) -> Int;
@@ -37,14 +39,29 @@ build() {
         --linkage static-lib --out "$tmp/kernel.bin"
 }
 execute() {
-    python3 - "$tmp/kernel.bin" <<'PY'
+    python3 - "$tmp/kernel.bin" "$@" <<'PY'
 import struct, subprocess, sys
-image = open(sys.argv[1], 'rb').read()
-size, table = struct.unpack_from('<QQ', image, 4096 + 32)
-assert table == 0x101100 + size
-assert b'kernel-entry\0' in image[table-0x100000:]
-base, length = struct.unpack_from('<QQ', image, 4096 + 64)
-assert base + length == 0x100000 + len(image)
+if len(sys.argv) == 2:
+    image = open(sys.argv[1], 'rb').read()
+    size, table = struct.unpack_from('<QQ', image, 4096 + 32)
+    assert table == 0x101100 + size
+    assert b'kernel-entry\0' in image[table-0x100000:]
+    base, length = struct.unpack_from('<QQ', image, 4096 + 64)
+    assert base + length == 0x100000 + len(image)
+else:
+    image = open(sys.argv[2], 'rb').read()
+    magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+    assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+    def records(offset, count):
+        for i in range(count):
+            name, site = struct.unpack_from('<QQ', image, offset + 16*i)
+            yield image[name:image.index(b'\0', name)], site
+    assert dict(records(exports, ne))[b'kernel-entry'] == 0
+    assert ni == 1
+    (name, site), = records(imports, ni)
+    assert name == b'host_hook' and image[64+site:69+site] == b'\xe8\0\0\0\0'
+    # The trampoline already calls 0x101000. Put the SCI text there without its header.
+    open(sys.argv[1], 'wb').write(open(sys.argv[3], 'rb').read() + image[64:])
 guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1], '-m', '32M',
     '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
     '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
@@ -54,6 +71,205 @@ PY
 }
 build
 execute
+cat > "$tmp/library.inx" <<'EOF'
+extern c fn rust_add(x: Int, y: Int) -> Int;
+extern c fn host_hook(x: Int) -> Int;
+rust { fn add(x: i64, y: i64) -> i64 { rust_add(x, y) } }
+var bias: Int = 23;
+fn kernel-entry(x: Int) -> Int { return add(x, bias); }
+fn hook(x: Int) -> Int { return host_hook(x); }
+EOF
+"$IN" compile --path "$tmp/library.inx" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/library.sci"
+execute "$tmp/library.sci" "$tmp/trampoline"
+check_sci_binding() {
+    local case_name=$1 symbol=$2 expected=$3
+    cat > "$tmp/$case_name.inx" <<EOF
+extern c fn $symbol(x: Int) -> Int;
+rust { fn call(x: i64) -> i64 { $symbol(x) } }
+fn kernel-entry(x: Int) -> Int { return call(x); }
+EOF
+    rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+    if "$IN" compile --path "$tmp/$case_name.inx" --entry kernel-entry --emit sci \
+        --base 0x100fc0 --target native --target-triple x86_64-unknown-none \
+        --out "$tmp/$case_name.sci" > "$tmp/$case_name.log" 2>&1; then
+        test "$expected" = success && test -s "$tmp/$case_name.sci" || {
+            echo "$case_name: unexpectedly linked" >&2; return 1;
+        }
+    else
+        cat "$tmp/$case_name.log" >&2
+        test "$expected" != success && grep -Fq "$expected" "$tmp/$case_name.log" &&
+            test ! -e "$tmp/$case_name.sci" && test ! -e "$tmp/.build/sci/kernel.o" &&
+            test ! -e "$tmp/.build/sci/kernel.elf" || return 1
+    fi
+    echo "$case_name: passed"
+}
+check_sci_binding sci_one_argument shared success
+failed=0
+check_sci_binding sci_arity_mismatch rust_add 'does not match its binding' || failed=1
+mkdir -p "$tmp/second/src"
+sed 's/adder/second/g' "$tmp/adder/Cargo.toml" > "$tmp/second/Cargo.toml"
+cat > "$tmp/second/src/lib.rs" <<'EOF'
+#![no_std]
+#[no_mangle]
+pub extern "C" fn shared(x: i64) -> i64 { x + 42 }
+EOF
+cp "$tmp/inauguration.package" "$tmp/one-provider"
+cat >> "$tmp/inauguration.package" <<'EOF'
+  second:
+    kind: rust
+    version: 0.1.0
+    source: path:./second
+EOF
+check_sci_binding sci_ambiguous_provider shared 'defines `shared` twice' || failed=1
+mv "$tmp/one-provider" "$tmp/inauguration.package"
+test "$failed" = 0
+
+# A raw name that two crates define, and that no dependency states at its
+# root, is refused: the linker would choose between the two.
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn shared(x: i64) -> i64 { x + 11 }
+}
+EOF
+cat > "$tmp/second/src/lib.rs" <<'EOF'
+#![no_std]
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn shared(x: i64) -> i64 { x + 42 }
+}
+EOF
+cp "$tmp/inauguration.package" "$tmp/one-provider"
+cat >> "$tmp/inauguration.package" <<'EOF'
+  second:
+    kind: rust
+    version: 0.1.0
+    source: path:./second
+EOF
+check_sci_binding sci_module_symbol_twice shared 'a binding cannot choose between them' || failed=1
+# The message names both packages, as Cargo identifies them.
+if ! grep -q '/adder#' "$tmp/sci_module_symbol_twice.log" || ! grep -q '/second#' "$tmp/sci_module_symbol_twice.log"; then
+  echo "sci_module_symbol_twice: the message names not both packages" >&2
+  failed=1
+fi
+mv "$tmp/one-provider" "$tmp/inauguration.package"
+test "$failed" = 0
+
+# A raw name that the archive defines twice is refused, although one of its
+# definitions belongs to a package of the build. The crate defines the name of
+# a wrapper of the package inside a module, and the wrapper is the other
+# definition. No dependency states the name at its root.
+cp "$tmp/inauguration.package" "$tmp/one-provider"
+cat >> "$tmp/inauguration.package" <<'EOF'
+    build:
+      bytes-u32: answer
+EOF
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn in_bytes_adder_answer(word: i64, count: i64) -> i64 { word + count }
+}
+pub fn answer(bytes: &[u8]) -> u32 { if bytes == [0xF7] { 14 } else { 42 } }
+EOF
+cat > "$tmp/twice.in" <<'EOF'
+extern c fn in_bytes_adder_answer(word: Int, count: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return in_bytes_adder_answer(x, 1); }
+EOF
+rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+if "$IN" compile --path "$tmp/twice.in" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none \
+    --out "$tmp/twice.sci" > "$tmp/twice.log" 2>&1; then
+  echo "sci_wrapper_twice: unexpectedly linked" >&2
+  failed=1
+else
+  # shellcheck disable=SC2016
+  grep -Fq 'in_bytes_adder_answer` is defined 2 times in the archive' "$tmp/twice.log" || {
+    echo 'sci_wrapper_twice: refused for another reason' >&2
+    failed=1
+  }
+fi
+test "$failed" = 0 && echo 'sci_wrapper_twice: passed'
+mv "$tmp/one-provider" "$tmp/inauguration.package"
+test "$failed" = 0
+
+# A call reaches the export that rustc checked. A module of the crate owns
+# the raw symbol `shared`; the root of the crate re-exports another function
+# of that name, and the program must reach that one.
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+#[no_mangle]
+pub extern "C" fn rust_add(x: i64, y: i64) -> i64 { x + y }
+mod hidden {
+    #[no_mangle]
+    pub extern "C" fn shared(x: i64) -> i64 { x + 24 }
+}
+pub use checked::shared;
+mod checked {
+    pub extern "C" fn shared(x: i64) -> i64 { x + 23 }
+}
+EOF
+cat > "$tmp/checked.inx" <<'EOF'
+extern c fn shared(x: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return shared(x); }
+EOF
+rm -f "$tmp/.build/sci/kernel.o" "$tmp/.build/sci/kernel.elf"
+"$IN" compile --path "$tmp/checked.inx" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/checked.sci"
+python3 - "$tmp/checked.sci" "$tmp/trampoline" <<'PY'
+import struct, subprocess, sys
+image = open(sys.argv[1], 'rb').read()
+magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+# The bridge to the checked export is linked into the image, so nothing is
+# left for the loader to import.
+assert ni == 0, imports
+open(sys.argv[1] + '.elf', 'wb').write(open(sys.argv[2], 'rb').read() + image[64:])
+guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1] + '.elf', '-m', '32M',
+    '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
+    '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
+assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
+print('QEMU: a call reaches the export rustc checked, not the raw symbol')
+PY
+
+# A warm SCI build reads the archive after its last Cargo run. A manifest
+# that gains a packed wrapper links that wrapper instead of leaving it to
+# the loader as an import. The wrapper option must be gone again before a
+# later step replaces the crate with one that has no such function.
+cp "$tmp/inauguration.package" "$tmp/one-provider"
+cat > "$tmp/adder/src/lib.rs" <<'EOF'
+#![no_std]
+#[no_mangle]
+pub extern "C" fn rust_add(x: i64, y: i64) -> i64 { x + y }
+pub fn answer(bytes: &[u8]) -> u32 { if bytes == [0xF7] { 14 } else { 42 } }
+EOF
+cat >> "$tmp/inauguration.package" <<'EOF'
+    build:
+      bytes-u32: answer
+EOF
+cat > "$tmp/packed.inx" <<'EOF'
+extern c fn in_bytes_adder_answer(word: Int, count: Int) -> Int;
+fn kernel-entry(x: Int) -> Int { return in_bytes_adder_answer(x, 1); }
+EOF
+"$IN" compile --path "$tmp/packed.inx" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/packed.sci"
+python3 - "$tmp/packed.sci" "$tmp/trampoline" <<'PY'
+import struct, subprocess, sys
+image = open(sys.argv[1], 'rb').read()
+magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+# The wrapper is linked into the image, not left for the loader to import.
+assert ni == 0, imports
+open(sys.argv[1] + '.elf', 'wb').write(open(sys.argv[2], 'rb').read() + image[64:])
+guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1] + '.elf', '-m', '32M',
+    '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
+    '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
+assert guest.returncode == 1 and b'PASS object data' in guest.stdout, guest
+print('QEMU: a packed wrapper added to a warm build is linked')
+PY
+mv "$tmp/one-provider" "$tmp/inauguration.package"
 cat >> "$tmp/inauguration.package" <<'EOF'
   adjust:
     kind: cpp

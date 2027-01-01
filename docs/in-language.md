@@ -363,6 +363,21 @@ floats in floating-point registers, so a crate function must neither take nor
 return a float. Keep pointers valid for the duration of the call and prevent
 Rust panics from crossing the C interface. A missing export fails at link time.
 
+Before linking, `in` asks rustc to check each declaration against the function
+that a dependency states at its root under that name: the number of arguments,
+the types of the arguments and whether a result comes back. A mismatch refuses
+the build. A name that two dependencies define is refused as well, and so is a
+raw name that two packages of the build define. The program then calls each
+checked function through a bridge that the build generates, so a call reaches
+the function rustc checked and not another one that happens to own the same
+symbol.
+
+One kind of call is not checked. A symbol that no dependency states at its root
+is called by its raw name: a C function that a bundled library exports, or a
+Rust function that a crate defines inside a module. The build links it and
+prints a warning for it. To have such a function checked, export it at the root
+of the crate.
+
 The program is compiled to a native object, which `cc` links with the library.
 No JIT runs it and none of the runtime that `in execute` lends a program is
 linked into it, so it can call its own functions and the C functions that it
@@ -401,7 +416,9 @@ dependencies:
 ```
 
 Export unmangled C functions from both libraries. Match each `.in` `Int` to
-Rust `i64` or C++ `int64_t`. The linker checks names, not signatures. Keep
+Rust `i64` or C++ `int64_t`. The linker checks names, not signatures; a
+function of a Rust crate is checked by rustc against its declaration first,
+and the program calls it through a bridge to the checked function. Keep
 the interface to scalar integers; C++ classes and Rust types stay inside
 their libraries.
 

@@ -41,11 +41,19 @@ pub(crate) fn check_execution_contracts(module: &UnifiedModule) -> Result<(), St
 /// initialization are reported as information and do not fail the module. A
 /// module without the entry keeps the whole-module rule.
 pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Result<(), String> {
-    let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
     let Some(reachable) = entry_reachable(module, entry) else {
         return check_execution_contracts(module);
     };
     let live = |name: &str| reachable.contains(name);
+    let mut direct = BTreeMap::new();
+    let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes_with_sources(
+        &module.decls,
+        |name, proof| {
+            if live(name) {
+                direct.insert(name.to_owned(), proof.clone());
+            }
+        },
+    );
     if proofs.is_empty() {
         return check_definite_initialization_of(module, &live);
     }
@@ -55,7 +63,10 @@ pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Resu
         .collect();
     ordered.sort_by_key(|(name, _)| *name);
     let beyond = proofs.len() - ordered.len();
-    if let Some((name, proof)) = ordered.first() {
+    if let Some((name, proof)) = direct
+        .first_key_value()
+        .or_else(|| ordered.first().copied())
+    {
         let mut reason = format!(
             "source-type-proof: unresolved contract in `{name}`: {}",
             proof.message()
@@ -64,9 +75,20 @@ pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Resu
             "\nunresolved contracts reachable from `{entry}`: {} declarations carry one; {beyond} declarations the entry cannot reach also carry one",
             ordered.len()
         ));
+        reason.push_str(&format!(
+            "\n{} reachable declarations have a direct failure",
+            direct.len()
+        ));
         reason.push_str("\nevery contract the entry can reach (declaration: message)");
         for (name, proof) in ordered {
             reason.push_str(&format!("\n  {name}: {}", proof.message()));
+            match direct.get(name) {
+                Some(local) if local != proof => {
+                    reason.push_str(&format!(" (direct: {})", local.message()))
+                }
+                Some(_) => reason.push_str(" (direct)"),
+                None => reason.push_str(" (inherited)"),
+            }
         }
         return Err(reason);
     }
@@ -314,12 +336,12 @@ mod entry_contract_tests {
                 ret: Typ::Void,
                 type_params: vec![],
                 body: vec![Stmt::Expr(Expr::Call {
-                    callee: Box::new(Expr::Ident("leaf".into())),
+                    callee: Box::new(Expr::Ident("worker".into())),
                     args: vec![],
                 })],
             },
             Decl::Function {
-                name: "leaf".into(),
+                name: "worker".into(),
                 params: vec![],
                 ret: Typ::Void,
                 type_params: vec![],
@@ -339,12 +361,19 @@ mod entry_contract_tests {
         ]);
         let error = check_entry_contracts(&module, "main").unwrap_err();
         assert!(
-            error.starts_with("source-type-proof: unresolved contract in `leaf`: leaf contract")
+            error.starts_with("source-type-proof: unresolved contract in `worker`: leaf contract")
                 && error
                     .contains("2 declarations carry one; 1 declarations the entry cannot reach"),
             "{error}"
         );
-        assert!(error.contains("\n  main: leaf contract"), "{error}");
+        assert!(
+            error.contains("\n  main: leaf contract (inherited)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("\n  worker: leaf contract (direct)"),
+            "{error}"
+        );
         assert!(!error.contains("dead contract"), "{error}");
         // Without the entry the whole-module rule applies.
         assert!(
@@ -544,6 +573,10 @@ struct ModuleFacts<'a> {
     functions: HashMap<&'a str, FunctionSig<'a>>,
     declared_functions: HashSet<&'a str>,
     structs: HashMap<&'a str, &'a [(String, Typ)]>,
+    result_records: HashSet<&'a str>,
+    /// The owners of success records and every aggregate with one of them
+    /// among its fields, directly or through another aggregate.
+    result_holders: HashSet<&'a str>,
     globals: HashMap<&'a str, GlobalSig<'a>>,
 }
 
@@ -1000,6 +1033,8 @@ fn module_type_facts(module: &UnifiedModule) -> ModuleFacts<'_> {
         functions,
         declared_functions,
         structs,
+        result_records: HashSet::new(),
+        result_holders: HashSet::new(),
         globals,
     }
 }

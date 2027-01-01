@@ -1,4 +1,4 @@
-//! Source-owned enum constructors and discriminant patterns.
+//! Source-owned enum constructors and match patterns.
 use super::*;
 use type_aliases::VariantUse;
 
@@ -176,23 +176,48 @@ pub(super) fn pattern(pattern: &syn::Pat) -> String {
         .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()))
 }
 
-pub(super) fn match_arms(arms: &[syn::Arm]) -> impl Iterator<Item = (&syn::Arm, String)> {
+pub(super) fn text_scrutinee(value: Expr) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::Ident(MATCH_TEXT.into())),
+        args: vec![value],
+    }
+}
+
+pub(super) fn match_parts<'a>(
+    value: &'a syn::ExprMatch,
+    locals: &'a mut HashMap<String, String>,
+) -> (
+    Expr,
+    impl Iterator<Item = (&'a syn::Arm, String, HashMap<String, String>)>,
+) {
+    let mut scrutinee = lower_expr_with_types(&value.expr, locals);
     let mut covered = HashMap::new();
-    let mut result = Vec::with_capacity(arms.len());
-    for arm in arms {
+    let mut result = Vec::with_capacity(value.arms.len());
+    for arm in &value.arms {
         let presence = type_aliases::attrs_presence(&arm.attrs);
         if presence == type_aliases::Presence::Inactive {
             continue;
         }
         // A failed guard tries the next alternative, even if the same value
         // matched both. Expanding in order keeps the original single scrutinee.
-        let mut push = |pat| {
-            let pattern = lower_pattern(pat, arm.guard.is_none().then_some(&mut covered))
-                .unwrap_or_else(|failure| format!("#unowned-enum-pattern:{}", failure.symbol()));
-            result.push((arm, pattern));
+        let mut push = |pat: &'a syn::Pat| {
+            let (pattern, binding) =
+                lower_arm_pattern(pat, arm.guard.is_none().then_some(&mut covered)).unwrap_or_else(
+                    |failure| {
+                        (
+                            format!("#unowned-enum-pattern:{}", failure.symbol()),
+                            Some(pat),
+                        )
+                    },
+                );
+            result.push((arm, pattern, binding));
         };
         if presence == type_aliases::Presence::Conditional {
-            result.push((arm, "#unowned-enum-pattern:conditional match arm".into()));
+            result.push((
+                arm,
+                "#unowned-enum-pattern:conditional match arm".into(),
+                Some(&arm.pat),
+            ));
         } else if let syn::Pat::Or(or) = &arm.pat
             && let Some(bindings) = or.cases.first().and_then(alternative_bindings)
             && or
@@ -206,7 +231,91 @@ pub(super) fn match_arms(arms: &[syn::Arm]) -> impl Iterator<Item = (&syn::Arm, 
             push(&arm.pat);
         }
     }
-    result.into_iter()
+    if result.iter().any(|(_, _, binding)| binding.is_none()) {
+        scrutinee = text_scrutinee(scrutinee);
+    }
+    let arms = result.into_iter().map(move |(arm, pattern, binding)| {
+        // A text literal is not a local in the guard or the body. Only visit
+        // the selected alternative, not its siblings' syntactic identifiers.
+        let inner = match binding {
+            Some(pat) => match_locals(pat, &value.expr, locals),
+            None => locals.clone(),
+        };
+        (arm, pattern, inner)
+    });
+    (scrutinee, arms)
+}
+
+fn lower_arm_pattern<'a>(
+    pattern: &'a syn::Pat,
+    covered: Option<&mut HashMap<String, HashSet<String>>>,
+) -> Result<(String, Option<&'a syn::Pat>), crate::core_ir::type_proofs::ResolutionFailure> {
+    let ident;
+    let path = match pattern {
+        syn::Pat::Paren(p) => return lower_arm_pattern(&p.pat, covered),
+        syn::Pat::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            attrs,
+        }) => {
+            if !attrs.is_empty() || !text.suffix().is_empty() {
+                return Err(crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "unproven string literal pattern".into(),
+                ));
+            }
+            let literal = crate::core_ir::MatchPattern::StringPat(text.value());
+            return Ok((crate::core_bindings::render_pattern(&literal), None));
+        }
+        syn::Pat::Path(p) if p.qself.is_none() => &p.path,
+        syn::Pat::Ident(p)
+            if p.by_ref.is_none() && p.mutability.is_none() && p.subpat.is_none() =>
+        {
+            ident = syn::Path::from(p.ident.clone());
+            &ident
+        }
+        _ => return Ok((lower_pattern(pattern, covered)?, Some(pattern))),
+    };
+    // A constant is no variant: the resolver refuses it as a value pattern.
+    match type_aliases::resolve_enum_variant(path, VariantUse::ValuePattern)? {
+        Some(variant) => Ok((
+            variant_pattern(pattern, variant, vec![], covered),
+            Some(pattern),
+        )),
+        None => {
+            let source = match pattern {
+                syn::Pat::Ident(binding) => binding.ident.to_string(),
+                _ => pattern.to_token_stream().to_string(),
+            };
+            Ok((source, Some(pattern)))
+        }
+    }
+}
+
+// A name in matches! may bind rather than compare. Only the same proven
+// literal alternatives as a match arm can be lowered without a binding scope.
+pub(super) fn text_predicate(pattern: &syn::Pat) -> Option<Vec<MatchValueArm>> {
+    let mut arms = Vec::new();
+    let mut push = |pat: &syn::Pat| {
+        let (pattern, None) = lower_arm_pattern(pat, None).ok()? else {
+            return None;
+        };
+        arms.push(MatchValueArm {
+            pattern,
+            guard: None,
+            value: Expr::BoolLit(true),
+        });
+        Some(())
+    };
+    if let syn::Pat::Or(or) = pattern {
+        or.cases.iter().try_for_each(push)?;
+    } else {
+        push(pattern)?;
+    }
+    arms.push(MatchValueArm {
+        pattern: "_".into(),
+        guard: None,
+        value: Expr::BoolLit(false),
+    });
+    Some(arms)
 }
 
 // Splitting an or-pattern must not turn inconsistent bindings into separate
@@ -302,7 +411,7 @@ fn lower_pattern(
     } else {
         VariantUse::ValuePattern
     };
-    let Some((owner, variant, tag)) = type_aliases::resolve_enum_variant(path, usage)? else {
+    let Some(variant) = type_aliases::resolve_enum_variant(path, usage)? else {
         if let syn::Pat::Ident(binding) = pattern {
             // `mut` belongs to the lexical binding, not its match name.
             return Ok(binding.ident.to_string());
@@ -323,6 +432,15 @@ fn lower_pattern(
         }
         return Ok(pattern.to_token_stream().to_string());
     };
+    Ok(variant_pattern(pattern, variant, payload, covered))
+}
+
+fn variant_pattern(
+    pattern: &syn::Pat,
+    (owner, variant, tag): (String, syn::Variant, i64),
+    payload: Vec<(String, String)>,
+    covered: Option<&mut HashMap<String, HashSet<String>>>,
+) -> String {
     let valid_shape = match (pattern, &variant.fields) {
         (syn::Pat::TupleStruct(pattern), syn::Fields::Unnamed(fields)) => {
             pattern.elems.len() == fields.unnamed.len()
@@ -346,7 +464,7 @@ fn lower_pattern(
         _ => false,
     };
     if !valid_shape {
-        return Ok(pattern.to_token_stream().to_string());
+        return pattern.to_token_stream().to_string();
     }
     if owner == crate::core_ir::rust_options::OWNER {
         let marker = if variant.ident == "Some" {
@@ -354,14 +472,14 @@ fn lower_pattern(
         } else {
             crate::core_ir::rust_options::NONE_PATTERN
         };
-        return Ok(format!(
+        return format!(
             "{marker}{{{}}}",
             payload
                 .into_iter()
                 .map(|(field, value)| format!("_{field}:{value}"))
                 .collect::<Vec<_>>()
                 .join(",")
-        ));
+        );
     }
     // Only the source catalog knows the closed set of variants. Keep the last
     // arm's owner and bindings but omit its redundant discriminant test.
@@ -395,7 +513,7 @@ fn lower_pattern(
             .into_iter()
             .map(|(field, value)| format!("{}_{field}:{value}", variant.ident)),
     );
-    Ok(format!("{owner}{{{}}}", fields.join(",")))
+    format!("{owner}{{{}}}", fields.join(","))
 }
 
 pub(super) fn path_value(path: &syn::Path, call_target: bool) -> Option<Expr> {

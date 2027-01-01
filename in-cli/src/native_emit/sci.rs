@@ -48,20 +48,38 @@ pub fn emit_sci_binary(module: &UnifiedModule, entry: &str, base: u64) -> Result
 
 /// Emit the compatible v2 wire image and its exact, byte-bound layout.
 pub fn emit_sci_image(module: &UnifiedModule, entry: &str, base: u64) -> Result<SciImage, String> {
+    emit_package_image(module, entry, base, None)
+}
+
+pub(crate) fn emit_package_image(
+    module: &UnifiedModule,
+    entry: &str,
+    base: u64,
+    package: Option<&crate::package_rust::RustPackage>,
+) -> Result<SciImage, String> {
     let code_base = base
         .checked_add(SCI_MANIFEST_SIZE as u64)
         .ok_or("SCI code address overflow")?;
     // First pass: determine code size so the data section can be placed after it.
-    let temp = lower_sci_module(module, entry, code_base, code_base)?;
-    let code_size = temp.code.len();
+    let mut result = lower_sci_module(module, entry, code_base, code_base)?;
+    if let Some(package) = package {
+        package.link_sci(
+            &mut result,
+            &crate::package_rust::extern_declarations(module),
+            &crate::package_rust::program_names(module),
+        )?;
+    }
+    let code_size = result.code.len();
     let code_end = code_base
         .checked_add(code_size as u64)
         .ok_or("SCI text address overflow")?;
     // Align the virtual address, including for non-page-aligned load bases.
     // No page can then contain both executable text and mutable data.
     let data_base = align_up(code_end, SCI_PAGE_SIZE)?;
-    // Second pass: patch globals using the real data section base.
-    let result = lower_sci_module(module, entry, code_base, data_base)?;
+    // The package linker already relocated globals at the aligned data base.
+    if package.is_none() {
+        result = lower_sci_module(module, entry, code_base, data_base)?;
+    }
     if result.code.len() != code_size {
         return Err("SCI lowering changed text size between layout passes".into());
     }

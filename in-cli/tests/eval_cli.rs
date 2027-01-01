@@ -688,6 +688,17 @@ fn result_channel_captures_void_and_float() {
         ("fn main()->Float{return 0.1;}", 4u8, 0.1f64.to_bits()),
         ("fn main()->Float{return -0.0;}", 4u8, (-0.0f64).to_bits()),
         ("fn main()->Float{return 2.5 + 3.5;}", 4u8, 6.0f64.to_bits()),
+        (
+            "fn main()->f32{return 0.1;}",
+            4u8,
+            f64::from(0.1f32).to_bits(),
+        ),
+        // A loop takes the general lowering path. Widen without quieting the NaN.
+        (
+            "fn main()->f32{let i: Int = 0;while i < 1{i = i + 1;}return f32_from_bits(4286578693);}",
+            4u8,
+            0xfff0_0000_a000_0000u64,
+        ),
     ] {
         std::fs::write(&source, program).unwrap();
         let build = Command::new(in_bin)

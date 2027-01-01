@@ -1,8 +1,10 @@
-//! A private helper can borrow one vector header alongside scalar arguments through the
-//! aggregate address ABI. Leave ordinary by-value vectors in their usual slots.
+//! A private helper can borrow one vector header alongside scalars and shared
+//! slices or text. Leave ordinary by-value vectors in their usual slots.
 use super::{Decl, Expr, HashMap, HashSet, Stmt, Typ, type_aliases};
 use crate::core_ir::{
-    self, rust_arrays::EXTEND_LE_BYTES, rust_callables, rust_references as refs, tuples,
+    self,
+    rust_arrays::{EXTEND_LE_BYTES, EXTEND_SLICE, EXTEND_UTF8},
+    rust_callables, rust_references as refs, tuples,
     type_proofs::ResolutionFailure,
 };
 use crate::{core_bindings, core_opt};
@@ -75,11 +77,7 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     let index = params
         .iter()
         .position(|(_, t)| !core_ir::rust_arrays::scalar(t))?;
-    if params[index].1 != unsupported().typ()
-        || !params[index + 1..]
-            .iter()
-            .all(|(_, t)| core_ir::rust_arrays::scalar(t))
-    {
+    if params[index].1 != unsupported().typ() {
         return None;
     }
     let Stmt::Expr(Expr::Unary { op, .. }) = body.first()? else {
@@ -92,6 +90,16 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     let input = &signature.parameters[index];
     let vector = payload(input, "#rust-source-signature:ref-mut")?;
     let element = payload(&vector, VECTOR)?;
+    // Only later operands are checked for overlap with the exclusive borrow.
+    // Earlier arguments must still be scalars, never a slice into the owner.
+    for (_, typ) in &params[index + 1..] {
+        if !core_ir::rust_arrays::scalar(typ)
+            && *typ != refs::shared_str()
+            && refs::view_read_type(&core_ir::rust_options::slice_view(typ)?)? != element
+        {
+            return None;
+        }
+    }
     if !signature.ordinary_rust_form()
         || signature.result != *ret
         || (*ret != Typ::Void && !core_ir::rust_arrays::scalar(ret))
@@ -198,7 +206,11 @@ fn project_place(
             if let Expr::Call { callee, args } = inner
                 && let Expr::Ident(op) = callee.as_ref()
             {
-                let target = if matches!(op.as_str(), "vector-push" | EXTEND_LE_BYTES) {
+                let target = if matches!(
+                    op.as_str(),
+                    "vector-push" | EXTEND_LE_BYTES | EXTEND_SLICE | EXTEND_UTF8
+                ) || core_ir::receiver_name(op) == Some("extend_from_slice")
+                {
                     args.first()
                 } else {
                     helpers.get(op).and_then(|helper| args.get(helper.index))
@@ -247,6 +259,7 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
         let mut used = HashSet::new();
         core_bindings::reserve_body(body, &mut used);
         if !used.contains(EXTEND_LE_BYTES)
+            && !used.contains(EXTEND_UTF8)
             && !helpers.contains_key(name)
             && !used.iter().any(|n| helpers.contains_key(n))
         {
@@ -261,7 +274,7 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                 {
                     owners.insert(id.to_owned(), expected.clone());
                 } else if let Expr::Call { callee, args } = expr
-                    && matches!(callee.as_ref(), Expr::Ident(op) if op == EXTEND_LE_BYTES)
+                    && matches!(callee.as_ref(), Expr::Ident(op) if matches!(op.as_str(), EXTEND_LE_BYTES | EXTEND_UTF8))
                     && let [Expr::Ident(id), _] = args.as_slice()
                 {
                     owners.insert(
@@ -359,9 +372,22 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                     let Some((receiver, rest)) = args.split_first_mut() else {
                         return;
                     };
-                    if method == EXTEND_LE_BYTES {
+                    if matches!(method.as_str(), EXTEND_LE_BYTES | EXTEND_UTF8) {
                         valid &= matches!(receiver, Expr::Field { .. })
                             || project_place(receiver, rest.first_mut(), &places, helpers);
+                        return;
+                    }
+                    if core_ir::receiver_name(method) == Some("extend_from_slice")
+                        && rest.len() == 1
+                        && project_place(receiver, rest.first_mut(), &places, helpers)
+                    {
+                        if matches!(rest, [Expr::Ident(_)]) {
+                            // The byte-copy pass checks the slice and destination element types.
+                            *method = EXTEND_SLICE.into();
+                        } else if !method.ends_with(core_ir::METHOD_MUTABLE_PLACE) {
+                            // The binding of an &mut Vec need not itself be mut.
+                            method.push_str(core_ir::METHOD_MUTABLE_PLACE);
+                        }
                         return;
                     }
                     // A free function with the same spelling takes a by-value copy.

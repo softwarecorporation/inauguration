@@ -1,6 +1,7 @@
-//! Link the owned kernel object without a host CRT, libc or implicit libraries.
+//! Link freestanding objects without a host CRT, libc or implicit libraries.
 use super::*;
 use crate::native_emit::{object::x86_object_bytes, x86_64_lower::X86_64CompileResult};
+use std::collections::HashMap;
 
 impl RustPackage {
     pub fn resolve_boot(source: &Path) -> Result<Option<Self>, String> {
@@ -17,16 +18,63 @@ impl RustPackage {
         Ok((has_cpp || !package.crates.is_empty()).then_some(package))
     }
 
+    /// Link the kernel of a boot image with the crates of the package. The
+    /// kernel is left with each call to a checked export named after its
+    /// bridge, as `link_freestanding` describes.
     pub fn link_boot(
         &self,
-        kernel: &X86_64CompileResult,
+        kernel: &mut X86_64CompileResult,
         table_size: usize,
+        module: &UnifiedModule,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let dir = self.location.root.join(".build/boot");
-        let io = |err: std::io::Error| format!("link boot package in {}: {err}", dir.display());
+        let declarations = extern_declarations(module);
+        let names = program_names(module);
+        self.link_freestanding(kernel, None, table_size, &declarations, &names)
+    }
+
+    pub(crate) fn link_sci(
+        &self,
+        image: &mut X86_64CompileResult,
+        declarations: &[ExternDeclaration],
+        names: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let base = image.codegen_base;
+        if !base.is_multiple_of(16) {
+            return Err("SCI package code requires a 16-byte aligned base".into());
+        }
+        let (code, data) = self.link_freestanding(image, Some(base), 0, declarations, names)?;
+        image.code = code;
+        image.data = data;
+        Ok(())
+    }
+
+    /// Link the program in `image` with the crates of the package. A call to
+    /// an export that rustc checked is named after its bridge, so that the
+    /// linker binds it to the item rustc checked and not to whichever item
+    /// owns the raw name. `names` are those of the program, which a bridge
+    /// must not take. A boot image reserves `table_size` bytes after its
+    /// text for its export table. An SCI image is linked to load at
+    /// `sci_base`. Its calls that the archive does not satisfy are no
+    /// references of its object, so that the linker leaves them as
+    /// placeholders for its loader, and the image keeps them as its calls.
+    fn link_freestanding(
+        &self,
+        image: &mut X86_64CompileResult,
+        sci_base: Option<u64>,
+        table_size: usize,
+        declarations: &[ExternDeclaration],
+        names: &BTreeSet<String>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let requested = requested(image);
+        let dir = self.location.root.join(if sci_base.is_some() {
+            ".build/sci"
+        } else {
+            ".build/boot"
+        });
+        let io = |err: std::io::Error| format!("link package in {}: {err}", dir.display());
         fs::create_dir_all(&dir).map_err(io)?;
         let lock = self.lock_build(&dir)?;
-        let run = |cmd: &mut Command| -> Result<(), String> {
+        let run = |cmd: &mut Command| -> Result<Vec<u8>, String> {
             let output = cmd
                 .current_dir(&dir)
                 .stdin(lock.try_clone().map_err(io)?)
@@ -39,12 +87,21 @@ impl RustPackage {
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
-            Ok(())
+            Ok(output.stdout)
         };
-        let object = x86_object_bytes(kernel, &kernel.exports, true)?;
-        fs::write(dir.join("kernel.o"), object).map_err(io)?;
+        let binutils = |tool: &str| {
+            if cfg!(target_os = "macos") {
+                Command::new(format!("x86_64-linux-gnu-{tool}"))
+            } else {
+                Command::new(tool)
+            }
+        };
+        let mut ld = binutils("ld");
+        let text = sci_base.unwrap_or(0x101100);
+        let data_floor = if sci_base.is_some() { 0 } else { 0x200000 };
+        ld.arg(format!("--defsym=__in_text_base={text}"))
+            .arg(format!("--defsym=__in_data_floor={data_floor}"));
         fs::write(dir.join("boot.ld"), include_str!("boot.ld")).map_err(io)?;
-        let mut ld = Command::new("ld");
         ld.args([
             "-m",
             "elf_x86_64",
@@ -58,12 +115,101 @@ impl RustPackage {
         ])
         .arg(format!("--defsym=table_size={table_size}"))
         .args(["kernel.o", "--start-group"]);
+        let mut symbols = std::collections::HashSet::new();
+        let mut definitions: HashMap<String, usize> = HashMap::new();
+        let mut bridges: BTreeMap<String, String> = BTreeMap::new();
+        let mut providers = Vec::new();
         if !self.crates.is_empty() {
-            let (archive, _) = self.build_crates(&lock, &dir, BOOT_TARGET, true)?;
+            let library =
+                self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations, names)?;
+            let LinkedLibrary {
+                archive,
+                messages: _,
+                bridges: named,
+                providers: named_providers,
+            } = library;
+            // GNU binutils reads the ELF archive on every host. It lists the
+            // library as the last Cargo run left it, bridges included, once
+            // for each member that defines a symbol.
+            let listed = run(binutils("nm")
+                .args(["-g", "--defined-only", "-P"])
+                .arg(&archive))?;
+            definitions = symbols_of(&String::from_utf8_lossy(&listed));
+            symbols = definitions.keys().cloned().collect();
             ld.arg(archive);
+            bridges = named;
+            providers = named_providers;
+            for name in image
+                .extern_calls
+                .iter_mut()
+                .map(|(name, _)| name)
+                .chain(image.externs.iter_mut())
+            {
+                if let Some(bridge) = bridges.get(name) {
+                    *name = bridge.clone();
+                }
+            }
+            for bridge in bridges.values() {
+                if !symbols.contains(bridge) {
+                    return Err(format!(
+                        "the Rust library of `{}` defines no `{bridge}`, the bridge to an export it checked",
+                        self.manifest.name
+                    ));
+                }
+            }
         }
+        // A call to an export of the archive needs a declaration that states
+        // its signature. Refuse before the calls of the program are relocated.
+        for name in &requested {
+            let declared = declarations
+                .iter()
+                .any(|declaration| declaration.name == *name);
+            if symbols.contains(name) && !declared {
+                return Err(format!(
+                    "Rust export `{name}` is called without a declaration that states its parameters and return"
+                ));
+            }
+            // A call to a symbol that no bridge serves goes to its raw name.
+            // Two packages that define it are refused and both are named, and
+            // one is reported.
+            if declared {
+                self.unchecked(name, &bridges, &providers, Some(&symbols))?;
+            }
+            // A raw name that two members define matches no declaration that
+            // can be checked, and the linker would choose between the two.
+            // One of them may belong to no package of the build, so an owner
+            // that was found does not settle it.
+            if definitions.get(name).is_some_and(|count| *count > 1) && !bridges.contains_key(name)
+            {
+                return Err(format!(
+                    "Rust export `{name}` is defined {} times in the archive and no dependency states it at its root; a binding cannot choose between them",
+                    definitions[name]
+                ));
+            }
+        }
+
+        let object = if sci_base.is_some() {
+            // The loader supplies the calls that the archive does not. They
+            // stay E8 placeholders in the text and are no references of the
+            // object, so that the linker does not look for them.
+            let loader = image
+                .extern_calls
+                .extract_if(.., |(name, _)| !symbols.contains(name))
+                .collect::<Vec<_>>();
+            let imports = image
+                .externs
+                .extract_if(.., |name| !symbols.contains(name))
+                .collect::<Vec<_>>();
+            let object = x86_object_bytes(image, &image.exports, true)?;
+            image.extern_calls = loader;
+            image.externs = imports;
+            object
+        } else {
+            x86_object_bytes(image, &image.exports, true)?
+        };
+        fs::write(dir.join("kernel.o"), object).map_err(io)?;
         for (index, (name, dep)) in self.manifest.dependencies.iter().enumerate() {
-            if dep.kind.as_deref() != Some("cpp") {
+            if sci_base.is_some() || dep.kind.as_deref() != Some("cpp") {
                 continue;
             }
             let source = dep
@@ -119,12 +265,439 @@ impl RustPackage {
         run(ld.arg("--end-group"))?;
         let section = |name: &str| {
             let file = format!("{name}.bin");
-            run(Command::new("objcopy").args(["-O", "binary", "-j", name, "kernel.elf", &file]))?;
+            run(binutils("objcopy").args(["-O", "binary", "-j", name, "kernel.elf", &file]))?;
             fs::read(dir.join(file)).map_err(io)
         };
         let code = section(".text")?;
         let data = section(".data")?;
         self.check_manifest()?;
         Ok((code, data))
+    }
+}
+
+/// A dependency that exports a declared name, with the spelling of the C
+/// calling convention its export has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Export {
+    pub dependency: usize,
+    pub abi: &'static str,
+}
+
+fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
+    image
+        .extern_calls
+        .iter()
+        .map(|(name, _)| name.clone())
+        .chain(image.externs.iter().cloned())
+        .collect()
+}
+
+/// The names that `nm -P -g --defined-only` lists for an archive, each with
+/// the number of members that define it.
+pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
+    let mut defined = HashMap::new();
+    for line in listed.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if matches!(fields.next(), Some("T" | "W")) {
+            *defined.entry(name.to_owned()).or_default() += 1;
+        }
+    }
+    defined
+}
+
+/// The code on the first line of a diagnostic block, as `[E0425]`. Only
+/// the first line names the error: rustc ends a report with one hint that
+/// names the first of several codes.
+pub(super) fn code(block: &str) -> &str {
+    let line = block.lines().next().unwrap_or("");
+    match (line.find('['), line.find(']')) {
+        (Some(from), Some(to)) if from < to => &line[from..=to],
+        _ => "",
+    }
+}
+
+/// What rustc says of a refused statement, without its code.
+fn complaint(block: &str) -> &str {
+    let line = block.lines().next().unwrap_or("");
+    match line.find("]: ") {
+        Some(at) => &line[at + 3..],
+        None => line,
+    }
+}
+
+/// The blocks of a diagnostic that point at a statement, each with the
+/// signature rustc named in it. A block starts with a line `error`.
+pub(super) fn refused_blocks<'a>(
+    diagnostics: &'a str,
+    library: &str,
+    prefix: &str,
+) -> HashMap<usize, &'a str> {
+    let statements = library
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with(prefix))
+        .map(|(index, _)| index + 1)
+        .collect::<Vec<_>>();
+    let mut blocks = HashMap::new();
+    let mut start = None;
+    let mut offset = 0;
+    let record = |blocks: &mut HashMap<usize, &'a str>, from: usize, to: usize| {
+        let block = &diagnostics[from..to];
+        let Some(at) = block.find("--> lib.rs:") else {
+            return;
+        };
+        let digits: String = block[at + "--> lib.rs:".len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(line) = digits.parse::<usize>()
+            && let Some(position) = statements.iter().position(|statement| *statement == line)
+        {
+            blocks.insert(position, block);
+        }
+    };
+    for line in diagnostics.split_inclusive('\n') {
+        if line.trim_start().starts_with("error") {
+            if let Some(from) = start.replace(offset) {
+                record(&mut blocks, from, offset);
+            }
+        }
+        offset += line.len();
+    }
+    if let Some(from) = start {
+        record(&mut blocks, from, diagnostics.len());
+    }
+    blocks
+}
+
+impl RustPackage {
+    /// Build the generated crate as it stands, so that an unchanged program
+    /// links a cached archive; ask rustc which dependency exports each name
+    /// the program declares; then leave a library with a bridge to each export
+    /// and return its archive, the messages of the last Cargo run and the
+    /// bridge of each binding, by the name the program declares. A bridge
+    /// takes no name of the program, in `names`, and none that the archive
+    /// defines, apart from a bridge of the library as it stands.
+    pub(super) fn checked_library(
+        &self,
+        lock: &File,
+        dir: &Path,
+        target: &str,
+        release: bool,
+        declarations: &[ExternDeclaration],
+        names: &BTreeSet<String>,
+    ) -> Result<LinkedLibrary, String> {
+        self.check_wrappers(declarations)?;
+        let standing = fs::read_to_string(dir.join("lib.rs")).ok();
+        let (archive, messages) = match self.build_crates(lock, dir, target, release, None) {
+            Ok(built) => built,
+            // A binding that an earlier program declared may no longer hold.
+            Err(error) if standing.is_some() => self
+                .build_crates(lock, dir, target, release, Some(&[]))
+                .map_err(|_| error)?,
+            Err(error) => return Err(error),
+        };
+        let exports = self.exports(lock, dir, target, release, declarations)?;
+        let mut taken = names.clone();
+        if let Some(defined) = fs::File::open(&archive)
+            .ok()
+            .and_then(|mut file| archive_symbols(&mut file, target.contains("-apple-")))
+        {
+            // A bridge of the library as it stands may take its name again.
+            for name in defined {
+                if standing
+                    .as_deref()
+                    .is_none_or(|lib| !lib.contains(&format!("fn {name}(")))
+                {
+                    taken.insert(name);
+                }
+            }
+        }
+        let stated = declarations
+            .iter()
+            .zip(&exports)
+            .filter_map(|(declaration, export)| {
+                export.map(|export| {
+                    Stated::new(export.dependency, export.abi, declaration, &mut taken)
+                })
+            })
+            .collect::<Vec<_>>();
+        let (archive, messages) = if stated.is_empty() {
+            // No binding names an export of a dependency. The library then
+            // needs none of the bridges, whatever an earlier program left.
+            if standing.as_deref() != Some(self.library(target, &[]).as_str()) {
+                self.build_crates(lock, dir, target, release, Some(&[]))?
+            } else {
+                (archive, messages)
+            }
+        } else {
+            self.build_crates(lock, dir, target, release, Some(&stated))?
+        };
+        let providers = artifact_symbols(&messages, target.contains("-apple-"));
+        Ok(LinkedLibrary {
+            archive,
+            messages,
+            bridges: stated
+                .iter()
+                .map(|statement| {
+                    (
+                        statement.declaration.name.clone(),
+                        statement.bridge().to_owned(),
+                    )
+                })
+                .collect(),
+            providers,
+        })
+    }
+
+    /// Ask rustc which dependency exports each name the program declares.
+    /// A second package with the same dependencies and lock file checks a
+    /// library that states every declared name against every dependency.
+    /// Checking compiles nothing and leaves the library of the package
+    /// untouched, so a second build compiles no Rust.
+    ///
+    /// rustc stops before it checks any type when a name is missing, so the
+    /// first round finds the dependencies that hold each name. The second
+    /// states only those. A statement that compiles, or that rustc refuses
+    /// only because a panic may cross the export, names an export. One that
+    /// rustc refuses for another signature names an export that does not
+    /// match its binding. A name that a dependency lacks, or exports with
+    /// another calling convention, is not an export of that dependency: the
+    /// program may still receive it from elsewhere, as before.
+    fn exports(
+        &self,
+        lock: &File,
+        dir: &Path,
+        target: &str,
+        release: bool,
+        declarations: &[ExternDeclaration],
+    ) -> Result<Vec<Option<Export>>, String> {
+        let mut pairs = Vec::new();
+        let mut probes = String::new();
+        for (index, _) in self.crates.iter().enumerate() {
+            writeln!(probes, "pub extern crate dep{index};").unwrap();
+        }
+        for (position, declaration) in declarations.iter().enumerate() {
+            if declaration.arguments > STATED_PARAMETERS {
+                continue;
+            }
+            for dependency in 0..self.crates.len() {
+                writeln!(
+                    probes,
+                    "{}",
+                    Stated::assumed(dependency, declaration).text()
+                )
+                .unwrap();
+                pairs.push((position, dependency));
+            }
+        }
+        let mut exports = vec![None; declarations.len()];
+        if pairs.is_empty() {
+            return Ok(exports);
+        }
+        let prefix = "const _:";
+        let held = self.checked_probes(lock, dir, target, release, &probes, prefix)?;
+        let mut complaints = Vec::new();
+        let mut existing = probes
+            .lines()
+            .take(self.crates.len())
+            .collect::<Vec<_>>()
+            .join("\n");
+        existing.push('\n');
+        let mut stated = Vec::new();
+        for (position, &(declaration, dependency)) in pairs.iter().enumerate() {
+            match held.get(&position) {
+                // A private function could export the name, and cannot be checked.
+                Some(block) if code(block) == "[E0603]" => complaints.push(format!(
+                    "export `{}` of dependency `{}` is private, so its binding cannot be checked",
+                    declarations[declaration].name, self.crates[dependency].name
+                )),
+                // The dependency does not hold this name.
+                Some(block) if code(block) == "[E0425]" => {}
+                // rustc names the signature of each other in the second round,
+                // whether or not the first round got as far as checking types.
+                Some(_) | None => {
+                    writeln!(
+                        existing,
+                        "{}",
+                        Stated::assumed(dependency, &declarations[declaration]).text()
+                    )
+                    .unwrap();
+                    stated.push((declaration, dependency));
+                }
+            }
+        }
+        let refused = if stated.is_empty() {
+            HashMap::new()
+        } else {
+            self.checked_probes(lock, dir, target, release, &existing, prefix)?
+        };
+        let mut providers: Vec<Vec<Export>> = vec![Vec::new(); declarations.len()];
+        for (position, &(declaration, dependency)) in stated.iter().enumerate() {
+            let name = &declarations[declaration].name;
+            let export = &self.crates[dependency].name;
+            let Some(block) = refused.get(&position) else {
+                providers[declaration].push(Export {
+                    dependency,
+                    abi: "C",
+                });
+                continue;
+            };
+            match reported_all(block.as_str()).into_iter().next() {
+                // rustc names the signature of an export with another
+                // convention or of other types than the statement asked for.
+                Some(found) if matches!(found.0, "C" | "C-unwind") => {
+                    if Stated::assumed(dependency, &declarations[declaration]).fits(found) {
+                        providers[declaration].push(Export {
+                            dependency,
+                            abi: match found.0 {
+                                "C" => "C",
+                                _ => "C-unwind",
+                            },
+                        });
+                    } else {
+                        complaints.push(format!(
+                            "export `{name}` of dependency `{export}` does not match its binding: the export is `extern \"{}\" fn({}) -> {}`",
+                            found.0, found.1, found.2
+                        ));
+                    }
+                }
+                // A function of another calling convention does not export this name.
+                Some(_) => {}
+                // The bounds of the statement refuse the types of an export
+                // before rustc names its signature.
+                None if code(block) == "[E0277]" => complaints.push(format!(
+                    "export `{name}` of dependency `{export}` does not match its binding: {}",
+                    complaint(block)
+                )),
+                None if code(block) == "[E0603]" => complaints.push(format!(
+                    "export `{name}` of dependency `{export}` is private, so its binding cannot be checked"
+                )),
+                // A statement that rustc refuses for a reason that names no
+                // signature leaves the export unchecked.
+                None => complaints.push(format!(
+                    "export `{name}` of dependency `{export}` cannot be checked: {}",
+                    complaint(block)
+                )),
+            }
+        }
+        for (declaration, providers) in providers.into_iter().enumerate() {
+            if providers.len() > 1 {
+                complaints.push(format!(
+                    "Rust archive defines `{}` twice: {}; a binding cannot choose between them",
+                    declarations[declaration].name,
+                    providers
+                        .iter()
+                        .map(|provider| format!(
+                            "dependency `{}`",
+                            self.crates[provider.dependency].name
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ));
+            } else if let [export] = providers.as_slice() {
+                // A declaration of other types than Int cannot state what it
+                // declares, so its export cannot be checked.
+                if declarations[declaration].stated().is_none() {
+                    complaints.push(format!(
+                        "binding `{}` must take Int parameters and return Int or Void to call a function its Rust dependency exports",
+                        declarations[declaration].name
+                    ));
+                }
+                exports[declaration] = Some(*export);
+            }
+        }
+        if !complaints.is_empty() {
+            return Err(complaints.join("\n"));
+        }
+        Ok(exports)
+    }
+
+    /// Check a library in a second package that has the dependencies and the
+    /// lock file of the first, so that it compiles nothing but itself. Returns
+    /// the statements rustc refused, each with its diagnostic.
+    fn checked_probes(
+        &self,
+        lock: &File,
+        dir: &Path,
+        target: &str,
+        release: bool,
+        probes: &str,
+        prefix: &str,
+    ) -> Result<HashMap<usize, String>, String> {
+        let io = |err: std::io::Error| format!("check the bindings in {}: {err}", dir.display());
+        let probe = dir.join("probe");
+        fs::create_dir_all(&probe).map_err(io)?;
+        // A freestanding target needs the panic handler that the library of
+        // the package starts with.
+        // The library of the package starts with a panic handler on a
+        // freestanding target. Its statements need the helpers that state a
+        // binding, which are defined once in the library of the package.
+        let library = self.library(target, &[]);
+        let header = library
+            .find("pub extern crate")
+            .map_or(library.as_str(), |at| &library[..at]);
+        let helpers = statements();
+        let library = [header, helpers.as_str(), probes].concat();
+        // The same lock file keeps every dependency at the version the package
+        // compiled, so that the check compiles nothing but the probes.
+        for (name, text) in [
+            ("Cargo.toml", Some(self.cargo_manifest())),
+            (
+                "Cargo.lock",
+                fs::read_to_string(dir.join("Cargo.lock")).ok(),
+            ),
+            ("lib.rs", Some(library.clone())),
+        ] {
+            if let Some(text) = text
+                && fs::read_to_string(probe.join(name)).ok().as_deref() != Some(text.as_str())
+            {
+                fs::write(probe.join(name), text).map_err(io)?;
+            }
+        }
+        let mut cargo = Command::new("cargo");
+        cargo
+            .current_dir(&probe)
+            .args(["check", "--lib", "--target", target, "--target-dir"])
+            .arg(dir.join("target"));
+        if release {
+            cargo.arg("--release");
+        }
+        // A Cargo that runs inside another one must not share its job server.
+        for variable in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+            cargo.env_remove(variable);
+        }
+        let checked = cargo
+            .stdin(lock.try_clone().map_err(io)?)
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|err| {
+                format!(
+                    "run Cargo to check the bindings in {}: {err}",
+                    dir.display()
+                )
+            })?;
+        if checked.status.success() {
+            return Ok(HashMap::new());
+        }
+        let diagnostics = plain(&String::from_utf8_lossy(&checked.stderr));
+        let refused = refused_blocks(&diagnostics, &library, prefix);
+        if refused.is_empty() {
+            // Nothing points at a statement: Cargo itself did not get that far.
+            std::io::stderr()
+                .write_all(checked.stderr.as_slice())
+                .map_err(io)?;
+            return Err(format!(
+                "Cargo did not check the bindings of `{}`: {}",
+                self.manifest.name, checked.status
+            ));
+        }
+        Ok(refused
+            .into_iter()
+            .map(|(position, block)| (position, block.to_owned()))
+            .collect())
     }
 }

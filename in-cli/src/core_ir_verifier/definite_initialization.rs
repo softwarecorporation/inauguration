@@ -230,11 +230,46 @@ impl State<'_> {
                 }
                 self.flow.unreadable.insert(source.clone());
             }
+            // A success record read out of a field or an element of a binding
+            // moves that binding. The proof follows bindings, not their
+            // fields, so the rest of the holder is refused with it.
+            _ if self.moves_holder(value, facts) => {}
             _ => {
                 if let (Some(dest), Some(typ)) = (dest, typ) {
                     self.bind_view(dest, typ, value, inferred);
                 }
             }
+        }
+    }
+
+    // Whether `value` is a success record, or a holder of one, taken out of
+    // a binding through a field, an element or a dereference. Such a value
+    // moves that binding.
+    fn moves_holder(&mut self, value: &Expr, facts: &ModuleFacts<'_>) -> bool {
+        if facts.result_holders.is_empty() || matches!(value, Expr::Ident(_)) {
+            return false;
+        }
+        let record = matches!(
+            expr_type(value, facts, &self.types),
+            Some(Typ::Named(owner)) if facts.result_holders.contains(owner.as_str())
+        );
+        let Some((root, _)) = borrowed_place(value) else {
+            return false;
+        };
+        if !record || !self.types.contains_key(root) {
+            return false;
+        }
+        self.access(root, None, true);
+        self.flow.unreadable.insert(root.to_owned());
+        true
+    }
+
+    fn transfer_record(&mut self, value: &Expr, facts: &ModuleFacts<'_>) {
+        if !facts.result_holders.is_empty()
+            && matches!(expr_type(value, facts, &self.types), Some(Typ::Named(owner))
+                if facts.result_holders.contains(owner.as_str()))
+        {
+            self.transfer(None, None, value, false, facts);
         }
     }
 
@@ -771,6 +806,11 @@ fn expression_result(
                         loop_control.as_deref_mut(),
                         memo,
                     );
+                    if matches!(result, Ok(true))
+                        && matches!(value, Expr::StructInit { .. } | Expr::ArrayLit(_))
+                    {
+                        state.transfer_record(child, context.facts);
+                    }
                 }
             });
             if !result? {
@@ -1072,6 +1112,7 @@ fn statement(
                 return Ok(false);
             }
             let normal = expression(value, state, context, owner, loop_control, memo)?;
+            state.transfer_record(value, context.facts);
             if let Some(path) = target {
                 state
                     .flow
@@ -1096,6 +1137,7 @@ fn statement(
                     return Ok(false);
                 }
             }
+            state.transfer_record(value, context.facts);
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field, true);
             }
@@ -1325,6 +1367,11 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     if let Some(fields) = result_fields(name) {
         return fields.iter().any(|(_, field)| !copy_payload(field, facts));
     }
+    // Scalar fields establish a return layout, not Copy for its owner. An
+    // aggregate that holds a success record moves with it.
+    if facts.result_holders.contains(name.as_str()) {
+        return true;
+    }
     matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
         && !copy_payload(typ, facts)
 }
@@ -1337,7 +1384,41 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         matches!(decl, Decl::Struct { name, .. } if rust_options::payload(name)
             .is_some_and(|typ| rust_references::has_reference_proof(&typ)))
     });
-    let facts = module_type_facts(module);
+    let mut facts = module_type_facts(module);
+    for decl in &module.decls {
+        if let Decl::Function {
+            ret: Typ::Named(owner),
+            body,
+            ..
+        } = decl
+            && body
+                .iter()
+                .any(crate::compiler::rust_front::record_result_marker)
+        {
+            facts.result_records.insert(owner.as_str());
+        }
+    }
+    // A struct with a success record among its fields moves with the record,
+    // and so does a struct with that struct among its fields. Each round adds
+    // the aggregates that hold an owner known so far. The schemas are finite
+    // and each round adds one, so the rounds end even where a schema names
+    // itself among its fields.
+    let mut holders: HashSet<_> = facts.result_records.iter().copied().collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (name, fields) in &facts.structs {
+            if !holders.contains(*name)
+                && fields.iter().any(|(_, field)| {
+                    matches!(field, Typ::Named(owner) if holders.contains(owner.as_str()))
+                })
+            {
+                holders.insert(name);
+                grew = true;
+            }
+        }
+    }
+    facts.result_holders = holders;
     let moving_calls: HashSet<_> = facts
         .functions
         .iter()

@@ -5,14 +5,22 @@
 //! share one Rust runtime. `in build` compiles the program of the package to an
 //! object for the same target, links the two with `cc`, and an `extern c fn` of
 //! the program calls a function that a crate exports with a C interface.
+//!
+//! rustc checks each export that a declaration names against that declaration.
+//! The generated library then gives the export a bridge with a name of its
+//! own, and the program calls the bridge. The linker binds the program to the
+//! function rustc checked, not to whichever item of a crate owns the raw name.
 
+use crate::core_ir::{Decl, Typ, UnifiedModule};
 use crate::native_emit::NativeLinkage;
-use crate::owned_compile::{OwnedCompileRequest, OwnedEmit};
+use crate::owned_compile::{OwnedCompileReport, OwnedCompileRequest, OwnedEmit};
 use crate::package_manifest::{
     PackageDependency, PackageManifest, PackageRoot, discover_package_root, load_package_manifest,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -57,6 +65,613 @@ pub fn depends_on_rust(source: &Path) -> bool {
                 .any(PackageDependency::is_rust)
         })
     })
+}
+
+/// A C function that the program declares. The library can state the binding
+/// when each argument is an `Int` and the result is an `Int` or nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternDeclaration {
+    name: String,
+    /// The number of arguments.
+    arguments: usize,
+    /// Whether each argument is an `Int` and the result an `Int` or nothing.
+    supported: bool,
+    /// Whether the program declares no result.
+    void: bool,
+}
+
+/// The declarations of a program that links its Rust dependencies. A
+/// declaration that names an export of a dependency is checked against it.
+pub(crate) fn extern_declarations(module: &UnifiedModule) -> Vec<ExternDeclaration> {
+    let mut declarations: Vec<ExternDeclaration> = Vec::new();
+    for decl in &module.decls {
+        let Decl::Function {
+            name,
+            params,
+            ret,
+            body,
+            ..
+        } = decl
+        else {
+            continue;
+        };
+        if body.is_empty()
+            && !declarations
+                .iter()
+                .any(|declaration| declaration.name == *name)
+        {
+            let void = matches!(ret, Typ::Void);
+            let supported = (void || matches!(ret, Typ::Int))
+                && params.iter().all(|(_, typ)| matches!(typ, Typ::Int));
+            declarations.push(ExternDeclaration {
+                name: name.clone(),
+                arguments: params.len(),
+                supported,
+                void,
+            });
+        }
+    }
+    declarations
+}
+
+/// Every name that the program declares or defines: of a function, with or
+/// without a body, of a global, of a class, of a struct, of an interface or
+/// of a component. A bridge must take none of them.
+pub(crate) fn program_names(module: &UnifiedModule) -> BTreeSet<String> {
+    module
+        .decls
+        .iter()
+        .map(|decl| match decl {
+            Decl::Function { name, .. }
+            | Decl::Global { name, .. }
+            | Decl::Struct { name, .. }
+            | Decl::Class { name, .. }
+            | Decl::Interface { name, .. }
+            | Decl::Component { name, .. } => name.clone(),
+        })
+        .collect()
+}
+
+impl ExternDeclaration {
+    /// The number of arguments, when the library can state this binding.
+    pub(crate) fn stated(&self) -> Option<usize> {
+        (self.supported && self.arguments <= STATED_PARAMETERS).then_some(self.arguments)
+    }
+}
+
+/// The largest number of parameters a statement names. A binding with more
+/// parameters is left to the linker, as before.
+const STATED_PARAMETERS: usize = 16;
+
+/// What the generated library needs to state a binding. An `Int` argument
+/// holds an address as well as a whole number, so an export may take a raw
+/// pointer for it. An `Int` result comes back as a whole number, or as an
+/// unsigned 32-bit value. A declaration with no result accepts only `()`.
+///
+/// `in_stated!` states a binding: a statement that names an export with the
+/// calling convention, the number of arguments and the kind of result it must
+/// have. `in_bridge!` calls one. Each argument reaches the export through
+/// `InArgument`, and the result comes back through `InNumber`. An `InInt` is an
+/// argument on its way, marked with the type the export takes, so that rustc
+/// learns that type from the export itself.
+const STATEMENTS: &str = r#"#[allow(dead_code)]
+trait InArgument {
+    fn from_int(value: i64) -> Self;
+}
+impl InArgument for i64 {
+    fn from_int(value: i64) -> Self {
+        value
+    }
+}
+impl InArgument for u64 {
+    fn from_int(value: i64) -> Self {
+        value as u64
+    }
+}
+impl InArgument for isize {
+    fn from_int(value: i64) -> Self {
+        value as isize
+    }
+}
+impl InArgument for usize {
+    fn from_int(value: i64) -> Self {
+        value as usize
+    }
+}
+impl<T> InArgument for *const T {
+    fn from_int(value: i64) -> Self {
+        value as usize as *const T
+    }
+}
+impl<T> InArgument for *mut T {
+    fn from_int(value: i64) -> Self {
+        value as usize as *mut T
+    }
+}
+#[allow(dead_code)]
+trait InNumber {
+    fn to_int(self) -> i64;
+}
+impl InNumber for i64 {
+    fn to_int(self) -> i64 {
+        self
+    }
+}
+impl InNumber for u64 {
+    fn to_int(self) -> i64 {
+        self as i64
+    }
+}
+impl InNumber for isize {
+    fn to_int(self) -> i64 {
+        self as i64
+    }
+}
+impl InNumber for usize {
+    fn to_int(self) -> i64 {
+        self as i64
+    }
+}
+impl InNumber for u32 {
+    fn to_int(self) -> i64 {
+        i64::from(self)
+    }
+}
+#[allow(dead_code)]
+trait InNothing {}
+impl InNothing for () {}
+#[allow(dead_code)]
+struct InInt<T>(i64, core::marker::PhantomData<T>);
+impl<T> InInt<T> {
+    fn new(value: i64) -> Self {
+        Self(value, core::marker::PhantomData)
+    }
+}
+#[allow(unused_macros)]
+macro_rules! in_stated {
+    ($name:ident, $abi:literal, [$($parameter:ident),*] $result_bound:ident $result:ident) => {
+        #[allow(dead_code)]
+        const fn $name<$($parameter,)* $result>(
+            _export: unsafe extern $abi fn($($parameter,)*) -> $result,
+        ) where $($parameter: InArgument,)* $result: $result_bound {}
+    };
+}
+#[allow(unused_macros)]
+macro_rules! in_bridge {
+    ($name:ident, $abi:literal, [$(($parameter:ident, $argument:ident)),* InNumber]) => {
+        #[allow(dead_code)]
+        fn $name<$($parameter: InArgument,)* R: InNumber>(
+            export: unsafe extern $abi fn($($parameter,)*) -> R,
+            $($argument: InInt<$parameter>),*
+        ) -> i64 {
+            unsafe { export($($parameter::from_int($argument.0)),*) }.to_int()
+        }
+    };
+    ($name:ident, $abi:literal, [$(($parameter:ident, $argument:ident)),* InNothing]) => {
+        #[allow(dead_code)]
+        fn $name<$($parameter: InArgument,)*>(
+            export: unsafe extern $abi fn($($parameter,)*) -> (),
+            $($argument: InInt<$parameter>),*
+        ) {
+            unsafe { export($($parameter::from_int($argument.0)),*) }
+        }
+    };
+}
+"#;
+
+/// The statements of `STATEMENTS` for each number of parameters: `in_c3`
+/// returns a number and lets no panic cross, `in_u3` returns a number and
+/// lets one cross, `in_cn3` returns nothing and lets no panic cross, and
+/// `in_un3` returns nothing and lets one cross.
+fn statements() -> String {
+    let mut text = STATEMENTS.to_owned();
+    for (spelling, abi, bound) in [
+        ("c", "C", "InNumber"),
+        ("u", "C-unwind", "InNumber"),
+        ("cn", "C", "InNothing"),
+        ("un", "C-unwind", "InNothing"),
+    ] {
+        for parameters in 0..=STATED_PARAMETERS {
+            let names = (0..parameters)
+                .map(|index| format!("P{index}"))
+                .collect::<Vec<_>>();
+            text.push_str(&format!(
+                "in_stated!(in_{spelling}{parameters}, \"{abi}\", [{}] {bound} R);\n",
+                names.join(", ")
+            ));
+        }
+    }
+    text
+}
+
+/// How the generated library states one binding: the dependency that exports
+/// it and the spelling of the C calling convention, which Rust writes `C` or,
+/// when a panic may cross it, `C-unwind`. The statement refers to the export
+/// with that convention, the declared number of arguments and the declared
+/// kind of result, and rustc refuses an export that differs in any of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stated<'a> {
+    pub dependency: usize,
+    pub abi: &'static str,
+    pub declaration: &'a ExternDeclaration,
+    /// The symbol of the bridge, which takes no name in `taken`.
+    bridge: String,
+}
+
+/// Cargo's output without the escape sequences that color it. A diagnostic
+/// that Cargo colors keeps its words between them.
+fn plain(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\x1b') {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if rest.starts_with('[') {
+            // Parameters follow the bracket, and a byte from `@` to `~` ends it.
+            rest = &rest[1..];
+            match rest.find(|byte| ('\x40'..='\x7e').contains(&byte)) {
+                Some(end) => rest = &rest[end + 1..],
+                None => break,
+            }
+        } else if !rest.is_empty() {
+            let mut characters = rest.chars();
+            characters.next();
+            rest = characters.as_str();
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// The signature rustc reports for a function it could not coerce, as
+/// `extern "C" fn(i64) -> i64 {name}`: its calling convention, which is
+/// empty for a function of the Rust convention, its parameters, its result
+/// and its name. A function that returns nothing is reported without a
+/// result, and a type of `_` repeats the expected one.
+fn reported(text: &str) -> Option<(&str, &str, &str, &str)> {
+    let rest = text.strip_prefix("unsafe ").unwrap_or(text);
+    let (abi, rest) = match rest.strip_prefix("extern \"") {
+        Some(rest) => {
+            let (abi, rest) = rest.split_once("\" fn(")?;
+            (abi, rest)
+        }
+        None => ("", rest.strip_prefix("fn(")?),
+    };
+    let (signature, name) = rest.rsplit_once(" {")?;
+    let (params, ret) = match signature.rsplit_once(") -> ") {
+        Some((params, ret)) => (params, ret),
+        None => (signature.strip_suffix(')')?, "()"),
+    };
+    Some((abi, params, ret, name.strip_suffix('}')?))
+}
+
+/// The names that `ar` lists for the linker at the start of an archive,
+/// where each defined symbol appears once. An archive of GNU `ar` keeps them
+/// in a member `/` with big-endian numbers. An archive of BSD `ar`, as on
+/// macOS, keeps them in a member `__.SYMDEF`, with the numbers in the order
+/// of the machine that wrote it. Reading the index needs no tool, so it works
+/// where the tools of the host cannot read the objects that rustc wrote for
+/// another machine.
+///
+/// A symbol of Mach-O carries one underscore in front that is no part of its
+/// name. `macho` says whether the archive is one, and only then is that one
+/// underscore left off. An archive of ELF keeps its names as they are.
+pub(crate) fn archive_symbols(file: &mut std::fs::File, macho: bool) -> Option<BTreeSet<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut start = [0u8; 8];
+    file.read_exact(&mut start).ok()?;
+    if start != *b"!<arch>\n" {
+        return None;
+    }
+    loop {
+        let mut header = [0u8; 60];
+        file.read_exact(&mut header).ok()?;
+        let size = std::str::from_utf8(&header[48..58])
+            .ok()?
+            .trim_ascii()
+            .parse::<usize>()
+            .ok()?;
+        // A name that does not fit its header follows the header, with its
+        // length in place of the name. The size of the member counts the
+        // name as well.
+        let name = std::str::from_utf8(&header[..16]).ok()?.trim_ascii_end();
+        let (stored, following) = match name.strip_prefix("#1/") {
+            Some(length) => {
+                let length = length.trim_ascii().parse::<usize>().ok()?;
+                let mut stored = vec![0u8; length];
+                file.read_exact(&mut stored).ok()?;
+                (
+                    String::from_utf8(stored).ok()?.trim_ascii_end().to_owned(),
+                    length,
+                )
+            }
+            None => (name.to_owned(), 0),
+        };
+        let data = size.checked_sub(following)?;
+        if stored == "/" || stored == "/SYM64/" || stored.starts_with("__.SYMDEF") {
+            let mut text = vec![0u8; data];
+            file.read_exact(&mut text).ok()?;
+            let names = match stored.as_str() {
+                "/" => gnu_symbols(&text, 4),
+                "/SYM64/" => gnu_symbols(&text, 8),
+                _ => bsd_symbols(&text),
+            }?;
+            return Some(if macho {
+                names
+                    .into_iter()
+                    .map(|name| match name.strip_prefix('_') {
+                        Some(name) => name.to_owned(),
+                        None => name,
+                    })
+                    .collect()
+            } else {
+                names
+            });
+        }
+        // A member ends on an even byte. Its size counts a name that follows
+        // its header, so the padding is the size's own.
+        file.seek(SeekFrom::Current((data + size % 2) as i64))
+            .ok()?;
+    }
+}
+
+/// The index of GNU `ar`: a count and that many offsets to the members that
+/// define the symbols, followed by the names. Every number has `width` bytes,
+/// from the far end to the near one. An index of eight-byte offsets,
+/// `/SYM64/`, counts in eight bytes as well. No more names are read than the
+/// count declares.
+fn gnu_symbols(text: &[u8], width: usize) -> Option<BTreeSet<String>> {
+    let count = match width {
+        4 => u32::from_be_bytes(text.get(..4)?.try_into().ok()?) as usize,
+        _ => u64::from_be_bytes(text.get(..8)?.try_into().ok()?) as usize,
+    };
+    let names = text.get(width.checked_mul(count)?.checked_add(width)?..)?;
+    Some(
+        names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .take(count)
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect(),
+    )
+}
+
+/// The index of BSD `ar`: the number of bytes of its entries, the entries,
+/// each a place in the table of names and an offset to a member, the number
+/// of bytes of that table, and the table. Every number has four bytes in the
+/// order of the machine that wrote the archive. An index that runs past its
+/// end, that holds an entry cut short, or whose table ends before a name
+/// does, is no index.
+fn bsd_symbols(text: &[u8]) -> Option<BTreeSet<String>> {
+    let entries = u32::from_ne_bytes(text.get(..4)?.try_into().ok()?) as usize;
+    let end = 4usize.checked_add(entries)?;
+    let table_at = end.checked_add(4)?;
+    let table_len = u32::from_ne_bytes(text.get(end..table_at)?.try_into().ok()?) as usize;
+    let table = text.get(table_at..table_at.checked_add(table_len)?)?;
+    // An entry that is cut short by the end of the entries may be missing
+    // its name, so the index is malformed.
+    let (whole, cut) = text.get(4..end)?.as_chunks::<8>();
+    if !cut.is_empty() {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for entry in whole {
+        let place = u32::from_ne_bytes(entry[..4].try_into().ok()?) as usize;
+        let name = table.get(place..)?;
+        let end = name.iter().position(|byte| *byte == 0)?;
+        names.insert(String::from_utf8_lossy(&name[..end]).into_owned());
+    }
+    Some(names)
+}
+
+/// Every export whose signature rustc named in a diagnostic.
+fn reported_all(diagnostics: &str) -> Vec<(&str, &str, &str, &str)> {
+    const FOUND: &str = "found fn item `";
+    let mut found = Vec::new();
+    let mut rest = diagnostics;
+    while let Some(at) = rest.find(FOUND) {
+        rest = &rest[at + FOUND.len()..];
+        let Some(end) = rest.find('`') else {
+            break;
+        };
+        found.extend(reported(&rest[..end]));
+        rest = &rest[end..];
+    }
+    found
+}
+
+impl<'a> Stated<'a> {
+    /// The statement of a binding with the calling convention that lets no
+    /// panic cross it.
+    fn assumed(dependency: usize, declaration: &'a ExternDeclaration) -> Self {
+        Self::new(dependency, "C", declaration, &mut BTreeSet::new())
+    }
+
+    /// A binding that `dependency` exports with a calling convention. The
+    /// bridge takes the first of its names that neither the program nor the
+    /// archive holds, and keeps that name from the ones after it.
+    pub(super) fn new(
+        dependency: usize,
+        abi: &'static str,
+        declaration: &'a ExternDeclaration,
+        taken: &mut BTreeSet<String>,
+    ) -> Self {
+        let first = format!("in_bridge{dependency}_{}", declaration.name);
+        let mut bridge = first.clone();
+        let mut taken_index = 0;
+        while !taken.insert(bridge.clone()) {
+            taken_index += 1;
+            bridge = format!("{first}_{taken_index}");
+        }
+        Self {
+            dependency,
+            abi,
+            declaration,
+            bridge,
+        }
+    }
+
+    /// Whether the signature rustc named for an export is one this
+    /// declaration accepts.
+    fn fits(&self, (_, params, ret, _): (&str, &str, &str, &str)) -> bool {
+        let whole = |typ: &str| {
+            matches!(typ, "_" | "i64" | "u64" | "isize" | "usize")
+                || typ.starts_with("*const ")
+                || typ.starts_with("*mut ")
+        };
+        let arguments = if params.is_empty() {
+            0
+        } else {
+            params.split(", ").count()
+        };
+        let result = if self.declaration.void {
+            matches!(ret, "_" | "()")
+        } else {
+            matches!(ret, "_" | "i64" | "u64" | "isize" | "usize" | "u32")
+        };
+        arguments == self.declaration.arguments
+            && (params.is_empty() || params.split(", ").all(whole))
+            && result
+    }
+
+    /// The family of statements and bridges that fits this export: `c`
+    /// returns a number and lets no panic cross it, `u` returns a number and
+    /// lets one cross, `cn` returns nothing and lets no panic cross it, and
+    /// `un` returns nothing and lets one cross.
+    fn spelling(&self) -> &'static str {
+        match (self.abi, self.declaration.void) {
+            ("C", false) => "c",
+            (_, false) => "u",
+            ("C", true) => "cn",
+            (_, true) => "un",
+        }
+    }
+
+    /// The statement that asks rustc whether the dependency exports the
+    /// declaration with this calling convention.
+    pub(super) fn text(&self) -> String {
+        format!(
+            "const _: () = {{ in_{}{}(dep{}::{}); }};",
+            self.spelling(),
+            self.declaration.arguments,
+            self.dependency,
+            self.declaration.name
+        )
+    }
+
+    /// The symbol of the bridge to this export. The program calls it in place
+    /// of the raw name, which another item of a dependency may own.
+    pub(crate) fn bridge(&self) -> &str {
+        &self.bridge
+    }
+
+    /// The bridge: a function with that symbol which calls the item rustc
+    /// checked. Its body states the binding as the statement does, and the
+    /// call to it goes to the item itself, whatever its symbol.
+    fn bridge_text(&self) -> String {
+        let count = self.declaration.arguments;
+        let parameters = (0..count)
+            .map(|index| format!("p{index}: i64"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let arguments = (0..count)
+            .map(|index| format!(", InInt::new(p{index})"))
+            .collect::<Vec<_>>()
+            .concat();
+        let result = if self.declaration.void { "" } else { " -> i64" };
+        let abi = if self.abi == "C" { "C" } else { "C-unwind" };
+        format!(
+            "#[no_mangle]\npub unsafe extern \"{abi}\" fn {}({parameters}){result} {{ in_call_{}{count}(dep{}::{}{arguments}) }}\n",
+            self.bridge(),
+            self.spelling(),
+            self.dependency,
+            self.declaration.name
+        )
+    }
+}
+
+/// The helpers of `STATEMENTS` that the bridges of `stated` call.
+fn bridges(stated: &[Stated<'_>]) -> String {
+    let mut text = STATEMENTS.to_owned();
+    let families = stated
+        .iter()
+        .map(|statement| (statement.spelling(), statement.declaration.arguments))
+        .collect::<BTreeSet<_>>();
+    for (spelling, count) in families {
+        let bound = if spelling == "c" || spelling == "u" {
+            "InNumber"
+        } else {
+            "InNothing"
+        };
+        let pairs = (0..count)
+            .map(|index| format!("(P{index}, a{index})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let abi = if spelling.starts_with("c") {
+            "C"
+        } else {
+            "C-unwind"
+        };
+        writeln!(
+            text,
+            "in_bridge!(in_call_{spelling}{count}, \"{abi}\", [{pairs} {bound}]);"
+        )
+        .unwrap();
+    }
+    for statement in stated {
+        text.push_str(&statement.bridge_text());
+    }
+    text
+}
+
+/// The archive that `RustPackage::checked_library` leaves, with the bridge
+/// of each binding the program declares, by the name of that binding.
+pub(super) struct LinkedLibrary {
+    pub archive: PathBuf,
+    pub messages: Vec<u8>,
+    pub bridges: BTreeMap<String, String>,
+    /// The symbols that each package of the last Cargo run defines, by the
+    /// name and version of the package.
+    pub providers: Vec<(String, BTreeSet<String>)>,
+}
+
+/// The symbols that each package of a Cargo run defines, read from the index
+/// of the library that Cargo names for it in its messages. Cargo identifies
+/// the package there. The objects of a C library that a build script adds
+/// belong to no package, so their symbols are not among these.
+fn artifact_symbols(messages: &[u8], macho: bool) -> Vec<(String, BTreeSet<String>)> {
+    let mut providers = Vec::new();
+    for line in String::from_utf8_lossy(messages).lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(id) = message["package_id"].as_str() else {
+            continue;
+        };
+        // The library generated for the package bundles every dependency.
+        if id.ends_with("#in-package-deps@0.0.0") {
+            continue;
+        }
+        let mut symbols = BTreeSet::new();
+        for file in message["filenames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file.as_str())
+        {
+            if let Ok(mut library) = fs::File::open(file)
+                && let Some(index) = archive_symbols(&mut library, macho)
+            {
+                symbols.extend(index);
+            }
+        }
+        if !symbols.is_empty() {
+            // The identifier of a package in Cargo names the package and its
+            // version as Cargo writes them, which differs between sources.
+            providers.push((id.to_owned(), symbols));
+        }
+    }
+    providers
 }
 
 /// The Rust dependencies of one package.
@@ -336,8 +951,11 @@ impl RustPackage {
     }
 
     /// The source of that package's library. Each crate is named, so that Rust
-    /// keeps the code of each one in the static library.
-    fn lib_source(&self) -> String {
+    /// keeps the code of each one in the static library. `stated` names each
+    /// binding of the program with the dependency that exports it; the library
+    /// gives each one a bridge to that export, as `Stated` describes. A
+    /// freestanding target has no standard library and needs a panic handler.
+    fn library(&self, target: &str, stated: &[Stated<'_>]) -> String {
         let mut lib = String::new();
         for (index, dependency) in self.crates.iter().enumerate() {
             writeln!(lib, "pub extern crate dep{index};").unwrap();
@@ -379,6 +997,12 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
                 )
                 .unwrap();
             }
+        }
+        if !stated.is_empty() {
+            lib.push_str(&bridges(stated));
+        }
+        if target == BOOT_TARGET {
+            lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
         }
         lib
     }
@@ -454,6 +1078,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         dir: &Path,
         target: &str,
         release: bool,
+        stated: Option<&[Stated<'_>]>,
     ) -> Result<(PathBuf, Vec<u8>), String> {
         let io = |err: std::io::Error| {
             format!(
@@ -463,13 +1088,16 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
             )
         };
         let mut manifest = self.cargo_manifest();
-        let mut lib = self.lib_source();
         if target == BOOT_TARGET {
             manifest.push_str("\n[profile.release]\npanic = \"abort\"\n");
-            lib.insert_str(0, "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop { core::hint::spin_loop() } }\n");
         }
+        // `None` keeps a library that an earlier program stated bindings in.
+        let keep_library = stated.is_none();
+        let lib = self.library(target, stated.unwrap_or(&[]));
         for (file, text) in [("Cargo.toml", manifest.as_str()), ("lib.rs", lib.as_str())] {
-            if fs::read_to_string(dir.join(file)).ok().as_deref() != Some(text) {
+            let current = fs::read_to_string(dir.join(file)).ok();
+            let keep = keep_library && file == "lib.rs" && current.is_some();
+            if !keep && current.as_deref() != Some(text) {
                 fs::write(dir.join(file), text).map_err(io)?;
             }
         }
@@ -507,12 +1135,15 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         for variable in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
             cargo.env_remove(variable);
         }
-        let output = cargo.stderr(Stdio::inherit()).output().map_err(|err| {
+        // Progress and diagnostics reach the user once Cargo ends. A failed
+        // statement of a binding leaves the signature rustc named.
+        let output = cargo.stderr(Stdio::piped()).output().map_err(|err| {
             format!(
                 "run Cargo for the Rust dependencies of `{}`: {err}. Cargo must be on the PATH",
                 self.manifest.name
             )
         })?;
+        std::io::stderr().write_all(&output.stderr).map_err(io)?;
         if !output.status.success() {
             return Err(format!(
                 "Cargo did not build the Rust dependencies of `{}`: {}",
@@ -522,18 +1153,160 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
         Ok((profile.join("libin_package_deps.a"), output.stdout))
     }
 
+    /// The number of arguments of the wrapper that the package generates
+    /// under a name, when it generates one.
+    fn wrapper_arguments(&self, name: &str) -> Option<usize> {
+        self.crates.iter().find_map(|dependency| {
+            let function = dependency.bytes_u32.as_deref()?;
+            let crate_name = crate::package_discover::sanitize_symbol_component(&dependency.name);
+            [("in_bytes_", 2), ("in_bytes16_", 3), ("in_buffer_", 3)]
+                .into_iter()
+                .find(|(prefix, _)| name == format!("{prefix}{crate_name}_{function}"))
+                .map(|(_, arguments)| arguments)
+        })
+    }
+
+    /// A declaration that names a wrapper of the package states the signature
+    /// of that wrapper: its Int parameters and its Int result.
+    fn check_wrappers(&self, declarations: &[ExternDeclaration]) -> Result<(), String> {
+        for declaration in declarations {
+            let Some(arguments) = self.wrapper_arguments(&declaration.name) else {
+                continue;
+            };
+            if !declaration.supported || declaration.void || declaration.arguments != arguments {
+                return Err(format!(
+                    "binding `{}` does not match the wrapper the package generates under that name, which takes {arguments} Int parameters and returns Int",
+                    declaration.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Report a declared name that no bridge serves and no wrapper of the
+    /// package generates. Its call goes to the raw symbol, which is not
+    /// checked. The call is refused when two packages of the build define
+    /// that symbol, since the linker would choose between them, and it is
+    /// reported when one package defines it or the archive holds it.
+    fn unchecked(
+        &self,
+        name: &str,
+        bridges: &BTreeMap<String, String>,
+        providers: &[(String, BTreeSet<String>)],
+        defined: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(), String> {
+        if bridges.contains_key(name) || self.wrapper_arguments(name).is_some() {
+            return Ok(());
+        }
+        let owners = providers
+            .iter()
+            .filter(|(_, symbols)| symbols.contains(name))
+            .map(|(package, _)| package.as_str())
+            .collect::<Vec<_>>();
+        if owners.len() > 1 {
+            return Err(format!(
+                "Rust export `{name}` is defined by {} and no dependency states it at its root; a binding cannot choose between them",
+                owners.join(" and ")
+            ));
+        }
+        let unchecked = format!(
+            "binding `{name}` of `{}` is not checked",
+            self.manifest.name
+        );
+        if let [only] = owners.as_slice() {
+            eprintln!(
+                "warning: {unchecked}: the Rust package `{only}` defines it and no dependency states it at its root"
+            );
+        } else if defined.is_some_and(|defined| defined.contains(name)) {
+            eprintln!(
+                "warning: {unchecked}: the Rust archive defines it and no dependency states it at its root"
+            );
+        }
+        Ok(())
+    }
+
     /// Compile the crates with Cargo and link the hosted executable.
+    ///
+    /// `request` compiled the program object that this links, and `report`
+    /// describes that compile. The object names each export by its raw
+    /// symbol, so a program with a bridge to an export is lowered once more,
+    /// with each of those calls named after its bridge.
     pub fn link(
         &self,
+        request: &OwnedCompileRequest,
         lock: &File,
         out: &Path,
         release: bool,
-        wide_externs: &[(String, usize)],
+        report: &OwnedCompileReport,
     ) -> Result<(), String> {
         self.check_manifest()?;
+        let declarations = &report.extern_declarations;
         let dir = self.location.root.join(BUILD_DIR);
-        let (archive, messages) = self.build_crates(lock, &dir, host_target()?, release)?;
+        // The hosted linker takes each member that an object still needs, so
+        // a symbol of two dependencies is as ambiguous as in a freestanding
+        // image. Every declaration counts as a request here.
+        let library = self.checked_library(
+            lock,
+            &dir,
+            host_target()?,
+            release,
+            declarations,
+            &report.program_names,
+        )?;
+        let LinkedLibrary {
+            archive,
+            messages,
+            bridges,
+            providers,
+        } = library;
         let io = |err: std::io::Error| format!("link package `{}`: {err}", self.manifest.name);
+        // A bridge that took the name of a function of the program would
+        // lead the call to that function.
+        if let Some(bridge) = bridges
+            .values()
+            .find(|bridge| report.program_names.contains(bridge.as_str()))
+        {
+            return Err(format!(
+                "bridge `{bridge}` to an export of the Rust dependencies of `{}` takes the name of the program",
+                self.manifest.name
+            ));
+        }
+        let macho = host_target()?.contains("-apple-");
+        let defined = fs::File::open(&archive)
+            .ok()
+            .and_then(|mut file| archive_symbols(&mut file, macho))
+            .map(|defined| {
+                defined
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>()
+            });
+        if let Some(defined) = &defined
+            && let Some(bridge) = bridges
+                .values()
+                .find(|bridge| !defined.contains(bridge.as_str()))
+        {
+            return Err(format!(
+                "the Rust library of `{}` defines no `{bridge}`, the bridge to an export it checked",
+                self.manifest.name
+            ));
+        }
+        for declaration in declarations {
+            self.unchecked(&declaration.name, &bridges, &providers, defined.as_ref())?;
+        }
+        let lowered;
+        let wide_externs = if bridges.is_empty() {
+            &report.wide_externs
+        } else {
+            lowered = crate::owned_compile::compile_with_extern_names(request, &bridges);
+            if !lowered.success {
+                return Err(format!(
+                    "lower the program of `{}` to call the exports of its Rust dependencies: {}",
+                    self.manifest.name,
+                    lowered.error.or(lowered.reason).unwrap_or_default()
+                ));
+            }
+            &lowered.wide_externs
+        };
         let flags = archive.with_file_name("native-static-libs");
         let libs =
             fs::read_to_string(&flags).map_err(|err| format!("read {}: {err}", flags.display()))?;
@@ -587,7 +1360,7 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
             }
             if check_wide {
                 let table = String::from_utf8_lossy(&output.stdout);
-                check_providers(&table, &object, &archive, wide_externs)?;
+                check_providers(&table, &object, &archive, wide_externs, &bridges)?;
             }
             self.check_manifest()?;
             self.check_output(out)?;
@@ -601,11 +1374,14 @@ pub unsafe extern "C" fn in_buffer_{name}_{function}(address: i64, capacity: i64
 }
 
 // GNU ld lists the definition first and the referring files on indented lines.
+// A wide binding that has a bridge refers to the archive under the name of
+// that bridge.
 fn check_providers(
     table: &str,
     object: &Path,
     archive: &Path,
     wide: &[(String, usize)],
+    bridges: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let (_, rows) = table
         .split_once("Cross Reference Table")
@@ -626,7 +1402,10 @@ fn check_providers(
                 .split_once(char::is_whitespace)
                 .and_then(|(symbol, file)| {
                     if file.trim_start().starts_with(&provider) {
-                        wide.iter().find(|(name, _)| name == symbol)
+                        wide.iter().find(|(name, _)| {
+                            name == symbol
+                                || bridges.get(name).is_some_and(|bridge| bridge == symbol)
+                        })
                     } else {
                         None
                     }
@@ -701,7 +1480,7 @@ mod tests {
                 "{HEAD}\n[dependencies.dep0]\npackage = \"adder\"\nversion = \"=0.1.0\"\npath = {path:?}\n"
             )
         );
-        assert_eq!(package.lib_source(), "pub extern crate dep0;\n");
+        assert_eq!(package.library("host", &[]), "pub extern crate dep0;\n");
     }
 
     #[test]
@@ -720,8 +1499,571 @@ mod tests {
             )
         );
         assert_eq!(
-            package.lib_source(),
+            package.library("host", &[]),
             "pub extern crate dep0;\npub extern crate dep1;\npub extern crate dep2;\n"
+        );
+    }
+
+    #[test]
+    fn the_library_bridges_each_binding_with_the_spelling_rustc_names() {
+        let (_folder, found) = package(ADDER);
+        let package = found.unwrap();
+        let declaration = |name: &str, arguments: usize, void: bool| ExternDeclaration {
+            name: name.to_owned(),
+            arguments,
+            supported: true,
+            void,
+        };
+        let add = declaration("fixture_add", 2, false);
+        let release = declaration("fixture_release", 1, true);
+        let mut unwinding = Stated::assumed(0, &add);
+        unwinding.abi = "C-unwind";
+        let source = package.library("host", &[unwinding.clone(), Stated::assumed(0, &release)]);
+        // Each export has a bridge with the convention rustc named, and each
+        // family of helpers that a bridge calls is defined once.
+        for expected in [
+            "#[no_mangle]\npub unsafe extern \"C-unwind\" fn in_bridge0_fixture_add(p0: i64, p1: i64) -> i64 { in_call_u2(dep0::fixture_add, InInt::new(p0), InInt::new(p1)) }\n",
+            "#[no_mangle]\npub unsafe extern \"C\" fn in_bridge0_fixture_release(p0: i64) { in_call_cn1(dep0::fixture_release, InInt::new(p0)) }\n",
+            "in_bridge!(in_call_u2, \"C-unwind\", [(P0, a0), (P1, a1) InNumber]);",
+            "in_bridge!(in_call_cn1, \"C\", [(P0, a0) InNothing]);",
+        ] {
+            assert!(source.contains(expected), "{expected}");
+        }
+        // A family that no bridge calls is left out.
+        assert_eq!(source.matches("in_bridge!(").count(), 2);
+        assert!(!source.contains("in_call_c2"));
+        // A statement still asks rustc about an export, so that it is found.
+        let probe = statements();
+        for expected in [
+            "in_stated!(in_cn0, \"C\", [] InNothing R);",
+            "in_stated!(in_u16, \"C-unwind\", [P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15] InNumber R);",
+            "impl<T> InArgument for *const T {",
+        ] {
+            assert!(probe.contains(expected), "{expected}");
+        }
+        assert!(!package.library("host", &[]).contains("InArgument"));
+        assert_eq!(
+            Stated::assumed(0, &add).text(),
+            "const _: () = { in_c2(dep0::fixture_add); };"
+        );
+        let release_unwinding = Stated::new(0, "C-unwind", &release, &mut BTreeSet::new());
+        assert_eq!(
+            release_unwinding.text(),
+            "const _: () = { in_un1(dep0::fixture_release); };"
+        );
+        // The library states a binding only with the number of arguments it declares.
+        let wide = declaration("fixture_wide", 17, false);
+        assert_eq!(wide.stated(), None);
+        assert_eq!(add.stated(), Some(2));
+    }
+
+    #[test]
+    fn an_export_fits_only_the_arguments_and_the_result_that_are_declared() {
+        let declaration = |name: &str, arguments: usize, void: bool| ExternDeclaration {
+            name: name.to_owned(),
+            arguments,
+            supported: true,
+            void,
+        };
+        let two = declaration("fixture_add", 2, false);
+        let whole = Stated::assumed(0, &two);
+        let bare = declaration("fixture_release", 1, true);
+        let nothing = Stated::assumed(0, &bare);
+        for (found, fits) in [
+            // A panic may cross, and an Int may reach a pointer or another
+            // whole number.
+            (("C-unwind", "u64, u64", "u64", "fixture_add"), true),
+            (
+                ("C", "*const Request, *mut Report", "u32", "fixture_add"),
+                true,
+            ),
+            (("C", "i64, i64", "_", "fixture_add"), true),
+            // Another number of arguments.
+            (("C", "i64", "i64", "fixture_add"), false),
+            // A narrower argument and another type.
+            (("C", "u32, i64", "i64", "fixture_add"), false),
+            (("C", "f64, i64", "i64", "fixture_add"), false),
+            // No result is not a whole number.
+            (("C", "i64, i64", "()", "fixture_add"), false),
+        ] {
+            assert_eq!(
+                whole.fits(found),
+                fits,
+                "{found:?} for two Int arguments and an Int result"
+            );
+        }
+        for (found, fits) in [
+            (("C", "i64", "()", "fixture_release"), true),
+            // A whole number is not no result.
+            (("C", "i64", "u32", "fixture_release"), false),
+            (("C", "i64", "i64", "fixture_release"), false),
+            (("C", "i64, i64", "()", "fixture_release"), false),
+        ] {
+            assert_eq!(
+                nothing.fits(found),
+                fits,
+                "{found:?} for one Int argument and no result"
+            );
+        }
+    }
+
+    #[test]
+    fn a_diagnostic_names_the_statement_rustc_refused() {
+        let library = "pub extern crate dep0;\nconst _: () = { in_c1(dep0::a); };\nconst _: () = { in_c1(dep0::b); };\nconst _: () = { in_c1(dep0::c); };\n";
+        let diagnostics = "error[E0425]: cannot find value\n --> lib.rs:2:22\n\nerror[E0308]: mismatched types\n --> lib.rs:3:22\n  = note: expected fn pointer `unsafe extern \"C\" fn(_) -> _`\n            found fn item `extern \"C-unwind\" fn(u64) -> u64 {b}`\n\nwarning: unused\n --> lib.rs:4:1\n";
+        let refused = super::boot::refused_blocks(diagnostics, library, "const _:");
+        // The third statement compiled, and the second names another convention.
+        let mut refused_lines: Vec<(usize, &str)> = refused.into_iter().collect();
+        refused_lines.sort();
+        assert_eq!(
+            refused_lines
+                .iter()
+                .map(|(position, _)| *position)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(
+            refused_lines[0].1.contains("E0425") && !refused_lines[0].1.contains("found fn item")
+        );
+        assert!(reported_all(refused_lines[1].1).contains(&("C-unwind", "u64", "u64", "b")));
+        // Cargo colors a diagnostic when a terminal or a host asks for it.
+        let colored = "error\x1b[1m[E0308]\x1b[0m: mismatched types\n \x1b[2m--> \x1b[0m\x1b[32mlib.rs\x1b[0m\x1b[2m:\x1b[0m\x1b[32m3\x1b[0m\x1b[2m:\x1b[0m\x1b[32m22\x1b[0m\n\
+                     \x1b[1m\x1b[35m= note\x1b[0m\x1b[1m: expected fn pointer `unsafe extern \"C\" fn(_) -> _`\x1b[0m\n\
+                     \x1b[1m          found \x1b[0m\x1b[1mfn item\x1b[0m `extern \"C-unwind\" fn(u64) -> u64 {b}`\n";
+        let plain = plain(colored);
+        assert_eq!(plain.lines().nth(1), Some(" --> lib.rs:3:22"));
+        let refused = super::boot::refused_blocks(&plain, library, "const _:");
+        assert_eq!(refused.keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(reported_all(refused[&1]).contains(&("C-unwind", "u64", "u64", "b")));
+        // rustc ends a report with one hint, which names the first of several codes.
+        let last = "error[E0308]: mismatched types\n --> lib.rs:3:22\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `x` (lib) due to 2 previous errors\n";
+        let refused = super::boot::refused_blocks(last, library, "const _:");
+        // The report points at the second of the three statements.
+        assert_eq!(refused.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(super::boot::code(refused[&1]), "[E0308]");
+    }
+
+    #[test]
+    fn the_symbol_table_names_what_an_archive_defines() {
+        let listed = "rust_add T 0 5\nshared W 0 5\nshared T 0 10\nin_bytes_adder_sum T 0 5\nvector T 0 2f\nundefined U 0 5\n";
+        let counts = super::boot::symbols_of(listed);
+        let mut names = counts.keys().cloned().collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "in_bytes_adder_sum".to_owned(),
+                "rust_add".to_owned(),
+                "shared".to_owned(),
+                "vector".to_owned()
+            ]
+        );
+        // A name that two members define counts twice.
+        assert_eq!(counts["shared"], 2);
+        assert_eq!(counts["rust_add"], 1);
+        assert!(super::boot::symbols_of("").is_empty());
+    }
+
+    /// An archive with one member, as `ar` writes it: a header of 60 bytes
+    /// with a name, a modification time, an owner, a group, a mode, a size and
+    /// an ending, then the bytes of the member, padded to an even place.
+    fn archive_member(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut member =
+            format!("{name:<16}{:<12}{:<6}{:<6}{:<8}", "0", "0", "0", "100644").into_bytes();
+        member.extend_from_slice(format!("{:<10}", data.len()).as_bytes());
+        member.extend_from_slice(b"`\n");
+        debug_assert_eq!(member.len(), 60);
+        member.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            member.push(b'\n');
+        }
+        member
+    }
+
+    #[test]
+    fn an_archive_index_names_its_symbols_without_a_tool() {
+        let mut gnu = b"!<arch>\n".to_vec();
+        // The index of GNU `ar`: a count and the places of the members, from
+        // the far end of the number to the near one, then the names.
+        let mut index = 3u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 12]);
+        index.extend_from_slice(b"rust_add\0shared\0in_bridge0_shared\0");
+        gnu.extend(archive_member("/", &index));
+        gnu.extend(archive_member("adder.o", &[0; 8]));
+        // The index of BSD `ar`: the number of bytes of the entries, the
+        // entries, each a place in the table of names and an offset to a
+        // member, the number of bytes of that table, and the table, all in
+        // the order of the machine.
+        let mut table = Vec::new();
+        let mut entries = Vec::new();
+        for name in ["shared", "total"] {
+            entries.extend_from_slice(&u32::try_from(table.len()).unwrap().to_ne_bytes());
+            entries.extend_from_slice(&[0; 4]);
+            table.extend_from_slice(name.as_bytes());
+            table.push(0);
+        }
+        let mut data = (entries.len() as u32).to_ne_bytes().to_vec();
+        data.extend_from_slice(&entries);
+        data.extend_from_slice(&u32::try_from(table.len()).unwrap().to_ne_bytes());
+        data.extend_from_slice(&table);
+        let mut bsd = b"!<arch>\n".to_vec();
+        // The name field of the header holds the length of a name that
+        // follows the header, and that name follows the sixty bytes of
+        // the header. The size of the member counts the name as well.
+        let mut header = b"#1/12           ".to_vec();
+        header.extend_from_slice(format!("{:<12}", 0).as_bytes());
+        header.extend_from_slice(format!("{:<6}", 0).as_bytes());
+        header.extend_from_slice(format!("{:<6}", 0).as_bytes());
+        header.extend_from_slice(b"100644  ");
+        header.extend_from_slice(format!("{:<10}", data.len() + 12).as_bytes());
+        header.extend_from_slice(b"`\n");
+        assert_eq!(header.len(), 60);
+        bsd.extend(header);
+        bsd.extend_from_slice(b"__.SYMDEF\0\0\0");
+        bsd.extend_from_slice(&data);
+        for (index, (bytes, expected)) in [
+            (gnu, vec!["in_bridge0_shared", "rust_add", "shared"]),
+            (bsd, vec!["shared", "total"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = std::env::temp_dir().join(format!("in-archive-index-{index}"));
+            fs::write(&path, &bytes).unwrap();
+            let names = fs::File::open(&path)
+                .ok()
+                .and_then(|mut file| archive_symbols(&mut file, false))
+                .expect("an index that can be read");
+            fs::remove_file(&path).unwrap();
+            assert_eq!(names.into_iter().collect::<Vec<_>>(), expected);
+        }
+        for (index, bytes) in [
+            b"!<arch>\nnot an archive".as_slice(),
+            b"not an archive".as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = std::env::temp_dir().join(format!("in-archive-index-{index}"));
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                fs::File::open(&path)
+                    .ok()
+                    .and_then(|mut file| archive_symbols(&mut file, false)),
+                None
+            );
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// Reads an archive from bytes through the reader, as a file does.
+    fn read_archive(bytes: &[u8], macho: bool) -> Option<BTreeSet<String>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Tests run at the same time, so each reads a file of its own.
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "in-archive-index-read-{}-{}",
+            std::process::id(),
+            READS.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, bytes).unwrap();
+        let names = fs::File::open(&path)
+            .ok()
+            .and_then(|mut file| archive_symbols(&mut file, macho));
+        fs::remove_file(&path).unwrap();
+        names
+    }
+
+    #[test]
+    fn an_underscore_is_left_off_a_symbol_of_macho_only() {
+        // Mach-O stores `_shared` for a symbol `shared`, and `__two` for one
+        // that begins with an underscore of its own. An archive of ELF keeps
+        // both as they are.
+        let mut index = 2u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 8]);
+        index.extend_from_slice(b"_shared\0__two\0");
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member("/", &index));
+        assert_eq!(
+            read_archive(&archive, true),
+            Some(BTreeSet::from(["shared".to_owned(), "_two".to_owned()]))
+        );
+        assert_eq!(
+            read_archive(&archive, false),
+            Some(BTreeSet::from(["_shared".to_owned(), "__two".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn a_gnu_index_with_wide_counts_and_offsets_is_read() {
+        // An index of eight-byte counts and offsets, `/SYM64/`, holds one
+        // symbol that a member at an offset beyond four bytes defines.
+        let mut index = 1u64.to_be_bytes().to_vec();
+        index.extend_from_slice(&200u64.to_be_bytes());
+        index.extend_from_slice(b"shared\0");
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member("/SYM64/", &index));
+        assert_eq!(
+            read_archive(&archive, false),
+            Some(BTreeSet::from(["shared".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn a_malformed_index_is_no_index() {
+        // A BSD index whose entries and table of names are `entries` and
+        // `table`, in a member with a name after its header.
+        let bsd = |entries: &[u8], table: &[u8]| -> Vec<u8> {
+            let mut data = (entries.len() as u32).to_ne_bytes().to_vec();
+            data.extend_from_slice(entries);
+            data.extend_from_slice(&(table.len() as u32).to_ne_bytes());
+            data.extend_from_slice(table);
+            let mut archive = b"!<arch>\n".to_vec();
+            archive.extend(archive_member("#1/12", b"__.SYMDEF\0\0\0"));
+            // The member holds the twelve bytes of its name and the index.
+            archive[56..66].copy_from_slice(format!("{:<10}", data.len() + 12).as_bytes());
+            archive.truncate(68);
+            archive.extend_from_slice(b"__.SYMDEF\0\0\0");
+            archive.extend_from_slice(&data);
+            archive
+        };
+        // One entry and a half: an entry that is cut short makes the index
+        // malformed, since a name may be missing from it.
+        let mut cut = 0u32.to_ne_bytes().to_vec();
+        cut.extend_from_slice(&[0; 4]);
+        cut.extend_from_slice(&7u32.to_ne_bytes());
+        cut.extend_from_slice(&[0; 3]);
+        assert_eq!(
+            read_archive(&bsd(&cut, b"shared\0total\0"), false),
+            None,
+            "an index with an entry that is cut short"
+        );
+        // An entry whose place in the table of names lies beyond every
+        // table. The first number of an entry is that place.
+        let mut beyond = u32::MAX.to_ne_bytes().to_vec();
+        beyond.extend_from_slice(&[0; 4]);
+        assert_eq!(
+            read_archive(&bsd(&beyond, b"shared\0"), false),
+            None,
+            "an index with a place beyond its table"
+        );
+        // A table of three bytes that ends before the name it holds does.
+        assert_eq!(
+            read_archive(&bsd(&[0u8; 8], &b"shared\0"[..3]), false),
+            None,
+            "an index whose table ends before a name"
+        );
+        // Entries that declare more bytes than the index holds.
+        let mut data = 16u32.to_ne_bytes().to_vec();
+        data.extend_from_slice(&[0u8; 8]);
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member("#1/12", b"__.SYMDEF\0\0\0"));
+        archive[56..66].copy_from_slice(format!("{:<10}", data.len() + 12).as_bytes());
+        archive.truncate(68);
+        archive.extend_from_slice(b"__.SYMDEF\0\0\0");
+        archive.extend_from_slice(&data);
+        assert_eq!(
+            read_archive(&archive, false),
+            None,
+            "an index that runs past its end"
+        );
+    }
+
+    #[test]
+    fn a_member_with_an_odd_long_name_is_followed_by_its_index() {
+        // A name of thirteen bytes and a payload of one byte make a member of
+        // fourteen bytes, which needs no second byte of padding.
+        let mut named = b"!<arch>\n".to_vec();
+        named.extend(archive_member("#1/13", &[b'n'; 14]));
+        let mut index = 1u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 4]);
+        index.extend_from_slice(b"shared\0");
+        named.extend(archive_member("/", &index));
+        assert_eq!(
+            read_archive(&named, false),
+            Some(BTreeSet::from(["shared".to_owned()]))
+        );
+    }
+
+    /// An archive of GNU `ar` whose index names real members: the offsets
+    /// of the index are the places of their headers. `wide` selects the
+    /// index of eight-byte numbers.
+    fn gnu_archive_with_members(wide: bool) -> Vec<u8> {
+        let members = [("first.o", "first"), ("second.o", "second")];
+        let mut names = Vec::new();
+        for (_, symbol) in members {
+            names.extend_from_slice(symbol.as_bytes());
+            names.push(0);
+        }
+        // The index counts its members, names the place of the header of
+        // each, and ends with the names. A member of an odd size, the index
+        // included, takes one byte of padding.
+        let width = if wide { 8 } else { 4 };
+        let index_size = width * (1 + members.len()) + names.len();
+        let first = 8 + 60 + index_size + index_size % 2;
+        // A member holds a header of sixty bytes and eight bytes of data.
+        let second = first + 68;
+        let mut index = Vec::new();
+        for number in [members.len(), first, second] {
+            let number = u64::try_from(number).unwrap();
+            if wide {
+                index.extend_from_slice(&number.to_be_bytes());
+            } else {
+                index.extend_from_slice(&u32::try_from(number).unwrap().to_be_bytes());
+            }
+        }
+        index.extend_from_slice(&names);
+        assert_eq!(index.len(), index_size);
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(archive_member(if wide { "/SYM64/" } else { "/" }, &index));
+        for ((name, _), at) in members.into_iter().zip([first, second]) {
+            assert_eq!(archive.len(), at, "the offset of the header of {name}");
+            archive.extend(archive_member(name, &[0; 8]));
+        }
+        archive
+    }
+
+    #[test]
+    fn an_index_whose_offsets_name_real_members_is_read() {
+        for wide in [false, true] {
+            assert_eq!(
+                read_archive(&gnu_archive_with_members(wide), false),
+                Some(BTreeSet::from(["first".to_owned(), "second".to_owned()])),
+                "an index of {} bytes",
+                if wide { 8 } else { 4 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_name_with_a_payload_of_two_bytes_is_followed_by_its_index() {
+        // A name of thirteen bytes and a payload of two bytes make a member
+        // of fifteen bytes, which takes one byte of padding.
+        let mut named = b"!<arch>\n".to_vec();
+        let name = format!("#1/{:<13}", 13);
+        assert_eq!(name.len(), 16);
+        let mut header = name.into_bytes();
+        header.extend_from_slice(format!("{:<32}", 0).as_bytes());
+        header.extend_from_slice(format!("{:<10}", 15).as_bytes());
+        header.extend_from_slice(b"`\n");
+        assert_eq!(header.len(), 60);
+        named.extend(header);
+        named.extend_from_slice(b"longname.bin\0");
+        named.extend_from_slice(&[7u8; 2]);
+        named.push(b'\n');
+        let mut index = 1u32.to_be_bytes().to_vec();
+        index.extend_from_slice(&[0; 4]);
+        index.extend_from_slice(b"shared\0");
+        named.extend(archive_member("/", &index));
+        assert_eq!(
+            read_archive(&named, false),
+            Some(BTreeSet::from(["shared".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn a_reported_signature_has_no_result_when_a_function_returns_nothing() {
+        // rustc names a function that returns nothing without a result, and a
+        // function of the Rust convention without a convention.
+        for (text, expected) in [
+            (
+                "extern \"C-unwind\" fn(i64) {answer}",
+                ("C-unwind", "i64", "()", "answer"),
+            ),
+            (
+                "unsafe extern \"C\" fn(u64, *mut Request) {release}",
+                ("C", "u64, *mut Request", "()", "release"),
+            ),
+            ("fn(u64) -> u64 {shared}", ("", "u64", "u64", "shared")),
+            ("fn(i64) {other}", ("", "i64", "()", "other")),
+        ] {
+            assert_eq!(reported(text), Some(expected), "{text}");
+        }
+        assert_eq!(reported("i32"), None);
+    }
+
+    #[test]
+    fn a_bridge_takes_no_name_that_is_taken() {
+        let declaration = |name: &str| ExternDeclaration {
+            name: name.to_owned(),
+            arguments: 1,
+            supported: true,
+            void: false,
+        };
+        let total = declaration("total");
+        let mut taken = BTreeSet::from(["in_bridge0_total".to_owned(), "main".to_owned()]);
+        let first = Stated::new(0, "C", &total, &mut taken);
+        assert_eq!(first.bridge(), "in_bridge0_total_1");
+        let second = Stated::new(0, "C", &total, &mut taken);
+        assert_eq!(second.bridge(), "in_bridge0_total_2");
+        let other = Stated::new(1, "C", &total, &mut taken);
+        assert_eq!(other.bridge(), "in_bridge1_total");
+    }
+
+    #[test]
+    fn the_names_of_a_program_cover_what_it_declares_and_what_it_defines() {
+        use crate::core_ir::Decl;
+        let module = UnifiedModule {
+            identity: Default::default(),
+            regions: Vec::new(),
+            decls: vec![
+                // A declaration has no body.
+                Decl::Function {
+                    name: "main".into(),
+                    params: Vec::new(),
+                    ret: Typ::Int,
+                    body: Vec::new(),
+                    type_params: Vec::new(),
+                },
+                Decl::Function {
+                    name: "total".into(),
+                    params: Vec::new(),
+                    ret: Typ::Int,
+                    body: vec![crate::core_ir::Stmt::Return(None)],
+                    type_params: Vec::new(),
+                },
+                Decl::Global {
+                    name: "bias".into(),
+                    typ: Typ::Int,
+                    init: None,
+                    mutable: false,
+                    constant_value: false,
+                },
+            ],
+        };
+        assert_eq!(
+            program_names(&module),
+            ["bias", "main", "total"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn a_raw_symbol_that_three_packages_define_is_refused_for_each_of_them() {
+        let (_folder, found) = package(ADDER);
+        let package = found.unwrap();
+        let providers = [("first@0.1.0", "shared"), ("second@0.2.0", "shared")]
+            .map(|(package, name)| (package.to_owned(), BTreeSet::from([name.to_owned()])));
+        let third = (
+            "third@0.3.0".to_owned(),
+            BTreeSet::from(["shared".to_owned()]),
+        );
+        let providers = providers.into_iter().chain([third]).collect::<Vec<_>>();
+        let error = package
+            .unchecked("shared", &BTreeMap::new(), &providers, None)
+            .expect_err("a binding cannot choose between three packages");
+        assert!(
+            error.contains("`shared` is defined by first@0.1.0 and second@0.2.0 and third@0.3.0"),
+            "{error}"
+        );
+        // A bridge to the symbol keeps the call away from its raw name.
+        let bridges = BTreeMap::from([("shared".to_owned(), "in_bridge0_shared".to_owned())]);
+        assert!(
+            package
+                .unchecked("shared", &bridges, &providers, None)
+                .is_ok()
         );
     }
 

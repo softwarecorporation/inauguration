@@ -161,6 +161,23 @@ pub(crate) fn result_fields(name: &str) -> Option<Vec<(String, Typ)>> {
 
 /// Project exact standard source identities into owned storage, not rustc's
 /// collection/enum layouts. In particular a stored Result retains both variants.
+/// The owned storage of an element of a vector: a string, a number or a
+/// bool. The resolver keeps this rule to itself, so the storage of a `Vec`
+/// names it here.
+fn owned_vector_scalar(source: Typ) -> Option<Typ> {
+    match &source {
+        Typ::Named(name) if name == "#rust-source-signature:std:string:String" => Some(Typ::String),
+        Typ::Bool => Some(source),
+        Typ::Named(name)
+            if crate::core_ir::rust_integer_type_name(name).is_some()
+                || crate::core_ir::rust_floats::is_proof(name) =>
+        {
+            Some(source)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn storage(source: &Typ) -> Option<Typ> {
     match source {
         Typ::Named(name) if name.starts_with("#rust-source-signature:") => match name.as_str() {
@@ -195,6 +212,10 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                         }
                         ("#rust-source-signature:slice", [_, item]) => {
                             return Some(Typ::Array(Box::new(storage(item)?)));
+                        }
+                        ("#rust-source-signature:std:vec:Vec", [_, item]) => {
+                            let element = owned_vector_scalar((*item).clone())?;
+                            return Some(Typ::Vector(Box::new(element)));
                         }
                         ("#rust-source-signature:std:option:Option", [_, value]) => {
                             return Some(crate::core_ir::rust_options::typ(storage(value)?));
