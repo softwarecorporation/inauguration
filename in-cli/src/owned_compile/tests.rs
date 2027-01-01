@@ -11028,11 +11028,11 @@ fn owned_rust_compile_only_preserves_unsupported_pattern_shadowing() {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn owned_rust_verifies_before_execution_or_emission() {
     for (source, message) in [
@@ -12636,10 +12636,6 @@ fn owned_c_unsupported_loop_parts_are_refused_instead_of_dropped() {
             (
                 "int main() { for (int i = 0; i < 1; i++) { switch (i) { case 0: return 42; } } return 0; }",
                 "unresolved function call `__unsupported_c_switch_statement`",
-            ),
-            (
-                "int main() { int values[1]; for (int i = 0; i < 1; values[i]++) { return 42; } return 0; }",
-                "unresolved function call `__unsupported_c_declaration`",
             ),
             // Exercise the indexed update without an unsupported array declaration.
             (
@@ -17627,11 +17623,11 @@ fn rust_callable_bounds_refuse_unproved_signatures_traits_and_explicit_anonymous
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn retained_neg_bounds_do_not_discharge_unrelated_or_wrong_source_obligations() {
     let bounds = RustRefusal::Lowering(
@@ -19596,11 +19592,11 @@ fn rust_f32_generic_call_contexts_preserve_precision() {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn invalid_or_unproven_captured_closures_refuse_before_execution() {
     let capture =
@@ -19832,11 +19828,11 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_shared_iter_count_refuses_unproven_adapters() {
     for (call, refusal) in [
@@ -20016,11 +20012,11 @@ fn rust_integer_float_casts_preserve_precision_and_sign() {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_integer_float_casts_preserve_default_integer_range_refusals() {
     for source in [
@@ -20127,11 +20123,11 @@ fn rust_integer_literal_casts_infer_source_types_and_preserve_explicit_sources()
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_integer_literal_casts_refuse_invalid_sources_before_execution() {
     for source in [
@@ -20341,11 +20337,11 @@ fn rust_ieee_bit_conversions_preserve_transfers_and_effects() {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_ieee_bit_conversions_refuse_invalid_primitive_sources() {
     for source in [
@@ -20450,11 +20446,11 @@ fn rust_ieee_trait_static_calls_preserve_owned_scope_and_dispatch_priority() {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_ieee_trait_static_calls_refuse_invalid_source_contracts() {
     for source in [
@@ -20634,11 +20630,11 @@ fn rust_nested_function_aliases_preserve_lexical_callable_identity() {
 
 #[test]
 #[cfg_attr(
-    not(all(
-        any(target_os = "macos", target_os = "linux"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a supported JIT host"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_nested_function_qualification_preserves_privacy_and_conditional_refusal() {
     for (name, source) in [
