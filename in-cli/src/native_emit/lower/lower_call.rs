@@ -340,7 +340,10 @@ pub(crate) fn lower_call(
     // ponytail: allow mismatched argument counts (rust front generates dup functions with varying sigs)
     let max_args = args.len().min(target_info.params.len());
 
-    let temp_base = ctx.acquire_call_arg_slots(fn_name, abi_arg_count.max(8))?;
+    // The flattened count includes the record payloads. Put those copies at
+    // the far end of the frame and their pointers among the ordinary arguments.
+    let mut copy_end = abi_arg_count + target_info.indirect_params.len();
+    let temp_base = ctx.acquire_call_arg_slots(fn_name, copy_end.max(8))?;
     let c_abi = is_native_mode();
     let mut words = 0usize;
     // A float argument: its word among the arguments and the width of the float.
@@ -358,12 +361,15 @@ pub(crate) fn lower_call(
             let count =
                 native_param_abi_slots(&[(param_name.clone(), typ.clone())], ctx.structs, target)?;
             if count > 0 {
-                let fields = aggregate_scratch_fields(
-                    ctx,
-                    name,
-                    ctx.call_arg_temps[temp_base + words],
-                    fn_name,
-                )?;
+                let indirect = target_info.indirect_params.contains(&index);
+                let start = if indirect {
+                    copy_end -= count;
+                    copy_end
+                } else {
+                    words
+                };
+                let slot = ctx.call_arg_temps[temp_base + start];
+                let fields = aggregate_scratch_fields(ctx, name, slot, fn_name)?;
                 lower_struct_expr_into_slots(
                     emitter,
                     ctx,
@@ -374,6 +380,16 @@ pub(crate) fn lower_call(
                     pending_calls,
                     fn_name,
                 )?;
+                if indirect {
+                    emitter.emit_u32(aarch64::add_imm64(0, aarch64::REG_SP, slot as u16));
+                    emitter.emit_u32(aarch64::str64(
+                        0,
+                        aarch64::REG_SP,
+                        ctx.call_arg_temps[temp_base + words],
+                    ));
+                    words += 1;
+                    continue;
+                }
             } else if !matches!(arg, Expr::IntLit(0)) {
                 // Zero-width values still evaluate their producers for effects.
                 lower_struct_expr_into_slots(

@@ -102,6 +102,11 @@ fn clip(q: Quad, p: Point, flag: Int) -> f32 {
 SRC
 cp "$TMP/records.in" "$TMP/hfa.in"
 cat >> "$TMP/hfa.in" <<'SRC'
+struct Triple { Int x; Int y; Int z }
+fn score(first: Int, v: Triple, last: Int) -> Int {
+  return first + v.x - 2 * v.y + 3 * v.z - last;
+}
+fn forward(v: Triple) -> Int { return score(9, v, 2); }
 fn tag(p: Point) -> Int { return p.y.to_bits(); }
 fn nested(left: f32, q: Quad, flag: Int, p: Point, right: f32, check: Int) -> f32 {
   if check == 17 { return left + clip(q, p, flag + ordered(p)) - right; }
@@ -119,6 +124,9 @@ typedef struct { float x, y; } Point;
 extern long ordered(Point);
 extern float clip(Quad, Point, long);
 #ifdef __aarch64__
+typedef struct { long x, y, z; } Triple;
+extern long score(long, Triple, long);
+extern long forward(Triple);
 extern long tag(Point);
 extern float nested(float, Quad, long, Point, float, long);
 #else
@@ -129,6 +137,8 @@ int main(void) {
     if (!ordered((Point){-1, 2}) || ordered((Point){3, 1})) return 2;
     if (clip(q, (Point){16, 32}, 41) != -20.75f) return 1;
 #ifdef __aarch64__
+    Triple v = {37, 11, 5};
+    if (score(8, v, 2) != 36 || forward(v) != 37) return 4;
     if (tag((Point){3, -9.5f}) != 0xc1180000L) return 3;
     return nested(10, q, 40, (Point){16, 32}, 0.5f, 17) != -11.25f;
 #else

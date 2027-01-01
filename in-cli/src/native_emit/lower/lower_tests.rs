@@ -1899,9 +1899,75 @@ fn arm64_static_libraries_require_recorded_float_widths() {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn arm64_passes_large_integer_records_indirectly_and_pairs_in_registers() {
+    let output = c_program_calling(
+        r#"
+struct Triple { Int x; Int y; Int z }
+struct Pair { Int a; Int b }
+fn score(first: Int, v: Triple, p: Pair, last: Int) -> Int {
+    return first + v.x - 2 * v.y + 3 * v.z + p.a - p.b - last;
+}
+fn forward(v: Triple, p: Pair) -> Int { return score(9, v, p, 2); }
+"#,
+        r#"#include <stdio.h>
+typedef struct { long x, y, z; } Triple;
+typedef struct { long a, b; } Pair;
+extern long score(long, Triple, Pair, long);
+extern long forward(Triple, Pair);
+int main(void) {
+    Triple v = {37, 11, 5};
+    Pair p = {9, 4};
+    printf("%ld %ld", score(8, v, p, 2), forward(v, p));
+    return 0;
+}"#,
+    );
+    assert_eq!(output, "41 42");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn arm64_dead_strip_preserves_a_literal_after_an_unused_function() {
+    let output = c_program_calling(
+        r#"fn answer() -> String { return "kept"; }
+           fn unused() -> Int { return 0; }"#,
+        r#"#include <stdio.h>
+extern const long *answer(void);
+int main(void) {
+    const long *s = answer();
+    if (*s != 4) return 1;
+    fwrite(s + 1, 1, 4, stdout);
+    return 0;
+}"#,
+    );
+    assert_eq!(output, "kept");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn arm64_dead_strip_preserves_a_runtime_call_without_literals() {
+    let output = c_program_calling(
+        "fn answer(s: String) -> Int { return __inrt_str_len(s); }\n\
+         fn unused() -> Int { return 0; }",
+        r#"#include <stdio.h>
+extern long answer(const long *);
+int main(void) {
+    long s[] = {3, 0x636261};
+    printf("%ld", answer(s));
+    return 0;
+}"#,
+    );
+    assert_eq!(output, "3");
+}
+
 #[test]
 fn arm64_static_records_require_known_layouts_and_enough_registers() {
     for (source, message) in [
+        (
+            "struct P { Int x; Int y; Int z } fn take(p: P) -> P { return p; }",
+            "unsupported record return",
+        ),
         (
             "struct P { f32 x; Int y } fn take(p: P) -> Int { return 1; }",
             "unsupported record parameter",

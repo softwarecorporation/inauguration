@@ -559,6 +559,7 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
     // with no distance of its own. A linker then keeps the call on its function
     // when it moves or removes code. Private calls and ADR keep their patched distances.
     let mut code = code.clone();
+    let call = super::aarch64::bl(0);
     let internal: Vec<(u32, u32)> = image
         .internal_refs
         .iter()
@@ -567,7 +568,6 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
                 .iter()
                 .position(|export| &export.name == name)?;
             let bytes: &mut [u8; 4] = code[*site as usize..].first_chunk_mut()?;
-            let call = super::aarch64::bl(0);
             if u32::from_le_bytes(*bytes) & 0xfc00_0000 != call {
                 return None;
             }
@@ -575,7 +575,7 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
             Some((*site, index as u32))
         })
         .collect();
-    let has_fixed_offsets = internal.len() != image.internal_refs.len();
+    let unrelocated = internal.len() != image.internal_refs.len();
     let mut reloc_data: Vec<(u32, u32)> = image
         .external_refs
         .iter()
@@ -600,6 +600,14 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
     let (cpu, subtype, flags) = if target.is_intel() {
         (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL, 0u32)
     } else {
+        // Literal addresses and calls into the appended runtime have no symbol
+        // in internal_refs. Relocated BL instructions now have zero displacement.
+        let has_fixed_offsets = unrelocated
+            || code.as_chunks::<4>().0.iter().any(|bytes| {
+                let instruction = u32::from_le_bytes(*bytes);
+                instruction & 0x9f00_0000 == super::aarch64::adr(0, 0)
+                    || (instruction & 0xfc00_0000 == call && instruction != call)
+            });
         let flags = if has_fixed_offsets { 0 } else { 0x2000 }; // MH_SUBSECTIONS_VIA_SYMBOLS
         (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, flags)
     };
@@ -786,6 +794,10 @@ mod tests {
         };
         let object = write_relocatable_object(&image);
         // The call has no distance of its own any more.
+        assert_ne!(
+            u32::from_le_bytes(object[24..28].try_into().unwrap()) & 0x2000,
+            0
+        );
         assert!(
             object
                 .windows(4)

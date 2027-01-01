@@ -601,6 +601,8 @@ pub(crate) struct FunctionInfo {
     pub(crate) ret: Typ,
     pub(crate) body: Vec<Stmt>,
     pub(crate) may_throw: bool,
+    /// Parameter indices for which AAPCS64 requires a pointer to a caller-owned copy.
+    pub(crate) indirect_params: Vec<usize>,
     /// Float width per parameter (per member for a homogeneous record), or zero.
     pub(crate) float_params: Vec<u8>,
     /// The width in bits of a result that is a float.
@@ -849,6 +851,7 @@ pub fn lower_module_with_jobs(
                         .get_key_value(base_struct_name(record))
                         .filter(|(_, fields)| {
                             imported
+                                || fields.len() > 2
                                 || fields.iter().any(|(_, t)| {
                                     matches!(t.canonical(), Typ::Float | Typ::Named(_))
                                 })
@@ -862,13 +865,21 @@ pub fn lower_module_with_jobs(
                 ));
             }
             let mut extra_members = 0;
+            let mut indirect_members = 0;
             for (i, (param, ty)) in func.params.iter().enumerate() {
                 let Some((key, fields)) = record(ty) else {
                     continue;
                 };
-                if imported
-                    || param == "self"
-                    || !matches!(ty, Typ::Named(n) if n == key)
+                let by_value =
+                    !imported && param != "self" && matches!(ty, Typ::Named(n) if n == key);
+                // Each Int occupies one eight-byte word. Beyond two words the
+                // caller passes a pointer, including on calls within this object.
+                if by_value && fields.len() > 2 && fields.iter().all(|(_, t)| *t == Typ::Int) {
+                    func.indirect_params.push(i);
+                    indirect_members += fields.len() - 1;
+                    continue;
+                }
+                if !by_value
                     || !matches!(fields.len(), 2 | 4)
                     || signatures.f32_records.get(key) != Some(&fields.len())
                     || !fields.iter().all(|(_, t)| *t == Typ::Float)
@@ -883,7 +894,9 @@ pub fn lower_module_with_jobs(
             }
             if extra_members != 0 {
                 let floats = extra_members + func.float_params.iter().filter(|w| **w != 0).count();
-                if floats > 8 || native_param_abi_slots(&func.params, &structs, name)? > floats + 8
+                if floats > 8
+                    || native_param_abi_slots(&func.params, &structs, name)?
+                        > floats + indirect_members + 8
                 {
                     return Err(format!(
                         "native-lower: AArch64 record arguments exceed register capacity for `{name}`"
@@ -1263,7 +1276,7 @@ fn lower_function(
     ctx.ret_typ = func.ret.clone();
     if is_native_mode() {
         // C passes a float in a register of floats and returns one there.
-        ctx.pass_floats_in_float_registers(&func.float_params);
+        ctx.pass_native_params(&func.float_params, &func.indirect_params);
         ctx.float_result = func.float_result;
     }
     alloc_declared_locals(&mut ctx, &func.body, &func.name, functions)?;
@@ -1382,6 +1395,14 @@ fn lower_function(
         let incoming_off = stack_base + 8 * arg_idx;
         emitter.emit_u32(aarch64::ldr64(15, aarch64::REG_SP, incoming_off));
         emitter.emit_u32(aarch64::str64(15, aarch64::REG_SP, *local_off));
+    }
+    // Restore the ordinary by-value layout before the body reads or writes fields.
+    for &(base, words) in &ctx.indirect_records {
+        emitter.emit_u32(aarch64::ldr64(15, aarch64::REG_SP, base));
+        for word in 0..words {
+            emitter.emit_u32(aarch64::ldr64(14, 15, word * 8));
+            emitter.emit_u32(aarch64::str64(14, aarch64::REG_SP, base + word * 8));
+        }
     }
     // Compare saved words, including stack arguments, before dereferencing receivers.
     let noalias_slots: Vec<u32> = noalias

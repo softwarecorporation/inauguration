@@ -119,6 +119,8 @@ On Intel Apple and x86-64 Android, C callers can also pass records of two or fou
 
 On ARM64, a record of two or four `f32` fields takes one consecutive S register per field. The record and any other float arguments must fit in `s0` through `s7`. Integer arguments use a separate set of eight registers. The compiler rejects calls to imported functions that take these records, and rejects returning them by value.
 
+For ARM64 static libraries, a record of three or more `Int` fields exceeds the 16-byte AAPCS64 limit. The caller passes a pointer to a copy, including when both functions belong to the same library. The compiler rejects returning these records by value and passing them to imported functions.
+
 The `.in` and `.icore` frontends record scalar float widths before lowering. If a frontend leaves only a `Float` carrier, the ARM64, Microsoft x64 and Intel Apple or Android static library backends reject the export. For example, a Rust `f32` parameter without width metadata cannot safely be read as a C `double`.
 
 For 64-bit Android, `--linkage static-lib` produces a position-independent ELF object for the NDK linker. The compiler rejects absolute text relocations. On x86-64, scalar float exports use the System V ABI; imported float signatures are unsupported. Neither mobile backend builds the final application or shared library. ARMv7 Android is unsupported.
