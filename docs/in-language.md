@@ -564,7 +564,7 @@ fn main() -> Int {
 
 ### Closure captures
 
-The JIT rejects a call such as `let update = fn() { point.x = 42; }; update();` when `point` is an outer local record. Captures must be stable, read-only scalar snapshots, so the call never runs and the caller observes no result.
+Both the JIT and the native compiler reject calls to closures that capture a local record, array, or string, even if the closure only reads it. Captures must be stable, read-only scalar snapshots. For example, if `point` is an outer local record, a closure that reads `point.x` and one that assigns `point.x = 42` both fail before execution.
 
 ### Raw native function pointers
 
