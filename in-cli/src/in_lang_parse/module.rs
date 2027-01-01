@@ -17,7 +17,6 @@ use super::validate::{
 };
 use crate::core_ir::{CoreModuleIdentity, Decl, Typ, UnifiedModule};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 struct ParsedInModule {
@@ -717,7 +716,7 @@ fn parse_in_root(
 }
 
 fn read_source(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+    crate::compiler::read_source_text(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Read a `.in` file and parse to core IR.
