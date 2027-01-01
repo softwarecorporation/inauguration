@@ -879,13 +879,16 @@ pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<De
     probe.attrs = item.attrs.clone();
     probe.generics = item.generics.clone();
     enum_copy(&probe, file)?;
+    // Each field keeps the name the struct declaration gave it: a
+    // tuple-struct field is named by its position, a unit struct has none.
     let fields = item
         .fields
         .iter()
-        .map(|field| {
-            let name = match &field.member {
-                syn::Member::Unnamed(index) => format!("_{}", index.index),
-                member => member.to_token_stream().to_string(),
+        .enumerate()
+        .map(|(index, field)| {
+            let name = match &field.ident {
+                Some(ident) => ident.to_string(),
+                None => format!("_{index}"),
             };
             let read = Expr::Field {
                 base: Box::new(Expr::Ident("self".into())),
