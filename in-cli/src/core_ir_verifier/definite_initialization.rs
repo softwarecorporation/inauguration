@@ -9,7 +9,9 @@ const FORMAT_ARGUMENT: &str = rust_front::FORMAT_ARGUMENT;
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Loan {
     source: String,
-    field: Option<String>,
+    // The fields between the source and the borrowed place. No field means
+    // the whole source.
+    fields: Vec<String>,
     holder: String,
     exclusive: bool,
 }
@@ -96,6 +98,21 @@ fn mutable_record(typ: &Typ) -> bool {
         .is_some_and(|r| r.mutable && matches!(r.referent, Typ::Named(_))))
 }
 
+// A view is a reference, or an option or a tuple that holds one.
+fn holds_view(typ: &Typ) -> bool {
+    let Typ::Named(name) = typ else {
+        return false;
+    };
+    if rust_references::decode(name).is_some() {
+        return true;
+    }
+    if let Some(payload) = rust_options::payload(name) {
+        return holds_view(&payload);
+    }
+    crate::core_ir::tuples::fields(name)
+        .is_some_and(|fields| fields.iter().any(|(_, field)| holds_view(field)))
+}
+
 fn mutates_place(name: &str) -> bool {
     matches!(
         name,
@@ -123,13 +140,34 @@ fn field_path(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
-// Sibling fields are disjoint, but an index can alias any other index.
-fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
+// The type of one field of `base`, a record or a reference to one.
+fn field_type(
+    base: &Expr,
+    name: &str,
+    facts: &ModuleFacts<'_>,
+    env: &HashMap<String, Typ>,
+) -> Option<Typ> {
+    let record = rust_references::dereferenced(&expr_type(base, facts, env)?);
+    let Typ::Named(record) = record else {
+        return None;
+    };
+    let (_, typ) = facts
+        .structs
+        .get(record.as_str())?
+        .iter()
+        .find(|(field, _)| field == name)?;
+    Some(typ.clone())
+}
+
+// Sibling fields are disjoint, but an index can alias any other index, so an
+// index ends the path: it borrows everything inside the place it indexes.
+fn borrowed_place(expr: &Expr) -> Option<(&str, Vec<String>)> {
     match expr {
-        Expr::Ident(name) => Some((name, None)),
+        Expr::Ident(name) => Some((name, Vec::new())),
         Expr::Field { base, name } => {
-            let (root, field) = borrowed_place(base)?;
-            Some((root, field.or(Some(name))))
+            let (root, mut fields) = borrowed_place(base)?;
+            fields.push(name.clone());
+            Some((root, fields))
         }
         Expr::Unary { expr, .. } | Expr::Index { base: expr, .. } => borrowed_place(expr),
         Expr::Call { callee, args }
@@ -145,11 +183,14 @@ fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
 impl State<'_> {
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
-    fn access(&mut self, source: &str, field: Option<&str>, write: bool) {
+    fn access(&mut self, source: &str, fields: &[String], write: bool) {
         for loan in &self.flow.loans {
+            // Two places under one source conflict when one contains the
+            // other: a record and one of its fields, or the same field. A
+            // field and its sibling, or records in two fields, do not.
             if loan.source == source
                 && (write || loan.exclusive)
-                && !matches!((field, loan.field.as_deref()), (Some(a), Some(b)) if a != b)
+                && (fields.starts_with(&loan.fields[..]) || loan.fields.starts_with(fields))
             {
                 self.flow.unreadable.insert(loan.holder.clone());
             }
@@ -199,11 +240,11 @@ impl State<'_> {
                 && (typ.is_some_and(|t| consumes_value(t, facts))
                     || matches!(self.types.get(root), Some(Typ::Vector(_)))) =>
             {
-                self.access(root, field, false);
+                self.access(root, &field, false);
                 if let Some(dest) = dest {
                     self.flow.loans.insert(Loan {
                         source: root.into(),
-                        field: field.map(str::to_owned),
+                        fields: field,
                         holder: dest.into(),
                         exclusive: false,
                     });
@@ -215,7 +256,7 @@ impl State<'_> {
                     && (dest.is_some() || typ.is_none_or(|expected| expected == &field_type))
                     && let Some(path) = field_path(value) =>
             {
-                self.access(&path[0], Some(&path[1]), true);
+                self.access(&path[0], &path[1..], true);
                 self.flow.moved_fields.insert(path);
             }
             Expr::Ident(source)
@@ -224,21 +265,21 @@ impl State<'_> {
                         && consumes_value(t, facts)
                 }) =>
             {
-                self.access(source, None, true);
+                self.access(source, &[], true);
                 if let Some(dest) = dest {
-                    self.inherit_loans(dest, source, None);
+                    self.inherit_loans(dest, source, &[]);
                 }
                 self.flow.unreadable.insert(source.clone());
             }
             _ => {
                 if let (Some(dest), Some(typ)) = (dest, typ) {
-                    self.bind_view(dest, typ, value, inferred);
+                    self.bind_view(dest, typ, value, inferred, facts);
                 }
             }
         }
     }
 
-    fn inherit_loans(&mut self, holder: &str, alias: &str, field: Option<&str>) {
+    fn inherit_loans(&mut self, holder: &str, alias: &str, fields: &[String]) {
         // Store original places at every hop, including all alternatives at a join.
         let copies: Vec<_> = self
             .flow
@@ -247,17 +288,95 @@ impl State<'_> {
             .filter(|loan| loan.holder == alias)
             .map(|loan| Loan {
                 holder: holder.into(),
-                field: loan.field.clone().or_else(|| field.map(str::to_owned)),
+                fields: if loan.fields.is_empty() {
+                    fields.to_vec()
+                } else {
+                    loan.fields.clone()
+                },
                 ..loan.clone()
             })
             .collect();
         self.flow.loans.extend(copies);
     }
 
-    fn bind_view(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
+    fn bind_view(
+        &mut self,
+        holder: &str,
+        typ: &Typ,
+        value: &Expr,
+        inferred: bool,
+        facts: &ModuleFacts<'_>,
+    ) {
         let Typ::Named(name) = typ else { return };
+        // A reference stored in a field of a record borrows its source for as
+        // long as the record is read. An option or a result is declared as a
+        // record too, but its views are handled below.
+        if rust_options::payload(name).is_none()
+            && result_fields(name).is_none()
+            && let Some(schema) = facts.structs.get(name.as_str())
+            && let Expr::StructInit { fields, .. } = value
+        {
+            for (field, value) in fields {
+                let Some(Typ::Named(field_type)) = schema
+                    .iter()
+                    .find(|(name, _)| name == field)
+                    .map(|(_, typ)| typ)
+                else {
+                    continue;
+                };
+                let Some(view) = rust_references::decode(field_type) else {
+                    continue;
+                };
+                let Some((root, path)) = borrowed_place(value) else {
+                    continue;
+                };
+                self.access(root, &path, view.mutable);
+                self.flow.loans.insert(Loan {
+                    source: root.into(),
+                    fields: path,
+                    holder: holder.into(),
+                    exclusive: view.mutable,
+                });
+            }
+            return;
+        }
         let array = array_borrow(typ);
         let direct = rust_references::decode(name);
+        // An option of a tuple holds one loan for each view inside the tuple.
+        if direct.is_none()
+            && let Some(Typ::Named(payload)) = rust_options::payload(name)
+            && let Some(elements) = crate::core_ir::tuples::fields(&payload)
+        {
+            let Expr::StructInit {
+                name: option,
+                fields,
+            } = value
+            else {
+                return;
+            };
+            if name == option
+                && let [(_, Expr::BoolLit(true)), (_, inner)] = fields.as_slice()
+            {
+                let items: Vec<&Expr> = match inner {
+                    Expr::StructInit { fields, .. } => {
+                        fields.iter().map(|(_, item)| item).collect()
+                    }
+                    Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::tuples::VALUE) => {
+                        args.iter().collect()
+                    }
+                    Expr::ArrayLit(items) => items.iter().collect(),
+                    _ => return,
+                };
+                for ((_, typ), item) in elements.iter().zip(items) {
+                    if let Typ::Named(element) = typ
+                        && let Some(view) = rust_references::decode(element)
+                    {
+                        self.view_loan(holder, item, view.mutable, array_borrow(typ), facts);
+                    }
+                }
+            }
+            return;
+        }
         let mutable = if let Some(view) = &direct {
             view.mutable
         } else {
@@ -271,7 +390,7 @@ impl State<'_> {
         };
         let source = match value {
             Expr::Ident(alias) => {
-                self.inherit_loans(holder, alias, None);
+                self.inherit_loans(holder, alias, &[]);
                 if array == Some(true) && inferred {
                     self.flow.unreadable.insert(alias.clone());
                 }
@@ -295,8 +414,8 @@ impl State<'_> {
                     && mutable
                     && let Expr::Ident(id) = inner
                 {
-                    self.inherit_loans(holder, id, None);
-                    self.access(id, None, true);
+                    self.inherit_loans(holder, id, &[]);
+                    self.access(id, &[], true);
                     self.flow.unreadable.insert(id.clone());
                     return;
                 }
@@ -305,28 +424,44 @@ impl State<'_> {
             Expr::Call { args, .. } if args.len() == 1 => &args[0],
             _ => return,
         };
+        self.view_loan(holder, source, mutable, array, facts);
+    }
+
+    // Record the loan a view of `source` holds on its source place.
+    fn view_loan(
+        &mut self,
+        holder: &str,
+        source: &Expr,
+        mutable: bool,
+        array: Option<bool>,
+        facts: &ModuleFacts<'_>,
+    ) {
         let Some((root, field)) = borrowed_place(source) else {
             return;
         };
-        if self
-            .types
-            .get(root)
-            .is_some_and(rust_references::shared_view)
-        {
-            self.inherit_loans(holder, root, field);
+        // A view through another binding keeps every loan that binding holds,
+        // whether the binding is a shared or a mutable reference.
+        if matches!(
+            self.types.get(root),
+            Some(Typ::Named(ty)) if rust_references::decode(ty).is_some()
+        ) {
+            self.inherit_loans(holder, root, &field);
         }
+        // A whole record is an owner like a vector or a string: a view of it
+        // ends when the record is reassigned or written.
         if array.is_none()
-            && field.is_none()
+            && field.is_empty()
             && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
             && !matches!(self.types.get(root), Some(Typ::Named(ty))
-            if rust_references::decode(ty).is_some_and(|r| r.mutable))
+                if facts.structs.contains_key(ty.as_str())
+                    || rust_references::decode(ty).is_some_and(|r| r.mutable))
         {
             return;
         }
-        self.access(root, field, mutable);
+        self.access(root, &field, mutable);
         self.flow.loans.insert(Loan {
             source: root.into(),
-            field: field.map(str::to_owned),
+            fields: field,
             holder: holder.into(),
             exclusive: mutable,
         });
@@ -461,6 +596,37 @@ fn read(path: &[String], state: &State, owner: &str) -> Result<(), String> {
         Ok(())
     }
 }
+// The schema of a record literal the source declares. A record the frontend
+// generates, such as a closure's captures, keeps its own rules.
+fn record_shape(name: &str, facts: &ModuleFacts<'_>) -> Option<Vec<(String, Typ)>> {
+    if name.contains('#') || closure_captures(name) {
+        return None;
+    }
+    facts.structs.get(name).map(|fields| fields.to_vec())
+}
+
+// The elements of a tuple or an array literal.
+fn literal_elements(value: &Expr) -> Option<&[Expr]> {
+    match value {
+        Expr::ArrayLit(items) => Some(items),
+        Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::tuples::VALUE) => {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+// A borrow written as a value, or stored in a field of a record literal.
+fn borrows_a_place(value: &Expr) -> bool {
+    match value {
+        Expr::Unary { op, .. } => rust_references::value_kind(op).is_some(),
+        Expr::StructInit { fields, .. } => fields
+            .iter()
+            .any(|(_, value)| matches!(value, Expr::Unary { op, .. } if rust_references::value_kind(op).is_some())),
+        _ => false,
+    }
+}
+
 fn expression(
     value: &Expr,
     state: &mut State,
@@ -486,21 +652,26 @@ fn expression_result(
     match value {
         Expr::Ident(name) => {
             read(std::slice::from_ref(name), state, owner)?;
-            state.access(name, None, false);
+            state.access(name, &[], false);
         }
-        Expr::Field { .. }
-            if !state.flow.moved_fields.is_empty()
-                && let Some(path) = field_path(value) =>
-        {
-            read(&path, state, owner)?;
-            state.access(&path[0], None, false);
+        // Reading one field leaves the loans on its siblings alone.
+        Expr::Field { .. } if let Some((root, field)) = borrowed_place(value) => {
+            if let Some(path) = field_path(value) {
+                read(&path, state, owner)?;
+            } else {
+                read(std::slice::from_ref(&root.to_string()), state, owner)?;
+            }
+            state.access(root, &field, false);
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
-                && let Some(shape) = result_fields(name).or_else(|| rust_options::fields(name)) =>
+                && let Some(shape) = result_fields(name)
+                    .or_else(|| rust_options::fields(name))
+                    .or_else(|| record_shape(name, context.facts)) =>
         {
-            // Some(s) and Err(s) transfer s before the next argument runs.
-            for ((_, value), (_, typ)) in fields.iter().zip(shape) {
+            // Some(s) and Err(s) transfer s before the next argument runs,
+            // and so does a field of a record.
+            for (name, value) in fields {
                 if !expression(
                     value,
                     state,
@@ -511,8 +682,10 @@ fn expression_result(
                 )? {
                     return Ok(false);
                 }
-                if consumes_value(&typ, context.facts) {
-                    state.transfer(None, None, value, false, context.facts);
+                if let Some((_, typ)) = shape.iter().find(|(field, _)| field == name)
+                    && consumes_value(typ, context.facts)
+                {
+                    state.transfer(None, Some(typ), value, false, context.facts);
                 }
             }
         }
@@ -555,7 +728,7 @@ fn expression_result(
                 if let Some(mutable) = array_borrow(typ)
                     && let Some((root, field)) = borrowed_place(arg)
                 {
-                    state.access(root, field, mutable);
+                    state.access(root, &field, mutable);
                     // A branch join can leave several possible source places.
                     let sources = state
                         .flow
@@ -582,7 +755,7 @@ fn expression_result(
                 if mutable_record(typ)
                     && let Some((root, field)) = borrowed_place(arg)
                 {
-                    state.access(root, field, true);
+                    state.access(root, &field, true);
                 }
             }
         }
@@ -759,6 +932,53 @@ fn expression_result(
             }
             return Ok(join(state, &normal));
         }
+        // A compound assignment to a field names its base and its field in
+        // two arguments. It reads and writes that field, not the record that
+        // holds it, so a loan on a sibling field stays.
+        Expr::Call { callee, args }
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::FIELD_MODIFY_VALUE_FIRST
+                && let [base, Expr::StringLit(field), value, op] = args.as_slice() =>
+        {
+            if let Some(mut path) = field_path(base) {
+                path.push(field.clone());
+                read(&path, state, owner)?;
+                state.access(&path[0], &path[1..], false);
+            } else if !expression(
+                base,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
+                return Ok(false);
+            }
+            for part in [value, op] {
+                if !expression(
+                    part,
+                    state,
+                    context,
+                    owner,
+                    loop_control.as_deref_mut(),
+                    memo,
+                )? {
+                    return Ok(false);
+                }
+            }
+            if let Some(mut path) = field_path(base) {
+                // The right side may have moved the record that holds the field.
+                path.push(field.clone());
+                read(&path, state, owner)?;
+                state.access(&path[0], &path[1..], false);
+            }
+            if let Some((root, mut fields)) = borrowed_place(base) {
+                if field_path(base).is_some() {
+                    fields.push(field.clone());
+                }
+                state.access(root, &fields, true);
+            }
+        }
         _ => {
             let mut result = Ok(true);
             crate::core_ir::for_each_expr_child(value, &mut |child| {
@@ -776,13 +996,34 @@ fn expression_result(
             if !result? {
                 return Ok(false);
             }
+            // An element of a tuple or an array literal takes ownership of a
+            // consuming value, as a field of a record does.
+            if state.moving_calls.is_some()
+                && let Some(items) = literal_elements(value)
+            {
+                for item in items {
+                    state.transfer(None, None, item, false, context.facts);
+                }
+            }
+            if state.moving_calls.is_some()
+                && let Expr::Call { callee, args } = value
+                && let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
+                && let [place, _, item] = args.as_slice()
+                && let Some(typ) = expr_type(place, context.facts, &state.types)
+                    .and_then(crate::core_ir::rust_arrays::indexed_element)
+                && consumes_value(&typ, context.facts)
+            {
+                // Assigning a consuming value into an element moves it.
+                state.transfer(None, Some(&typ), item, false, context.facts);
+            }
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
                 && let Expr::Ident(name) = callee.as_ref()
                 && mutates_place(name)
                 && let Some((root, field)) = args.first().and_then(borrowed_place)
             {
-                state.access(root, field, true);
+                state.access(root, &field, true);
             }
         }
     }
@@ -929,7 +1170,7 @@ fn statement(
                 ));
             }
             if state.moving_calls.is_some() && !matches!(value, Expr::Ident(src) if src == name) {
-                state.access(name, None, true);
+                state.access(name, &[], true);
                 state
                     .flow
                     .loans
@@ -1044,10 +1285,9 @@ fn statement(
             Ok(join(state, &normal))
         }
         Stmt::FieldAssign { base, name, value } => {
+            // Reading the old field leaves the loans on its siblings alone.
             let mut target = None;
-            if !state.flow.moved_fields.is_empty()
-                && let Some(mut path) = field_path(base)
-            {
+            if let Some(mut path) = field_path(base) {
                 path.push(name.clone());
                 // Writing a field restores it, but its parent must still exist.
                 if state.flow.unreadable.contains(&path[0])
@@ -1059,7 +1299,7 @@ fn statement(
                 {
                     read(&path, state, owner)?;
                 }
-                state.access(&path[0], None, false);
+                state.access(&path[0], &path[1..], false);
                 target = Some(path);
             } else if !expression(
                 base,
@@ -1078,8 +1318,16 @@ fn statement(
                     .moved_fields
                     .retain(|moved| !moved.starts_with(&path));
             }
-            if let Some((root, field)) = borrowed_place(base) {
-                state.access(root, field.or(Some(name)), true);
+            // Assigning a consuming value moves it out of its source.
+            if state.moving_calls.is_some()
+                && let Some(typ) = field_type(base, name, context.facts, &state.types)
+                && consumes_value(&typ, context.facts)
+            {
+                state.transfer(None, Some(&typ), value, false, context.facts);
+            }
+            if let Some((root, mut fields)) = borrowed_place(base) {
+                fields.push(name.clone());
+                state.access(root, &fields, true);
             }
             Ok(normal)
         }
@@ -1096,8 +1344,15 @@ fn statement(
                     return Ok(false);
                 }
             }
+            // Assigning a consuming value moves it out of its source.
+            if state.moving_calls.is_some()
+                && let Some(typ) = expr_type(base, context.facts, &state.types)
+                && consumes_value(&typ, context.facts)
+            {
+                state.transfer(None, Some(&typ), value, false, context.facts);
+            }
             if let Some((root, field)) = borrowed_place(base) {
-                state.access(root, field, true);
+                state.access(root, &field, true);
             }
             Ok(true)
         }
@@ -1297,6 +1552,14 @@ fn statement(
     }
 }
 
+// The record the frontend generates for a closure's captures is named
+// `__closure_<number>_captures`. A user record keeps its own rules.
+fn closure_captures(name: &str) -> bool {
+    name.strip_prefix("__closure_")
+        .and_then(|rest| rest.strip_suffix("_captures"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit()))
+}
+
 fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     fn copy_payload(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
         match typ {
@@ -1312,6 +1575,9 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
                     || facts
                         .declared_functions
                         .contains(format!("{name}::{}", rust_references::COPY_ENUM).as_str())
+                    || facts
+                        .declared_functions
+                        .contains(format!("{name}::{}", rust_references::COPY_RECORD).as_str())
             }
             _ => false,
         }
@@ -1325,8 +1591,17 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     if let Some(fields) = result_fields(name) {
         return fields.iter().any(|(_, field)| !copy_payload(field, facts));
     }
-    matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
-        && !copy_payload(typ, facts)
+    // Only a record the source declares is a source value. The records the
+    // frontend generates for closures, tuples and collections are not.
+    if name.contains('#')
+        || closure_captures(name)
+        || crate::core_ir::tuples::fields(name).is_some()
+        || crate::core_ir::rust_arrays::decode(name).is_some()
+    {
+        return false;
+    }
+    // A declared record moves unless a copy function proves that it is Copy.
+    facts.structs.contains_key(name.as_str()) && !copy_payload(typ, facts)
 }
 
 /// Run after Rust method lookup, while both source parameter types and Copy
@@ -1376,14 +1651,33 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         let may_own = params.iter().any(|(_, typ)| consumes_value(typ, &facts))
             || body.iter().any(|stmt| match stmt {
                 Stmt::Let(_, Some(typ), _) => consumes_value(typ, &facts),
-                Stmt::Let(_, None, value) => expr_type(value, &facts, &HashMap::new())
-                    .is_some_and(|typ| consumes_value(&typ, &facts)),
+                Stmt::Let(_, None, value) => {
+                    expr_type(value, &facts, &HashMap::new())
+                        .is_some_and(|typ| consumes_value(&typ, &facts))
+                        || literal_elements(value).is_some_and(|items| {
+                            items.iter().any(|item| {
+                                expr_type(item, &facts, &HashMap::new())
+                                    .is_some_and(|typ| consumes_value(&typ, &facts))
+                            })
+                        })
+                }
                 _ => false,
             });
+        // A binding of a view records a loan, so a later write to its owner
+        // needs this proof even when nothing else in the function moves.
+        let may_view = body.iter().any(|stmt| match stmt {
+            Stmt::Let(_, Some(typ), _) => holds_view(typ),
+            Stmt::Let(_, None, value) | Stmt::Assign(_, value) => {
+                borrows_a_place(value)
+                    || expr_type(value, &facts, &HashMap::new()).is_some_and(|typ| holds_view(&typ))
+            }
+            _ => false,
+        });
         if body_has_declaration(body) {
             declarations.push(index);
         } else if !may_reborrow
             && !may_own
+            && !may_view
             && !used.iter().any(|name| {
                 name.starts_with("#option-try-")
                     || moving_calls.contains(name.as_str())

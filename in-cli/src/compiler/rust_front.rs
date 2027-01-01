@@ -1100,6 +1100,7 @@ fn lower_file_items_at_visited(
                 retain_generic_scope(&mut declaration, declared_type_parameters(&s.generics));
                 decls.push(declaration);
                 derive_macros::expand_struct(s, &file.items, base_dir, &mut decls);
+                decls.extend(derive_macros::struct_copy(s, file));
             }
             syn::Item::Fn(f) => {
                 let mut function = f.clone();
@@ -1232,6 +1233,7 @@ fn lower_file_items_at_visited(
                     decls.extend(owned);
                     decls.extend(derive_macros::enum_clone(e, file, &clone_providers));
                     decls.extend(derive_macros::enum_copy(e, file));
+                    decls.extend(derive_macros::data_enum_copy(e, file, &decls));
                 } else if let Some(decl) = lower_enum(e) {
                     decls.push(decl);
                 }

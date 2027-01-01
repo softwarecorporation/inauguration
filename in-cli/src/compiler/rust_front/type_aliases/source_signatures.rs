@@ -24,6 +24,15 @@ impl Drop for Guard {
 pub(super) fn active() -> bool {
     CONTEXT.with(|state| state.borrow().is_some())
 }
+/// Whether the active query resolves the self type of a Copy or Clone impl.
+fn is_copy_pattern() -> bool {
+    CONTEXT.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|context| context.copy_pattern)
+    })
+}
 pub(super) fn cache_key() -> usize {
     CONTEXT.with(|state| state.borrow().as_ref().map_or(0, |context| context.id))
 }
@@ -90,6 +99,7 @@ fn arguments(
     let Some((arguments, frame)) = arguments else {
         return Ok((vec![], dependencies));
     };
+    let copy_pattern = is_copy_pattern();
     let values = match arguments {
         syn::PathArguments::None => vec![],
         syn::PathArguments::AngleBracketed(arguments) => arguments
@@ -97,6 +107,15 @@ fn arguments(
             .iter()
             .map(|argument| match argument {
                 syn::GenericArgument::Type(value) => child(value, frame, active, &mut dependencies),
+                // A lifetime an impl declares for its own self type decides no
+                // layout. Only the Copy and Clone owner query accepts it.
+                syn::GenericArgument::Lifetime(lifetime)
+                    if copy_pattern
+                        && lifetime.ident != "static"
+                        && frame.owns_reference_lifetime(lifetime) =>
+                {
+                    Ok(Typ::Generic(format!("'{}", lifetime.ident)))
+                }
                 _ => Err(unsupported(
                     "signature lifetime/const/associated arguments require source obligations",
                 )),
@@ -134,9 +153,15 @@ pub(super) fn nominal(
         .iter()
         .filter(|parameter| generic_presence(parameter) != Presence::Inactive)
         .collect();
+    let copy_pattern = is_copy_pattern();
     if parameters.iter().any(|parameter| {
         generic_presence(parameter) != Presence::Active
-            || !matches!(parameter,syn::GenericParam::Type(value) if value.bounds.is_empty())
+            || match parameter {
+                syn::GenericParam::Type(value) => !value.bounds.is_empty(),
+                // A lifetime parameter of a record bounds nothing a copy reads.
+                syn::GenericParam::Lifetime(_) => !copy_pattern,
+                syn::GenericParam::Const(_) => true,
+            }
     }) || generics.where_clause.is_some()
     {
         return Err(unsupported(

@@ -8,6 +8,9 @@ const TYPE_PREFIX: &str = "#rust-reference-type:";
 const ADDRESS_PREFIX: &str = "#rust-reference-address:";
 pub(crate) const NEGATE_VALUE: &str = "#rust-negate";
 pub(crate) const COPY_ENUM: &str = "#rust-copy-enum";
+/// A private operation on a struct that derives or implements Copy. It carries
+/// that proof for the move proof, which reads it; nothing calls it.
+pub(crate) const COPY_RECORD: &str = "#rust-copy-record";
 pub(crate) const VIEW_READ: &str = "#rust-reference-view-read";
 // A direct Result call uses an error slot. Its text carrier is not an owned
 // String until `?` propagates the error or a handler selects the success arm.

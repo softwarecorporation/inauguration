@@ -518,6 +518,8 @@ impl<'ast> Visit<'ast> for Validator<'_, 'ast> {
 }
 
 pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Result<Vec<Failure>, String> {
+    // Never keep the Copy impls of an earlier file.
+    super::copy_impl_owners(None);
     if !active(&file.attrs) || !Frame::root(catalog.clone()).source_is_active() {
         return Ok(vec![]);
     }
@@ -544,9 +546,12 @@ pub(super) fn validate(file: &syn::File, catalog: Rc<Catalog>) -> Result<Vec<Fai
     if let Some(error) = validator.impl_error {
         return Err(error);
     }
+    // The check consumes the obligations, so read the resolved Copy impls first.
+    let copy_owners = validator.obligations.copy_owners();
     if validator.frame.at_crate_root() {
         validator.obligations.check()?;
     }
+    super::copy_impl_owners(Some(copy_owners));
     Ok(validator.failures)
 }
 

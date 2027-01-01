@@ -3669,6 +3669,622 @@ fn rust_move_and_borrow_controls_execute_with_the_expected_value() {
 }
 
 #[test]
+fn rust_forwarded_optional_record_borrow_requires_a_live_owner() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let saved = "struct Control { n: i64 }
+        fn apply(input: Option<&mut Control>) -> i64 {
+            match input { Some(c) => c.n, None => 9 }
+        }
+        fn main() -> i64 {
+            let mut c = Control { n: 19 };
+            let saved = Some(&mut c);";
+    let replace = "c = Control { n: 23 };";
+    // The option borrows `c` until its last use, also once the holder moved.
+    for (tail, holder) in [
+        (
+            format!("let forwarded = saved; {replace} apply(forwarded) }}"),
+            "forwarded",
+        ),
+        (format!("{replace} apply(saved) }}"), "saved"),
+    ] {
+        check_rust_refusal(
+            &format!("{saved} {tail}"),
+            &format!("use of moved or uninitialized `{holder}`"),
+            false,
+        );
+    }
+    // The loan ends with the last use, so the owner is readable until then
+    // and can be replaced afterwards.
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!(
+                "{saved} let forwarded = saved; if apply(forwarded) == 19 {{ 42 }} else {{ 0 }} }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{saved} let forwarded = saved; let old = apply(forwarded); {replace} old + c.n }}"
+            ),
+        ),
+    ]);
+}
+
+#[test]
+fn rust_forwarded_mutable_alias_keeps_the_record_loan() {
+    let head = "struct Control { n: i64 }
+        fn apply(input: Option<&mut Control>) -> i64 {
+            match input { Some(c) => c.n, None => 9 }
+        }
+        fn main() -> i64 {
+            let mut c = Control { n: 19 };
+            let r = &mut c;
+            let saved = Some(r);";
+    check_rust_refusal(
+        &format!("{head} c = Control {{ n: 23 }}; apply(saved) }}"),
+        "use of moved or uninitialized `saved`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        &format!("{head} if apply(saved) == 19 {{ 42 }} else {{ 0 }} }}"),
+    )]);
+}
+
+#[test]
+fn rust_sibling_field_reads_keep_a_mutable_field_loan() {
+    let head = "struct Buffer { bytes: Vec<u8>, extra: Vec<u8> }
+        fn apply(mut a: Buffer) -> i64 {
+            let first = &mut a.bytes[0];";
+    // rustc accepts: `extra` and `bytes` are disjoint fields.
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!(
+                "{head} let n = a.extra.len(); let x = *first; x as i64 + n as i64 }}
+                 fn main() -> i64 {{ apply(Buffer {{ bytes: vec![39u8], extra: vec![7u8, 7u8, 7u8] }}) }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head} a.extra = vec![1u8, 1u8]; let x = *first; x as i64 + a.extra.len() as i64 }}
+                 fn main() -> i64 {{ apply(Buffer {{ bytes: vec![40u8], extra: vec![7u8] }}) }}"
+            ),
+        ),
+    ]);
+    // The borrowed field itself stays exclusive until its last use.
+    check_rust_refusal(
+        &format!(
+            "{head} let n = a.bytes.len(); let x = *first; x as i64 + n as i64 }}
+             fn main() -> i64 {{ apply(Buffer {{ bytes: vec![42u8], extra: vec![7u8] }}) }}"
+        ),
+        "use of moved or uninitialized `first`",
+        false,
+    );
+}
+
+#[test]
+fn rust_annotated_optional_borrow_keeps_the_reference_loan() {
+    // With an annotation `Some(r)` still borrows through `r`, so a later
+    // vector mutation ends it, as it does without the annotation.
+    for saved in [
+        "let saved: Option<&mut u8> = Some(r);",
+        "let mut saved: Option<&mut u8> = None; saved = Some(r);",
+    ] {
+        check_rust_refusal(
+            &format!(
+                "fn main() -> i64 {{ let mut v = vec![42u8]; let r = &mut v[0]; {saved} v.push(7); if saved.is_some() {{ 42 }} else {{ 0 }} }}"
+            ),
+            "use of moved or uninitialized `saved`",
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        "fn main() -> i64 { let mut v = vec![42u8]; let r = &mut v[0]; let saved: Option<&mut u8> = Some(r); if saved.is_some() { 42 } else { 0 } }",
+    )]);
+}
+
+#[test]
+fn rust_field_and_index_assignments_move_a_consuming_value() {
+    check_rust_refusal(
+        "struct Pair { a: String, b: String }
+         fn main() -> i64 {
+             let s = String::from(\"s\");
+             let mut p = Pair { a: String::from(\"a\"), b: String::from(\"b\") };
+             p.a = s; s.len() as i64
+         }",
+        "use of moved or uninitialized `s`",
+        false,
+    );
+    check_rust_refusal(
+        "fn main() -> i64 {
+             let s = String::from(\"s\");
+             let mut v = vec![String::from(\"x\")];
+             v[0] = s; s.len() as i64
+         }",
+        "use of moved or uninitialized `s`",
+        false,
+    );
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Pair { a: String, b: String }
+             fn main() -> i64 {
+                 let s = String::from(\"s\");
+                 let mut p = Pair { a: String::from(\"a\"), b: String::from(\"b\") };
+                 p.a = s;
+                 if p.a == \"s\" && p.b == \"b\" { 42 } else { 0 }
+             }",
+        ),
+        (
+            true,
+            "fn main() -> i64 {
+                 let s = String::from(\"s\");
+                 let mut v = vec![String::from(\"x\")];
+                 v[0] = s;
+                 if v[0] == \"s\" && v.len() == 1 { 42 } else { 0 }
+             }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_records_move_like_other_owned_values() {
+    let head = "struct Pair { a: String, b: String }
+        fn apply(flag: bool, p: Pair) -> i64 {";
+    let pair = "Pair { a: String::from(\"a\"), b: String::from(\"b\") }";
+    check_rust_refusal(
+        &format!(
+            "{head} if flag {{ let q = p; let _ = q.a.len(); }} p.a.len() as i64 }}
+             fn main() -> i64 {{ apply(true, {pair}) }}"
+        ),
+        "use of moved or uninitialized `p`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        &format!(
+            "{head} if flag {{ let q = p; let _ = q.a.len(); 7 }} else {{ p.a.len() as i64 }} }}
+             fn main() -> i64 {{ if apply(true, {pair}) == 7 {{ 42 }} else {{ 0 }} }}"
+        ),
+    )]);
+}
+
+#[test]
+fn rust_shared_optional_borrow_is_checked_without_other_moves() {
+    let head = "struct Row { n: i64 }
+        type Item = Row;
+        fn score(input: Option<&Item>) -> i64 { match input { Some(r) => r.n, None => 9 } }
+        fn main() -> i64 {
+            let mut row = Row { n: 42 };
+            let saved = Some(&row);";
+    check_rust_refusal(
+        &format!("{head} row = Row {{ n: 7 }}; score(saved) }}"),
+        "use of moved or uninitialized `saved`",
+        false,
+    );
+    check_rust_refusal(
+        &format!("{head} let moved = row; score(saved) }}"),
+        "use of moved or uninitialized `saved`",
+        false,
+    );
+    check_rust_execution_cases(&[(true, &format!("{head} score(saved) }}"))]);
+}
+
+#[test]
+fn rust_tuple_of_shared_borrows_holds_each_loan() {
+    let head = "mod syntax { pub struct Name { pub n: i64 } pub struct Expr { pub n: i64 } }
+        fn score(pair: Option<(&syntax::Name, &syntax::Expr)>) -> i64 {
+            match pair { Some(p) => p.0.n + p.1.n, None => 9 }
+        }
+        fn main() -> i64 {
+            let mut name = syntax::Name { n: 17 };
+            let expr = syntax::Expr { n: 25 };
+            let pair = Some((&name, &expr));";
+    check_rust_refusal(
+        &format!("{head} name = syntax::Name {{ n: 1 }}; score(pair) }}"),
+        "use of moved or uninitialized `pair`",
+        false,
+    );
+    check_rust_execution_cases(&[(true, &format!("{head} score(pair) }}"))]);
+}
+
+#[test]
+fn rust_nested_field_borrows_leave_sibling_fields_available() {
+    let head = "struct Inner { n: i64, m: i64 } struct Outer { inner: Inner }";
+    // rustc accepts these: a field borrowed through another field is a
+    // different place from that field's sibling.
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &mut o.inner.n;
+                     let x = o.inner.m;
+                     let y = *r;
+                     x + y + 39
+                 }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &mut o.inner.n;
+                     o.inner.m = 5;
+                     let y = *r;
+                     y + o.inner.m + 36
+                 }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head}
+                 fn read(o: &mut Outer) -> i64 {{
+                     let r = &mut o.inner.n;
+                     let x = o.inner.m;
+                     let y = *r;
+                     x + y + 39
+                 }}
+                 fn main() -> i64 {{ read(&mut Outer {{ inner: Inner {{ n: 1, m: 2 }} }}) }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &o.inner.n;
+                     let x = o.inner.m;
+                     let y = *r;
+                     x + y + 39
+                 }}"
+            ),
+        ),
+    ]);
+    // The record that holds the borrowed field, and the field itself, still
+    // conflict with the loan.
+    for tail in [
+        "o.inner = Inner { n: 3, m: 4 }; let y = *r; y + 41 }",
+        "let x = o.inner.n; let y = *r; x + y + 40 }",
+    ] {
+        check_rust_refusal(
+            &format!(
+                "{head}
+                 fn main() -> i64 {{
+                     let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                     let r = &mut o.inner.n;
+                     {tail}"
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+}
+
+#[test]
+fn rust_copy_records_are_read_as_copies() {
+    // A record that derives Copy is a copy when it is used by value, however
+    // the proof that publishes its copy function is spelled.
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone, Copy)] struct Point { x: i64 }
+             fn get(p: Point) -> i64 { p.x }
+             fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+        (
+            true,
+            "#[derive(Clone, Copy)] struct Holder<'a> { r: &'a i64 }
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "use std::clone::Clone;
+             #[derive(Clone, Copy)] struct P { x: i64 }
+             fn get(p: P) -> i64 { p.x }
+             fn main() -> i64 { let a = P { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+        (
+            true,
+            "#[derive(core::clone::Clone, core::marker::Copy)] struct P { x: i64 }
+             fn get(p: P) -> i64 { p.x }
+             fn main() -> i64 { let a = P { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+        (
+            true,
+            "#[derive(Clone, Copy)] enum Op { Add(i64), Sub(i64) }
+             fn apply(o: Op) -> i64 { match o { Op::Add(n) => n, Op::Sub(n) => -n } }
+             fn main() -> i64 { let a = Op::Add(5); let b = a; apply(a) + apply(b) + 32 }",
+        ),
+    ]);
+    // A record that does not derive Copy still moves.
+    check_rust_refusal(
+        "#[derive(Clone)] struct Point { x: i64 }
+         fn get(p: Point) -> i64 { p.x }
+         fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        "use of moved or uninitialized `a`",
+        false,
+    );
+}
+
+#[test]
+fn rust_user_record_names_are_not_mistaken_for_generated_ones() {
+    // rustc refuses: the record moves, whatever its name ends with.
+    check_rust_refusal(
+        "struct Row_captures { s: String }
+         fn main() -> i64 {
+             let row = Row_captures { s: String::from(\"ab\") };
+             let moved = row;
+             moved.s.len() as i64 + row.s.len() as i64
+         }",
+        "use of moved or uninitialized `row`",
+        false,
+    );
+}
+
+#[test]
+fn rust_copy_derive_requires_copy_fields_in_a_record() {
+    // rustc rejects a Copy derive on a record with a field that is not Copy.
+    check_rust_refusal(
+        "#[derive(Clone, Copy)] struct Bad { s: String } fn main() -> i64 { 42 }",
+        "standard Copy requires Copy fields in `Bad`",
+        true,
+    );
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone, Copy)] struct Word { reject: i64, ratio: f64, flag: bool }
+             fn main() -> i64 { 42 }",
+        ),
+        (
+            true,
+            "#[derive(Clone, Copy)] enum Op { Add(i64), Sub(i64) } fn main() -> i64 { 42 }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_literals_take_ownership_of_a_consuming_value() {
+    // rustc refuses each one: the record, tuple or array takes the value out
+    // of its source.
+    for (source, name) in [
+        (
+            "struct Row { n: i64 } struct Outer { inner: Row }
+             fn score(r: &Row) -> i64 { r.n }
+             fn main() -> i64 {
+                 let row = Row { n: 7 };
+                 let saved = &row;
+                 let outer = Outer { inner: row };
+                 score(saved)
+             }",
+            "saved",
+        ),
+        (
+            "struct Row { n: i64 }
+             fn main() -> i64 { let row = Row { n: 7 }; let pair = (row, 1); row.n }",
+            "row",
+        ),
+        (
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s]; s.len() as i64 }",
+            "s",
+        ),
+    ] {
+        check_rust_refusal(
+            source,
+            &format!("use of moved or uninitialized `{name}`"),
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        "struct Row { n: i64 } struct Outer { inner: Row }
+         fn main() -> i64 { let row = Row { n: 42 }; let outer = Outer { inner: row }; outer.inner.n }",
+    )]);
+}
+
+#[test]
+fn rust_reference_stored_in_a_record_field_holds_a_loan() {
+    let head = "struct Row { n: i64 }
+        struct Holder<'a> { r: &'a Row }
+        fn score(h: &Holder) -> i64 { h.r.n }
+        fn main() -> i64 {
+            let mut row = Row { n: 7 };
+            let h = Holder { r: &row };";
+    // rustc refuses both: the borrowed record is moved or reassigned while
+    // the record that holds the borrow is still read.
+    for (tail, name) in [
+        ("let moved = row; score(&h) }", "h"),
+        ("row = Row { n: 1 }; score(&h) }", "h"),
+    ] {
+        check_rust_refusal(
+            &format!("{head} {tail}"),
+            &format!("use of moved or uninitialized `{name}`"),
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        &format!("{head} if score(&h) == 7 {{ 42 }} else {{ 0 }} }}"),
+    )]);
+}
+
+#[test]
+fn rust_manual_copy_impls_are_read_as_copies() {
+    // A manual `impl Copy` is a copy even where the proof that publishes a
+    // copy function declines the file.
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Holder<'a> { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl<'a> Copy for Holder<'a> {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "struct Holder<'a> { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl Copy for Holder<'_> {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "use std::clone::Clone;
+             struct Point { x: i64 }
+             impl Clone for Point { fn clone(&self) -> Point { Point { x: self.x } } }
+             impl Copy for Point {}
+             fn get(p: Point) -> i64 { p.x }
+             fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+    ]);
+    // The impl may sit in another module, name the record by a path, or go
+    // through a type alias: the declaration check resolves each of them.
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone)]
+             struct S { x: i64 }
+             mod a { impl Copy for crate::S {} }
+             fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+        ),
+        (
+            true,
+            "mod m {
+                 #[derive(Clone)]
+                 pub struct S { pub x: i64 }
+             }
+             impl Copy for m::S {}
+             fn main() -> i64 {
+                 use m::S;
+                 let a = S { x: 20 };
+                 let b = a;
+                 a.x + b.x + 2
+             }",
+        ),
+        (
+            true,
+            "mod m {
+                 #[derive(Clone)]
+                 pub struct S { pub x: i64 }
+                 impl Copy for crate::m::S {}
+             }
+             fn main() -> i64 {
+                 use m::S;
+                 let a = S { x: 20 };
+                 let b = a;
+                 a.x + b.x + 2
+             }",
+        ),
+        (
+            true,
+            "#[derive(Clone)]
+             struct S { x: i64 }
+             type A = S;
+             impl Copy for A {}
+             fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+        ),
+    ]);
+    // Without Copy the record still moves. A trait that is merely named
+    // `Copy` is not the standard trait.
+    for source in [
+        "struct Point { x: i64 }
+         impl Clone for Point { fn clone(&self) -> Point { Point { x: self.x } } }
+         fn get(p: Point) -> i64 { p.x }
+         fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        "trait Copy {}
+         struct S { x: i64 }
+         impl Copy for S {}
+         fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+        "mod t {
+             pub trait Copy {}
+         }
+         use t::Copy;
+         struct S { x: i64 }
+         impl Copy for S {}
+         fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+    ] {
+        check_rust_refusal(source, "use of moved or uninitialized `a`", false);
+    }
+    // A bound on the lifetime limits which records the impl covers, so the
+    // impl proves no copy: a record with a shorter lifetime still moves.
+    let head = "struct Holder<'a> { r: &'a i64 }
+        impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }";
+    let tail = "fn get(h: Holder) -> i64 { *h.r }
+        fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }";
+    for implementation in [
+        "impl<'a> Copy for Holder<'a> where 'a: 'static {}",
+        "impl<'a: 'static> Copy for Holder<'a> {}",
+    ] {
+        check_rust_refusal(
+            &format!("{head}\n{implementation}\n{tail}"),
+            "use of moved or uninitialized `h`",
+            false,
+        );
+    }
+}
+
+#[test]
+fn rust_compound_assignment_to_a_sibling_field_keeps_the_loan() {
+    let head = "struct Inner { n: i64, m: i64 } struct Outer { inner: Inner }";
+    // rustc accepts this: `o.inner.m += 5` writes a sibling of `o.inner.n`.
+    check_rust_execution_cases(&[(
+        true,
+        &format!(
+            "{head}
+             fn main() -> i64 {{
+                 let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                 let r = &mut o.inner.n;
+                 o.inner.m += 5;
+                 let y = *r;
+                 y + o.inner.m + 34
+             }}"
+        ),
+    )]);
+    // The borrowed field itself still conflicts.
+    check_rust_refusal(
+        &format!(
+            "{head}
+             fn main() -> i64 {{
+                 let mut o = Outer {{ inner: Inner {{ n: 1, m: 2 }} }};
+                 let r = &mut o.inner.n;
+                 o.inner.n += 5;
+                 let y = *r;
+                 y + 41
+             }}"
+        ),
+        "use of moved or uninitialized `r`",
+        false,
+    );
+    // The right side may not move the record that holds the field.
+    check_rust_refusal(
+        "struct Inner { n: i64, m: i64 } struct Outer { inner: Inner }
+         fn take(i: Inner) -> i64 { i.n + i.m }
+         fn main() -> i64 {
+             let mut o = Outer { inner: Inner { n: 1, m: 2 } };
+             o.inner.m += take(o.inner);
+             o.inner.m + 41
+         }",
+        "use of moved or uninitialized `o.inner`",
+        false,
+    );
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

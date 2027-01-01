@@ -32,6 +32,24 @@ struct SourceCfg {
 }
 thread_local! {
     static SOURCE_CFG: RefCell<Option<SourceCfg>> = const { RefCell::new(None) };
+    /// Declaration paths of the records with an `impl Copy` that the
+    /// declaration check resolved to the standard trait.
+    static COPY_OWNERS: RefCell<Option<HashSet<String>>> = const { RefCell::new(None) };
+}
+
+/// The records with a standard `impl Copy`, by declaration path. `None`
+/// forgets the records of an earlier file.
+pub(super) fn copy_impl_owners(owners: Option<HashSet<String>>) {
+    COPY_OWNERS.with(|cell| *cell.borrow_mut() = owners);
+}
+
+/// Whether the declaration check resolved a standard `impl Copy` to a record.
+pub(super) fn has_copy_impl(owner: &str) -> bool {
+    COPY_OWNERS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|owners| owners.contains(owner))
+    })
 }
 
 pub(super) fn with_cargo_cfg<R>(
@@ -707,6 +725,22 @@ impl Frame {
         }
         path.push(name.to_owned());
         Some(path)
+    }
+    /// The declaration path of an item that is lowered while its own generic
+    /// parameters are in scope. A parameter scope names no block, so the path
+    /// skips such scopes and names the block or module the item is declared in.
+    pub(super) fn item_declaration_path(&self, name: &str) -> Vec<String> {
+        let mut path = self.module.clone();
+        if let Some(block) = self
+            .locals
+            .iter()
+            .rev()
+            .find_map(|scope| scope.declaration_block)
+        {
+            path.push(format!("#block-{block}"));
+        }
+        path.push(name.to_owned());
+        path
     }
     // None means this path could be a reexport of the standard trait.
     pub(super) fn standard_trait(

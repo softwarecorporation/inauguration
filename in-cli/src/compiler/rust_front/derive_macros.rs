@@ -1,5 +1,6 @@
 //! Owned expansion of the procedural macros listed in [`OWNED_MACROS`]
-//! and the built-in `Clone` and `Copy` derives for supported source enums.
+//! and the built-in `Clone` and `Copy` derives for supported source enums,
+//! plus the copy proof a struct carries when it derives or implements Copy.
 //!
 //! After `macro_rules!` expansion, emit declarations using operations the
 //! engine implements. Never run a macro crate or call rustc. Leave an
@@ -444,6 +445,14 @@ fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
 }
 
 impl<'a> CopyObligations<'a> {
+    /// The declaration paths of the records with a standard `impl Copy`.
+    pub(super) fn copy_owners(&self) -> HashSet<String> {
+        self.copies
+            .iter()
+            .map(|owner| owner.identity.clone())
+            .collect()
+    }
+
     pub(super) fn conditional_impl(&mut self, item: &syn::ItemImpl) {
         let Some((None, path, _)) = &item.trait_ else {
             return;
@@ -501,6 +510,22 @@ impl<'a> CopyObligations<'a> {
             .cloned()
             .map(|ty| (ty, Vec::new()))
             .collect();
+        // A Copy derive on its own is checked the same way: Copy requires
+        // Copy fields. An inactive or conditional declaration is not built.
+        for (owner, item) in &self.declarations {
+            if may_derive(item.attrs, "Copy")
+                && type_aliases::attrs_presence(item.attrs) == Presence::Active
+                && item.scope.source_is_active()
+            {
+                pending.push((
+                    CopyOwner {
+                        identity: owner.clone(),
+                        arguments: Vec::new(),
+                    },
+                    Vec::new(),
+                ));
+            }
+        }
         let mut seen = HashSet::new();
         while let Some((ty, mut ancestors)) = pending.pop() {
             if !seen.insert(ty.clone()) {
@@ -701,9 +726,17 @@ pub(super) fn validate_copy_clone_impl(
         if let Typ::Named(ty) = signature
             && let Some(owner) = CopyOwner::from_signature(&ty)
         {
-            if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
-            {
-                // Bounds on generic impls can defer a diagnostic, never prove a copy.
+            // Bounds on generic impls can defer a diagnostic, never prove a copy.
+            // A bound on a lifetime, or a where clause beside one, limits the
+            // records the impl covers.
+            let conditional = implementation.generics.type_params().next().is_some()
+                || implementation
+                    .generics
+                    .lifetimes()
+                    .any(|lifetime| !lifetime.bounds.is_empty())
+                || (implementation.generics.where_clause.is_some()
+                    && implementation.generics.lifetimes().next().is_some());
+            if !owner.arguments.is_empty() && conditional {
                 obligations.possible_impls.push((owner, name));
             } else if name == "Copy" {
                 obligations.copies.push(owner);
@@ -854,6 +887,115 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
         ret: Typ::Named(owner.to_string()),
         body: vec![Stmt::Return(Some(Expr::StructInit {
             name: owner.to_string(),
+            fields: vec![(
+                "__discriminant".into(),
+                Expr::Field {
+                    base: Box::new(Expr::Ident("self".into())),
+                    name: "__discriminant".into(),
+                },
+            )],
+        }))],
+        type_params: vec![],
+    })
+}
+
+/// Whether a record is Copy and may still lack a copy function. The proof
+/// declines a lifetime or type parameter, a qualified derive path and a file
+/// that imports `Copy`, `Clone` or `derive` by name. rustc still treats such
+/// a record as a copy, so it must not be read as a move and gets the marker
+/// instead.
+///
+/// A manual `impl Copy` counts when the declaration check resolved it to the
+/// standard trait, wherever the impl is written and whatever path it names
+/// the record by. An impl of another trait that is merely named `Copy` does
+/// not count.
+fn asks_for_copy(
+    item: &syn::Ident,
+    generics: &syn::Generics,
+    attrs: &[syn::Attribute],
+    file: &syn::File,
+) -> bool {
+    let mut probe: syn::ItemEnum = syn::parse_quote! {
+        enum #item {}
+    };
+    probe.attrs = attrs.to_vec();
+    probe.generics = generics.clone();
+    let declared = type_aliases::current()
+        .map(|frame| frame.item_declaration_path(&item.to_string()))
+        .is_some_and(|path| type_aliases::has_copy_impl(&path.join("::")));
+    enum_copy(&probe, file).is_some() || may_derive(attrs, "Copy") || declared
+}
+
+/// A struct that derives or implements Copy reads as a copy. Carry the proof
+/// as a private operation on this exact nominal owner, where the move proof
+/// reads it. Lowering never calls it.
+pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<Decl> {
+    if !asks_for_copy(&item.ident, &item.generics, &item.attrs, file) {
+        return None;
+    }
+    let owner = &item.ident;
+    // Each field keeps the name the struct declaration gave it: a
+    // tuple-struct field is named by its position, a unit struct has none.
+    let fields = item
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let name = match &field.ident {
+                Some(ident) => ident.to_string(),
+                None => format!("_{index}"),
+            };
+            let read = Expr::Field {
+                base: Box::new(Expr::Ident("self".into())),
+                name: name.clone(),
+            };
+            (name, read)
+        })
+        .collect();
+    Some(Decl::Function {
+        name: format!("{owner}::{}", crate::core_ir::rust_references::COPY_RECORD),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(owner.to_string()),
+        body: vec![Stmt::Return(Some(Expr::StructInit {
+            name: owner.to_string(),
+            fields,
+        }))],
+        type_params: vec![],
+    })
+}
+
+/// An enum with data that derives or implements Copy reads as a copy too. Its
+/// copy function exists only for a fieldless enum, so this marker carries the
+/// proof instead. Lowering never calls it.
+pub(super) fn data_enum_copy(
+    item: &syn::ItemEnum,
+    file: &syn::File,
+    decls: &[Decl],
+) -> Option<Decl> {
+    if item
+        .variants
+        .iter()
+        .all(|variant| matches!(variant.fields, syn::Fields::Unit))
+    {
+        return None;
+    }
+    if !asks_for_copy(&item.ident, &item.generics, &item.attrs, file) {
+        return None;
+    }
+    let owner = &item.ident;
+    let declared = owner.to_string();
+    let Some(Decl::Struct { name, .. }) = decls
+        .iter()
+        .find(|decl| matches!(decl, Decl::Struct { name, .. } if name == &declared))
+    else {
+        return None;
+    };
+    Some(Decl::Function {
+        name: format!("{name}::{}", crate::core_ir::rust_references::COPY_RECORD),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(name.clone()),
+        body: vec![Stmt::Return(Some(Expr::StructInit {
+            name: name.clone(),
             fields: vec![(
                 "__discriminant".into(),
                 Expr::Field {
@@ -2737,5 +2879,62 @@ mod tests {
             );
             assert!(readme.contains(owned.supports), "{}", owned.path);
         }
+    }
+
+    #[test]
+    fn a_copy_impl_for_a_record_with_a_lifetime_reaches_the_marker_list() {
+        let source = "struct Holder<'a> { r: &'a i64 }
+            impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+            impl<'a> Copy for Holder<'a> {}
+            fn main() {}";
+        let file: syn::File = syn::parse_file(source).unwrap();
+        let record = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Struct(item) => Some(item),
+                _ => None,
+            })
+            .unwrap();
+        let implementation = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Impl(item)
+                    if item
+                        .trait_
+                        .as_ref()
+                        .is_some_and(|(_, path, _)| path.is_ident("Copy")) =>
+                {
+                    Some(item)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let frame = type_aliases::Frame::root(type_aliases::Catalog::new(&file));
+        // Inside the impl's own parameters, the owner query resolves the self
+        // type and names the record that declared it.
+        let owner = {
+            let _parameters = frame.generics(&implementation.generics).enter();
+            let Typ::Named(signature) =
+                type_aliases::copy_pattern(&implementation.self_ty).unwrap()
+            else {
+                panic!("the self type of the Copy impl did not resolve");
+            };
+            CopyOwner::from_signature(&signature).expect("the self type names a record")
+        };
+        assert_eq!(owner.identity, "Holder");
+        assert_eq!(owner.arguments, [Typ::Generic("'a".into())]);
+        // The declaration check lists that record, and the marker reads the list
+        // under the path it computes inside the record's own parameters.
+        crate::compiler::rust_front::parse_rust_source(source).unwrap();
+        assert!(type_aliases::has_copy_impl("Holder"));
+        let _parameters = frame.generics(&record.generics).enter();
+        let path = type_aliases::current()
+            .unwrap()
+            .item_declaration_path("Holder")
+            .join("::");
+        assert_eq!(path, "Holder");
+        assert!(type_aliases::has_copy_impl(&path));
     }
 }
