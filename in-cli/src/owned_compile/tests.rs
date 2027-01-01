@@ -3650,6 +3650,51 @@ fn rust_move_and_borrow_controls_execute_with_the_expected_value() {
 }
 
 #[test]
+fn rust_forwarded_optional_record_borrow_requires_a_live_owner() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let saved = "struct Control { n: i64 }
+        fn apply(input: Option<&mut Control>) -> i64 {
+            match input { Some(c) => c.n, None => 9 }
+        }
+        fn main() -> i64 {
+            let mut c = Control { n: 19 };
+            let saved = Some(&mut c);";
+    let replace = "c = Control { n: 23 };";
+    // The option borrows `c` until its last use, also once the holder moved.
+    for (tail, holder) in [
+        (
+            format!("let forwarded = saved; {replace} apply(forwarded) }}"),
+            "forwarded",
+        ),
+        (format!("{replace} apply(saved) }}"), "saved"),
+    ] {
+        check_rust_refusal(
+            &format!("{saved} {tail}"),
+            &format!("use of moved or uninitialized `{holder}`"),
+            false,
+        );
+    }
+    // The loan ends with the last use, so the owner is readable until then
+    // and can be replaced afterwards.
+    check_rust_execution_cases(&[
+        (
+            true,
+            &format!(
+                "{saved} let forwarded = saved; if apply(forwarded) == 19 {{ 42 }} else {{ 0 }} }}"
+            ),
+        ),
+        (
+            true,
+            &format!(
+                "{saved} let forwarded = saved; let old = apply(forwarded); {replace} old + c.n }}"
+            ),
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
