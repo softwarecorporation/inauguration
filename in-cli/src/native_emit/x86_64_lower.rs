@@ -1151,8 +1151,8 @@ fn render_substituted_type(
         if !rendered.is_empty() {
             rendered.push_str(", ");
         }
-        let substituted =
-            render_substituted_type(argument, parameters, arguments, instances).unwrap_or(argument);
+        let substituted = render_substituted_type(argument, parameters, arguments, instances)
+            .unwrap_or_else(|| argument.to_string());
         changed |= substituted != argument;
         rendered.push_str(&substituted);
     }
