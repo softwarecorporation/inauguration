@@ -55,6 +55,16 @@ impl<'ast> Visit<'ast> for NestedImpl {
     fn visit_item_trait(&mut self, _: &'ast syn::ItemTrait) {
         self.incomplete = true;
     }
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if declarations::impl_item_presence(item) != Presence::Inactive {
+            syn::visit::visit_impl_item(self, item);
+        }
+    }
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if declarations::trait_item_presence(item) != Presence::Inactive {
+            syn::visit::visit_trait_item(self, item);
+        }
+    }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         // The front end lowers literal vec! elements directly. Do not treat
         // arbitrary token trees (including blocks with local impls) as literals.
@@ -1056,6 +1066,31 @@ mod tests {
             .catalog
             .trait_statics
             .resolve(&syn::parse_str(path).unwrap(), &frame)
+    }
+    #[test]
+    fn trait_static_dispatch_ignores_only_provably_inactive_members() {
+        let prefix = "struct Row; trait Make { fn value() -> i64; }
+                      impl Make for Row { fn value() -> i64 { 42 } }";
+        for (cfg, inactive) in [
+            ("", false),
+            ("#[cfg(feature = \"other\")]", false),
+            ("#[cfg(any())]", true),
+        ] {
+            let results = ["trait Other", "impl Row"].map(|owner| {
+                let source = format!("{prefix} {owner} {{ {cfg} fn ignored() {{ unknown!(); }} }}");
+                lookup(&source, "Row::value").unwrap()
+            });
+            if inactive {
+                assert_eq!(
+                    results.each_ref().map(|result| result.as_deref().ok()),
+                    [Some("Row::Make::value"); 2]
+                );
+            } else {
+                for result in results {
+                    assert!(!result.unwrap_err().is_invalid(), "{cfg}");
+                }
+            }
+        }
     }
     #[test]
     fn derive_uncertainty_includes_unions_and_conditional_attributes() {
