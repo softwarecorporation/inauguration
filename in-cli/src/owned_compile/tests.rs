@@ -3816,6 +3816,27 @@ fn rust_records_move_like_other_owned_values() {
 }
 
 #[test]
+fn rust_forwarded_mutable_alias_keeps_the_record_loan() {
+    let head = "struct Control { n: i64 }
+        fn apply(input: Option<&mut Control>) -> i64 {
+            match input { Some(c) => c.n, None => 9 }
+        }
+        fn main() -> i64 {
+            let mut c = Control { n: 19 };
+            let r = &mut c;
+            let saved = Some(r);";
+    check_rust_refusal(
+        &format!("{head} c = Control {{ n: 23 }}; apply(saved) }}"),
+        "use of moved or uninitialized `saved`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        &format!("{head} if apply(saved) == 19 {{ 42 }} else {{ 0 }} }}"),
+    )]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
