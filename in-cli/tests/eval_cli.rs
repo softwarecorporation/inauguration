@@ -109,31 +109,37 @@ proc answer(): int =
 #[test]
 fn nim_parenthesized_discard_runs_once_and_returns_zero() {
     let path = std::env::temp_dir().join(format!("discard-parens-{}.nim", std::process::id()));
-    std::fs::write(
-        &path,
-        "proc f(): int =\n  echo 17\n  41\nproc main(): int =\n  discard (f())\n",
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_in"))
-        .args(["compile", "--path"])
-        .arg(&path)
-        .args([
-            "--entry",
-            "main",
-            "--target",
-            "jit",
-            "--out",
-            "/dev/null",
-            "--json",
-        ])
-        .output()
+    for (body, expected) in [
+        ("discard (f())", 0),
+        ("discard (f() # once\n  )", 0),
+        ("result = 7\n  discard ( # once\n    f())", 7),
+    ] {
+        std::fs::write(
+            &path,
+            format!("proc f(): int =\n  echo 17\n  41\nproc main(): int =\n  {body}\n"),
+        )
         .unwrap();
-    std::fs::remove_file(path).unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let report: serde_json::Value =
-        serde_json::from_str(stdout.strip_prefix("17\n").unwrap()).unwrap();
-    assert_eq!(report["eval_result"]["Int"], 0);
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .args(["compile", "--path"])
+            .arg(&path)
+            .args([
+                "--entry",
+                "main",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(stdout.strip_prefix("17\n").unwrap()).unwrap();
+        assert_eq!(report["eval_result"]["Int"], expected, "{body}");
+    }
 }
 
 #[test]

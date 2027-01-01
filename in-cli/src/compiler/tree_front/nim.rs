@@ -333,10 +333,13 @@ fn nim_stmt(
         && node_txt(src, name) == "discard"
     {
         let args = call.child_by_field_name("arguments")?;
-        if args.named_child_count() != 1 {
+        let mut cursor = args.walk();
+        let mut operands = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+        let operand = operands.next()?;
+        if operands.next().is_some() {
             return None;
         }
-        return Some((Stmt::Expr(nim_expr(src, args.named_child(0)?)?), true));
+        return Some((Stmt::Expr(nim_expr(src, operand)?), true));
     }
     let mut statement = ast_stmt(src, node, NIM_AST, locals)?;
     if let Stmt::Let(name, annotation, _) = &mut statement {
@@ -768,6 +771,20 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn nim_discard_requires_a_value_inside_parentheses() {
+        let declarations = parse("proc f() = discard\nproc main(): int =\n  discard (f())\n");
+        let Decl::Function { body, .. } = &declarations[1] else {
+            panic!()
+        };
+        assert_eq!(
+            body.as_slice(),
+            [Stmt::Expr(Expr::Ident(
+                "#unsupported-nim-discard-operand".into()
+            ))]
+        );
     }
 
     #[test]
