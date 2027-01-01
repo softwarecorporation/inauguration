@@ -1280,7 +1280,7 @@ mod tests {
         unsafe {
             assert_eq!(libc::pipe(pipes.as_mut_ptr()), 0);
         }
-        // More than a pipe holds, so the first write is a partial one.
+        // Drain concurrently so a blocking write can exceed the pipe capacity.
         let reader = std::thread::spawn(move || {
             let mut written = Vec::new();
             let mut buffer = [0u8; 4096];
@@ -1306,10 +1306,11 @@ mod tests {
         unsafe {
             libc::close(pipes[0]);
         }
-        // A failed write leaves the unwritten count in RDX.
+        // Force EBADF with fd -1. Another thread can reuse a closed pipe fd
+        // before this call, making the write succeed against an unrelated file.
         let remaining = unsafe {
             let write: unsafe extern "C" fn(u64, u64, u64) -> u64 = std::mem::transmute(write);
-            write(pipes[1] as u64, text.as_ptr() as u64, text.len() as u64)
+            write(u64::MAX, text.as_ptr() as u64, text.len() as u64)
         };
         assert_eq!(remaining, text.len() as u64);
     }
