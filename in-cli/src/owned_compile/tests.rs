@@ -3834,6 +3834,28 @@ fn rust_field_and_index_assignments_move_a_consuming_value() {
 }
 
 #[test]
+fn rust_records_move_like_other_owned_values() {
+    let head = "struct Pair { a: String, b: String }
+        fn apply(flag: bool, p: Pair) -> i64 {";
+    let pair = "Pair { a: String::from(\"a\"), b: String::from(\"b\") }";
+    check_rust_refusal(
+        &format!(
+            "{head} if flag {{ let q = p; let _ = q.a.len(); }} p.a.len() as i64 }}
+             fn main() -> i64 {{ apply(true, {pair}) }}"
+        ),
+        "use of moved or uninitialized `p`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        &format!(
+            "{head} if flag {{ let q = p; let _ = q.a.len(); 7 }} else {{ p.a.len() as i64 }} }}
+             fn main() -> i64 {{ if apply(true, {pair}) == 7 {{ 42 }} else {{ 0 }} }}"
+        ),
+    )]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

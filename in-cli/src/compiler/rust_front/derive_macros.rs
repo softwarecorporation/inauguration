@@ -1,5 +1,6 @@
 //! Owned expansion of the procedural macros listed in [`OWNED_MACROS`]
-//! and the built-in `Clone` and `Copy` derives for supported source enums.
+//! and the built-in `Clone` and `Copy` derives for supported source enums,
+//! plus the copy proof a struct carries when it derives or implements Copy.
 //!
 //! After `macro_rules!` expansion, emit declarations using operations the
 //! engine implements. Never run a macro crate or call rustc. Leave an
@@ -861,6 +862,48 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
                     name: "__discriminant".into(),
                 },
             )],
+        }))],
+        type_params: vec![],
+    })
+}
+
+/// A struct that derives or implements Copy reads as a copy. Its proof is the
+/// proof for a fieldless enum of the same name: the same derives and the same
+/// impls decide. Carry it as a private operation on this exact nominal owner,
+/// where the move proof reads it. Lowering never calls it.
+pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<Decl> {
+    let owner = &item.ident;
+    let mut probe: syn::ItemEnum = syn::parse_quote! {
+        enum #owner {}
+    };
+    probe.attrs = item.attrs.clone();
+    probe.generics = item.generics.clone();
+    enum_copy(&probe, file)?;
+    // Each field keeps the name the struct declaration gave it: a
+    // tuple-struct field is named by its position, a unit struct has none.
+    let fields = item
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let name = match &field.ident {
+                Some(ident) => ident.to_string(),
+                None => format!("_{index}"),
+            };
+            let read = Expr::Field {
+                base: Box::new(Expr::Ident("self".into())),
+                name: name.clone(),
+            };
+            (name, read)
+        })
+        .collect();
+    Some(Decl::Function {
+        name: format!("{owner}::{}", crate::core_ir::rust_references::COPY_RECORD),
+        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        ret: Typ::Named(owner.to_string()),
+        body: vec![Stmt::Return(Some(Expr::StructInit {
+            name: owner.to_string(),
+            fields,
         }))],
         type_params: vec![],
     })

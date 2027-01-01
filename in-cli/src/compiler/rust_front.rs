@@ -1100,6 +1100,7 @@ fn lower_file_items_at_visited(
                 retain_generic_scope(&mut declaration, declared_type_parameters(&s.generics));
                 decls.push(declaration);
                 derive_macros::expand_struct(s, &file.items, base_dir, &mut decls);
+                decls.extend(derive_macros::struct_copy(s, file));
             }
             syn::Item::Fn(f) => {
                 let mut function = f.clone();
