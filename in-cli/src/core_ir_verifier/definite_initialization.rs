@@ -123,6 +123,47 @@ fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
     }
 }
 
+/// The fields from a place's root to its leaf, outermost first.
+fn place_fields(expr: &Expr) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut place = expr;
+    loop {
+        match place {
+            Expr::Field { base, name } => {
+                fields.push(name.as_str());
+                place = base.as_ref();
+            }
+            Expr::Unary { expr, .. } | Expr::Index { base: expr, .. } => place = expr.as_ref(),
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+                    && let [inner] = args.as_slice() =>
+            {
+                place = inner;
+            }
+            _ => break,
+        }
+    }
+    fields.reverse();
+    fields
+}
+
+/// The type of one field of a record or tuple type.
+fn field_type(typ: &Typ, field: &str, facts: &ModuleFacts<'_>) -> Option<Typ> {
+    let Typ::Named(name) = typ else {
+        return None;
+    };
+    facts
+        .structs
+        .get(name.as_str())
+        .and_then(|fields| fields.iter().find(|(name, _)| name == field))
+        .map(|(_, typ)| typ.clone())
+        .or_else(|| {
+            crate::core_ir::tuples::fields(name)
+                .and_then(|fields| fields.iter().find(|(name, _)| name == field))
+                .map(|(_, typ)| typ.clone())
+        })
+}
+
 impl State<'_> {
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
@@ -911,15 +952,20 @@ fn pattern_loans(
                 )
             }
             (Some(typ), None, false) => (typ == &Typ::String, false),
-            (Some(Typ::Named(owner)), Some(field), false) => {
-                let typ = facts
-                    .structs
-                    .get(owner.as_str())
-                    .and_then(|fields| fields.iter().find(|(name, _)| name == field))
-                    .map(|(_, typ)| typ);
+            // A String at the end of a field chain borrows the outermost field.
+            (Some(typ), Some(outermost), false) => {
+                let mut leaf = Some(typ.clone());
+                for field in place_fields(place) {
+                    leaf = leaf.and_then(|typ| field_type(&typ, field, facts));
+                }
+                // An unresolved leaf stays untrackable when its first field
+                // owns a record rather than a reference.
+                let unresolved = leaf.is_none()
+                    && field_type(typ, outermost, facts)
+                        .is_some_and(|typ| !reference_view(Some(&typ)));
                 (
-                    typ == Some(&Typ::String),
-                    typ.is_some_and(|typ| !reference_view(Some(typ))),
+                    leaf == Some(Typ::String),
+                    leaf.as_ref().is_some_and(|typ| !reference_view(Some(typ))) || unresolved,
                 )
             }
             _ => (false, false),

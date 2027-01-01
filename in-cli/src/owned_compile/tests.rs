@@ -498,6 +498,29 @@ fn a_method_on_string_by_value_replaces_the_built_in_text_method() {
 }
 
 #[test]
+fn a_string_inside_a_record_is_matched_through_its_fields() {
+    // A String two fields deep, or inside a tuple field, is matched like a
+    // top-level one: the binding borrows the outermost field.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Inner{name:String}struct Outer{inner:Inner}
+               fn main()->i64{let o=Outer{inner:Inner{name:String::from("ab")}};match o.inner.name.as_str(){"ab"=>42,_=>0}}"#,
+        ),
+        (
+            true,
+            r#"struct Row{pair:(String,i64)}
+               fn main()->i64{let row=Row{pair:(String::from("ab"),1)};match row.pair.0.as_str(){"ab"=>42,_=>0}}"#,
+        ),
+        (
+            false,
+            r#"struct Inner{name:String}struct Outer{inner:Inner}
+               fn main()->i64{let o=Outer{inner:Inner{name:String::from("ab")}};match o.inner.name.as_str(){t=>{let moved=o.inner;t.len() as i64+40},_=>0}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn a_local_with_a_double_underscore_name_is_not_a_temporary() {
     check_rust_execution_cases(&[(
         true,
