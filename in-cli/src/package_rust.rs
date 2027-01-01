@@ -1771,6 +1771,81 @@ mod tests {
         assert!(calls.is_empty() && other.is_empty());
     }
 
+    #[test]
+    fn the_live_references_know_a_call_through_any_register() {
+        // A compiler loads the address into a register and then calls or
+        // jumps through it. For a register of the low eight that instruction
+        // has two bytes, as `FF D0` for `call rax`, and for one of the high
+        // eight it has three, which begin with the prefix 0x41. Either can be
+        // the last instruction of the text.
+        let base = 0x101000u64;
+        // A text of sixteen bytes, the load of a register, its displacement
+        // and what follows it.
+        let read = |name: &str, load: &[u8; 3], after: &[u8]| {
+            let mut text = vec![0u8; 16];
+            text.extend_from_slice(load);
+            text.extend_from_slice(&[0; 4]);
+            text.extend_from_slice(after);
+            let listed = format!(
+                "{:x}  {:x} R_X86_64_GOTPCREL {:016x} {name} + 0",
+                base + 19,
+                5,
+                0
+            );
+            super::boot::live_references(&listed, &text, base)
+        };
+        // `mov rax, [rip + disp32]`, `mov rdi, [rip + disp32]`,
+        // `mov r10, [rip + disp32]` and `mov r11, [rip + disp32]`.
+        let rax: &[u8; 3] = &[0x48, 0x8B, 0x05];
+        let r10: &[u8; 3] = &[0x4C, 0x8B, 0x15];
+        let r11: &[u8; 3] = &[0x4C, 0x8B, 0x1D];
+        // The call or the jump through the register ends the text.
+        for (name, load, after) in [
+            ("rax-call", rax, &[0xFF, 0xD0][..]),
+            ("rax-jump", rax, &[0xFF, 0xE0]),
+            ("rdi-call", &[0x48, 0x8B, 0x3D], &[0xFF, 0xD7]),
+            ("r10-call", r10, &[0x41, 0xFF, 0xD2]),
+            ("r11-jump", r11, &[0x41, 0xFF, 0xE3]),
+        ] {
+            let (calls, other) = read(name, load, after);
+            assert!(
+                calls.contains_key(name) && !other.contains_key(name),
+                "{name}"
+            );
+        }
+        // Code follows the call through the register.
+        let (calls, other) = read("rax-then-more", rax, &[0xFF, 0xD0, 0xC3, 0x90]);
+        assert!(calls.contains_key("rax-then-more") && !other.contains_key("rax-then-more"));
+        // What follows the load goes through another register, or is no call
+        // at all. The load is a reference of another kind, and it is refused
+        // with its place and the bytes around it.
+        for (name, load, after) in [
+            ("another-register", rax, &[0xFF, 0xD3][..]),
+            ("a-high-register", rax, &[0x41, 0xFF, 0xD0]),
+            ("without-the-prefix", r10, &[0xFF, 0xD2]),
+            ("through-the-table", rax, &[0xFF, 0x15, 0, 0, 0, 0]),
+            ("a-return", rax, &[0xC3]),
+            ("a-move", rax, &[0x48, 0x89, 0xC0]),
+            ("one-byte", rax, &[0xFF]),
+            ("nothing", rax, &[]),
+        ] {
+            let (calls, other) = read(name, load, after);
+            assert!(
+                !calls.contains_key(name) && other.contains_key(name),
+                "{name}"
+            );
+        }
+        // The refusal names the relocation and its place.
+        let (_, other) = read("cut", rax, &[0xC3]);
+        let place = &other["cut"];
+        assert!(
+            place
+                .iter()
+                .any(|place| place.contains("R_X86_64_GOTPCREL at 0x101013, bytes ")),
+            "{place:?}"
+        );
+    }
+
     /// An archive with one member, as `ar` writes it: a header of 60 bytes
     /// with a name, a modification time, an owner, a group, a mode, a size and
     /// an ending, then the bytes of the member, padded to an even place.

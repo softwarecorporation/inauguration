@@ -21614,6 +21614,41 @@ fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
 }
 
 #[test]
+fn sci_package_imports_a_rust_call_through_a_low_register() {
+    // A compiler may load the address of a function into rax and then call
+    // it, or jump to it in the place of a call, with an instruction of two
+    // bytes. The Rust compiler of a host calls through its table of
+    // addresses, so the guest is written in assembly and the assembler of the
+    // toolchain writes the instruction. The call ends with a return, and the
+    // jump ends the function.
+    for (through, ends) in [("call rax", "\n    \"    ret\","), ("jmp rax", "")] {
+        let guest = format!(
+            "#![no_std]\ncore::arch::global_asm!(\n    \".globl report\",\n    \"report:\",\n    \"    mov rax, [rip + tagged_hook@GOTPCREL]\",\n    \"    {through}\",{ends}\n);\n"
+        );
+        let program = "extern c fn tagged_hook(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+        let Some(image) = compile_guest(
+            "sci-guest-low-register",
+            &[("guest", guest.as_str())],
+            program,
+        )
+        .unwrap() else {
+            return;
+        };
+        let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+        assert_eq!(
+            sci_names(&image, exports, exported),
+            ["lib-entry".to_owned()]
+        );
+        // The call or the jump of the crate reaches the stub of the import.
+        assert_eq!(
+            sci_names(&image, imports, imported),
+            ["tagged_hook".to_owned()],
+            "{through}"
+        );
+    }
+}
+
+#[test]
 fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
     // Seven integer arguments place the seventh on the stack. A stub that
     // returns through a call must keep a frame to move that argument to

@@ -553,10 +553,6 @@ fn holds_a_call(bytes: &[u8]) -> bool {
     if *last == 0xE8 || bytes[1..3] == [0xFF, 0x15] || bytes[1..3] == [0xFF, 0x25] {
         return true;
     }
-    // The call or the jump through the register follows the displacement.
-    let Some(after) = bytes.get(7..10) else {
-        return false;
-    };
     // A load of the address into a register: `mov r64, [rip + disp32]` is
     // an optional Rex prefix, the opcode 0x8B and a byte that names the
     // register and the instruction pointer. The byte before the opcode is
@@ -566,16 +562,21 @@ fn holds_a_call(bytes: &[u8]) -> bool {
     }
     let high = usize::from((first >> 2) & 1) & usize::from((0x40..=0x4F).contains(first));
     let register = usize::from((last >> 3) & 7) | high << 3;
-    // A call or a jump through that register follows the displacement.
-    let [prefix, call, jump] = match register {
-        0..=7 => [0xFF, 0xD0 + register as u8, 0xE0 + register as u8],
-        _ => [
-            0x41,
-            0xD0 + (register & 7) as u8,
-            0xE0 + (register & 7) as u8,
-        ],
+    // A call or a jump through that register follows the displacement. For
+    // a register of the low eight it is two bytes, as `FF D0` for `call rax`
+    // and `FF E0` for a jump through it. For one of the high eight it begins
+    // with the prefix 0x41, as `41 FF D3` for `call r11`. Either can be the
+    // last instruction of the text, so the text needs no more bytes after the
+    // displacement than the instruction has.
+    let prefix: &[u8] = if register < 8 { &[] } else { &[0x41] };
+    let call = 0xD0 + (register & 7) as u8;
+    let jump = 0xE0 + (register & 7) as u8;
+    let Some(after) = bytes.get(7..9 + prefix.len()) else {
+        return false;
     };
-    after[0] == prefix && after[1] == 0xFF && (after[2] == call || after[2] == jump)
+    after.starts_with(prefix)
+        && after[prefix.len()] == 0xFF
+        && (after[prefix.len() + 1] == call || after[prefix.len() + 1] == jump)
 }
 
 /// The names that `nm -A -P -g --defined-only` lists for an archive, each
