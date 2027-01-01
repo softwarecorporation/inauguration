@@ -439,7 +439,10 @@ fn read(path: &[String], state: &State, owner: &str) -> Result<(), String> {
         if state.moving_calls.is_some() {
             if name.starts_with(FORMAT_ARGUMENT) {
                 return Err(
-                    match state.flow.loans.iter().find(|loan| loan.holder == name) {
+                    match state.flow.loans
+                        .iter()
+                        .find(|loan| loan.holder == *name)
+                    {
                         Some(loan) => format!(
                             "format! moves `{}` in `{owner}` while an earlier argument still borrows it",
                             loan.source
