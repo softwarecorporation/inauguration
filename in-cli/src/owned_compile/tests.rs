@@ -8077,7 +8077,7 @@ fn rust_generic_vector_argument_reports_conflicting_element_types() {
 }
 
 #[test]
-fn rust_option_extension_reaches_the_vector_lowering_boundary() {
+fn rust_option_extension_lowering_boundary_rejects_unresolved_vec_extend() {
     if !super::jit::host_supports_jit() {
         return;
     }
@@ -8095,18 +8095,16 @@ fn rust_option_extension_reaches_the_vector_lowering_boundary() {
         None,
     ));
     fs::remove_file(path).unwrap();
-    if report.success {
-        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
-    } else {
-        assert_eq!(
-            report.reason_code.as_deref(),
-            Some("verify-unresolved-symbol")
-        );
-        assert_eq!(
-            report.reason.as_deref(),
-            Some("unresolved function call `Vec::extend` in `main`")
-        );
-    }
+    assert!(!report.success && !report.execution_started, "{report:?}");
+    assert_eq!(report.eval_result, None);
+    assert_eq!(
+        report.reason_code.as_deref(),
+        Some("verify-unresolved-symbol")
+    );
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("unresolved function call `Vec::extend` in `main`")
+    );
 }
 
 #[test]
