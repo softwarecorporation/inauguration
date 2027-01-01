@@ -5855,14 +5855,15 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             // capture, even when the capture appears first in the template.
             let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
             // A hex field reads the number itself, not its decimal text, so
-            // that argument is kept as it is.
-            if width.is_some() {
+            // its temporary holds the raw number.
+            let bound = if width.is_some() {
                 arg
             } else {
-                let name = format!("{FORMAT_ARGUMENT}{}", body.len());
-                body.push(Stmt::Let(name.clone(), None, format_value(arg)));
-                Expr::Ident(name)
-            }
+                format_value(arg)
+            };
+            let name = format!("{FORMAT_ARGUMENT}{}", body.len());
+            body.push(Stmt::Let(name.clone(), None, bound));
+            Expr::Ident(name)
         } else {
             // Do not turn a format specifier, malformed brace, or expression
             // into literal output. A capture names one lexical binding.

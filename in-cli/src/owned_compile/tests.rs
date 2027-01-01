@@ -5748,6 +5748,22 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
                }"#,
         ),
         (
+            true,
+            r#"fn main()->i64{
+                   let mut n=0usize;
+                   let text=format!("{n}:{:x}",{n=2;3usize});
+                   if text=="2:3" && n==2 {42}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn main()->i64{
+                   let mut n=0usize;
+                   let text=format!("{:x}:{}",{n+=1;n},{n+=1;n});
+                   if text=="1:2" && n==2 {42}else{0}
+               }"#,
+        ),
+        (
             false,
             r#"fn main()->i64{let n="hi";let text=format!("{n:x}");42}"#,
         ),
