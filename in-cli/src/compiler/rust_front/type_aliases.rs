@@ -6,14 +6,21 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod declarations;
+pub(super) use declarations::uses_primitive_namespace;
 mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
+pub(super) use source_signatures::copy_pattern;
 mod trait_statics;
-pub(super) fn validate_declarations(
+#[cfg(test)]
+fn validate_declarations(file: &syn::File, catalog: Rc<Catalog>) -> Vec<ResolutionFailure> {
+    declarations::validate(file, catalog).unwrap()
+}
+
+pub(super) fn validate_source_declarations(
     file: &syn::File,
     catalog: Rc<Catalog>,
-) -> Vec<ResolutionFailure> {
+) -> Result<Vec<ResolutionFailure>, String> {
     declarations::validate(file, catalog)
 }
 
@@ -268,6 +275,7 @@ enum Binding {
 }
 #[derive(Clone, Default)]
 struct Scope {
+    declaration_block: Option<usize>,
     aliases: Vec<syn::Ident>,
     inherent_owner: Option<String>,
     input_owners: Vec<Typ>,
@@ -277,6 +285,7 @@ struct Scope {
     bindings: HashMap<String, Binding>,
     imports: HashMap<String, Vec<Binding>>,
     self_imports: HashSet<String>,
+    standard_externs: HashSet<String>,
     values: HashMap<String, Binding>,
     enums: HashMap<String, Rc<derive_macros::DeclaredEnum>>,
     active_types: HashSet<String>,
@@ -476,13 +485,20 @@ impl Scope {
                     None
                 }
                 syn::Item::ExternCrate(item) => {
+                    use syn::ext::IdentExt;
+                    let source = item.ident.unraw();
                     let name = item
                         .rename
                         .as_ref()
                         .map(|(_, name)| name)
                         .unwrap_or(&item.ident)
+                        .unraw()
                         .to_string();
-                    if item.ident == name && matches!(name.as_str(), "std" | "core") {
+                    let standard = source == "std" || source == "core";
+                    if presence == Presence::Active && standard {
+                        scope.standard_externs.insert(name.clone());
+                    }
+                    if source == name && standard {
                         None
                     } else {
                         Some((name, Binding::External))
@@ -541,6 +557,7 @@ impl Scope {
 #[derive(Clone)]
 pub(super) struct Catalog {
     owns_crate_root: bool,
+    extern_prelude: HashMap<String, String>,
     library: Option<String>,
     modules: HashMap<Vec<String>, Rc<Scope>>,
     trait_statics: trait_statics::Index,
@@ -651,7 +668,25 @@ impl Catalog {
             );
             Some(name.to_string())
         });
+        let mut extern_prelude = HashMap::new();
+        if !file.attrs.iter().any(|a| a.path().is_ident("no_core")) {
+            extern_prelude.insert("core".into(), "core".into());
+            if !file.attrs.iter().any(|a| a.path().is_ident("no_std")) {
+                extern_prelude.insert("std".into(), "std".into());
+            }
+        }
+        // Only crate-root extern declarations enter the extern prelude.
+        for item in &file.items {
+            if let syn::Item::ExternCrate(ext) = item
+                && item_presence(item) == Presence::Active
+            {
+                use syn::ext::IdentExt;
+                let alias = ext.rename.as_ref().map_or(&ext.ident, |(_, name)| name);
+                extern_prelude.insert(alias.unraw().to_string(), ext.ident.unraw().to_string());
+            }
+        }
         Rc::new(Self {
+            extern_prelude,
             modules,
             library,
             owns_crate_root,
@@ -672,6 +707,162 @@ impl Frame {
             .rev()
             .find_map(|scope| scope.inherent_owner.as_deref())
     }
+    pub(super) fn with_type_arguments(&self, generics: &syn::Generics, arguments: &[Typ]) -> Self {
+        let mut frame = self.clone();
+        let mut scope = Scope::default();
+        for (param, argument) in generics
+            .type_params()
+            .filter(|p| attrs_presence(&p.attrs) == Presence::Active)
+            .zip(arguments)
+        {
+            scope.insert(
+                param.ident.to_string(),
+                Binding::Parameter(Rc::new(Resolved::Type(argument.clone()))),
+            );
+        }
+        frame.locals.push(Rc::new(scope));
+        frame
+    }
+
+    pub(super) fn declaration_path(&self, name: &str) -> Option<Vec<String>> {
+        let mut path = self.module.clone();
+        if let Some(local) = self.locals.last() {
+            path.push(format!("#block-{}", local.declaration_block?));
+        }
+        path.push(name.to_owned());
+        Some(path)
+    }
+    // None means this path could be a reexport of the standard trait.
+    pub(super) fn standard_trait(
+        &self,
+        path: &syn::Path,
+        module: &str,
+        name: &str,
+    ) -> Option<bool> {
+        if path.segments.iter().any(|s| !s.arguments.is_empty()) {
+            return None;
+        }
+        use syn::ext::IdentExt;
+        let mut parts: Vec<_> = path
+            .segments
+            .iter()
+            .map(|s| s.ident.unraw().to_string())
+            .collect();
+        let mut absolute = path.leading_colon.is_some();
+        let mut visited = HashSet::new();
+        let mut scopes: Vec<_> = self
+            .catalog
+            .modules
+            .get(&self.module)
+            .into_iter()
+            .chain(&self.locals)
+            .collect();
+        'lookup: while let Some(first) = parts.first() {
+            let raw = format!("r#{first}");
+            let standard = match parts.as_slice() {
+                [_, m, n] if m == module && n == name => Some(true),
+                [_, m, n] if (m == "marker" && n == "Copy") || (m == "clone" && n == "Clone") => {
+                    Some(false)
+                }
+                _ => None,
+            };
+            let local = |binding: &Binding| {
+                (parts.len() == 1 && matches!(binding, Binding::Visible(inner, _) if matches!(inner.as_ref(), Binding::Nominal(_)))).then_some(false)
+            };
+            if !absolute {
+                for (index, scope) in scopes.iter().enumerate().rev() {
+                    if scope.standard_externs.contains(first)
+                        || scope.standard_externs.contains(&raw)
+                    {
+                        return standard;
+                    }
+                    if let Some(binding) = scope
+                        .bindings
+                        .get(first)
+                        .or_else(|| scope.bindings.get(&raw))
+                    {
+                        return local(binding);
+                    }
+                    if let Some(imports) =
+                        scope.imports.get(first).or_else(|| scope.imports.get(&raw))
+                    {
+                        let [Binding::Visible(binding, _)] = imports.as_slice() else {
+                            return None;
+                        };
+                        let Binding::Import(prefix, rooted) = binding.as_ref() else {
+                            return None;
+                        };
+                        if !visited.insert((index, first.clone())) {
+                            return None;
+                        }
+                        parts.splice(
+                            ..1,
+                            prefix
+                                .iter()
+                                .map(|s| s.strip_prefix("r#").unwrap_or(s).to_owned()),
+                        );
+                        absolute = *rooted;
+                        // Resolve an import where it was declared, outside any inner shadows.
+                        scopes.truncate(index + 1);
+                        continue 'lookup;
+                    }
+                    if scope.glob {
+                        let mut declared = self.clone();
+                        declared.locals.truncate(index);
+                        let mut candidates = std::collections::BTreeSet::new();
+                        for spelling in [first, &raw] {
+                            glob_candidates(
+                                scope,
+                                &declared,
+                                spelling,
+                                &self.module,
+                                &mut HashSet::new(),
+                                &mut HashSet::new(),
+                                &mut candidates,
+                            )
+                            .ok()?;
+                        }
+                        if candidates.len() > 1 {
+                            return None;
+                        }
+                        if !candidates.is_empty() {
+                            let source = self.catalog.modules.get(candidates.first()?)?;
+                            return local(
+                                source
+                                    .bindings
+                                    .get(first)
+                                    .or_else(|| source.bindings.get(&raw))?,
+                            );
+                        }
+                    }
+                }
+                if parts.len() == 1
+                    && visited.is_empty()
+                    && self.catalog.owns_crate_root
+                    && self.implicit_prelude()
+                {
+                    return Some(first == name);
+                }
+            }
+            return match self.extern_prelude(first) {
+                Some("std" | "core") => standard,
+                _ => None,
+            };
+        }
+        None
+    }
+
+    pub(super) fn extern_prelude(&self, name: &str) -> Option<&str> {
+        self.catalog
+            .extern_prelude
+            .get(name.strip_prefix("r#").unwrap_or(name))
+            .map(String::as_str)
+    }
+
+    pub(super) fn at_crate_root(&self) -> bool {
+        self.catalog.owns_crate_root && self.module.is_empty()
+    }
+
     pub(super) fn root(catalog: Rc<Catalog>) -> Self {
         Self {
             catalog,
@@ -714,17 +905,20 @@ impl Frame {
     }
     /// A standalone module can't rule out macro bindings inherited from its parent.
     pub(super) fn unshadowed_root_name(&self, name: &str) -> bool {
+        self.module.is_empty() && self.unshadowed_prelude_name(name)
+    }
+    pub(super) fn unshadowed_prelude_name(&self, name: &str) -> bool {
         let Some(scope) = self.catalog.modules.get(&self.module) else {
             return false;
         };
-        let bound = |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
         self.catalog.owns_crate_root
-            && self.module.is_empty()
             && !scope.conditional
             && !scope.no_implicit_prelude
-            && !scope.glob
-            && !bound(name)
-            && !bound(&format!("r#{name}"))
+            && self.locals.iter().chain([scope]).all(|scope| {
+                let bound =
+                    |key: &str| scope.bindings.contains_key(key) || scope.imports.contains_key(key);
+                !scope.glob && !bound(name) && !bound(&format!("r#{name}"))
+            })
     }
     // A competing trait can use a different name. Do not guess which
     // associated functions a glob, unresolved import or macro introduces.
@@ -821,7 +1015,7 @@ impl Frame {
             .first()
             .is_some_and(|name| Some(name) == self.catalog.library.as_ref())
     }
-    fn root_frame(&self) -> Self {
+    pub(super) fn root_frame(&self) -> Self {
         let root = Self::root(self.catalog.clone());
         if self.in_library() {
             root.module(&self.module[0])
@@ -1890,11 +2084,7 @@ fn resolve_parts(
             }
             Binding::Nominal(generics) if parts.len() == 1 && source_signatures::active() => {
                 source_signatures::nominal(
-                    (depth == 0).then(|| {
-                        let mut identity = frame.module.clone();
-                        identity.push(first.clone());
-                        identity
-                    }),
+                    declared.declaration_path(first),
                     &generics,
                     context,
                     active,

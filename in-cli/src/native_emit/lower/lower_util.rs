@@ -47,6 +47,13 @@ pub(crate) fn emit_failure_return(
 }
 
 pub(crate) fn field_path(expr: &Expr) -> Option<(&str, String)> {
+    let (Expr::Ident(root), path) = field_root(expr) else {
+        return None;
+    };
+    Some((root, path))
+}
+
+pub(crate) fn field_root(expr: &Expr) -> (&Expr, String) {
     let mut names = Vec::new();
     let mut base = expr;
     loop {
@@ -63,11 +70,8 @@ pub(crate) fn field_path(expr: &Expr) -> Option<(&str, String)> {
             _ => break,
         }
     }
-    let Expr::Ident(root) = base else {
-        return None;
-    };
     names.reverse();
-    Some((root, names.join(".")))
+    (base, names.join("."))
 }
 
 /// Find a field offset in a flattened struct field map, supporting nested struct access.
