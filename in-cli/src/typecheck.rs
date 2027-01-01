@@ -2716,7 +2716,13 @@ impl TypeChecker {
             use crate::core_ir::{rust_arrays, rust_references, type_proofs::ResolutionFailure};
             let range = matches!(&args[0], Expr::Call { callee, .. }
                 if matches!(callee.as_ref(), Expr::Ident(op) if rust_arrays::slice_arity(op).is_some()));
-            if method == "clone" {
+            if rust_references::string_owner(receiver) && string_self_method(facts, method) {
+                // A method on String itself runs in place of the built-in one.
+                *name = ResolutionFailure::Unsupported(format!(
+                    "Rust str::{method} has a competing receiver method"
+                ))
+                .symbol();
+            } else if method == "clone" {
                 // String::clone through &String produces an owned copy. Cloning
                 // &str instead would only duplicate its reference.
                 if args.len() == 1
@@ -2803,14 +2809,14 @@ impl TypeChecker {
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
             // A trait method on String can win before dereferencing to str.
             let competing_text_method = |receiver: &Typ, method: &str| {
-                facts.functions.iter().any(|(target, (params, _))| {
-                    target
-                        .rsplit_once("::")
-                        .is_some_and(|(_, name)| name == method)
-                        && matches!(params.first(), Some((arg, typ))
-                        if arg == "self" && (typ.canonical() == Typ::String
-                            || rust_trait_methods::receiver_rank(receiver, typ).is_some()))
-                })
+                rust_references::string_owner(receiver) && string_self_method(facts, method)
+                    || facts.functions.iter().any(|(target, (params, _))| {
+                        target
+                            .rsplit_once("::")
+                            .is_some_and(|(_, name)| name == method)
+                            && matches!(params.first(), Some((arg, typ))
+                                if arg == "self" && rust_trait_methods::receiver_rank(receiver, typ).is_some())
+                    })
             };
             if name == crate::compiler::rust_front::MATCH_TEXT {
                 // String and &str have the same storage, but a literal pattern
@@ -7028,6 +7034,18 @@ fn self_owner(typ: &Typ) -> Option<String> {
     }
     let base = name.split('<').next()?;
     (!base.is_empty()).then_some(base.to_owned())
+}
+
+/// A method the program implements on String itself. rustc tries the receiver
+/// by value before it borrows it, so such a method can win over the built-in one.
+fn string_self_method(facts: &Facts, method: &str) -> bool {
+    facts.functions.iter().any(|(target, (params, _))| {
+        target
+            .rsplit_once("::")
+            .is_some_and(|(_, name)| name == method)
+            && matches!(params.first(), Some((arg, typ))
+                if arg == "self" && crate::core_ir::rust_references::string_owner(typ))
+    })
 }
 
 fn is_builtin_fn(name: &str) -> bool {

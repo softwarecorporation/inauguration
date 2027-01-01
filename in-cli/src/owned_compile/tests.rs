@@ -468,6 +468,36 @@ fn an_unrelated_as_str_method_does_not_disable_the_text_check() {
 }
 
 #[test]
+fn a_method_on_string_by_value_replaces_the_built_in_text_method() {
+    // rustc tries the receiver by value before it borrows it, so a method
+    // implemented on String itself runs in place of the built-in one. The
+    // compiler cannot bind it yet and must refuse rather than run the
+    // built-in method.
+    check_rust_refusals(
+        &[
+            r#"trait Own{fn replace(self,_from:&str,_to:&str)->String;}
+               impl Own for std::string::String{fn replace(self,_from:&str,_to:&str)->String{String::from("own")}}
+               fn main()->i64{let s=String::from("ab");s.replace("a","c").len() as i64}"#,
+            r#"trait Own{fn contains(self,c:char)->bool;}
+               impl Own for std::string::String{fn contains(self,c:char)->bool{true}}
+               fn main()->i64{let s=String::from("ab");if s.contains('z'){1}else{0}}"#,
+            r#"trait Own{fn trim(self)->&'static str;}
+               impl Own for std::string::String{fn trim(self)->&'static str{"own"}}
+               fn main()->i64{let s=String::from(" ab ");s.trim().len() as i64}"#,
+            r#"trait Own{fn clone(self)->String;}
+               impl Own for std::string::String{fn clone(self)->String{String::from("own")}}
+               fn main()->i64{let s=String::from("ab");s.clone().len() as i64}"#,
+        ],
+        &[
+            "Rust str::replace requires a proven text receiver and two borrowed strings",
+            "Rust character search has a competing receiver method",
+            "Rust str::trim has a competing receiver method",
+            "Rust str::clone has a competing receiver method",
+        ],
+    );
+}
+
+#[test]
 fn a_local_with_a_double_underscore_name_is_not_a_temporary() {
     check_rust_execution_cases(&[(
         true,
