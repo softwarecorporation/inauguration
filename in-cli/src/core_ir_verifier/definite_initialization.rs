@@ -309,8 +309,11 @@ impl State<'_> {
     ) {
         let Typ::Named(name) = typ else { return };
         // A reference stored in a field of a record borrows its source for as
-        // long as the record is read.
-        if let Some(schema) = facts.structs.get(name.as_str())
+        // long as the record is read. An option or a result is declared as a
+        // record too, but its views are handled below.
+        if rust_options::payload(name).is_none()
+            && result_fields(name).is_none()
+            && let Some(schema) = facts.structs.get(name.as_str())
             && let Expr::StructInit { fields, .. } = value
         {
             for (field, value) in fields {
