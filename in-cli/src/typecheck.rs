@@ -2343,6 +2343,12 @@ impl TypeChecker {
                                 .and_then(rust_callables::signature)
                         })
                         .map(|signature| {
+                            // A visitor borrows one record. Record the reference
+                            // the call passes, so a borrowed Box coerces here as
+                            // it does at an ordinary call.
+                            if let Some(parameter) = rust_callables::mutable_visitor(&signature) {
+                                return vec![("arg0".into(), parameter)];
+                            }
                             signature
                                 .parameters
                                 .into_iter()
@@ -6178,9 +6184,32 @@ impl TypeChecker {
                         }
                         for (index, arg) in args.iter().enumerate() {
                             self.check_expr(fn_name, arg, facts, env, errors);
+                            // Rust deref-coerces a borrowed Box to its payload.
+                            // Concrete calls rewrite the argument, so the audit
+                            // asks the same rule whether the rewrite succeeds.
+                            let coerced = match (
+                                signature.parameters.get(index),
+                                self.expr_type(arg, facts, env),
+                            ) {
+                                (Some(expected), Some(actual))
+                                    if !is_compatible(expected, &actual) =>
+                                {
+                                    let mut probe = arg.clone();
+                                    crate::core_ir::rust_boxes::coerce(
+                                        &mut probe, expected, &actual,
+                                    ) && matches!(
+                                        probe,
+                                        Expr::Unary { op, .. }
+                                            if op == crate::core_ir::rust_boxes::MUTABLE
+                                                || op == crate::core_ir::rust_boxes::SHARED
+                                    )
+                                }
+                                _ => false,
+                            };
                             if let Some(expected) = signature.parameters.get(index)
                                 && let Some(actual) = self.expr_type(arg, facts, env)
                                 && !is_compatible(expected, &actual)
+                                && !coerced
                             {
                                 errors.push(TypeError::TypeMismatch {
                                     context: format!("bounded callable argument in `{fn_name}`"),
