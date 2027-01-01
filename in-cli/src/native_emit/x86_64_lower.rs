@@ -7203,13 +7203,24 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
 
     #[test]
     fn rust_generic_record_returns_refuse_missing_layout_instead_of_zero() {
-        let module =
-            crate::in_lang_parse::parse_in_source("fn main()->Missing{return 42;}").unwrap();
-        let error = lower_module(&module, "main").map(|_| ()).unwrap_err();
-        assert!(
-            error.contains("missing return layout for `Missing`"),
-            "{error}"
-        );
+        let in_module = crate::in_lang_parse::parse_in_source(
+            "struct Row{Int x}\nfn main()->Row{return Row{x:42};}",
+        )
+        .unwrap();
+        let rust_module = crate::compiler::rust_front::parse_rust_source(
+            "struct Row{x:i64} fn main()->Row{Row{x:42}}",
+        )
+        .unwrap();
+        for mut module in [in_module, rust_module] {
+            lower_module(&module, "main").unwrap();
+            // The .in parser rejects undeclared types before lowering. Drop
+            // only the layout after both front ends have accepted the source.
+            module
+                .decls
+                .retain(|decl| !matches!(decl, Decl::Struct { name, .. } if name == "Row"));
+            let error = lower_module(&module, "main").map(|_| ()).unwrap_err();
+            assert!(error.contains("missing return layout for `Row`"), "{error}");
+        }
     }
 
     #[test]
