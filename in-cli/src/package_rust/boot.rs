@@ -484,9 +484,10 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
 pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
     let mut providers: HashMap<String, BTreeSet<String>> = HashMap::new();
     for line in listed.lines() {
-        // `archive[member]: name type value size`
+        // `archive[member]: name type value size`. A member of an archive
+        // with spaces in its path is every field before the name.
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let [name, kind, _, _, member @ ..] = fields.as_slice() else {
+        let [members @ .., name, kind, _, _] = fields.as_slice() else {
             continue;
         };
         if !matches!(*kind, "T" | "W") {
@@ -496,7 +497,7 @@ pub(super) fn symbols_of(listed: &str) -> HashMap<String, usize> {
         providers
             .entry(plain.to_owned())
             .or_default()
-            .insert(member.join(" "));
+            .insert(members.join(" "));
     }
     providers
         .into_iter()
