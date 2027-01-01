@@ -1950,6 +1950,55 @@ fn jit_shares_writable_globals_across_functions() {
 
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn returned_record_preserves_effects_beyond_flat_layout_depth() {
+    // Root plus forty nested records exceeds the flat layout walker's depth.
+    let mut source = String::from("struct Layer0 { Int value }\n");
+    let mut child = String::from("Layer0 { value: 1 }");
+    for i in 1..40 {
+        source.push_str(&format!("struct Layer{i} {{ Layer{} value }}\n", i - 1));
+        child = format!("Layer{i} {{ value: {child} }}");
+    }
+    source.push_str(&format!(
+        r#"
+        struct Root {{ Int a; Int b; Layer39 child }}
+        var trace: Int = 0;
+        fn record(n: Int) -> Int {{ trace = trace * 10 + n; return n; }}
+        fn make() -> Root {{ return Root {{ b: record(4), a: record(2), child: {child} }}; }}
+        fn main() -> Int {{ make(); return trace; }}
+    "#
+    ));
+    let module = crate::in_lang_parse::parse_in_source(&source).expect("parse");
+    let lowered = lower_module(&module, "main", NativeLinkage::Executable).expect("lower");
+    assert!(
+        lowered.degradations.is_empty(),
+        "{:?}",
+        lowered.degradations
+    );
+    let offsets = lowered
+        .function_offsets
+        .iter()
+        .map(|(name, offset)| (name.clone(), *offset, 0))
+        .collect::<Vec<_>>();
+    let mut rt = crate::jit_runtime::JitRuntime::new();
+    rt.load_with_data_relocations(
+        &lowered.code,
+        &offsets,
+        &lowered.relocations,
+        &lowered.data,
+        &lowered.global_relocs,
+        &lowered.data_relocations,
+    )
+    .expect("load");
+    let jit = unsafe { rt.invoke("main", &[]).expect("invoke") };
+    let path = temp_executable("returned-record");
+    compile_native_executable(&module, "main", &path).expect("compile");
+    let output = run_native_exe(&path);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!((jit, output.status.code()), (42, Some(42)));
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn native_executable_shares_global_struct_fields() {
     let source = include_str!("../../../../conformance/types/global-struct-field.in");
     for source in [

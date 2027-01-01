@@ -1585,58 +1585,77 @@ pub(crate) fn lower_struct_expr_into_regs(
         } => {
             // Relaxed type check: skip mismatch errors for generic/alias types
             let schema = native_struct_fields(ctx.structs, typ, fn_name)?;
-            let mut reg = 0u8;
-
-            // Build a lookup map for O(1) field access
-            let values_map: HashMap<&String, &Expr> =
-                values.iter().map(|(name, expr)| (name, expr)).collect();
-
+            // The shallow ABI still needs source-order evaluation. Reserve all
+            // return words before nested calls can borrow the same scratch slots.
+            let mut words = 0;
+            let mut slots = std::collections::BTreeMap::new();
             for (field, field_typ) in &schema {
-                let value = if let Some(val) = values_map.get(field) {
-                    *val
-                } else {
-                    // Missing field: emit 0 and advance reg (one field per register)
-                    emitter.emit_insns(&crate::native_emit::aarch64::load_i64(reg, 0));
-                    reg += 1;
+                let value = values.iter().find(|(name, _)| name == field);
+                let width = match (field_typ, value) {
+                    (Typ::Vector(_), Some((_, Expr::ArrayLit(_)))) => 3,
+                    (Typ::Named(name), Some(_)) if name == "PathBuf" => 3,
+                    _ => 1,
+                };
+                slots.insert(field, (words, width, field_typ));
+                words += width;
+            }
+            if words > 8 {
+                return Err(format!(
+                    "native-lower: aggregate return exceeds eight scalar fields in `{fn_name}`"
+                ));
+            }
+            let base = ctx.acquire_call_arg_slots(fn_name, words)?;
+            for (field, value) in values {
+                let Some((index, width, field_typ)) = slots.remove(field) else {
                     continue;
                 };
+                let start = base + index;
                 if let (Typ::Vector(_), Expr::ArrayLit(items)) = (field_typ, value) {
-                    let Some(ptr_offset) = ctx.vec_literal_header_offset else {
-                        return Err(format!(
-                            "native-lower: missing Vec return scratch space in `{fn_name}`"
-                        ));
-                    };
                     super::lower_stdlib::lower_vec_literal_into_slots(
                         emitter,
                         ctx,
                         items,
-                        ptr_offset,
-                        ptr_offset + 8,
-                        ptr_offset + 16,
+                        ctx.call_arg_temps[start],
+                        ctx.call_arg_temps[start + 1],
+                        ctx.call_arg_temps[start + 2],
                         functions,
                         pending_calls,
                         fn_name,
                     )?;
-                    for offset in [ptr_offset, ptr_offset + 8, ptr_offset + 16] {
-                        emitter.emit_u32(aarch64::ldr64(reg, aarch64::REG_SP, offset));
-                        reg += 1;
-                    }
                     continue;
                 }
                 lower_expr::lower_expr_into(
                     emitter,
                     ctx,
                     value,
-                    reg,
+                    0,
                     functions,
                     pending_calls,
                     fn_name,
                 )?;
-                reg += match field_typ {
-                    Typ::Named(name) if name == "PathBuf" => 3,
-                    _ => 1,
-                };
+                for word in 0..width {
+                    emitter.emit_u32(aarch64::str64(
+                        word as u8,
+                        aarch64::REG_SP,
+                        ctx.call_arg_temps[start + word],
+                    ));
+                }
             }
+            for (index, _, _) in slots.into_values() {
+                emitter.emit_u32(aarch64::str64(
+                    aarch64::REG_XZR,
+                    aarch64::REG_SP,
+                    ctx.call_arg_temps[base + index],
+                ));
+            }
+            for reg in 0..words {
+                emitter.emit_u32(aarch64::ldr64(
+                    reg as u8,
+                    aarch64::REG_SP,
+                    ctx.call_arg_temps[base + reg],
+                ));
+            }
+            ctx.release_call_arg_temps();
             Ok(())
         }
         Expr::Ident(local) => {
