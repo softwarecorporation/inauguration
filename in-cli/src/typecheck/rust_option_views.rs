@@ -81,19 +81,20 @@ fn preserves_return(body: &[Stmt], input: Option<&str>) -> bool {
 }
 
 pub(super) fn consuming_result(typ: &Typ) -> bool {
-    use crate::compiler::rust_front::source_owned_string;
+    use crate::compiler::rust_front::{source_owned_string, stored_results::scalar_payload};
     use crate::core_ir::source_types::nominal_identity;
     match typ {
-        Typ::Void | Typ::Bool => true,
-        Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some() => true,
+        typ if *typ == Typ::Void || scalar_payload(typ) => true,
         Typ::Named(name) => tuples::fields(name).is_some_and(|fields| {
             let [(_, Typ::Named(kind)), (_, ok), (_, error)] = fields.as_slice() else {
                 return false;
             };
-            // Neither a non-generic nominal value nor an owned String can carry the view.
+            // A scalar or non-generic nominal success and an owned String
+            // error cannot carry the view beyond the call.
             kind == "#rust-source-signature:std:result:Result"
                 && match (ok, error) {
                     (Typ::Void, Typ::Named(name)) => nominal_identity(name).is_some(),
+                    (ok, _) if scalar_payload(ok) => source_owned_string(error),
                     (Typ::Named(name), _) => {
                         nominal_identity(name).is_some() && source_owned_string(error)
                     }

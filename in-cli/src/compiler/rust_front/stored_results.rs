@@ -43,7 +43,7 @@ pub(super) fn constructor(value: &Expr) -> bool {
         if matches!(callee.as_ref(), Expr::Ident(name) if matches!(name.as_str(), OK | ERR)))
 }
 
-pub(super) fn scalar_payload(typ: &Typ) -> bool {
+pub(crate) fn scalar_payload(typ: &Typ) -> bool {
     *typ == Typ::Bool
         || matches!(typ, Typ::Named(n) if crate::core_ir::rust_integer_type_name(n).is_some())
 }
