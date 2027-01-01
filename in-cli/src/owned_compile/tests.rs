@@ -1103,6 +1103,54 @@ fn rust_discarded_initializer_runs_in_order_when_fields_match_declaration() {
 }
 
 #[test]
+fn rust_discarded_initializer_keeps_nested_record_effects() {
+    check_initializer_trace(
+        "struct Inner { a: i64, b: i64 } struct Outer { inner: Inner, x: i64 }",
+        "Outer { inner: Inner { a: record(1), b: record(2) }, x: record(3) }",
+        123,
+    );
+}
+
+#[test]
+fn rust_discarded_initializer_keeps_vector_element_effects() {
+    check_initializer_trace(
+        "struct Outer { items: Vec<i64>, x: i64 }",
+        "Outer { items: vec![record(1), record(2)], x: record(3) }",
+        123,
+    );
+}
+
+#[test]
+fn rust_discarded_initializer_permuted_fields() {
+    check_initializer_trace(
+        "struct Triple { a: i64, b: i64, c: i64 }",
+        "Triple { c: record(3), a: record(1), b: record(2) }",
+        312,
+    );
+}
+
+#[test]
+fn rust_discarded_initializer_nested_argument() {
+    check_initializer_trace(
+        "struct Pair { first: i64, second: i64 }",
+        "Pair { second: record(record(1)), first: record(2) }",
+        112,
+    );
+}
+
+fn check_initializer_trace(types: &str, initializer: &str, expected: i64) {
+    let source = format!(
+        r#"
+        {types}
+        static mut TRACE: i64 = 0;
+        fn record(n: i64) -> i64 {{ unsafe {{ TRACE = TRACE * 10 + n; }} n }}
+        fn main() -> i64 {{ {initializer}; unsafe {{ TRACE }} }}
+    "#
+    );
+    check_rust_execution_results(&[(true, &source)], expected);
+}
+
+#[test]
 fn rust_discarded_initializer_keeps_named_aggregate_fields() {
     check_rust_execution_cases(&[(
         true,
@@ -3615,6 +3663,10 @@ fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
 }
 
 fn check_rust_execution_cases(cases: &[(bool, &str)]) {
+    check_rust_execution_results(cases, 42);
+}
+
+fn check_rust_execution_results(cases: &[(bool, &str)], expected: i64) {
     if !super::jit::host_supports_jit() {
         return;
     }
@@ -3633,11 +3685,16 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
             if !valid {
                 assert!(!report.execution_started && !out.exists());
             } else if target == CompileTarget::Jit {
-                assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
+                assert_eq!(
+                    report.eval_result,
+                    Some(EvalValue::Int(expected)),
+                    "{source}"
+                );
             } else {
                 assert_eq!(
                     std::process::Command::new(&out).status().unwrap().code(),
-                    Some(42),
+                    // POSIX exposes only the low byte of the returned trace.
+                    Some(i32::from(expected as u8)),
                     "{source}"
                 );
                 fs::remove_file(out).unwrap();

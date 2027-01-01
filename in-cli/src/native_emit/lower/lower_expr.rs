@@ -358,6 +358,16 @@ pub(crate) fn lower_expr_into(
             let temp_base = ctx.acquire_call_arg_slots(fn_name, slots.len().max(1))?;
             for (field, value) in fields {
                 let Some(index) = slots.remove(field) else {
+                    // No scalar destination does not mean no effects. A sequence
+                    // field has no scalar-array spill plan, so evaluate its items
+                    // without allocating an unused data carrier.
+                    let values = match value {
+                        Expr::ArrayLit(items) => items.as_slice(),
+                        _ => std::slice::from_ref(value),
+                    };
+                    for item in values {
+                        lower_expr_into(emitter, ctx, item, 0, functions, pending_calls, fn_name)?;
+                    }
                     continue;
                 };
                 lower_expr_into(emitter, ctx, value, 0, functions, pending_calls, fn_name)?;
