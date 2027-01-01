@@ -461,6 +461,11 @@ fn lower_pattern(
     if let Ok(Some(PatternValue::Unit(name))) = type_aliases::resolve_pattern_value(path) {
         return Ok(format!("{name}{{}}"));
     }
+    // A constant of text is compared with the scrutinee, as a match arm does.
+    if let Ok(Some(PatternValue::Text { value, .. })) = type_aliases::resolve_pattern_value(path) {
+        let literal = crate::core_ir::MatchPattern::StringPat(value);
+        return Ok(crate::core_bindings::render_pattern(&literal));
+    }
     let Some(variant) = type_aliases::resolve_enum_variant(path, usage)? else {
         if let syn::Pat::Ident(binding) = pattern {
             // `mut` belongs to the lexical binding, not its match name.

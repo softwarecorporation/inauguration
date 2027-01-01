@@ -495,6 +495,27 @@ fn a_let_text_pattern_requires_a_proven_str_scrutinee() {
 }
 
 #[test]
+fn a_constant_of_text_is_compared_in_a_let_pattern() {
+    // A constant of text used by an if let or a while let is compared with
+    // the scrutinee, as a match arm compares it.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"const KEY:&str="ab";fn main()->i64{let s=String::from("ab");if let KEY=s.as_str(){42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"const KEY:&str="zz";fn main()->i64{let s=String::from("ab");if let KEY=s.as_str(){0}else{42}}"#,
+        ),
+        // The constant is borrowed text. An owned String is still refused.
+        (
+            false,
+            r#"const KEY:&str="ab";fn main()->i64{let s=String::from("ab");if let KEY=s{42}else{0}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn a_method_on_string_by_value_replaces_the_built_in_text_method() {
     // rustc tries the receiver by value before it borrows it, so a method
     // implemented on String itself runs in place of the built-in one. The
