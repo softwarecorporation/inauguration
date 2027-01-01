@@ -21614,6 +21614,32 @@ fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
 }
 
 #[test]
+fn sci_package_imports_a_rust_jump_in_the_place_of_a_call() {
+    // A compiler that builds without position independent code ends a
+    // function that calls another one with a direct jump to it, of the
+    // opcode 0xE9. The Rust compiler of a host jumps through its table of
+    // addresses instead, so the guest is written in assembly and the
+    // assembler of the toolchain writes the instruction.
+    let guest = "#![no_std]\ncore::arch::global_asm!(\n    \".globl report\",\n    \"report:\",\n    \"    jmp tagged_hook\",\n);\n";
+    let program = "extern c fn tagged_hook(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-direct-jump", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The jump of the crate reaches the stub of the import, which returns
+    // to the caller of the function that jumped.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged_hook".to_owned()]
+    );
+}
+
+#[test]
 fn sci_package_imports_a_rust_call_under_a_link_name_longer_than_readelf_prints() {
     // A listing of readelf that is not wide cuts a name of more than
     // twenty-two characters to its first seventeen and `[...]`, and the

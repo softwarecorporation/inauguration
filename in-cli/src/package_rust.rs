@@ -1754,6 +1754,15 @@ mod tests {
         let names: Vec<String> = calls.keys().cloned().collect();
         assert_eq!(names, ["last-jump".to_owned()]);
         assert!(other.is_empty());
+        // A jump rel32, by which a compiler that builds without position
+        // independent code ends a function that calls another one in its
+        // place. It can be the last instruction of the text.
+        text[0x5A] = 0xE9;
+        let listed = entry(0x5B, "R_X86_64_PLT32", 0, "last-jump-direct");
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["last-jump-direct".to_owned()]);
+        assert!(other.is_empty());
         // A call through a register that the table of addresses filled:
         // `mov r11, [rip + disp]` and then `call r11`.
         text[0x4D] = 0x4C;

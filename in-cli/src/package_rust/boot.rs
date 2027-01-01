@@ -455,12 +455,14 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
 /// byte `0xE8`, or a call through the table, which ends in the bytes
 /// `0xFF 0x15`, each before the four bytes of the relocation. A compiler may
 /// end a function with a jump to another function in the place of calling
-/// it; the bytes `0xFF 0x25` end such a jump through the table. A stub
-/// answers a jump as it answers a call, since it returns to the caller of
-/// the function that jumped. A compiler may also load the address into a
-/// register and call or jump through that register: the instruction before
-/// the relocation loads from the table into the register, and the one after
-/// the relocation calls or jumps through it.
+/// it; the bytes `0xFF 0x25` end such a jump through the table, and the byte
+/// `0xE9` ends such a jump directly, as a compiler that builds without
+/// position independent code writes it. A stub answers a jump as it answers
+/// a call, since it returns to the caller of the function that jumped. A
+/// compiler may also load the address into a register and call or jump
+/// through that register: the instruction before the relocation loads from
+/// the table into the register, and the one after the relocation calls or
+/// jumps through it.
 pub(super) fn live_references(
     listed: &str,
     text: &[u8],
@@ -551,8 +553,10 @@ fn holds_a_call(bytes: &[u8]) -> bool {
     let Some([first, opcode, last]) = bytes.get(..3) else {
         return false;
     };
-    // call rel32, or a call or a jump through the table of addresses.
-    if *last == 0xE8 || bytes[1..3] == [0xFF, 0x15] || bytes[1..3] == [0xFF, 0x25] {
+    // call rel32, or a jump rel32 by which a compiler ends a function that
+    // calls another one in its place, or a call or a jump through the table
+    // of addresses.
+    if matches!(*last, 0xE8 | 0xE9) || bytes[1..3] == [0xFF, 0x15] || bytes[1..3] == [0xFF, 0x25] {
         return true;
     }
     // A load of the address into a register: `mov r64, [rip + disp32]` is
