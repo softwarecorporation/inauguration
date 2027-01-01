@@ -635,6 +635,39 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
+fn d_return_value(body: &str) -> Option<i32> {
+    let rest = body.trim().strip_prefix("return")?.strip_suffix(';')?;
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with('(') {
+        return None;
+    }
+    let text = rest.trim();
+    let expression = match text.strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?,
+        None => text,
+    };
+    let mut product = 1i32;
+    for factor in expression.split('*') {
+        let factor = factor.trim();
+        let value = if let Some(hex) = factor
+            .strip_prefix("0x")
+            .or_else(|| factor.strip_prefix("0X"))
+        {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            i32::from_str_radix(hex, 16).ok()?
+        } else {
+            let digits = factor.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            factor.parse::<i32>().ok()?
+        };
+        product = product.checked_mul(value)?;
+    }
+    Some(product)
+}
+
 fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
     let source = source.trim();
     let value = match id {
@@ -644,11 +677,8 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
             if function.trim() != name {
                 return None;
             }
-            body.split_once('}')?
-                .0
-                .trim()
-                .strip_prefix("return ")?
-                .strip_suffix(';')?
+            let (body, _) = body.split_once('}')?;
+            return Some(Expr::IntLit(i64::from(d_return_value(body)?)));
         }
         ParserId::Clojure => {
             let (header, body) = source.split_once("[]")?;
@@ -667,11 +697,7 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
-    let n = value.parse::<i64>().ok()?;
-    if id == ParserId::D {
-        i32::try_from(n).ok()?;
-    }
-    Some(Expr::IntLit(n))
+    Some(Expr::IntLit(value.parse().ok()?))
 }
 
 fn textual_fn(name: String, body_src: &str) -> Decl {

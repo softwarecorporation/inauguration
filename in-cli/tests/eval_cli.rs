@@ -95,6 +95,15 @@ mod textual_returns {
             ),
         ]);
     }
+
+    #[test]
+    fn d_integer_expressions() {
+        check(&[
+            ("product.d", "int answer() { return 6 * 7; }", Some(42)),
+            ("hex.d", "int answer() { return 0x2A; }", Some(42)),
+            ("parens.d", "int answer() { return(42); }", Some(42)),
+        ]);
+    }
 }
 
 #[cfg(feature = "parse-extended")]
