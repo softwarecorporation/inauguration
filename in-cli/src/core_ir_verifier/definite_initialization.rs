@@ -351,6 +351,7 @@ impl State<'_> {
             }
             return;
         }
+        let mut returned_leaf = false;
         if let Expr::Call { callee, args } = place
             && let Expr::Ident(target) = callee.as_ref()
         {
@@ -368,7 +369,9 @@ impl State<'_> {
             }
             if let Some(sig) = function_sig(facts, target)
                 && rust_references::shared_view(sig.ret)
+                && rust_references::aggregate_referent(sig.ret).is_none()
             {
+                returned_leaf = true;
                 // A returned reference can depend on any borrowed argument.
                 // A leaf result no longer carries the argument's field prefix.
                 for (arg, (_, param)) in args.iter().zip(sig.params) {
@@ -470,16 +473,18 @@ impl State<'_> {
         let Some((root, field)) = borrowed_place(source) else {
             return;
         };
-        if rust_references::shared_view(typ)
-            && let Some(path) = place_path(source, Projection::Borrow)
-        {
-            self.inherit_loans(holder, holder_path, &path[0], &path[1..], None);
-        } else if self
-            .types
-            .get(root)
-            .is_some_and(rust_references::shared_view)
-        {
-            self.inherit_loans(holder, holder_path, root, &[], field);
+        if !returned_leaf {
+            if rust_references::shared_view(typ)
+                && let Some(path) = place_path(source, Projection::Borrow)
+            {
+                self.inherit_loans(holder, holder_path, &path[0], &path[1..], None);
+            } else if self
+                .types
+                .get(root)
+                .is_some_and(rust_references::shared_view)
+            {
+                self.inherit_loans(holder, holder_path, root, &[], field);
+            }
         }
         if array.is_none()
             && field.is_none()
