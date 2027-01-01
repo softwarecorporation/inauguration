@@ -92,15 +92,17 @@ pub(crate) fn check_entry_contracts(module: &UnifiedModule, entry: &str) -> Resu
 }
 
 /// The functions and globals an entry can reach, by the same closure of calls
-/// the JIT verifies. A call matches a declaration by its exact name or by a `::`
-/// suffix of it. A global is reachable when a reachable declaration names it.
+/// the JIT verifies. Follow both source and normalized calls, including `::`
+/// suffixes. A global is reachable when a reachable declaration names it.
 /// None when the module declares no such entry.
 fn entry_reachable(module: &UnifiedModule, entry: &str) -> Option<HashSet<String>> {
-    let bodies: HashMap<&str, &[Stmt]> = module
+    let bodies: HashMap<_, _> = module
         .decls
         .iter()
         .filter_map(|decl| match decl {
-            Decl::Function { name, body, .. } => Some((name.as_str(), body.as_slice())),
+            Decl::Function {
+                name, params, body, ..
+            } => Some((name.as_str(), (params, body))),
             _ => None,
         })
         .collect();
@@ -118,12 +120,28 @@ fn entry_reachable(module: &UnifiedModule, entry: &str) -> Option<HashSet<String
             .copied()
             .find(|name| name.ends_with(&format!(".{entry}")))
     })?;
+    let references = crate::core_bindings::function_references(&module.decls);
+    let names = crate::core_bindings::module_names(&module.decls);
     let mut reachable = HashSet::from([start.to_string()]);
     let mut pending = vec![start.to_string()];
     while let Some(name) = pending.pop() {
         let mut calls = HashSet::new();
-        for statement in bodies[name.as_str()] {
+        let (params, body) = bodies[name.as_str()];
+        for statement in body {
             crate::core_opt::collect_calls_in_stmt(statement, &mut calls);
+        }
+        if calls.iter().any(|call| references.contains_key(call)) {
+            // A local binding can shadow an alias. Resolve it as the emitter does.
+            let mut normalized = body.clone();
+            crate::core_bindings::normalize_function_with_references(
+                &mut params.clone(),
+                &mut normalized,
+                &names,
+                &references,
+            );
+            for statement in &normalized {
+                crate::core_opt::collect_calls_in_stmt(statement, &mut calls);
+            }
         }
         for call in calls {
             let mut candidate = call.as_str();
@@ -201,6 +219,41 @@ mod entry_contract_tests {
         ]);
         check_entry_contracts(&module, "main").unwrap();
         assert!(check_execution_contracts(&module).is_err());
+    }
+
+    #[test]
+    fn jit_checks_contracts_through_an_underscore_alias() {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "fn read-value()->Int{let x:Int=7;return x;}\nfn main()->Int{return read_value();}",
+        )
+        .unwrap();
+        let Decl::Function { body, .. } = &mut module.decls[0] else {
+            panic!("expected read-value")
+        };
+        body[0] = Stmt::Declare("x".into(), Typ::Int);
+        let error = crate::native_emit::x86_64_lower::lower_jit_module(&module, "main")
+            .err()
+            .expect("unassigned read");
+        assert!(
+            error.starts_with(
+                "definite-initialization: read of `x` before assignment in `read-value`"
+            ),
+            "{error}"
+        );
+        // Errors also propagate to main. The report must include the callee itself.
+        let Decl::Function { body, .. } = &mut module.decls[0] else {
+            unreachable!()
+        };
+        body[0] = Stmt::Let(
+            "x".into(),
+            Some(Typ::Int),
+            Expr::Ident(ResolutionFailure::Unsupported("missing contract".into()).symbol()),
+        );
+        let report = check_entry_contracts(&module, "main").unwrap_err();
+        assert!(
+            report.contains("\n  read-value: missing contract"),
+            "{report}"
+        );
     }
 
     #[test]
