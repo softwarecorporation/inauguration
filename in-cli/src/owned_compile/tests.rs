@@ -4144,15 +4144,74 @@ fn rust_manual_copy_impls_are_read_as_copies() {
              fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
         ),
     ]);
-    // Without Copy the record still moves.
-    check_rust_refusal(
+    // The impl may sit in another module, name the record by a path, or go
+    // through a type alias: the declaration check resolves each of them.
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone)]
+             struct S { x: i64 }
+             mod a { impl Copy for crate::S {} }
+             fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+        ),
+        (
+            true,
+            "mod m {
+                 #[derive(Clone)]
+                 pub struct S { pub x: i64 }
+             }
+             impl Copy for m::S {}
+             fn main() -> i64 {
+                 use m::S;
+                 let a = S { x: 20 };
+                 let b = a;
+                 a.x + b.x + 2
+             }",
+        ),
+        (
+            true,
+            "mod m {
+                 #[derive(Clone)]
+                 pub struct S { pub x: i64 }
+                 impl Copy for crate::m::S {}
+             }
+             fn main() -> i64 {
+                 use m::S;
+                 let a = S { x: 20 };
+                 let b = a;
+                 a.x + b.x + 2
+             }",
+        ),
+        (
+            true,
+            "#[derive(Clone)]
+             struct S { x: i64 }
+             type A = S;
+             impl Copy for A {}
+             fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+        ),
+    ]);
+    // Without Copy the record still moves. A trait that is merely named
+    // `Copy` is not the standard trait.
+    for source in [
         "struct Point { x: i64 }
          impl Clone for Point { fn clone(&self) -> Point { Point { x: self.x } } }
          fn get(p: Point) -> i64 { p.x }
          fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
-        "use of moved or uninitialized `a`",
-        false,
-    );
+        "trait Copy {}
+         struct S { x: i64 }
+         impl Copy for S {}
+         fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+        "mod t {
+             pub trait Copy {}
+         }
+         use t::Copy;
+         struct S { x: i64 }
+         impl Copy for S {}
+         fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
+    ] {
+        check_rust_refusal(source, "use of moved or uninitialized `a`", false);
+    }
 }
 
 #[test]

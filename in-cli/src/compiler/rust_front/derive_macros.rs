@@ -445,6 +445,14 @@ fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
 }
 
 impl<'a> CopyObligations<'a> {
+    /// The declaration paths of the records with a standard `impl Copy`.
+    pub(super) fn copy_owners(&self) -> HashSet<String> {
+        self.copies
+            .iter()
+            .map(|owner| owner.identity.clone())
+            .collect()
+    }
+
     pub(super) fn conditional_impl(&mut self, item: &syn::ItemImpl) {
         let Some((None, path, _)) = &item.trait_ else {
             return;
@@ -883,11 +891,16 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
     })
 }
 
-/// Whether a record asks to be Copy and may still lack a copy function. The
-/// proof declines a lifetime or type parameter, a qualified derive path and
-/// a file that imports `Copy`, `Clone` or `derive` by name. rustc still treats
-/// such a record as a copy, so it must not be read as a move and gets the
-/// marker instead.
+/// Whether a record is Copy and may still lack a copy function. The proof
+/// declines a lifetime or type parameter, a qualified derive path and a file
+/// that imports `Copy`, `Clone` or `derive` by name. rustc still treats such
+/// a record as a copy, so it must not be read as a move and gets the marker
+/// instead.
+///
+/// A manual `impl Copy` counts when the declaration check resolved it to the
+/// standard trait, wherever the impl is written and whatever path it names
+/// the record by. An impl of another trait that is merely named `Copy` does
+/// not count.
 fn asks_for_copy(
     item: &syn::Ident,
     generics: &syn::Generics,
@@ -899,25 +912,12 @@ fn asks_for_copy(
     };
     probe.attrs = attrs.to_vec();
     probe.generics = generics.clone();
-    enum_copy(&probe, file).is_some() || may_derive(attrs, "Copy") || impls_copy_by_name(item, file)
-}
-
-/// Whether the file holds an `impl Copy` for the record, with any arguments.
-fn impls_copy_by_name(owner: &syn::Ident, file: &syn::File) -> bool {
-    use type_aliases::Presence;
-    file.items.iter().any(|source| {
-        if type_aliases::item_presence(source) == Presence::Inactive {
-            return false;
-        }
-        let syn::Item::Impl(implementation) = source else {
-            return false;
-        };
-        matches!(implementation.trait_.as_ref(), Some((None, path, _)) if path.segments.last().is_some_and(|s| s.ident == "Copy"))
-            && matches!(implementation.self_ty.as_ref(), syn::Type::Path(ty)
-                if ty.qself.is_none()
-                    && ty.path.leading_colon.is_none()
-                    && ty.path.segments.iter().next().is_some_and(|s| s.ident == *owner))
-    })
+    let declared = type_aliases::current()
+        .and_then(|frame| frame.declaration_path(&item.to_string()))
+        .map(|path| path.join("::"));
+    enum_copy(&probe, file).is_some()
+        || may_derive(attrs, "Copy")
+        || declared.is_some_and(|owner| type_aliases::has_copy_impl(&owner))
 }
 
 /// A struct that derives or implements Copy reads as a copy. Carry the proof
