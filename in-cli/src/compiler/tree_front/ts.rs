@@ -2,19 +2,32 @@ use super::extract::{
     collect_kinds, decl_fn, first_named, named_descendant, node_txt, normalize_entry,
 };
 use super::js::{
-    js_body, resolve_template_substitutions, rewrite_constructor_calls,
+    js_body, js_return_type, resolve_template_substitutions, rewrite_constructor_calls,
     rewrite_this_receiver_in_body,
 };
-use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
+use crate::core_ir::{Decl, Expr, MethodSig, Stmt, Typ, Visibility};
+use std::collections::HashMap;
 use tree_sitter::Node;
 
 pub(super) fn extract_ts_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    // The integer backend must not distinguish literals that round to the same Number.
+    let mut numbers = Vec::new();
+    collect_kinds(root, &["number"], &mut numbers);
+    for number in numbers {
+        let raw = node_txt(src, number);
+        if let Some(n) = super::extract::java_int_literal(raw)
+            && n as f64 as i128 != i128::from(n)
+        {
+            return Err(format!("TypeScript integer {raw} is not exact as a Number"));
+        }
+    }
     let mut decls = Vec::new();
 
+    let mut defaults = HashMap::new();
     let mut class_nodes = Vec::new();
     collect_kinds(root, &["class_declaration"], &mut class_nodes);
     for c in class_nodes {
-        if let Some(d) = ts_class_decl(src, c) {
+        if let Some(d) = ts_class_decl(src, c, &mut defaults) {
             decls.push(d);
         }
     }
@@ -74,11 +87,15 @@ pub(super) fn extract_ts_with_classes(src: &[u8], root: Node<'_>) -> Result<Vec<
         }
     }
 
-    rewrite_constructor_calls(&mut decls);
+    rewrite_constructor_calls(&mut decls, &defaults);
     Ok(decls)
 }
 
-fn ts_class_decl<'a>(src: &[u8], class_node: Node<'a>) -> Option<Decl> {
+fn ts_class_decl(
+    src: &[u8],
+    class_node: Node<'_>,
+    defaults: &mut HashMap<(String, String), Expr>,
+) -> Option<Decl> {
     let name_n = class_node.child_by_field_name("name")?;
     let name = node_txt(src, name_n).trim().to_string();
     let body = class_node.child_by_field_name("body")?;
@@ -99,6 +116,15 @@ fn ts_class_decl<'a>(src: &[u8], class_node: Node<'a>) -> Option<Decl> {
             .or_else(|| first_named(f, "property_identifier"));
         if let Some(field_name_n) = field_name_n {
             let field_name = node_txt(src, field_name_n).trim().to_string();
+            if let Some(value) = f.child_by_field_name("value")
+                && value.kind() == "number"
+                && let Ok(n) = node_txt(src, value).parse()
+                && !f
+                    .children(&mut f.walk())
+                    .any(|child| child.kind() == "static")
+            {
+                defaults.insert((name.clone(), field_name.clone()), Expr::IntLit(n));
+            }
             let field_ty = f
                 .child_by_field_name("type")
                 .and_then(|t| {
@@ -159,9 +185,13 @@ fn ts_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
         .or_else(|| first_named(m, "property_identifier"))?;
     let name = node_txt(src, name_n).trim().to_string();
     let params = ts_params(src, m);
-    let ret = ts_return_type(src, m);
     let mut body = ts_body(src, m, &params);
     rewrite_this_receiver_in_body(&mut body);
+    let ret = if name != "constructor" && m.child_by_field_name("return_type").is_none() {
+        js_return_type(&body, &params)
+    } else {
+        ts_return_type(src, m)
+    };
     Some(Decl::Function {
         name,
         params,
@@ -259,6 +289,112 @@ fn ts_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
         body,
         type_params: vec![],
     })
+}
+
+pub(super) fn update_binding(src: &[u8], target: Node<'_>) -> Result<(), &'static str> {
+    let name = node_txt(src, target);
+    let mut node = target;
+    let mut steps = 1u64;
+    let unknown = "cannot prove exact TypeScript Number update";
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "while_statement" {
+            // A single unit step toward a strict, exact bound cannot overshoot it.
+            let cond = parent
+                .child_by_field_name("condition")
+                .and_then(|n| first_named(n, "binary_expression"))
+                .ok_or(unknown)?;
+            let op = cond.child_by_field_name("operator").ok_or(unknown)?;
+            let update = target.parent().ok_or(unknown)?;
+            let step = update.child_by_field_name("operator").ok_or(unknown)?;
+            let bound = cond.child_by_field_name("right").ok_or(unknown)?;
+            let mut writes = Vec::new();
+            collect_kinds(
+                parent,
+                &[
+                    "assignment_expression",
+                    "augmented_assignment_expression",
+                    "update_expression",
+                    "call_expression",
+                ],
+                &mut writes,
+            );
+            if writes != [update]
+                || node_txt(src, cond.child_by_field_name("left").ok_or(unknown)?) != name
+                || !matches!((op.kind(), step.kind()), ("<", "++") | (">", "--"))
+                || node_txt(src, bound)
+                    .parse::<i64>()
+                    .map_err(|_| unknown)?
+                    .unsigned_abs()
+                    > 1 << 53
+            {
+                return Err(unknown);
+            }
+            node = parent;
+            continue;
+        }
+        if parent.kind() == "statement_block" {
+            // A later lexical declaration shadows outer bindings from the
+            // start of this block, including inside a nested loop or branch.
+            for decl in parent.named_children(&mut parent.walk()) {
+                if decl.start_byte() > target.start_byte()
+                    && decl.kind() == "lexical_declaration"
+                    && decl.named_children(&mut decl.walk()).any(|var| {
+                        var.child_by_field_name("name")
+                            .is_some_and(|id| node_txt(src, id) == name)
+                    })
+                {
+                    return Err("TypeScript update before declaration");
+                }
+            }
+            while let Some(prev) = node.prev_named_sibling() {
+                node = prev;
+                if prev.is_extra() {
+                    continue;
+                }
+                if prev.kind() == "expression_statement"
+                    && first_named(prev, "update_expression").is_some()
+                {
+                    steps += 1;
+                    continue;
+                }
+                if !matches!(prev.kind(), "lexical_declaration" | "variable_declaration") {
+                    return Err(unknown);
+                }
+                for var in prev.named_children(&mut prev.walk()) {
+                    if var
+                        .child_by_field_name("name")
+                        .is_some_and(|id| node_txt(src, id) == name)
+                    {
+                        if prev
+                            .child_by_field_name("kind")
+                            .is_some_and(|k| k.kind() == "const")
+                        {
+                            return Err("cannot update a TypeScript const binding");
+                        }
+                        // Count both directions conservatively. Every intermediate
+                        // integer in [-2^53, 2^53] is exactly representable.
+                        let value = var.child_by_field_name("value").ok_or(unknown)?;
+                        let initial = node_txt(src, value).parse::<i64>().map_err(|_| unknown)?;
+                        return (initial.unsigned_abs() + steps <= 1 << 53)
+                            .then_some(())
+                            .ok_or(unknown);
+                    }
+                }
+            }
+        }
+        if !matches!(
+            parent.kind(),
+            "statement_block"
+                | "if_statement"
+                | "else_clause"
+                | "expression_statement"
+                | "update_expression"
+        ) {
+            break;
+        }
+        node = parent;
+    }
+    Err(unknown)
 }
 
 /// A template substitution is kept where TypeScript declared a string

@@ -1,7 +1,8 @@
 use super::extract::{
-    AstShape, ast_body, collect_kinds, declared_return_type, first_named, node_txt, normalize_entry,
+    AstShape, ast_body, collect_kinds, declared_return_type, first_named, integer_arithmetic,
+    node_txt, normalize_entry, unsupported_body_stmt,
 };
-use crate::core_ir::{Decl, Typ};
+use crate::core_ir::{Decl, Stmt, Typ};
 use tree_sitter::Node;
 
 const CRYSTAL_AST: AstShape = AstShape {
@@ -29,7 +30,16 @@ const CRYSTAL_AST: AstShape = AstShape {
     match_kinds: &[],
     first_assignment_is_let: false,
     strict_args: false,
-    binary_precedence: None,
+    binary_precedence: Some(|op| match op {
+        "<" | "<=" | ">" | ">=" => Some(1),
+        "==" | "!=" => Some(2),
+        "|" | "^" => Some(3),
+        "&" => Some(4),
+        "<<" | ">>" => Some(5),
+        "+" | "-" => Some(6),
+        "*" | "/" | "//" | "%" => Some(7),
+        _ => None,
+    }),
     string_decoder: Some(crystal_string_literal),
     number_decoder: None,
 };
@@ -52,7 +62,27 @@ fn crystal_method_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     let name_n = n.child_by_field_name("name")?;
     let name = normalize_entry(node_txt(src, name_n).trim());
     let params = crystal_params(src, n);
-    let body = ast_body(src, n, CRYSTAL_AST);
+    // The grammar can put a closing parenthesis outside the body as an
+    // ERROR sibling. Read through the method's final `end` token.
+    let body = if let Some(block) = n.child_by_field_name("body")
+        && n.has_error()
+        && let Some(end) = n
+            .child(n.child_count() as u32 - 1)
+            .filter(|c| c.kind() == "end" && !c.is_missing())
+        && let Some(value) = std::str::from_utf8(&src[block.start_byte()..end.start_byte()])
+            .ok()?
+            .trim()
+            .strip_prefix("return ")
+        && value.contains('(')
+    {
+        vec![
+            integer_arithmetic(value)
+                .map(|e| Stmt::Return(Some(e)))
+                .unwrap_or_else(unsupported_body_stmt),
+        ]
+    } else {
+        ast_body(src, n, CRYSTAL_AST)
+    };
     Some(Decl::Function {
         name,
         params,

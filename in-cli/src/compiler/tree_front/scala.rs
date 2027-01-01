@@ -41,7 +41,17 @@ const SCALAAST: AstShape = AstShape {
     match_kinds: &["match_expression"],
     first_assignment_is_let: false,
     strict_args: false,
-    binary_precedence: None,
+    // Scala groups symbolic infix operators by their first character.
+    binary_precedence: Some(|op| match op.chars().next()? {
+        '|' => Some(1),
+        '^' => Some(2),
+        '&' => Some(3),
+        '=' | '!' => Some(4),
+        '<' | '>' => Some(5),
+        '+' | '-' => Some(6),
+        '*' | '/' | '%' => Some(7),
+        _ => None,
+    }),
     string_decoder: None,
     number_decoder: None,
 };
