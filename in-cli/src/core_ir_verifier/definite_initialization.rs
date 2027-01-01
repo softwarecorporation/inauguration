@@ -654,14 +654,11 @@ fn expression_result(
             read(std::slice::from_ref(name), state, owner)?;
             state.access(name, &[], false);
         }
-        // Reading one field leaves the loans on its siblings alone.
-        Expr::Field { .. } if let Some((root, field)) = borrowed_place(value) => {
-            if let Some(path) = field_path(value) {
-                read(&path, state, owner)?;
-            } else {
-                read(std::slice::from_ref(&root.to_string()), state, owner)?;
-            }
-            state.access(root, &field, false);
+        // Only pure field paths can skip the child walk. An index or call in
+        // the base can move a value of its own.
+        Expr::Field { .. } if let Some(path) = field_path(value) => {
+            read(&path, state, owner)?;
+            state.access(&path[0], &path[1..], false);
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
@@ -1007,22 +1004,25 @@ fn expression_result(
             if !result? {
                 return Ok(false);
             }
-            // An array repeat copies its element, so rustc requires Copy.
+            // Zero drops the element and one moves it. Both evaluate it once.
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
                 && let Expr::Ident(name) = callee.as_ref()
                 && name == crate::core_ir::ARRAY_REPEAT
-                && let [element, _] = args.as_slice()
+                && let [element, count] = args.as_slice()
                 && expr_type(element, context.facts, &state.types)
                     .is_some_and(|typ| consumes_value(&typ, context.facts))
             {
-                let place = match element.as_ref() {
-                    Expr::Ident(name) => format!(" `{name}`"),
-                    _ => String::new(),
-                };
-                return Err(format!(
-                    "array repeat requires a Copy element{place} in `{owner}`"
-                ));
+                if !matches!(count, Expr::IntLit(0 | 1)) {
+                    let place = match element {
+                        Expr::Ident(name) => format!(" `{name}`"),
+                        _ => String::new(),
+                    };
+                    return Err(format!(
+                        "array repeat requires a Copy element{place} in `{owner}`"
+                    ));
+                }
+                state.transfer(None, None, element, false, context.facts);
             }
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value

@@ -4081,6 +4081,14 @@ fn rust_literals_take_ownership_of_a_consuming_value() {
             "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s]; s.len() as i64 }",
             "s",
         ),
+        (
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s; 0]; s.len() as i64 }",
+            "s",
+        ),
+        (
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s; 1]; s.len() as i64 }",
+            "s",
+        ),
         // Each element takes the value as it is read, so the second element
         // reads a moved value.
         (
@@ -4104,7 +4112,7 @@ fn rust_literals_take_ownership_of_a_consuming_value() {
             false,
         );
     }
-    // An array repeat copies its element, so rustc requires Copy.
+    // More than one element requires Copy.
     check_rust_refusal(
         "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s; 3]; 42 }",
         "array repeat requires a Copy element `s` in `main`",
@@ -4119,12 +4127,35 @@ fn rust_literals_take_ownership_of_a_consuming_value() {
             true,
             "fn main() -> i64 { let a = [7i64; 3]; a[0] + a[2] + 28 }",
         ),
+        // A repeat of one moves its element, and a repeat of zero drops it.
+        (
+            true,
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s; 1]; a[0].len() as i64 + 40 }",
+        ),
+        (
+            true,
+            "fn main() -> i64 { let s = String::from(\"ab\"); let a = [s; 0]; a.len() as i64 + 42 }",
+        ),
     ]);
     check_rust_execution_cases(&[(
         true,
         "struct Row { n: i64 } struct Outer { inner: Row }
          fn main() -> i64 { let row = Row { n: 42 }; let outer = Outer { inner: row }; outer.inner.n }",
     )]);
+    // The index of a field read is evaluated, so it can move a value the rest
+    // of the statement still uses.
+    check_rust_refusal(
+        "struct Row { n: i64 }
+         fn take(s: String) -> usize { 0 }
+         fn main() -> i64 {
+             let s = String::from(\"ab\");
+             let rows = vec![Row { n: 40 }];
+             let n = rows[take(s)].n;
+             n + s.len() as i64
+         }",
+        "use of moved or uninitialized `s`",
+        false,
+    );
 }
 
 #[test]
@@ -4155,6 +4186,31 @@ fn rust_reference_stored_in_a_record_field_holds_a_loan() {
 
 #[test]
 fn rust_manual_copy_impls_are_read_as_copies() {
+    // Renaming Debug to Copy neither requires Clone nor permits a second use.
+    let debug = "use std::fmt::Debug as Copy; #[derive(Copy)] struct S { n: i64 }";
+    check_rust_execution_cases(&[(
+        true,
+        &format!("{debug} fn main() -> i64 {{ let s = S {{ n: 40 }}; s.n + 2 }}"),
+    )]);
+    check_rust_refusal(
+        &format!("{debug} fn main() -> i64 {{ let s = S {{ n: 21 }}; let t = s; s.n + t.n }}"),
+        "use of moved or uninitialized `s`",
+        false,
+    );
+    let holder = "#[derive(Copy)] struct Holder<'a> { r: &'a i64 }";
+    check_rust_refusal(
+        &format!("{holder} fn main() -> i64 {{ 42 }}"),
+        "standard Copy requires Clone for `Holder`",
+        true,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        &format!(
+            "{holder}
+             impl<'a> Clone for Holder<'a> {{ fn clone(&self) -> Self {{ Holder {{ r: self.r }} }} }}
+             fn main() -> i64 {{ let n = 20; let h = Holder {{ r: &n }}; let k = h; *h.r + *k.r + 2 }}"
+        ),
+    )]);
     // A manual `impl Copy` is a copy even where the proof that publishes a
     // copy function declines the file.
     check_rust_execution_cases(&[

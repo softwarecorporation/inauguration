@@ -418,30 +418,53 @@ struct CopyDeclaration<'a> {
     fields: Vec<&'a syn::Field>,
 }
 
-fn may_derive(attrs: &[syn::Attribute], name: &str) -> bool {
-    // Unknown conditions can defer a missing-impl diagnostic, never prove a use.
-    fn applies(meta: &syn::Meta, name: &str) -> bool {
+// An uncertain derive can defer a missing-impl diagnostic, but cannot prove a
+// copy. Resolve imports in the record's scope, even after the visitor has left it.
+fn derive_presence(
+    scope: &type_aliases::Frame,
+    attrs: &[syn::Attribute],
+    name: &str,
+) -> type_aliases::Presence {
+    use type_aliases::Presence;
+    let module = if name == "Copy" { "marker" } else { "clone" };
+    let mut result = Presence::Inactive;
+    let mut pending: Vec<_> = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("derive") || attr.path().is_ident("cfg_attr"))
+        .map(|attr| (attr.meta.clone(), true))
+        .collect();
+    while let Some((meta, active)) = pending.pop() {
         let syn::Meta::List(list) = meta else {
-            return false;
+            continue;
         };
         if list.path.is_ident("cfg_attr") {
-            return type_aliases::meta_arguments(list).is_some_and(|args| {
-                args.split_first().is_some_and(|(condition, attrs)| {
-                    type_aliases::cfg_predicate(condition) != type_aliases::Presence::Inactive
-                        && attrs.iter().any(|attr| applies(attr, name))
-                })
-            });
+            if let Some(args) = type_aliases::meta_arguments(&list)
+                && let Some(presence) = args.first().map(type_aliases::cfg_predicate)
+                && presence != Presence::Inactive
+            {
+                let active = active && presence == Presence::Active;
+                pending.extend(args.into_iter().skip(1).map(|attr| (attr, active)));
+            }
+        } else if list.path.is_ident("derive")
+            && let Ok(paths) = list.parse_args_with(DeriveList::parse_terminated)
+        {
+            for path in paths {
+                match scope.standard_trait(&path, module, name) {
+                    Some(true) if active => return Presence::Active,
+                    Some(true) => result = Presence::Conditional,
+                    None if path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident.unraw() == name) =>
+                    {
+                        result = Presence::Conditional;
+                    }
+                    _ => {}
+                }
+            }
         }
-        list.path.is_ident("derive")
-            && list
-                .parse_args_with(DeriveList::parse_terminated)
-                .is_ok_and(|paths| {
-                    paths
-                        .iter()
-                        .any(|path| path.segments.last().is_some_and(|s| s.ident == name))
-                })
     }
-    attrs.iter().any(|attr| applies(&attr.meta, name))
+    result
 }
 
 impl<'a> CopyObligations<'a> {
@@ -520,14 +543,26 @@ impl<'a> CopyObligations<'a> {
         // A Copy derive on its own is checked the same way: Copy requires
         // Copy fields. An inactive or conditional declaration is not built.
         for (owner, item) in &self.declarations {
-            if may_derive(item.attrs, "Copy")
+            if derive_presence(&item.scope, item.attrs, "Copy") == Presence::Active
                 && type_aliases::attrs_presence(item.attrs) == Presence::Active
                 && item.scope.source_is_active()
             {
+                // Match a lifetime-only declaration against the same argument
+                // slots as `impl<'a> Clone for Holder<'a>`.
+                let arguments = if item.generics.type_params().next().is_none()
+                    && item.generics.const_params().next().is_none()
+                {
+                    item.generics
+                        .lifetimes()
+                        .map(|parameter| Typ::Generic(format!("'{}", parameter.lifetime.ident)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 pending.push((
                     CopyOwner {
                         identity: owner.clone(),
-                        arguments: Vec::new(),
+                        arguments,
                     },
                     Vec::new(),
                 ));
@@ -554,7 +589,7 @@ impl<'a> CopyObligations<'a> {
             };
             if !self.copies.iter().any(|p| p.may_cover(&ty))
                 && !uncertain("Copy")
-                && !may_derive(item.attrs, "Copy")
+                && derive_presence(&item.scope, item.attrs, "Copy") == Presence::Inactive
             {
                 return Err(format!(
                     "standard Copy requires Copy fields: `{owner}` is not Copy"
@@ -562,7 +597,7 @@ impl<'a> CopyObligations<'a> {
             }
             if !self.clones.iter().any(|p| p.may_cover(&ty))
                 && !uncertain("Clone")
-                && !may_derive(item.attrs, "Clone")
+                && derive_presence(&item.scope, item.attrs, "Clone") == Presence::Inactive
             {
                 return Err(format!("standard Copy requires Clone for `{owner}`"));
             }
@@ -921,10 +956,12 @@ fn asks_for_copy(
     };
     probe.attrs = attrs.to_vec();
     probe.generics = generics.clone();
-    let declared = type_aliases::current()
-        .map(|frame| frame.item_declaration_path(&item.to_string()))
-        .is_some_and(|path| type_aliases::has_copy_impl(&path.join("::")));
-    enum_copy(&probe, file).is_some() || may_derive(attrs, "Copy") || declared
+    enum_copy(&probe, file).is_some()
+        || type_aliases::current().is_some_and(|frame| {
+            let path = frame.item_declaration_path(&item.to_string());
+            type_aliases::has_copy_impl(&path.join("::"))
+                || derive_presence(&frame, attrs, "Copy") == type_aliases::Presence::Active
+        })
 }
 
 /// A struct that derives or implements Copy reads as a copy. Carry the proof
