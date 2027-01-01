@@ -41,6 +41,24 @@ fn default_request(
 }
 
 #[test]
+fn rust_pathbuf_closure_probe() {
+    for (case, source) in [
+        ("standard",r#"use std::path::Path; fn main()->i64{let fallback=|| Path::new(".");let path=fallback();if format!("{}",path.display())=="."{42}else{0}}"#),
+        ("custom",r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("custom")}} fn main()->i64{let fallback=|| Path{n:1};let path=fallback();if format!("{}",path.display())=="custom"{42}else{0}}"#),
+        ("custom_direct",r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("custom")}} fn main()->i64{let path=Path{n:1};if format!("{}",path.display())=="custom"{42}else{0}}"#),
+    ] {
+        let path = temp_path("closure-path.rs");
+        let out = temp_path("closure-path-bin");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(path.clone(), CompileTarget::Native, Some("main"), Some(out.clone())));
+        let status = report.success.then(|| std::process::Command::new(&out).status().unwrap().to_string());
+        eprintln!("PROBE {case} {} {status:?} {:?}", report.success, report.error);
+        if out.exists(){fs::remove_file(out).unwrap();}
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn rust_ordinary_compilation_selects_runtime_not_documentation_items() {
     if !super::jit::host_supports_jit() {
         return;
