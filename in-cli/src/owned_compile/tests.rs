@@ -3877,6 +3877,24 @@ fn rust_shared_optional_borrow_is_checked_without_other_moves() {
 }
 
 #[test]
+fn rust_tuple_of_shared_borrows_holds_each_loan() {
+    let head = "mod syntax { pub struct Name { pub n: i64 } pub struct Expr { pub n: i64 } }
+        fn score(pair: Option<(&syntax::Name, &syntax::Expr)>) -> i64 {
+            match pair { Some(p) => p.0.n + p.1.n, None => 9 }
+        }
+        fn main() -> i64 {
+            let mut name = syntax::Name { n: 17 };
+            let expr = syntax::Expr { n: 25 };
+            let pair = Some((&name, &expr));";
+    check_rust_refusal(
+        &format!("{head} name = syntax::Name {{ n: 1 }}; score(pair) }}"),
+        "use of moved or uninitialized `pair`",
+        false,
+    );
+    check_rust_execution_cases(&[(true, &format!("{head} score(pair) }}"))]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
