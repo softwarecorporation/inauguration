@@ -1156,6 +1156,27 @@ pub unsafe extern "C" fn in_str_index_of(text_ptr: *const u8, pattern_ptr: *cons
     }
 }
 
+/// Copy `count` bytes starting at `start`. The runtime returns null for invalid ranges.
+///
+/// # Safety
+/// `text_ptr` must be a valid instring pointer or null.
+pub(crate) unsafe extern "C" fn in_str_substr(
+    text_ptr: *const u8,
+    start: i64,
+    count: i64,
+) -> *const u8 {
+    let (Ok(start), Ok(count)) = (usize::try_from(start), usize::try_from(count)) else {
+        return std::ptr::null();
+    };
+    let Some(bytes) = (unsafe { instring_from_ptr(text_ptr) })
+        .and_then(|text| text.get(start..))
+        .and_then(|tail| tail.get(..count))
+    else {
+        return std::ptr::null();
+    };
+    unsafe { instring_from_bytes(bytes) }
+}
+
 /// `text[start..end]` -> `String`
 ///
 /// # Safety
@@ -1298,6 +1319,21 @@ mod tests {
     fn instring_rejects_unreasonable_length() {
         let value = u64::MAX;
         assert!(unsafe { instring_from_ptr((&raw const value).cast()) }.is_none());
+    }
+
+    #[test]
+    fn in_str_substr_distinguishes_empty_and_invalid_byte_ranges() {
+        unsafe {
+            let text = instring_from_bytes("éabc".as_bytes());
+            assert_eq!(
+                instring_from_ptr(in_str_substr(text, 1, 1)).unwrap(),
+                &[0xa9]
+            );
+            assert_eq!(instring_from_ptr(in_str_substr(text, 5, 0)).unwrap(), b"");
+            for (start, count) in [(-1, 1), (0, -1), (6, 0), (4, 2), (1, i64::MAX)] {
+                assert!(in_str_substr(text, start, count).is_null());
+            }
+        }
     }
 
     #[test]

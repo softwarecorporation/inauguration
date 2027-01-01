@@ -10186,7 +10186,7 @@ fn owned_jit_refuses_reachable_declarations_without_implementations() {
 
 #[test]
 fn owned_jit_uses_runtime_builtin_result_types() {
-    if !native_backend::native_subset_host_available() {
+    if !super::jit::host_supports_jit() {
         return;
     }
     for (typ, expression, expected) in [
@@ -10206,6 +10206,16 @@ fn owned_jit_uses_runtime_builtin_result_types() {
             "String",
             "__inrt_str_substr(\"abcd\", 1, 2)",
             EvalValue::Str("bc".into()),
+        ),
+        (
+            "String",
+            "__inrt_str_substr(\"éabc\", 2, 2)",
+            EvalValue::Str("ab".into()),
+        ),
+        (
+            "String",
+            "__inrt_str_substr(\"abcd\", 3, 2)",
+            EvalValue::Str(String::new()),
         ),
         ("Bool", "__inrt_str_eq(\"a\", \"a\")", EvalValue::Bool(true)),
         (
