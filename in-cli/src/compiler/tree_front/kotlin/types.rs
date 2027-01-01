@@ -146,10 +146,17 @@ pub(super) fn check(src: &[u8], root: Node<'_>) -> Result<Vec<Prefix>, String> {
             let Some(id) = first_named(var, "identifier") else {
                 continue;
             };
-            if let Some(ty) = annotation(src, var).or_else(|| {
-                first_named(prop, "number_literal")
-                    .map(|n| Integer::literal(node_txt(src, n), false, None))
-            }) {
+            // Check explicit widths even when no use requires a Core layout.
+            let written = annotation(src, var);
+            let literal = first_named(prop, "number_literal").map(|n| node_txt(src, n));
+            if let (Some(expected), Some(raw)) = (written, literal)
+                && Integer::literal(raw, false, written) != expected
+            {
+                return Err(format!("invalid Kotlin {expected:?} field initializer"));
+            }
+            if let Some(ty) =
+                written.or_else(|| literal.map(|raw| Integer::literal(raw, false, None)))
+            {
                 symbols.fields.insert((body.id(), node_txt(src, id)), ty);
             }
         }

@@ -269,6 +269,79 @@ fn polyglot_kotlin_class_separators() {
 
 #[cfg(feature = "parse-extended")]
 #[test]
+fn polyglot_kotlin_field_writes_never_return_stale_values() {
+    for (source, expected) in [
+        (
+            "class Box { var value: Int = 2 }\nfun answer(): Int { val b = Box(); b.value = 7; return b.value }",
+            7,
+        ),
+        (
+            "class Box { var count: Int = 0; fun inc(): Int { this.count = this.count + 1; return this.count } }\nfun answer(): Int { return Box().inc() }",
+            1,
+        ),
+    ] {
+        let (ok, report) = polyglot_report("field-write.kt", source);
+        if ok {
+            assert_eq!(report["eval_result"]["Int"], expected, "{source}");
+        } else {
+            assert!(
+                report["eval_result"].is_null()
+                    && report["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("Kotlin assignment target")),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_unused_fields_do_not_block_functions() {
+    for field in [
+        "val name: String = \"in\"",
+        "val value: Int = 1",
+        "var value: Int = -1",
+    ] {
+        let source = format!("class Config {{ {field} }}\nfun answer(): Int {{ return 42 }}");
+        let (ok, report) = polyglot_report("unused-class.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 42);
+    }
+    for invalid in ["2147483648", "1L"] {
+        let source = format!(
+            "abstract class Counter {{ var total: Int = {invalid} }}\nfun answer(): Int {{ return 42 }}"
+        );
+        let (ok, report) = polyglot_report("unused-class.kt", &source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_interface_is_not_a_constructor() {
+    let (ok, report) = polyglot_report(
+        "interface.kt",
+        "interface Shape { fun sides(): Int { return 4 } }\nfun answer(): Int { return Shape().sides() }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_empty_then_keeps_the_else_branch() {
+    for (condition, expected) in [("false", 7), ("true", 2)] {
+        let source = format!(
+            "fun answer(): Int {{ var y: Int = 2; if ({condition}) else {{ y = 7 }}; return y }}"
+        );
+        let (ok, report) = polyglot_report("empty-then.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
 fn polyglot_kotlin_constructor_expressions() {
     // Kotlin 2.1.21 prints 2 in each context and refuses abstract construction.
     let class = "class Box { var value: Int = 2; }";
@@ -527,9 +600,6 @@ fn polyglot_kotlin_compound_divisors() {
     for local in [
         "val y: Byte = (1 + 1)",
         "val y: Short = (1 + 1)",
-        "var y: Int = 2; y = 0",
-        "var y: Int = 2; if (x > 0) { y = 0 }",
-        "val y: Int = (1 - 1)",
         "val y: Long = 2L",
         "val y = 2L",
         "val y: Byte = 128",
@@ -555,14 +625,21 @@ fn polyglot_kotlin_compound_divisors() {
         assert!(ok, "{update}: {report}");
         assert_eq!(report["eval_result"]["Int"], expected, "{update}");
     }
-    for update in ["/= y", "%= (1 - 1)", "/= (65536 * 65536)"] {
-        let (ok, report) = polyglot_report(
+    // Kotlin compiles these and throws at runtime. None can yield an integer.
+    for body in [
+        "var y: Int = 2; y = 0; x /= y",
+        "var y: Int = 2; if (x > 0) { y = 0 }; x /= y",
+        "var y: Int = 2; if (false) else { y = 0 }; x /= y",
+        "val y: Int = (1 - 1); x /= y",
+        "val y: Int = 0; x /= y",
+        "x %= (1 - 1)",
+        "x /= (65536 * 65536)",
+    ] {
+        let (_, report) = polyglot_report(
             "zero.kt",
-            &format!(
-                "fun answer(): Int {{ var x: Int = 8; val y: Int = 0; x {update}; return x }}"
-            ),
+            &format!("fun answer(): Int {{ var x: Int = 8; {body}; return x }}"),
         );
-        assert!(!ok && report["eval_result"].is_null(), "{update}: {report}");
+        assert!(report["eval_result"].is_null(), "{body}: {report}");
     }
 }
 

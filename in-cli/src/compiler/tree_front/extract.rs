@@ -1080,9 +1080,14 @@ pub(super) fn ast_stmt(
         #[cfg(feature = "parse-extended")]
         if stmt.kind() == "assignment"
             && let Some(op) = stmt.child_by_field_name("operator")
-            && op.kind() != "="
             && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
         {
+            if op.kind() == "=" {
+                return Some(
+                    ast_assignment(src, stmt, shape, locals)
+                        .unwrap_or_else(|| refused_stmt("Kotlin assignment target or value")),
+                );
+            }
             return Some(
                 super::kotlin::compound_assignment(src, stmt, op)
                     .unwrap_or_else(|| refused_stmt("Kotlin compound assignment")),
@@ -1605,6 +1610,22 @@ fn ast_if(src: &[u8], stmt: Node<'_>, shape: AstShape, locals: &HashSet<String>)
                 .iter()
                 .find_map(|k| first_named(stmt, k).and_then(|n| ast_expr(src, n, shape)))
         })?;
+    #[cfg(feature = "parse-extended")]
+    if stmt.kind() == "if_expression"
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
+    {
+        let (then_node, else_node) = super::kotlin::if_branches(stmt);
+        let lower = |branch: Option<Node<'_>>| {
+            branch
+                .map(|n| ast_stmt_or_body(src, n, shape, &mut locals.clone()))
+                .unwrap_or_default()
+        };
+        return Some(Stmt::If {
+            cond,
+            then_body: lower(then_node),
+            else_body: lower(else_node),
+        });
+    }
     let mut then_locals = locals.clone();
     let then_body = stmt
         .child_by_field_name("consequence")

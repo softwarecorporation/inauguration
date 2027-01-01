@@ -132,6 +132,14 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
     let mut constructors = HashMap::new();
     let mut nodes = Vec::new();
+    // Scope resolution has already qualified local classes. Only materialize
+    // layouts needed by a constructor call or a type reference.
+    collect_kinds(root, &["call_expression", "user_type"], &mut nodes);
+    let referenced: HashSet<_> = nodes
+        .drain(..)
+        .filter_map(|node| node.named_child(0))
+        .map(|name| node_txt(src, name))
+        .collect();
     collect_kinds(
         root,
         &["class_declaration", "function_declaration"],
@@ -152,9 +160,15 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
             node.child_by_field_name("name")
                 .ok_or("missing class name")?,
         );
-        let is_abstract = first_named(node, "modifiers")
-            .and_then(|mods| first_named(mods, "inheritance_modifier"))
-            .is_some_and(|modifier| node_txt(src, modifier) == "abstract");
+        if !referenced.contains(name) {
+            continue;
+        }
+        let is_abstract = node
+            .children(&mut node.walk())
+            .any(|token| token.kind() == "interface")
+            || first_named(node, "modifiers")
+                .and_then(|mods| first_named(mods, "inheritance_modifier"))
+                .is_some_and(|modifier| node_txt(src, modifier) == "abstract");
         if first_named(node, "primary_constructor").is_some_and(|ctor| {
             !is_abstract
                 || ctor.child_count() != 1
@@ -330,6 +344,23 @@ fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     ast_defined_body(src, body, KOTLIN_AST)
 }
 
+// kotlin-ng leaves both branches unnamed and allows an empty then arm.
+// The `else` token, not the position of the first block, separates them.
+pub(super) fn if_branches(node: Node<'_>) -> (Option<Node<'_>>, Option<Node<'_>>) {
+    let condition = node.child_by_field_name("condition");
+    let mut then_node = None;
+    let mut else_node = None;
+    let mut branch = &mut then_node;
+    for child in node.children(&mut node.walk()) {
+        if child.kind() == "else" {
+            branch = &mut else_node;
+        } else if child.is_named() && !child.is_extra() && Some(child) != condition {
+            *branch = Some(child);
+        }
+    }
+    (then_node, else_node)
+}
+
 fn writes_local(
     src: &[u8],
     node: Node<'_>,
@@ -358,7 +389,7 @@ fn writes_local(
         && let Some(cond) = node.child_by_field_name("condition")
         && node_txt(src, ungroup(cond)) == "false"
     {
-        cond.next_named_sibling().filter(|n| !n.is_extra())
+        if_branches(node).0
     } else {
         None
     };
