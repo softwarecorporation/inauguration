@@ -1737,6 +1737,14 @@ mod tests {
                 .iter()
                 .all(|place| place.contains("at 0x101030"))
         );
+        // A call that is the last instruction of the text.
+        let listed = entry(0x5B, "R_X86_64_GOTPCREL", 0, "last-call");
+        text[0x59] = 0xFF;
+        text[0x5A] = 0x15;
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["last-call".to_owned()]);
+        assert!(other.is_empty());
         // A call through a register that the table of addresses filled:
         // `mov r11, [rip + disp]` and then `call r11`.
         text[0x4D] = 0x4C;

@@ -487,13 +487,14 @@ pub(super) fn live_references(
             continue;
         }
         let index = usize::try_from(at.saturating_sub(base)).ok();
-        // Three bytes before the displacement and three after it.
+        // The three bytes before the displacement, and what follows it up
+        // to the end of the text: a call can be the last instruction of it.
         let called = index
             .and_then(|index| index.checked_sub(3))
-            .and_then(|start| text.get(start..start + 10))
-            .is_some_and(holds_a_call);
+            .and_then(|start| text.get(start..))
+            .is_some_and(|bytes| bytes.len() >= 7 && holds_a_call(bytes));
         let around = index
-            .and_then(|index| text.get(index.saturating_sub(8)..index + 8))
+            .and_then(|index| text.get(index.saturating_sub(8)..))
             .map(|bytes| {
                 bytes
                     .iter()
@@ -535,20 +536,21 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether the four bytes in the middle of `bytes` are the displacement
-/// of a call. `bytes` starts three bytes before them and runs three bytes
-/// after them.
+/// Whether the four bytes at the fourth place of `bytes` are the
+/// displacement of a call. `bytes` starts three bytes before them and runs
+/// to the end of the text.
 fn holds_a_call(bytes: &[u8]) -> bool {
     let Some([first, opcode, last]) = bytes.get(..3) else {
-        return false;
-    };
-    let Some(after) = bytes.get(7..10) else {
         return false;
     };
     // call rel32, or a call through the table of addresses.
     if *last == 0xE8 || bytes[1..3] == [0xFF, 0x15] {
         return true;
     }
+    // The call through the register follows the displacement.
+    let Some(after) = bytes.get(7..10) else {
+        return false;
+    };
     // A load of the address into a register: `mov r64, [rip + disp32]` is
     // an optional Rex prefix, the opcode 0x8B and a byte that names the
     // register and the instruction pointer. The byte before the opcode is
