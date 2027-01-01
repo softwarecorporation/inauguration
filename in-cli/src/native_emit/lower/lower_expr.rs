@@ -348,28 +348,27 @@ pub(crate) fn lower_expr_into(
                 };
                 return lower_expr_into(emitter, ctx, value, rd, functions, pending_calls, fn_name);
             }
-            // Multi-field struct: use call-arg temps as scratch space
-            let temp_base = ctx.acquire_call_arg_temps(fn_name)?;
-            let mut field_idx = 0u32;
-
-            let field_map: HashMap<&String, &Expr> = fields.iter().map(|(n, v)| (n, v)).collect();
-
-            for (field_name, field_typ) in &schema {
-                if matches!(field_typ, Typ::Int | Typ::Bool | Typ::String | Typ::Float) {
-                    let Some(&value) = field_map.get(field_name) else {
-                        emitter.emit_insns(&aarch64::load_i64(0, 0));
-                        emitter.emit_u32(aarch64::str64(
-                            0,
-                            aarch64::REG_SP,
-                            ctx.call_arg_temps[temp_base + field_idx as usize],
-                        ));
-                        field_idx += 1;
-                        continue;
-                    };
-                    lower_expr_into(emitter, ctx, value, 0, functions, pending_calls, fn_name)?;
-                    let off = ctx.call_arg_temps[temp_base + field_idx as usize];
-                    emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, off));
-                    field_idx += 1;
+            // The schema determines storage, but initializer effects run in source order.
+            let mut slots: HashMap<_, _> = schema
+                .iter()
+                .filter(|(_, typ)| matches!(typ, Typ::Int | Typ::Bool | Typ::String | Typ::Float))
+                .enumerate()
+                .map(|(index, (name, _))| (name, index))
+                .collect();
+            let temp_base = ctx.acquire_call_arg_slots(fn_name, slots.len().max(1))?;
+            for (field, value) in fields {
+                let Some(index) = slots.remove(field) else {
+                    continue;
+                };
+                lower_expr_into(emitter, ctx, value, 0, functions, pending_calls, fn_name)?;
+                let off = ctx.call_arg_temps[temp_base + index];
+                emitter.emit_u32(aarch64::str64(0, aarch64::REG_SP, off));
+            }
+            // Keep zero-fill deterministic for omitted fields.
+            for (field, _) in &schema {
+                if let Some(&index) = slots.get(field) {
+                    let off = ctx.call_arg_temps[temp_base + index];
+                    emitter.emit_u32(aarch64::str64(aarch64::REG_XZR, aarch64::REG_SP, off));
                 }
             }
             // Return pointer to first field
