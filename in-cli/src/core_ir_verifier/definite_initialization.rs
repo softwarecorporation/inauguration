@@ -152,16 +152,18 @@ fn field_type(typ: &Typ, field: &str, facts: &ModuleFacts<'_>) -> Option<Typ> {
     let Typ::Named(name) = typ else {
         return None;
     };
-    facts
-        .structs
-        .get(name.as_str())
-        .and_then(|fields| fields.iter().find(|(name, _)| name == field))
+    // The map stores a reference to each field list. Bind that list here so
+    // the lookup borrows it, not a closure's own parameter.
+    if let Some(fields) = facts.structs.get(name.as_str())
+        && let Some((_, typ)) = fields.iter().find(|(name, _)| name == field)
+    {
+        return Some(typ.clone());
+    }
+    let fields = crate::core_ir::tuples::fields(name)?;
+    fields
+        .iter()
+        .find(|(name, _)| name == field)
         .map(|(_, typ)| typ.clone())
-        .or_else(|| {
-            crate::core_ir::tuples::fields(name)
-                .and_then(|fields| fields.iter().find(|(name, _)| name == field))
-                .map(|(_, typ)| typ.clone())
-        })
 }
 
 impl State<'_> {
