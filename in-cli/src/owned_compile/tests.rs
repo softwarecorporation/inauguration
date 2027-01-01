@@ -6331,6 +6331,17 @@ fn rust_nested_option_try_returns_from_the_enclosing_function() {
     check_rust_execution_cases(&[
         (
             true,
+            r#"fn convert(v: Option<i64>) -> Option<f64> {
+                   let n = v?;
+                   Some(n as f64)
+               }
+               fn main() -> i64 {
+                   let bias = match convert(None) { Some(_) => 99, None => 5 };
+                   match convert(Some(37)) { Some(n) => n as i64 + bias, None => 7 }
+               }"#,
+        ),
+        (
+            true,
             r#"fn read(flag: bool, v: Option<i64>) -> Option<i64> {
                    let n = match flag { true => v, false => None }?;
                    Some(n + 2)
