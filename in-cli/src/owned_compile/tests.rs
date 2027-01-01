@@ -5659,30 +5659,12 @@ fn a_split_on_a_chained_receiver_keeps_its_literal_pattern() {
     ]);
 }
 
-#[test]
-fn a_stored_string_literal_is_not_saved_as_a_temporary() {
-    // A string literal already names static storage. Saving it as a
-    // temporary would turn it into an owned String that a borrowed slot
-    // refuses, whether it is stored, passed by a borrow, or read in a method.
+/// Run each program on the JIT and natively and expect its own value, as the
+/// execution harness does for 42.
+fn check_rust_values(cases: &[(&str, i32)]) {
     if !super::jit::host_supports_jit() {
         return;
     }
-    let cases: &[(&str, i32)] = &[
-        (
-            r#"fn main()->i64{let mut v:Vec<&'static str>=vec!["a","b"];v[0]="xx";v[0].len() as i64+40}"#,
-            42,
-        ),
-        (
-            r#"fn pick(r:&str,p:&str)->usize{if r.contains(p){p.len()}else{r.len()}}
-               fn main()->i64{pick(" abc ".trim(),&"b") as i64+40}"#,
-            41,
-        ),
-        (
-            r#"struct Row{v:i64} impl Row{fn pick(&self,t:&str,p:&'static str)->&'static str{if t.contains(p){p}else{""}}}
-               fn main()->i64{(Row{v:1}).pick(" abc ".trim(),"b").len() as i64+41}"#,
-            42,
-        ),
-    ];
     for &(source, expected) in cases {
         let path = temp_path("execution.rs");
         fs::write(&path, source).unwrap();
@@ -5715,6 +5697,65 @@ fn a_stored_string_literal_is_not_saved_as_a_temporary() {
         }
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn a_stored_string_literal_is_not_saved_as_a_temporary() {
+    // A string literal already names static storage. Saving it as a
+    // temporary would turn it into an owned String that a borrowed slot
+    // refuses, whether it is stored, passed by a borrow, or read in a method.
+    check_rust_values(&[
+        (
+            r#"fn main()->i64{let mut v:Vec<&'static str>=vec!["a","b"];v[0]="xx";v[0].len() as i64+40}"#,
+            42,
+        ),
+        (
+            r#"fn pick(r:&str,p:&str)->usize{if r.contains(p){p.len()}else{r.len()}}
+               fn main()->i64{pick(" abc ".trim(),&"b") as i64+40}"#,
+            41,
+        ),
+        (
+            r#"struct Row{v:i64} impl Row{fn pick(&self,t:&str,p:&'static str)->&'static str{if t.contains(p){p}else{""}}}
+               fn main()->i64{(Row{v:1}).pick(" abc ".trim(),"b").len() as i64+41}"#,
+            42,
+        ),
+    ]);
+}
+
+#[test]
+fn a_stored_string_literal_is_not_saved_at_the_other_save_sites() {
+    // One program for each other place where the spill pass orders a value.
+    check_rust_values(&[
+        // An index store whose index has an effect of its own.
+        (
+            r#"fn side()->usize{0}
+               fn main()->i64{let mut v:Vec<&'static str>=vec!["a","b"];v[side()]="xx";v[0].len() as i64+40}"#,
+            42,
+        ),
+        // A compound assignment of a variable.
+        (
+            r#"fn main()->i64{let mut s=String::from("a");s+="b";s.len() as i64+40}"#,
+            42,
+        ),
+        // A compound assignment of a field.
+        (
+            r#"struct Row{name:String}
+               fn main()->i64{let mut r=Row{name:String::from("a")};r.name+="b";r.name.len() as i64+40}"#,
+            42,
+        ),
+        // A field store whose place is computed by a block that needs spills.
+        (
+            r#"struct Row{name:&'static str}
+               fn main()->i64{let mut v=[1i64];let mut r=Row{name:"a"};{v[0]=2;&mut r}.name="xx";r.name.len() as i64+v[0]+38}"#,
+            42,
+        ),
+        // A record literal with a literal field and a field that needs spills.
+        (
+            r#"struct Pair{a:&'static str,b:usize}
+               fn main()->i64{let p=Pair{a:"xy",b:{let mut k=1usize;k+=1;k}};p.a.len() as i64+p.b as i64+38}"#,
+            42,
+        ),
+    ]);
 }
 
 #[test]
