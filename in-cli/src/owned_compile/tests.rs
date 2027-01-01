@@ -894,6 +894,12 @@ fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
         ),
         (
             false,
+            // Boundary of macro expansion: a macro renamed over a prelude
+            // macro's name is neither expanded nor treated as the standard
+            // one. rustc accepts the program, because stringify!(false) is a
+            // harmless expression statement. Here the unknown `assert!`
+            // statement also shadows `matches` for the rest of the block, so
+            // the later matches! is refused with it.
             r#"fn main()->i64{
                    use core::stringify as assert;
                    assert!(false);
@@ -907,6 +913,8 @@ fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
         (false, r#"fn main()->i64{if matches!(42,"42"){42}else{0}}"#),
         (
             false,
+            // Boundary of `matches!`: a guard is parsed but not lowered.
+            // rustc accepts the program and gives 0.
             r#"fn main()->i64{if matches!("x","x" if false){42}else{0}}"#,
         ),
         (
@@ -915,6 +923,9 @@ fn rust_matches_macro_tests_text_constants_without_repeating_the_scrutinee() {
         ),
         (
             false,
+            // Boundary of macro expansion: a program-defined macro that
+            // shadows a prelude macro is neither expanded nor lowered as the
+            // standard macro. rustc expands it and gives 9.
             r#"macro_rules! matches { ($($t:tt)*) => {false} }
                fn main()->i64{if matches!("x","x"){42}else{9}}"#,
         ),
@@ -939,9 +950,11 @@ fn a_static_is_not_a_pattern_constant() {
         true,
         r#"const KEY:&str="x"; fn main()->i64 { match "other" { KEY => 0, _ => 42 } }"#,
     )]);
-    // Boundary of the pattern catalog: an associated constant is not looked
-    // up, so the pattern is refused rather than taken as a binding that
-    // matches every scrutinee. rustc accepts it and gives 0.
+    // Boundary of the pattern catalog: a qualified path that names no
+    // variant, module or constant is not resolved. An associated constant is
+    // one; the catalog does not hold it. Today every such path is refused
+    // rather than taken as a binding that matches every scrutinee. rustc
+    // accepts this program and gives 0.
     check_rust_execution_cases(&[(
         false,
         r#"struct S;impl S{const KEY:&'static str="x";} fn main()->i64 { match "other" { S::KEY => 42, _ => 0 } }"#,
@@ -5912,6 +5925,10 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
         ),
         (
             false,
+            // Boundary of macro expansion: the front end has no expansion of
+            // a program's macro in expression position. A format! the program
+            // defines itself is neither expanded nor lowered as the standard
+            // macro. rustc expands it and gives 42.
             r#"fn main()->i64{
                    macro_rules! format { ($s:expr) => { String::from("macro") }; }
                    let s="ordinary"; if format!("{s}")=="macro" {42}else{0}
@@ -5973,6 +5990,9 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
         ),
         (
             false,
+            // Boundary of integer formatting: a hex field takes unsigned
+            // kinds only. rustc prints the bits of a negative signed value,
+            // "ffffffffffffffff" here, and gives 42.
             r#"fn main()->i64{let n=-1i64;let text=format!("{n:x}");42}"#,
         ),
         (
