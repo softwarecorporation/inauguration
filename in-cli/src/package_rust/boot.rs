@@ -503,8 +503,10 @@ pub(super) fn live_references(
             .and_then(|index| index.checked_sub(3))
             .and_then(|start| text.get(start..))
             .is_some_and(|bytes| bytes.len() >= 7 && holds_a_call(bytes));
+        // The eight bytes before the relocation, its displacement and the
+        // eight bytes after it, as far as the text reaches.
         let around = index
-            .and_then(|index| text.get(index.saturating_sub(8)..))
+            .and_then(|index| text.get(index.saturating_sub(8)..(index + 12).min(text.len())))
             .map(|bytes| {
                 bytes
                     .iter()

@@ -1723,6 +1723,11 @@ mod tests {
         // A load of a cell of data ends in other bytes.
         text[0x2E] = 0x48;
         text[0x2F] = 0x8B;
+        // Its refusal names the eight bytes before the relocation, its
+        // displacement and the eight bytes after it. The text goes on.
+        text[0x28] = 0xAA;
+        text[0x3B] = 0xBB;
+        text[0x3C] = 0xCC;
         let (calls, other) = super::boot::live_references(&listed, &text, base);
         let names: Vec<String> = calls.keys().cloned().collect();
         assert_eq!(names, ["provider".to_owned(), "tagged-report".to_owned()]);
@@ -1737,6 +1742,15 @@ mod tests {
                 .iter()
                 .all(|place| place.contains("at 0x101030"))
         );
+        let [place] = other["data_cell"].iter().collect::<Vec<_>>()[..] else {
+            panic!("one place names the refusal");
+        };
+        let (_, bytes) = place.split_once("bytes ").expect("the refusal names bytes");
+        let bytes = bytes.split_whitespace().collect::<Vec<_>>();
+        // Eight bytes before the relocation, its four and eight after it.
+        assert_eq!(bytes.len(), 20, "{place}");
+        assert_eq!(bytes[0], "aa");
+        assert_eq!(bytes[19], "bb");
         // A call that is the last instruction of the text.
         let listed = entry(0x5B, "R_X86_64_GOTPCREL", 0, "last-call");
         text[0x59] = 0xFF;
