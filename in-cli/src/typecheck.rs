@@ -2817,7 +2817,7 @@ impl TypeChecker {
                 };
             } else if let Some(
                 method @ ("starts_with" | "ends_with" | "contains" | "strip_prefix"
-                | "strip_suffix" | "split_once" | "rsplit_once"),
+                | "strip_suffix" | "split_once" | "rsplit_once" | "find"),
             ) = core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(core_ir::RUST_CHAR_PATTERN))
                 && let Some([Some(receiver), patterns @ ..]) = resolved_arguments.as_deref()
@@ -2830,8 +2830,14 @@ impl TypeChecker {
                         "Rust str::{method} requires one borrowed string or character literal"
                     ))
                     .symbol();
-                } else if matches!(method, "split_once" | "rsplit_once") {
-                    let typ = rust_options::typ(rust_options::split_pair());
+                } else if matches!(method, "split_once" | "rsplit_once" | "find") {
+                    use crate::compiler::rust_front::integer_parse::{FIND, SPLIT_ONCE};
+                    let (helper, payload) = if method == "find" {
+                        (FIND, Typ::Named("#rust-integer-usize".into()))
+                    } else {
+                        (SPLIT_ONCE, rust_options::split_pair())
+                    };
+                    let typ = rust_options::typ(payload);
                     if context.destination()
                         && let Some(failure) =
                             rust_generics::proven_operator_result_failure(&typ, expected)
@@ -2844,8 +2850,16 @@ impl TypeChecker {
                                 expr: Box::new(std::mem::replace(&mut args[0], Expr::UnitLit)),
                             };
                         }
+                        // Staging a range receiver can spill the pattern too. Keep
+                        // the character's UTF-8 spelling borrowed across that spill.
+                        if name.starts_with(core_ir::RUST_CHAR_PATTERN) {
+                            args[1] = Expr::Unary {
+                                op: rust_references::SHARED_VALUE.into(),
+                                expr: Box::new(std::mem::replace(&mut args[1], Expr::UnitLit)),
+                            };
+                        }
                         args.push(Expr::BoolLit(method == "rsplit_once"));
-                        *name = crate::compiler::rust_front::integer_parse::SPLIT_ONCE.into();
+                        *name = helper.into();
                     }
                     return ResolvedValue {
                         typ: Some(typ),

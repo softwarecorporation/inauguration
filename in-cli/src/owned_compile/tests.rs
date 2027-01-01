@@ -5751,6 +5751,77 @@ fn rust_option_search_keeps_the_borrowed_output_tied_to_its_input() {
 }
 
 #[test]
+fn rust_and_then_preserves_borrowed_strip_results_for_format() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn render(code:&str)->String {
+                   let trimmed=code.trim();
+                   if let Some(inner)=trimmed.strip_prefix("print(").and_then(|rest|rest.strip_suffix(')')) {
+                       return format!("print {}",inner.trim());
+                   }
+                   trimmed.to_string()
+               }
+               fn main()->i64{
+                   if render(" print( π ) ")=="print π" && render("print(x")=="print(x" && render("x)")=="x)" {42}else{0}
+               }"#,
+        ),
+        (
+            false,
+            r#"fn main()->i64{let x="a".strip_prefix("b").and_then(|s|s.strip_suffix(1));42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_find_borrows_range_receivers_for_search() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn locate(inner:&str,pos:usize)->usize{
+               let rest=&inner[pos..];
+               let Some(rel)=rest.find("fn ") else{return 0;};
+               let start=pos+rel;
+               let Some(open)=inner[start..].find('{') else{return 0;};
+               start+open
+           }
+           fn main()->i64{
+               locate("π fn x{",2) as i64+35
+           }"#,
+    )]);
+}
+
+#[test]
+fn rust_str_find_propagates_byte_offsets_and_absence() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn offset(line:&str)->Option<usize>{
+                   let rest=line.strip_prefix("sil ")?;
+                   let at=rest.find('@')?;
+                   Some(at+1)
+               }
+               fn main()->i64{
+                   let n=match offset("sil π@@"){Some(i)=>i as i64,None=>0};
+                   if offset("sil missing").is_none() && offset("@").is_none(){n+39}else{0}
+               }"#,
+        ),
+        (
+            true,
+            r#"fn position(s:&str,p:&str)->Option<usize>{s.find(p)}
+               fn main()->i64{
+                   let n=match position("αββ","β"){Some(i)=>i as i64,None=>9};
+                   match position("",""){Some(i)=>n+40+i as i64,None=>0}
+               }"#,
+        ),
+        (false, r#"fn main()->i64{let bad="abc".find(1);42}"#),
+        (
+            false,
+            r#"fn bad(s:&str)->Option<u32>{s.find('a')}fn main()->i64{let x=bad("a");42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_strip_matches_once_and_preserves_the_optional_slice() {
     check_rust_execution_cases(&[
         (

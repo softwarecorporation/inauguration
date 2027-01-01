@@ -485,7 +485,9 @@ pub(super) fn method_args<'a>(expr: &'a Expr, method: &str) -> Option<&'a [Expr]
     let Expr::Ident(name) = callee.as_ref() else {
         return None;
     };
-    (crate::core_ir::receiver_name(name) == Some(method)).then_some(args)
+    let actual = crate::core_ir::receiver_name(name)
+        .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN));
+    (actual == Some(method)).then_some(args)
 }
 
 // Fuse the read-only closure while its binder and captured &str are distinct.
@@ -788,17 +790,27 @@ impl Lowering<'_> {
             ("map" | "and_then" | "is_some_and" | "is_none_or", [(binding, annotation)])
                 if annotation == &inferred || annotation == payload =>
             {
-                let integer @ Carrier::Integer(_) = Carrier::from_type(payload) else {
+                let input = Carrier::from_type(payload);
+                // A strip borrows its receiver, never its pattern. Keep the
+                // original view's lifetime and reject unrelated captures.
+                let strips_input = method == "and_then"
+                    && *payload == rust_references::shared_str()
+                    && annotation == &inferred
+                    && ret == &inferred
+                    && matches!(method_args(value, "strip_prefix")
+                        .or_else(|| method_args(value, "strip_suffix")),
+                        Some([Expr::Ident(id), _]) if id == binding);
+                if !matches!(input, Carrier::Integer(_)) && !strips_input {
                     return None;
-                };
+                }
                 let mut scope = locals.clone();
-                scope.insert(binding.clone(), integer.clone());
+                scope.insert(binding.clone(), input.clone());
                 let mut mapped = value.clone();
                 let actual = self.expression(&mut mapped, &scope);
                 // Check the callback even on None, but run it only on Some.
                 // A same-width map or chain can forward the original None.
                 let fallback = match method {
-                    "map" if actual == integer && (ret == &inferred || ret == payload) => {
+                    "map" if actual == input && (ret == &inferred || ret == payload) => {
                         mapped = Expr::Call {
                             callee: Box::new(Expr::Ident(rust_options::SOME.into())),
                             args: vec![mapped],
@@ -1083,7 +1095,7 @@ impl Lowering<'_> {
             && let Expr::Ident(name) = callee.as_ref()
             && let Some(
                 method @ ("strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once" | "trim"
-                | "get" | "first" | "len"),
+                | "get" | "first" | "len" | "find"),
             ) = crate::core_ir::receiver_name(name)
                 .or_else(|| name.strip_prefix(crate::core_ir::RUST_CHAR_PATTERN))
             && let [receiver, rest @ ..] = args.as_mut_slice()
@@ -1103,6 +1115,9 @@ impl Lowering<'_> {
                     Carrier::Integer("#rust-integer-usize".into())
                 }
                 (Carrier::SharedSlice(item), "get" | "first") => Carrier::Owned(Some(item)),
+                (Carrier::Text(_), "find") if rest.len() == 1 => {
+                    Carrier::Owned(Some(Typ::Named("#rust-integer-usize".into())))
+                }
                 (Carrier::Text(_), "trim") => Carrier::Text(rust_references::shared_str()),
                 (Carrier::Text(_), "split_once" | "rsplit_once") => {
                     Carrier::Owned(Some(rust_options::split_pair()))
