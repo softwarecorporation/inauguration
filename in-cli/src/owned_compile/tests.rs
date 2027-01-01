@@ -6729,6 +6729,16 @@ fn linux_executables_build_the_previously_refused_fixtures() {
     }
 }
 
+// The .in byte-copy builtin returns null on an invalid range. Both String
+// result channels decode null as empty, losing the distinction from a valid
+// empty slice. Rust str::get must return None here and indexing must panic.
+fn invalid_substring_at_string_result_boundary() -> (&'static str, EvalValue) {
+    (
+        "__inrt_str_substr(\"abcd\", 3, 2)",
+        EvalValue::Str(String::new()),
+    )
+}
+
 #[test]
 fn linux_runtime_routines_serve_only_what_the_jit_serves() {
     let out = temp_path("linux-runtime-selection");
@@ -6741,10 +6751,7 @@ fn linux_runtime_routines_serve_only_what_the_jit_serves() {
             "__inrt_str_substr(\"éabc\",2,2)",
             EvalValue::Str("ab".into()),
         ),
-        (
-            "__inrt_str_substr(\"abcd\",3,2)",
-            EvalValue::Str(String::new()),
-        ),
+        invalid_substring_at_string_result_boundary(),
         ("__inrt_str_eq(\"a\",\"a\")", EvalValue::Bool(true)),
         ("__inrt_str_contains(\"ab\",\"a\")", EvalValue::Bool(true)),
         (
@@ -10259,6 +10266,7 @@ fn owned_jit_uses_runtime_builtin_result_types() {
     if !super::jit::host_supports_jit() {
         return;
     }
+    let (invalid_range, decoded_null) = invalid_substring_at_string_result_boundary();
     for (typ, expression, expected) in [
         ("String", "\"\"", EvalValue::Str(String::new())),
         ("String", "\"é🙂\"", EvalValue::Str("é🙂".into())),
@@ -10282,11 +10290,7 @@ fn owned_jit_uses_runtime_builtin_result_types() {
             "__inrt_str_substr(\"éabc\", 2, 2)",
             EvalValue::Str("ab".into()),
         ),
-        (
-            "String",
-            "__inrt_str_substr(\"abcd\", 3, 2)",
-            EvalValue::Str(String::new()),
-        ),
+        ("String", invalid_range, decoded_null),
         ("Bool", "__inrt_str_eq(\"a\", \"a\")", EvalValue::Bool(true)),
         (
             "Bool",
