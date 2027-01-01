@@ -332,7 +332,7 @@ impl RustPackage {
                     // the crates declare.
                     let declared: Vec<(String, Option<usize>)> = crate_sources(&cargo)
                         .iter()
-                        .flat_map(|source| extern_declarations(source))
+                        .flat_map(|source| crate_declarations(source))
                         .map(|declared| (declared.name, declared.parameters))
                         .collect();
                     for name in live.keys() {
@@ -648,7 +648,7 @@ pub(super) struct Declared {
 /// or a trait states is no declaration. A block that a configuration leaves
 /// out is read like any other, since the configuration that holds is not
 /// known here.
-pub(super) fn extern_declarations(source: &str) -> Vec<Declared> {
+pub(super) fn crate_declarations(source: &str) -> Vec<Declared> {
     let mut found: Vec<Declared> = Vec::new();
     // Whether each group that is open is a block `extern`.
     let mut groups: Vec<bool> = Vec::new();

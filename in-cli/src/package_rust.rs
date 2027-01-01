@@ -1873,7 +1873,7 @@ mod tests {
     fn the_blocks_extern_of_the_sources_of_a_crate_state_their_functions() {
         // The toolchain states the signature of a declaration that is private
         // to a crate in no other way than the plain text of the crate.
-        let declared = super::boot::extern_declarations;
+        let declared = super::boot::crate_declarations;
         let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
             name: name.to_owned(),
             parameters,
@@ -2001,7 +2001,7 @@ extern "C" {
     #[test]
     fn what_a_comment_a_string_or_a_trait_states_is_no_declaration() {
         // The text is read as the compiler reads it.
-        let declared = super::boot::extern_declarations;
+        let declared = super::boot::crate_declarations;
         let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
             name: name.to_owned(),
             parameters,
@@ -2061,7 +2061,7 @@ trait Clock { fn now(&self, a: i64) -> i64; }
                 r#"macro_rules! m { () => { extern "C" { #[link_name = "lit"] fn $n($t: i64); } } }"#,
             ),
         ] {
-            let found = super::boot::extern_declarations(source);
+            let found = super::boot::crate_declarations(source);
             assert!(
                 found
                     .iter()
@@ -2072,7 +2072,7 @@ trait Clock { fn now(&self, a: i64) -> i64; }
         // A link name that an attribute gives in a form that cannot be read
         // states no declaration of the function that follows it.
         assert_eq!(
-            super::boot::extern_declarations(
+            super::boot::crate_declarations(
                 "extern \"C\" { #[link_name = c\"x\"] fn y(); fn z(a: i32); }"
             ),
             [super::boot::Declared {
