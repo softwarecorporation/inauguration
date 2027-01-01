@@ -280,6 +280,41 @@ impl State<'_> {
         let Typ::Named(name) = typ else { return };
         let array = array_borrow(typ);
         let direct = rust_references::decode(name);
+        // An option of a tuple holds one loan for each view inside the tuple.
+        if direct.is_none()
+            && let Some(Typ::Named(payload)) = rust_options::payload(name)
+            && let Some(elements) = crate::core_ir::tuples::fields(&payload)
+        {
+            let Expr::StructInit {
+                name: option,
+                fields,
+            } = value
+            else {
+                return;
+            };
+            if name == option
+                && let [(_, Expr::BoolLit(true)), (_, inner)] = fields.as_slice()
+            {
+                let items: Vec<&Expr> = match inner {
+                    Expr::StructInit { fields, .. } => {
+                        fields.iter().map(|(_, item)| item).collect()
+                    }
+                    Expr::Call { callee, args } if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::tuples::VALUE) => {
+                        args.iter().collect()
+                    }
+                    Expr::ArrayLit(items) => items.iter().collect(),
+                    _ => return,
+                };
+                for ((_, typ), item) in elements.iter().zip(items) {
+                    if let Typ::Named(element) = typ
+                        && let Some(view) = rust_references::decode(element)
+                    {
+                        self.view_loan(holder, item, view.mutable, array_borrow(typ), facts);
+                    }
+                }
+            }
+            return;
+        }
         let mutable = if let Some(view) = &direct {
             view.mutable
         } else {
@@ -327,6 +362,18 @@ impl State<'_> {
             Expr::Call { args, .. } if args.len() == 1 => &args[0],
             _ => return,
         };
+        self.view_loan(holder, source, mutable, array, facts);
+    }
+
+    // Record the loan a view of `source` holds on its source place.
+    fn view_loan(
+        &mut self,
+        holder: &str,
+        source: &Expr,
+        mutable: bool,
+        array: Option<bool>,
+        facts: &ModuleFacts<'_>,
+    ) {
         let Some((root, field)) = borrowed_place(source) else {
             return;
         };
