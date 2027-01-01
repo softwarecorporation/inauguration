@@ -1839,7 +1839,14 @@ fn check_stmt(
             check_expr_in_loop(fn_name, index, facts, env, call_edges, loop_depth)?;
             check_expr_in_loop(fn_name, value, facts, env, call_edges, loop_depth)?;
             require_type(fn_name, "array index", &Typ::Int, index, facts, env)?;
-            match expr_type(base, facts, env).map(|typ| typ.canonical()) {
+            // Before erasure both sides still distinguish &T from T. Erasing
+            // only the array would accept an integer and reject its borrow.
+            match expr_type(base, facts, env).map(|typ| match &typ {
+                Typ::Array(item) if crate::core_ir::rust_arrays::shared_scalar(item).is_some() => {
+                    typ
+                }
+                _ => typ.canonical(),
+            }) {
                 Some(Typ::Array(item) | Typ::Vector(item)) => {
                     if let Some(value_typ) = expr_type(value, facts, env)
                         && *item != value_typ

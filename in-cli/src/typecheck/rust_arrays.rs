@@ -1,9 +1,9 @@
 //! Resolve fixed-array value transfers while source lengths and element kinds remain owned.
 use super::{Facts, ResolvePolicy, TypeChecker};
 use crate::core_ir::{
-    Expr, Typ, UnifiedModule, array_copy,
+    Expr, Stmt, Typ, UnifiedModule, array_copy,
     rust_arrays::{self, scalar},
-    rust_references,
+    rust_references, tuples,
     type_proofs::ResolutionFailure,
 };
 use std::collections::HashMap;
@@ -549,6 +549,15 @@ pub(super) fn merge_element(
     if length == 0 && *right == Typ::Void {
         return Ok(left.clone());
     }
+    // A shared borrow of an unsuffixed integer may take the other element's
+    // width. Never infer a reference from an integer with the same carrier.
+    if let (Some(a), Some(b)) = (
+        rust_arrays::shared_scalar(left),
+        rust_arrays::shared_scalar(right),
+    ) {
+        let referent = merge_element(&a, &b, length)?;
+        return Ok(if referent == a { left } else { right }.clone());
+    }
     if let (Some(left), Some(right)) = (fixed(left), fixed(right)) {
         if left.length != right.length {
             return Err(ResolutionFailure::Invalid(
@@ -853,18 +862,7 @@ pub(super) fn finish_value_with_actual(
         } else {
             ResolutionFailure::Unsupported("fixed-array destination identity is unresolved".into())
         };
-        if policy == ResolvePolicy::RustFixedArrays
-            && matches!(expected, Typ::Named(name) if name == crate::compiler::rust_front::FIXED_ARRAY_FIELD)
-        {
-            // Keep the layout refusal, but leave the initializer visible to
-            // the move proof. A field can contain either `[&local]` or `[&20]`.
-            *expr = Expr::Block {
-                body: vec![crate::core_ir::Stmt::Expr(Expr::Ident(proof.symbol()))],
-                result: Some(Box::new(std::mem::replace(expr, Expr::UnitLit))),
-            };
-        } else {
-            report(expr, proof, facts, policy);
-        }
+        report(expr, proof, facts, policy);
         return Some(expected.clone());
     }
     // Every fresh element participates, rather than trusting ArrayLit's first item.
@@ -898,8 +896,17 @@ pub(super) fn finish_value_with_actual(
     if policy != ResolvePolicy::RustFixedArrays {
         return result;
     }
+    if actual
+        .as_ref()
+        .and_then(rust_arrays::reference_field)
+        .is_some()
+        && inline_field(checker, expr, facts, env)
+    {
+        unpack_field(expr, source.length);
+        return result;
+    }
     if !fresh(expr) && !matches!(expr,Expr::Unary{op,..} if array_copy::count(op).is_some()) {
-        if !scalar(&element) {
+        if !scalar(&element) && rust_arrays::shared_scalar(&element).is_none() {
             report(
                 expr,
                 ResolutionFailure::Unsupported(
@@ -917,6 +924,168 @@ pub(super) fn finish_value_with_actual(
     }
     result
 }
+
+pub(super) fn inline_field(
+    checker: &TypeChecker,
+    value: &Expr,
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) -> bool {
+    matches!(value, Expr::Field { base, .. } if checker.expr_type(base, facts, env)
+        .is_some_and(|typ| facts.is_record(&rust_references::dereferenced(&typ))))
+}
+
+// A whole-value read or a dynamic index needs ordinary array storage. Read
+// the inline record once, even when its receiver is a call with effects.
+fn unpack_field(value: &mut Expr, length: usize) {
+    const SLOTS: &str = "#array-field-slots";
+    let items = (0..length)
+        .map(|i| Expr::Field {
+            base: Box::new(Expr::Ident(SLOTS.into())),
+            name: format!("_{i}"),
+        })
+        .collect();
+    *value = Expr::Block {
+        body: vec![Stmt::Let(
+            SLOTS.into(),
+            None,
+            std::mem::replace(value, Expr::UnitLit),
+        )],
+        result: Some(Box::new(rust_arrays::value(Expr::ArrayLit(items), length))),
+    };
+}
+
+// A record copy must copy the array slots, not an Array header pointing to
+// the same slots. Project only after checking length and source element types.
+pub(super) fn pack_field(value: &mut Expr, array: rust_arrays::FixedArray) {
+    if let Expr::Block {
+        result: Some(tail), ..
+    } = value
+    {
+        pack_field(tail, array);
+        return;
+    }
+    let Expr::Unary { op, expr } = value else {
+        return;
+    };
+    let items = match expr.as_mut() {
+        Expr::ArrayLit(items) if rust_arrays::value_length(op) == Some(array.length) => {
+            std::mem::take(items)
+        }
+        Expr::Ident(_) if array_copy::count(op) == Some(array.length) => (0..array.length)
+            .map(|i| Expr::Index {
+                base: expr.clone(),
+                index: Box::new(Expr::IntLit(i as i64)),
+            })
+            .collect(),
+        _ => {
+            failure(
+                value,
+                ResolutionFailure::Unsupported(
+                    "fixed-array field requires a literal or named array".into(),
+                ),
+            );
+            return;
+        }
+    };
+    let Typ::Named(name) = tuples::typ(&vec![array.element; array.length]) else {
+        unreachable!()
+    };
+    *value = Expr::StructInit {
+        name,
+        fields: items
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| (format!("_{i}"), value))
+            .collect(),
+    };
+}
+
+fn field_slot(index: &Expr, length: usize) -> Result<String, ResolutionFailure> {
+    let index = match index {
+        Expr::Unary { op, expr }
+            if matches!(
+                op.as_str(),
+                "rust-integer-literal" | "rust-integer-literal-usize"
+            ) =>
+        {
+            expr.as_ref()
+        }
+        other => other,
+    };
+    let Expr::IntLit(n) = index else {
+        return Err(ResolutionFailure::Unsupported(
+            "inline array field requires a constant usize index".into(),
+        ));
+    };
+    if usize::try_from(*n).is_ok_and(|i| i < length) {
+        Ok(format!("_{n}"))
+    } else {
+        Err(ResolutionFailure::Invalid(
+            "array field index out of bounds".into(),
+        ))
+    }
+}
+
+pub(super) fn project_index(
+    expr: &mut Expr,
+    array: &rust_arrays::FixedArray,
+    index_type: Option<Typ>,
+) {
+    let Expr::Index { base, index } = expr else {
+        return;
+    };
+    match field_slot(index, array.length) {
+        Ok(name) => {
+            *expr = Expr::Field {
+                base: std::mem::replace(base, Box::new(Expr::UnitLit)),
+                name,
+            }
+        }
+        Err(ResolutionFailure::Unsupported(_))
+            if index_type == Some(Typ::Int)
+                || matches!(index_type, Some(Typ::Named(name)) if crate::core_ir::rust_integer_type_name(&name) == Some("usize")) =>
+        {
+            unpack_field(base, array.length);
+        }
+        Err(proof) => failure(expr, proof),
+    }
+}
+
+pub(super) fn project_store(
+    checker: &TypeChecker,
+    stmt: &mut Stmt,
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) {
+    if let Stmt::Expr(Expr::Call { callee, args }) = stmt
+        && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::INDEX_ASSIGN_VALUE_FIRST)
+        && let [base, index, value] = args.as_mut_slice()
+        && let Some(typ) = checker.expr_type(base, facts, env)
+        && let Some(array) = rust_arrays::reference_field(&typ)
+    {
+        // Check named arrays as well as inline fields before erasing the
+        // referent's width. Only an inline field needs a tuple projection.
+        let checked = source_element_type(checker, value, facts, env)
+            .ok_or_else(|| {
+                ResolutionFailure::Unsupported("fixed-array element type is unresolved".into())
+            })
+            .and_then(|actual| merge_element(&actual, &array.element, array.length));
+        if let Err(proof) = checked {
+            *stmt = Stmt::Expr(Expr::Ident(proof.symbol()));
+        } else if inline_field(checker, base, facts, env) {
+            *stmt = match field_slot(index, array.length) {
+                Ok(name) => Stmt::FieldAssign {
+                    base: std::mem::replace(base, Expr::UnitLit),
+                    name,
+                    value: std::mem::replace(value, Expr::UnitLit),
+                },
+                Err(proof) => Stmt::Expr(Expr::Ident(proof.symbol())),
+            };
+        }
+    }
+}
+
 pub(super) fn check_join_with_actual(
     checker: &TypeChecker,
     expr: &mut Expr,

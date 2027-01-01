@@ -1003,6 +1003,27 @@ pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<De
             self.found |= self.required.contains(&lifetime);
         }
     }
+    impl FieldBorrows<'_> {
+        fn mark(&mut self, path: &str, ty: &syn::Type, params: &mut Vec<(String, Typ)>) {
+            match ty {
+                syn::Type::Paren(ty) => self.mark(path, &ty.elem, params),
+                syn::Type::Group(ty) => self.mark(path, &ty.elem, params),
+                syn::Type::Tuple(tuple) => {
+                    for (index, item) in tuple.elems.iter().enumerate() {
+                        self.mark(&format!("{path}._{index}"), item, params);
+                    }
+                }
+                _ => {
+                    self.found = false;
+                    self.visit_type(ty);
+                    if self.found {
+                        let prefix = crate::core_ir::rust_references::STATIC_COPY_FIELD;
+                        params.push((format!("{prefix}{path}"), map_type(ty)));
+                    }
+                }
+            }
+        }
+    }
     let required = copy_requirements(&item.ident, &item.generics, &item.attrs, file)?;
     let mut borrows = FieldBorrows {
         required: item
@@ -1027,12 +1048,7 @@ pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<De
                 None => format!("_{index}"),
             };
             if !borrows.required.is_empty() {
-                borrows.found = false;
-                borrows.visit_type(&field.ty);
-                if borrows.found {
-                    let prefix = crate::core_ir::rust_references::STATIC_COPY_FIELD;
-                    params.push((format!("{prefix}{name}"), map_type(&field.ty)));
-                }
+                borrows.mark(&name, &field.ty, &mut params);
             }
             let read = Expr::Field {
                 base: Box::new(Expr::Ident("self".into())),

@@ -35,7 +35,6 @@ mod vector_borrows;
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
-pub(crate) const FIXED_ARRAY_FIELD: &str = "#unsupported-rust-fixed-array-struct-value";
 /// Prefix of the binding that holds one explicit `format!` argument from its
 /// evaluation until the call's result has been built.
 pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
@@ -2185,7 +2184,7 @@ fn boundary_symbol_from_fn(f: &syn::ItemFn, layout_specs: &RustLayoutSpecs) -> B
 }
 
 /// Fixed-array fields need value-copy storage, not the dynamic Array pointer/length ABI.
-/// Borrowed slices keep their existing representation; unused schemas remain available.
+/// Keep lengths and reference identities for arrays with inline field storage.
 fn rust_struct_field_type(typ: &syn::Type) -> Typ {
     fn fixed_value(typ: &syn::Type) -> bool {
         match typ {
@@ -2196,10 +2195,11 @@ fn rust_struct_field_type(typ: &syn::Type) -> Typ {
             _ => false,
         }
     }
-    if fixed_value(typ) {
-        Typ::Named(FIXED_ARRAY_FIELD.into())
+    let mapped = map_type(typ);
+    if fixed_value(typ) && crate::core_ir::rust_arrays::reference_field(&mapped).is_none() {
+        Typ::Named("#unsupported-rust-fixed-array-struct-value".into())
     } else {
-        map_type(typ)
+        mapped
     }
 }
 

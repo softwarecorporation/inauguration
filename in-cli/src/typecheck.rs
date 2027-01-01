@@ -1067,6 +1067,21 @@ impl TypeChecker {
             && !module.decls.iter().any(|decl| matches!(decl, Decl::Global { name, .. } if name == "#rust-source-float-validation")) {
             module.decls.push(Decl::Global { name: "#rust-source-float-validation".into(), typ: proof.typ(), init: None, mutable: false, constant_value: false });
         }
+        // Keep the source schema throughout the walk. Once every access is
+        // projected, register the corresponding inline storage exactly once.
+        if policy == ResolvePolicy::RustFixedArrays {
+            for decl in &mut module.decls {
+                if let Decl::Struct { name, fields, .. } = decl
+                    && facts.is_record(&Typ::Named(name.clone()))
+                {
+                    for (_, typ) in fields {
+                        if let Some(array) = crate::core_ir::rust_arrays::reference_field(typ) {
+                            *typ = crate::core_ir::tuples::typ(&vec![array.element; array.length]);
+                        }
+                    }
+                }
+            }
+        }
         let old_len = module.decls.len();
         crate::core_ir::tuples::register(module);
         let mut errors = facts.unary_method_errors.into_inner();
@@ -2500,6 +2515,13 @@ impl TypeChecker {
                         context,
                     },
                 );
+                if policy == ResolvePolicy::RustFixedArrays
+                    && let Some(array) =
+                        destination.and_then(crate::core_ir::rust_arrays::reference_field)
+                    && facts.is_record(&Typ::Named(nominal_name.clone()))
+                {
+                    rust_arrays::pack_field(value, array);
+                }
                 values.push(resolved.typ);
             }
             scoped_result = Some(if tuple {
@@ -2593,7 +2615,7 @@ impl TypeChecker {
                 },
             );
         } else if let Expr::Index { base, index } = expr {
-            self.resolve_typed_expr_context(
+            let resolved = self.resolve_typed_expr_context(
                 base,
                 facts,
                 env,
@@ -2604,6 +2626,17 @@ impl TypeChecker {
                 },
             );
             self.resolve_typed_expr(index, facts, env, policy, return_type);
+            if policy == ResolvePolicy::RustFixedArrays
+                && let Some(array) = resolved
+                    .typ
+                    .as_ref()
+                    .and_then(crate::core_ir::rust_arrays::reference_field)
+                && rust_arrays::inline_field(self, base, facts, env)
+            {
+                let index_type = self.expr_type(index, facts, env);
+                rust_arrays::project_index(expr, &array, index_type);
+                scoped_result = Some(Some(array.element));
+            }
         } else {
             crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
                 self.resolve_typed_expr(child, facts, env, policy, return_type);
@@ -4228,6 +4261,9 @@ impl TypeChecker {
         }
         let mut statements = body.iter_mut().peekable();
         while let Some(stmt) = statements.next() {
+            if policy == ResolvePolicy::RustFixedArrays {
+                rust_arrays::project_store(self, stmt, facts, env);
+            }
             match stmt {
                 Stmt::Declare(name, typ) => {
                     if policy.floats() {
@@ -4616,6 +4652,17 @@ impl TypeChecker {
                             policy,
                             return_type,
                         );
+                        if policy == ResolvePolicy::RustFixedArrays
+                            && let Some(array) = expected
+                                .as_ref()
+                                .and_then(crate::core_ir::rust_arrays::reference_field)
+                            && self.expr_type(base, facts, env).is_some_and(|typ| {
+                                facts
+                                    .is_record(&crate::core_ir::rust_references::dereferenced(&typ))
+                            })
+                        {
+                            rust_arrays::pack_field(value, array);
+                        }
                         // Integer references use the same runtime word as their
                         // referents, but assignment never dereferences implicitly.
                         if matches!(expected, Some(Typ::Named(ref owner)) if crate::core_ir::rust_integer_type_name(owner).is_some())
@@ -7042,14 +7089,15 @@ pub fn normalize_module_with_semantics(
         rust_arrays::validate(&TypeChecker::new(), &mut normalized);
         rust_generics::normalize(&mut normalized);
         TypeChecker::new().resolve_rust_callables(&mut normalized, false, semantics);
-        rust_arrays::normalize(&TypeChecker::new(), &mut normalized);
         crate::core_bindings::normalize_decls(&mut normalized.decls);
         crate::lower_core::lower_closures(&mut normalized);
-        // Only source bindings move. Spilled places and desugared iterators
-        // alias their owner, even when a later pass normalizes them again.
+        // Check source places before introducing storage. Array elements share
+        // a lifetime even when lowered to independent record slots, and spilled
+        // places and desugared iterators still alias their owner.
         if rust_integers::has_metadata(&normalized) {
             crate::core_ir_verifier::retain_rust_move_proofs(&mut normalized);
         }
+        rust_arrays::normalize(&TypeChecker::new(), &mut normalized);
         crate::lower_core::lower_value_spills(&mut normalized.decls);
         TypeChecker::new().resolve_complements(&mut normalized);
         TypeChecker::new().resolve_rust_floats(&mut normalized, ResolvePolicy::RustFloatLower);

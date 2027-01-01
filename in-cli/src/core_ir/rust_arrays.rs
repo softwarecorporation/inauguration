@@ -126,6 +126,23 @@ pub(crate) fn decode(name: &str) -> Option<FixedArray> {
     serde_json::from_str(name.strip_prefix(TYPE_PREFIX)?).ok()
 }
 
+/// Only shared views of scalars have both Copy semantics and a word-sized
+/// native carrier. Keep the view identity until the source checks finish.
+pub(crate) fn shared_scalar(typ: &Typ) -> Option<Typ> {
+    let Typ::Named(name) = typ else { return None };
+    let view = super::rust_references::decode(name)?;
+    (!view.mutable && scalar(&view.referent)).then_some(view.referent)
+}
+
+/// A record stores these arrays as inline word slots. Bound expansion even
+/// for an unused schema whose length is an arbitrarily large constant.
+pub(crate) fn reference_field(typ: &Typ) -> Option<FixedArray> {
+    let Typ::Named(name) = typ else { return None };
+    let array = decode(name)?;
+    shared_scalar(&array.element)?;
+    (1..=256).contains(&array.length).then_some(array)
+}
+
 pub(crate) fn value(expression: Expr, length: usize) -> Expr {
     Expr::Unary {
         op: format!("{VALUE_PREFIX}{length}"),
