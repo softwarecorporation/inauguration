@@ -734,7 +734,7 @@ pub(super) fn validate_copy_clone_impl(
                     .generics
                     .lifetimes()
                     .any(|lifetime| !lifetime.bounds.is_empty())
-                || (!implementation.generics.where_clause.is_empty()
+                || (implementation.generics.where_clause.is_some()
                     && implementation.generics.lifetimes().next().is_some());
             if !owner.arguments.is_empty() && conditional {
                 obligations.possible_impls.push((owner, name));
