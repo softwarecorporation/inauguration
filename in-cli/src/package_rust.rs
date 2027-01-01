@@ -1732,6 +1732,24 @@ mod tests {
         );
         let names: Vec<String> = other.keys().cloned().collect();
         assert_eq!(names, ["data_cell".to_owned()]);
+        assert!(
+            other["data_cell"]
+                .iter()
+                .all(|place| place.contains("at 0x101030"))
+        );
+        // A call through a register that the table of addresses filled:
+        // `mov r11, [rip + disp]` and then `call r11`.
+        text[0x4D] = 0x4C;
+        text[0x4E] = 0x8B;
+        text[0x4F] = 0x1D;
+        text[0x54] = 0x41;
+        text[0x55] = 0xFF;
+        text[0x56] = 0xD3;
+        let listed = entry(0x50, "R_X86_64_GOTPCREL", 0, "through-register");
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["through-register".to_owned()]);
+        assert!(other.is_empty());
         let (calls, other) = super::boot::live_references("ld: cannot find kernel.o", &[], base);
         assert!(calls.is_empty() && other.is_empty());
     }

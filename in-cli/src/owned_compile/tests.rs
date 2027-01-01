@@ -21632,9 +21632,6 @@ fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
     };
     let site = site as usize;
     assert_eq!(image[64 + site], 0xE8);
-    // The stub restores its frame before it returns, instead of only
-    // popping the register of the frame.
-    assert_eq!(&image[69 + site..74 + site], [0x48, 0x89, 0xEC, 0x5D, 0xC3]);
     // It copies the stack arguments to the stack pointer that the call
     // leaves, where the provider reads them: `lea r10, [rsp]`.
     let before = &image[64 + site - 64..64 + site];
@@ -21659,7 +21656,11 @@ fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
             .any(|bytes| bytes == [0x48, 0x89, 0x5D, 0xF8]),
         "{before:02x?}"
     );
-    assert_eq!(&image[69 + site..73 + site], [0x48, 0x8B, 0x5D, 0xF8]);
+    // After the call it restores that register, then its frame, and returns.
+    assert_eq!(
+        &image[69 + site..78 + site],
+        [0x48, 0x8B, 0x5D, 0xF8, 0x48, 0x89, 0xEC, 0x5D, 0xC3]
+    );
 }
 
 #[test]

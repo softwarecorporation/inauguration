@@ -449,7 +449,10 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
 /// two apart: a call through the table of addresses has the type of a load
 /// from it. The instruction does. A call is `call rel32`, which ends in the
 /// byte `0xE8`, or a call through the table, which ends in the bytes
-/// `0xFF 0x15`, each before the four bytes of the relocation.
+/// `0xFF 0x15`, each before the four bytes of the relocation. A compiler may
+/// also load the address into a register and call through that register:
+/// the instruction before the relocation loads from the table into the
+/// register, and the one after the relocation calls through it.
 pub(super) fn live_references(
     listed: &str,
     text: &[u8],
@@ -480,21 +483,27 @@ pub(super) fn live_references(
         let Ok(at) = u64::from_str_radix(offset, 16) else {
             continue;
         };
-        let called = if value.bytes().any(|byte| byte != b'0') {
+        if value.bytes().any(|byte| byte != b'0') {
             continue;
+        }
+        // Three bytes before the displacement and three after it.
+        let called = usize::try_from(at.saturating_sub(base))
+            .ok()
+            .and_then(|at| at.checked_sub(3))
+            .and_then(|start| text.get(start..start + 10))
+            .is_some_and(holds_a_call);
+        if called {
+            calls
+                .entry(name.to_owned())
+                .or_default()
+                .insert(kind.to_owned());
         } else {
-            usize::try_from(at.saturating_sub(base))
-                .ok()
-                .and_then(|at| at.checked_sub(2))
-                .and_then(|at| text.get(at..at + 2))
-                .is_some_and(|bytes| bytes == [0xFF, 0x15] || bytes[1] == 0xE8)
-        };
-        let entry = if called {
-            calls.entry(name.to_owned())
-        } else {
-            other.entry(name.to_owned())
-        };
-        entry.or_default().insert(kind.to_owned());
+            // The place and the kind name what was refused.
+            other
+                .entry(name.to_owned())
+                .or_default()
+                .insert(format!("{kind} at {at:#x}"));
+        }
     }
     (calls, other)
 }
@@ -514,6 +523,36 @@ fn requested(image: &X86_64CompileResult) -> BTreeSet<String> {
         .map(|(name, _)| name.clone())
         .chain(image.externs.iter().cloned())
         .collect()
+}
+
+/// Whether the four bytes in the middle of `bytes` are the displacement
+/// of a call. `bytes` starts three bytes before them and runs three bytes
+/// after them.
+fn holds_a_call(bytes: &[u8]) -> bool {
+    let Some([first, opcode, last]) = bytes.get(..3) else {
+        return false;
+    };
+    let Some(after) = bytes.get(7..10) else {
+        return false;
+    };
+    // call rel32, or a call through the table of addresses.
+    if *last == 0xE8 || bytes[1..3] == [0xFF, 0x15] {
+        return true;
+    }
+    // A load of the address into a register: `mov r64, [rip + disp32]` is
+    // an optional Rex prefix, the opcode 0x8B and a byte that names the
+    // register and the instruction pointer. The byte before the opcode is
+    // the prefix when it lies in the range of one.
+    if *opcode != 0x8B || last & 0xC7 != 0x05 {
+        return false;
+    }
+    let high = usize::from((first >> 2) & 1) & usize::from((0x40..=0x4F).contains(first));
+    let register = usize::from((last >> 3) & 7) | high << 3;
+    // A call through that register follows the displacement.
+    match register {
+        0..=7 => after.starts_with(&[0xFF, 0xD0 + register as u8]),
+        _ => after.starts_with(&[0x41, 0xFF, 0xD0 + (register & 7) as u8]),
+    }
 }
 
 /// The names that `nm -A -P -g --defined-only` lists for an archive, each
