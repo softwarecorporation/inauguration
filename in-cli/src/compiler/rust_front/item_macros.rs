@@ -11,6 +11,7 @@ use quote::ToTokens;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use syn::parse::Parser;
+use syn::visit_mut::VisitMut;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fragment {
@@ -647,6 +648,74 @@ fn invoke(
     }
     Err("no source macro rule matches invocation".into())
 }
+
+// A statement macro may produce executable code. Replace it only when the
+// complete expansion consists of implementations, never just a parsed prefix.
+struct BlockImpls<'a> {
+    scope: &'a Scope,
+    budget: &'a mut usize,
+    hygiene: &'a mut Hygiene,
+}
+impl VisitMut for BlockImpls<'_> {
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        if !block.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                syn::Stmt::Macro(_) | syn::Stmt::Item(syn::Item::Macro(_))
+            )
+        }) {
+            return syn::visit_mut::visit_block_mut(self, block);
+        }
+        let mut scope = std::borrow::Cow::Borrowed(self.scope);
+        for mut stmt in std::mem::take(&mut block.stmts) {
+            match &stmt {
+                syn::Stmt::Item(syn::Item::Macro(item))
+                    if item.mac.path.is_ident("macro_rules") =>
+                {
+                    if let Some(name) = &item.ident {
+                        let name = self.hygiene.original(name).to_string();
+                        match attrs_presence(&item.attrs) {
+                            Presence::Active => {
+                                scope
+                                    .to_mut()
+                                    .insert(name, Rc::new(rules(item.mac.tokens.clone())));
+                            }
+                            Presence::Conditional => {
+                                scope.to_mut().remove(&name);
+                            }
+                            Presence::Inactive => {}
+                        }
+                    }
+                }
+                syn::Stmt::Macro(call) if attrs_presence(&call.attrs) == Presence::Active => {
+                    if let Some(name) = call.mac.path.get_ident()
+                        && let Some(definition) =
+                            scope.get(&self.hygiene.original(name).to_string())
+                        && let Ok(rules) = definition.as_ref()
+                        && *self.budget > 0
+                    {
+                        *self.budget -= 1;
+                        if let Ok(output) = invoke(rules, call.mac.tokens.clone(), self.hygiene)
+                            && !output.is_empty()
+                            && output.iter().all(|item| matches!(item, syn::Item::Impl(_)))
+                        {
+                            block.stmts.extend(output.into_iter().map(syn::Stmt::Item));
+                            continue;
+                        }
+                    }
+                }
+                _ => BlockImpls {
+                    scope: &scope,
+                    budget: self.budget,
+                    hygiene: self.hygiene,
+                }
+                .visit_stmt_mut(&mut stmt),
+            }
+            block.stmts.push(stmt);
+        }
+    }
+}
+
 fn items(
     items: &mut Vec<syn::Item>,
     inherited: &Scope,
@@ -726,6 +795,14 @@ fn items(
                         exports.extend(definitions);
                     }
                 }
+            }
+            _ if active && presence == Presence::Active => {
+                BlockImpls {
+                    scope: &scope,
+                    budget,
+                    hygiene,
+                }
+                .visit_item_mut(&mut item);
             }
             _ => {}
         }

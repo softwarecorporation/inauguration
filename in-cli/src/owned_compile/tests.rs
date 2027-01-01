@@ -737,6 +737,31 @@ fn rust_copy_cfg_nested_parameters() {
 }
 
 #[test]
+fn rust_copy_followup_block_macro() {
+    crate::compiler::rust_front::parse_rust_source(
+        "macro_rules! clone_s {
+             () => { impl Clone for S { fn clone(&self) -> Self { S } } };
+         }
+         struct S; impl Copy for S {} fn f() { clone_s!(); }",
+    )
+    .unwrap();
+    check_rust_refusal(
+        "struct S; impl Copy for S {} fn f() {
+             macro_rules! bad { () => { impl Clone for S { fn clone(&self) -> bool { false } } }; }
+             bad!();
+         }",
+        "invalid standard Clone signature",
+        true,
+    );
+    check_rust_refusal(
+        "macro_rules! clone_s { () => { impl Clone for S { fn clone(&self) -> Self { S } } }; }
+         struct S; impl Copy for S {} fn f() { #[cfg(any())] clone_s!(); }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_last_conditional() {
     for source in [
         "struct S; #[cfg(flag)] impl Clone for S{fn clone(&self)->Self{S}} #[cfg(not(flag))] impl Clone for S{fn clone(&self)->Self{S}} impl Copy for S{} fn main(){}",
