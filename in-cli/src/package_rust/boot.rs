@@ -98,7 +98,7 @@ impl RustPackage {
             } else {
                 Command::new(tool)
             };
-            // Its diagnostics are read. They are in English under this locale.
+            // Its listings are read. They are in English under this locale.
             command.env("LC_ALL", "C");
             command
         };
@@ -122,9 +122,11 @@ impl RustPackage {
                     "kernel.elf",
                 ])
                 .arg(format!("--defsym=table_size={table_size}"))
-                // A diagnostic names a symbol as the objects spell it, not
-                // under a demangled name.
-                .arg("--no-demangle")
+                // The report of a link that fails reaches the user. The linker
+                // names a symbol in it under the name that a person reads,
+                // `operator new(unsigned long)` and not `_Znwm`. The imports of
+                // an image come from the relocations of its objects, which no
+                // report of the linker changes.
                 .args(["kernel.o", "--start-group"])
                 .args(inputs)
                 .arg("--end-group");

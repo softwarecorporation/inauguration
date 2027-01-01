@@ -21568,8 +21568,9 @@ core::arch::global_asm!(
 
 #[test]
 fn sci_package_imports_a_rust_call_under_a_mangled_link_name() {
-    // The linker reports a symbol it can demangle under its demangled name,
-    // unless it is told not to. The link name is the name of the import.
+    // A link name that has a demangled form is still the name of its
+    // relocation, and that is the name of the import. The program declares
+    // the link name.
     let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"_Z11tagged_hookl\"]\n    fn tagged_hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_hook(x) }\n}\n";
     let program = "extern c fn _Z11tagged_hookl(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
     let Some(image) = compile_guest("sci-guest-mangled", &[("guest", guest)], program).unwrap()
