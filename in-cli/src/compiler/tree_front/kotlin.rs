@@ -132,8 +132,8 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
     let mut constructors = HashMap::new();
     let mut nodes = Vec::new();
-    // Scope resolution has already qualified local classes. Only materialize
-    // layouts needed by a constructor call or a type reference.
+    // Scope resolution has already qualified local classes. An unsupported
+    // layout only blocks lowering if the file uses that class.
     collect_kinds(root, &["call_expression", "user_type"], &mut nodes);
     let referenced: HashSet<_> = nodes
         .drain(..)
@@ -160,86 +160,95 @@ fn declarations(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
             node.child_by_field_name("name")
                 .ok_or("missing class name")?,
         );
-        if !referenced.contains(name) {
-            continue;
-        }
-        let is_abstract = node
-            .children(&mut node.walk())
-            .any(|token| token.kind() == "interface")
-            || first_named(node, "modifiers")
-                .and_then(|mods| first_named(mods, "inheritance_modifier"))
-                .is_some_and(|modifier| node_txt(src, modifier) == "abstract");
-        if first_named(node, "primary_constructor").is_some_and(|ctor| {
-            !is_abstract
-                || ctor.child_count() != 1
-                || ctor.has_error()
-                || first_named(ctor, "class_parameters")
-                    .is_none_or(|params| params.named_child_count() != 0)
-        }) || first_named(node, "delegation_specifiers").is_some()
-        {
-            return Err(format!(
-                "unsupported Kotlin constructor or inheritance: {name}"
-            ));
-        }
-        let mut fields = Vec::new();
-        let mut initializers = Vec::new();
-        let mut methods = Vec::new();
-        let mut members = class_body.walk();
-        for member in class_body
-            .named_children(&mut members)
-            .filter(|m| !m.is_extra())
-        {
-            match member.kind() {
-                "property_declaration" => {
-                    let var = first_named(member, "variable_declaration")
-                        .ok_or("expected Kotlin field")?;
-                    let id = first_named(var, "identifier").ok_or("expected Kotlin field name")?;
-                    let literal = first_named(member, "number_literal")
-                        .ok_or("expected integer initializer")?;
-                    if member.child(0).is_none_or(|token| token.kind() != "var")
-                        || member.named_child_count() != 2
-                        || node_txt(src, id) == "self"
-                        || (var.named_child_count() > 1 && first_named(var, "user_type").is_none())
-                    {
-                        return Err(format!("unsupported Kotlin property in {name}"));
+        let layout = || {
+            let is_abstract = node
+                .children(&mut node.walk())
+                .any(|token| token.kind() == "interface")
+                || first_named(node, "modifiers")
+                    .and_then(|mods| first_named(mods, "inheritance_modifier"))
+                    .is_some_and(|modifier| node_txt(src, modifier) == "abstract");
+            if first_named(node, "primary_constructor").is_some_and(|ctor| {
+                !is_abstract
+                    || ctor.child_count() != 1
+                    || ctor.has_error()
+                    || first_named(ctor, "class_parameters")
+                        .is_none_or(|params| params.named_child_count() != 0)
+            }) || first_named(node, "delegation_specifiers").is_some()
+            {
+                return Err(format!(
+                    "unsupported Kotlin constructor or inheritance: {name}"
+                ));
+            }
+            let mut fields = Vec::new();
+            let mut initializers = Vec::new();
+            let mut methods = Vec::new();
+            let mut members = class_body.walk();
+            for member in class_body
+                .named_children(&mut members)
+                .filter(|m| !m.is_extra())
+            {
+                match member.kind() {
+                    "property_declaration" => {
+                        let var = first_named(member, "variable_declaration")
+                            .ok_or("expected Kotlin field")?;
+                        let id =
+                            first_named(var, "identifier").ok_or("expected Kotlin field name")?;
+                        let literal = first_named(member, "number_literal")
+                            .ok_or("expected integer initializer")?;
+                        if member.child(0).is_none_or(|token| token.kind() != "var")
+                            || member.named_child_count() != 2
+                            || node_txt(src, id) == "self"
+                            || (var.named_child_count() > 1
+                                && first_named(var, "user_type").is_none())
+                        {
+                            return Err(format!("unsupported Kotlin property in {name}"));
+                        }
+                        let written = first_named(var, "user_type").map(|ty| node_txt(src, ty));
+                        let (ty, value) = types::field_literal(node_txt(src, literal), written)?;
+                        let id = node_txt(src, id).to_string();
+                        fields.push((id.clone(), ty));
+                        initializers.push((id, Expr::IntLit(value)));
                     }
-                    let written = first_named(var, "user_type").map(|ty| node_txt(src, ty));
-                    let (ty, value) = types::field_literal(node_txt(src, literal), written)?;
-                    let id = node_txt(src, id).to_string();
-                    fields.push((id.clone(), ty));
-                    initializers.push((id, Expr::IntLit(value)));
+                    "function_declaration" => {
+                        let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
+                        // The checker rejected duplicates within this class and
+                        // qualified both calls and methods before Core flattens them.
+                        methods.push(method);
+                    }
+                    _ => return Err(format!("unsupported Kotlin member of {name}")),
                 }
-                "function_declaration" => {
-                    let method = kotlin_function(src, member).ok_or("invalid Kotlin method")?;
-                    // The checker rejected duplicates within this class and
-                    // qualified both calls and methods before Core flattens them.
-                    methods.push(method);
+            }
+            // Rename lexical bindings that shadow fields before class desugaring
+            // qualifies the remaining bare names as receiver accesses.
+            let mut reserved: HashSet<_> = initializers.iter().map(|(id, _)| id.clone()).collect();
+            reserved.insert("self".into());
+            let receiver = HashMap::from([("this".into(), "self".into())]);
+            for method in &mut methods {
+                if let Decl::Function { params, body, .. } = method {
+                    crate::core_bindings::normalize_function_with_references(
+                        params, body, &reserved, &receiver,
+                    );
                 }
-                _ => return Err(format!("unsupported Kotlin member of {name}")),
             }
-        }
-        // Rename lexical bindings that shadow fields before class desugaring
-        // qualifies the remaining bare names as receiver accesses.
-        let mut reserved: HashSet<_> = initializers.iter().map(|(id, _)| id.clone()).collect();
-        reserved.insert("self".into());
-        let receiver = HashMap::from([("this".into(), "self".into())]);
-        for method in &mut methods {
-            if let Decl::Function { params, body, .. } = method {
-                crate::core_bindings::normalize_function_with_references(
-                    params, body, &reserved, &receiver,
-                );
+            let class = Decl::Class {
+                name: name.into(),
+                fields,
+                methods,
+                visibility: Visibility::Pub,
+                extends: None,
+                implements: vec![],
+                type_params: vec![],
+            };
+            Ok((class, (!is_abstract).then_some(initializers)))
+        };
+        match layout() {
+            Ok((class, constructor)) => {
+                decls.push(class);
+                constructors.insert(name, constructor);
             }
+            Err(error) if referenced.contains(name) => return Err(error),
+            Err(_) => {}
         }
-        decls.push(Decl::Class {
-            name: name.into(),
-            fields,
-            methods,
-            visibility: Visibility::Pub,
-            extends: None,
-            implements: vec![],
-            type_params: vec![],
-        });
-        constructors.insert(name, (!is_abstract).then_some(initializers));
     }
     if !constructors.is_empty() {
         let mut error = None;
