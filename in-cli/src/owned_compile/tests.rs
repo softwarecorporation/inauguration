@@ -41,6 +41,40 @@ fn default_request(
 }
 
 #[test]
+fn swift_jit_binds_members_and_calls_before_arithmetic() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let span = include_str!("../../../fixtures/swift-interop/Span.swift");
+    for (expression, expected) in [
+        ("self.end - self.start", 5),
+        ("1 - self.length() * factor", -14),
+        ("(1 - self.length()) * factor", -12),
+    ] {
+        let path = temp_path("precedence.swift");
+        let program = span.replace("self.length() * factor", expression);
+        fs::write(
+            &path,
+            format!("{program}\nfunc main() -> Int64 {{ spaceSpan(4, 9, 3) }}"),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(report.success && report.execution_started, "{report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(expected)),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn rust_ordinary_compilation_selects_runtime_not_documentation_items() {
     if !super::jit::host_supports_jit() {
         return;

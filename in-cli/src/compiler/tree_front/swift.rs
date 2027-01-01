@@ -388,12 +388,27 @@ mod tests {
 
     #[test]
     fn swift_value_entry_preserves_abi_and_rejects_unsupported_semantics() {
+        use crate::core_ir::Expr;
+
         let src = include_str!("../../../../fixtures/swift-interop/Span.swift");
         let decls = parse(src).unwrap();
         assert!(decls.iter().any(
             |d| matches!(d, Decl::Function {name, params, ret: Typ::Int, ..}
             if name == "space_span" && params.len() == 3)
         ));
+        let field = |name: &str| Expr::Field {
+            base: Box::new(Expr::Ident("self".into())),
+            name: name.into(),
+        };
+        let difference = Stmt::Return(Some(Expr::Binary {
+            op: "-".into(),
+            lhs: Box::new(field("end")),
+            rhs: Box::new(field("start")),
+        }));
+        assert!(decls.iter().any(|d| matches!(d,
+            Decl::Function { name, body, .. }
+                if name == "Span__length" && body.as_slice() == std::slice::from_ref(&difference)
+        )));
         assert_eq!(
             parse(&src.replace("end - start", "self.end - self.start")).unwrap(),
             decls
@@ -416,6 +431,8 @@ mod tests {
             scaled("1 -self.length() * factor"),
             scaled("1 - self.length() *factor"),
             scaled("1 - self.length()* factor"),
+            scaled("self.start.byteSwapped"),
+            format!("{src}\nfunc read(_ span: Span?) -> Int64? {{ return span?.length() }}"),
             src.replace("by: scale", "other: scale"),
             src.replace("start: lower, end: upper", "end: upper, start: lower"),
             src.replace("_ scale: Int64", "_ scale: Int32"),
