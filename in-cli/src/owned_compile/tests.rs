@@ -614,6 +614,45 @@ fn an_as_str_call_is_not_replaced_by_the_built_in_borrow() {
 }
 
 #[test]
+fn a_method_rustc_would_not_pick_does_not_replace_the_built_in_text_method() {
+    // The refusal of a competing method applies only to a method rustc
+    // would pick in place of the built-in one. Each program here runs with
+    // the built-in method in rustc, and was refused.
+    check_rust_execution_cases(&[
+        // A type the program declares is not the built-in String, even when
+        // it is named String.
+        (
+            true,
+            r#"mod m{pub struct String;impl String{pub fn as_str(&self)->&'static str{"own"}}}
+               fn main()->i64{let s=std::string::String::from("ab");if s.as_str()=="ab"{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"mod m{pub struct String;pub trait Own{fn contains(&self,p:&str)->bool;}impl Own for String{fn contains(&self,p:&str)->bool{true}}}
+               fn main()->i64{let s=std::string::String::from("ab");if s.contains("zz"){0}else{42}}"#,
+        ),
+        // A trait that is not in scope at the call.
+        (
+            true,
+            r#"mod hidden{pub trait Own{fn contains(&self,p:&str)->bool;}impl Own for std::string::String{fn contains(&self,p:&str)->bool{true}}}
+               fn main()->i64{let s=std::string::String::from("ab");if s.contains("zz"){0}else{42}}"#,
+        ),
+        // A method behind one reference more than the receiver has.
+        (
+            true,
+            r#"trait Own{fn contains(&self,p:&str)->bool;}impl Own for &std::string::String{fn contains(&self,p:&str)->bool{true}}
+               fn main()->i64{let s=std::string::String::from("ab");if s.contains("zz"){0}else{42}}"#,
+        ),
+        // A method for str loses to the built-in method of str.
+        (
+            true,
+            r#"trait Own{fn contains(&self,p:&str)->bool;}impl Own for str{fn contains(&self,p:&str)->bool{true}}
+               fn main()->i64{let s=std::string::String::from("ab");if s.contains("zz"){0}else{42}}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn a_string_inside_a_record_is_matched_through_its_fields() {
     // A String two fields deep, or inside a tuple field, is matched like a
     // top-level one: the binding borrows the outermost field.

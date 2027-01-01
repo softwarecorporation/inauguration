@@ -1130,6 +1130,17 @@ pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i6
         .flatten()
 }
 
+/// Whether the program implements a trait method of that name for the built-in
+/// String and no trait providing it is in scope here.
+pub(super) fn string_method_out_of_scope(method: &str) -> bool {
+    current().is_some_and(|frame| {
+        frame
+            .catalog
+            .trait_statics
+            .string_method_out_of_scope(&frame, method)
+    })
+}
+
 pub(super) fn resolve_pattern_value(path: &syn::Path) -> Result<Option<PatternValue>, Failure> {
     enum_variants::resolve(path, VariantUse::ValuePattern)
 }

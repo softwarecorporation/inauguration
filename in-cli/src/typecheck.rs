@@ -2730,9 +2730,9 @@ impl TypeChecker {
         ) && let Expr::Call { callee, .. } = expr
             && let Expr::Ident(name) = callee.as_ref()
             && crate::core_ir::receiver_name(name) == Some("as_str")
+            && !crate::core_ir::method_trait_out_of_scope(name)
             && let Some([Some(receiver), ..]) = resolved_arguments.as_deref()
-            && crate::core_ir::rust_references::string_owner(receiver)
-            && string_self_method(facts, "as_str")
+            && string_method_competes(facts, receiver, "as_str")
         {
             *expr = Expr::Ident(
                 crate::core_ir::type_proofs::ResolutionFailure::Unsupported(OWN_AS_STR.into())
@@ -2758,7 +2758,10 @@ impl TypeChecker {
             use crate::core_ir::{rust_arrays, rust_references, type_proofs::ResolutionFailure};
             let range = matches!(&args[0], Expr::Call { callee, .. }
                 if matches!(callee.as_ref(), Expr::Ident(op) if rust_arrays::slice_arity(op).is_some()));
-            if rust_references::string_owner(receiver) && string_self_method(facts, method) {
+            // A trait that is not in scope at the call does not compete.
+            if string_method_competes(facts, receiver, method)
+                && !crate::core_ir::method_trait_out_of_scope(name)
+            {
                 // A method on String itself runs in place of the built-in one.
                 *name = ResolutionFailure::Unsupported(format!(
                     "Rust str::{method} has a competing receiver method"
@@ -2850,16 +2853,8 @@ impl TypeChecker {
                 |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
             // A trait method on String can win before dereferencing to str.
-            let competing_text_method = |receiver: &Typ, method: &str| {
-                rust_references::string_owner(receiver) && string_self_method(facts, method)
-                    || facts.functions.iter().any(|(target, (params, _))| {
-                        target
-                            .rsplit_once("::")
-                            .is_some_and(|(_, name)| name == method)
-                            && matches!(params.first(), Some((arg, typ))
-                                if arg == "self" && rust_trait_methods::receiver_rank(receiver, typ).is_some())
-                    })
-            };
+            let competing_text_method =
+                |receiver: &Typ, method: &str| string_method_competes(facts, receiver, method);
             if name == crate::compiler::rust_front::MATCH_TEXT {
                 // String and &str have the same storage, but a literal pattern
                 // accepts only the latter. Check before erasing references.
@@ -3110,7 +3105,10 @@ impl TypeChecker {
                 && core_ir::string_view(receiver)
             {
                 let characters = name.starts_with(core_ir::RUST_CHAR_PATTERN);
-                if competing_text_method(receiver, method) {
+                // A trait that is not in scope at the call does not compete.
+                if competing_text_method(receiver, method)
+                    && !core_ir::method_trait_out_of_scope(name)
+                {
                     // A trait method on String wins over the built-in method
                     // on str, whatever the argument. It cannot be bound yet,
                     // so refuse rather than run the built-in.
@@ -7124,16 +7122,52 @@ fn refused_as_str(name: &str) -> bool {
     )
 }
 
-/// A method the program implements on String itself. rustc tries the receiver
-/// by value before it borrows it, so such a method can win over the built-in one.
-fn string_self_method(facts: &Facts, method: &str) -> bool {
+/// Whether the program implements a trait method of that name that rustc
+/// would pick for this receiver in place of a built-in method of `str`.
+///
+/// Such a method takes the built-in String itself, by value or through one
+/// reference more than the receiver has. A method of a type the program
+/// declares, even one named String, a method for `str`, and a method behind
+/// an extra reference do not apply to the receiver, so rustc keeps the
+/// built-in method.
+fn string_method_competes(facts: &Facts, receiver: &Typ, method: &str) -> bool {
+    let Some(receiver_depth) = string_depth(facts, receiver) else {
+        return false;
+    };
     facts.functions.iter().any(|(target, (params, _))| {
+        let Some((arg, typ)) = params.first() else {
+            return false;
+        };
         target
             .rsplit_once("::")
             .is_some_and(|(_, name)| name == method)
-            && matches!(params.first(), Some((arg, typ))
-                if arg == "self" && crate::core_ir::rust_references::string_owner(typ))
+            && arg == "self"
+            && string_depth(facts, typ)
+                .is_some_and(|depth| depth == receiver_depth || depth == receiver_depth + 1)
     })
+}
+
+/// The number of references in front of the built-in String that a type
+/// names. None for any other type, including a type the program declares,
+/// even one named String, and for `str`.
+fn string_depth(facts: &Facts, typ: &Typ) -> Option<usize> {
+    let mut current = std::borrow::Cow::Borrowed(typ);
+    let mut depth = 0;
+    while let Typ::Named(name) = current.as_ref() {
+        let Some(reference) = crate::core_ir::rust_references::decode(name) else {
+            break;
+        };
+        current = std::borrow::Cow::Owned(reference.referent);
+        depth += 1;
+    }
+    let current = current.as_ref();
+    match current {
+        Typ::String => Some(depth),
+        Typ::Named(name) if !facts.structs.contains_key(name) => {
+            crate::core_ir::rust_references::string_owner(current).then_some(depth)
+        }
+        _ => None,
+    }
 }
 
 fn is_builtin_fn(name: &str) -> bool {
@@ -7512,6 +7546,13 @@ pub fn normalize_module_with_semantics(
         erase_rust_float_metadata(&mut normalized);
         rust_integers::normalize(&TypeChecker::new(), &mut normalized, semantics);
         TypeChecker::new().resolve_rust_callables(&mut normalized, true, semantics);
+        // The competing-method checks have run. No later step may see the
+        // mark of a trait that is out of scope.
+        crate::core_opt::map_decl_exprs_mut(&mut normalized.decls, &mut |expr| {
+            if let Expr::Ident(name) = expr {
+                crate::core_ir::strip_trait_out_of_scope(name);
+            }
+        });
         erase_rust_callable_metadata(&mut normalized);
         crate::lower_core::lower_inline_constants_with_semantics(&mut normalized.decls, semantics);
         refuse_rust_array_tuple_values(&mut normalized);

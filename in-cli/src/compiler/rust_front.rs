@@ -6598,6 +6598,28 @@ fn lower_expr_with_types_inner(
                 crate::core_ir::METHOD_PREFIX
             };
             let mut name = format!("{prefix}{}", m.method);
+            // rustc keeps the built-in text method when no trait providing a
+            // same-named method for String is in scope at this call.
+            let method = m.method.to_string();
+            if prefix == crate::core_ir::METHOD_PREFIX
+                && matches!(
+                    method.as_str(),
+                    "as_str"
+                        | "trim"
+                        | "clone"
+                        | "replace"
+                        | "contains"
+                        | "starts_with"
+                        | "ends_with"
+                        | "strip_prefix"
+                        | "strip_suffix"
+                        | "split_once"
+                        | "rsplit_once"
+                )
+                && type_aliases::string_method_out_of_scope(&method)
+            {
+                name.push_str(crate::core_ir::METHOD_TRAIT_OUT_OF_SCOPE);
+            }
             if prefix == crate::core_ir::METHOD_PREFIX
                 && let Some(root) = crate::core_opt::place_root(&args[0])
                 && local_types

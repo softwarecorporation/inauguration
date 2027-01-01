@@ -55,7 +55,34 @@ pub(crate) const METHOD_MUTABLE_PLACE: &str = "#mutable-place";
 /// Binding mutability matters to the selected receiver, not to method lookup.
 pub(crate) fn receiver_name(name: &str) -> Option<&str> {
     let method = name.strip_prefix(METHOD_PREFIX)?;
-    Some(method.strip_suffix(METHOD_MUTABLE_PLACE).unwrap_or(method))
+    let method = method.strip_suffix(METHOD_MUTABLE_PLACE).unwrap_or(method);
+    Some(
+        method
+            .strip_suffix(METHOD_TRAIT_OUT_OF_SCOPE)
+            .unwrap_or(method),
+    )
+}
+
+/// Marks a call to a built-in text method of String that is written where
+/// no trait providing a same-named method is in scope. rustc then keeps the
+/// built-in method. The Rust type checker reads the mark and removes it.
+pub(crate) const METHOD_TRAIT_OUT_OF_SCOPE: &str = "#trait-out-of-scope";
+
+/// Whether a method call carries the mark of a trait that is out of scope.
+pub(crate) fn method_trait_out_of_scope(name: &str) -> bool {
+    name.ends_with(METHOD_TRAIT_OUT_OF_SCOPE)
+        || name
+            .strip_suffix(METHOD_MUTABLE_PLACE)
+            .is_some_and(|name| name.ends_with(METHOD_TRAIT_OUT_OF_SCOPE))
+}
+
+/// Remove the mark of a trait that is out of scope from a method call's name.
+pub(crate) fn strip_trait_out_of_scope(name: &mut String) {
+    if let Some(at) = name.find(METHOD_TRAIT_OUT_OF_SCOPE) {
+        let tail = name[at + METHOD_TRAIT_OUT_OF_SCOPE.len()..].to_owned();
+        name.truncate(at);
+        name.push_str(&tail);
+    }
 }
 
 /// Legacy source helpers become private operations only after lexical resolution.

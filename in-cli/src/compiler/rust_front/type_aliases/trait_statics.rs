@@ -223,6 +223,48 @@ impl Index {
         Ok(visible)
     }
 
+    /// Whether the program implements a trait method of that name for the
+    /// built-in String and no trait providing it is in scope at this call.
+    /// rustc then keeps the built-in method there. Anything uncertain counts
+    /// as in scope, so that no refusal is widened to a valid program.
+    pub(super) fn string_method_out_of_scope(&self, frame: &Frame, method: &str) -> bool {
+        let Ok(visible) = self.visible_traits(frame) else {
+            return false;
+        };
+        let mut found = false;
+        for record in &self.implementations {
+            let Some((_, trait_path, _)) = &record.item.trait_ else {
+                continue;
+            };
+            let provides = record.item.items.iter().any(|item| {
+                matches!(item, syn::ImplItem::Fn(function)
+                    if function.sig.ident == method && function.sig.receiver().is_some())
+            });
+            if !provides
+                || !builtin_string_owner(&record.item.self_ty, &record.module, &frame.catalog)
+            {
+                continue;
+            }
+            if record.presence != Presence::Active {
+                return false;
+            }
+            found = true;
+            let declaring = Frame {
+                catalog: frame.catalog.clone(),
+                module: record.module.clone(),
+                locals: vec![],
+            }
+            .generics(&record.item.generics);
+            let Ok(Some((identity, false))) = trait_nominal(trait_path, &declaring) else {
+                return false;
+            };
+            if self.traits.contains_key(&identity) && visible.contains(&identity) {
+                return false;
+            }
+        }
+        found
+    }
+
     pub(super) fn uncontested_iterator(&self, frame: &Frame) -> bool {
         // An anonymous trait import has no path for visible_traits to query.
         if frame
@@ -911,6 +953,33 @@ fn trait_target(path: &syn::Path, frame: &Frame) -> Result<Resolved, Failure> {
             .0,
     )
 }
+/// Whether an implementation is for the built-in String, by value or through
+/// a reference. A type the program declares, even one named String, is not.
+fn builtin_string_owner(self_ty: &syn::Type, module: &[String], catalog: &Catalog) -> bool {
+    let mut ty = self_ty;
+    while let syn::Type::Reference(reference) = ty {
+        ty = &reference.elem;
+    }
+    let text = quote::ToTokens::to_token_stream(ty)
+        .to_string()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    match text.as_str() {
+        "String" => !catalog
+            .modules
+            .get(module)
+            .is_some_and(|scope| scope.bindings.contains_key("String")),
+        "std::string::String"
+        | "::std::string::String"
+        | "alloc::string::String"
+        | "::alloc::string::String"
+        | "core::string::String"
+        | "::core::string::String" => true,
+        _ => false,
+    }
+}
+
 fn trait_nominal(path: &syn::Path, frame: &Frame) -> Result<Option<(Identity, bool)>, Failure> {
     match trait_target(path, frame)? {
         Resolved::ImportedTrait(name) => {
