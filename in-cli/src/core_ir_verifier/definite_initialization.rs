@@ -232,7 +232,7 @@ impl State<'_> {
             }
             _ => {
                 if let (Some(dest), Some(typ)) = (dest, typ) {
-                    self.bind_view(dest, typ, value, inferred);
+                    self.bind_view(dest, typ, value, inferred, facts);
                 }
             }
         }
@@ -254,7 +254,14 @@ impl State<'_> {
         self.flow.loans.extend(copies);
     }
 
-    fn bind_view(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
+    fn bind_view(
+        &mut self,
+        holder: &str,
+        typ: &Typ,
+        value: &Expr,
+        inferred: bool,
+        facts: &ModuleFacts<'_>,
+    ) {
         let Typ::Named(name) = typ else { return };
         let array = array_borrow(typ);
         let direct = rust_references::decode(name);
@@ -315,11 +322,14 @@ impl State<'_> {
         {
             self.inherit_loans(holder, root, field);
         }
+        // A whole record is an owner like a vector or a string: a view of it
+        // ends when the record is reassigned or written.
         if array.is_none()
             && field.is_none()
             && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
             && !matches!(self.types.get(root), Some(Typ::Named(ty))
-            if rust_references::decode(ty).is_some_and(|r| r.mutable))
+                if facts.structs.contains_key(ty.as_str())
+                    || rust_references::decode(ty).is_some_and(|r| r.mutable))
         {
             return;
         }
