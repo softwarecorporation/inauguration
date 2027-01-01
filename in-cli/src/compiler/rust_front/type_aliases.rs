@@ -273,6 +273,14 @@ enum Binding {
     UnknownImport,
     Duplicate,
 }
+const LOWERED_MACROS: [(&str, &str); 4] = [
+    ("vec", "r#vec"),
+    ("format", "r#format"),
+    ("println", "r#println"),
+    ("eprintln", "r#eprintln"),
+];
+type MacroSet = [bool; LOWERED_MACROS.len()];
+
 #[derive(Clone, Default)]
 struct Scope {
     declaration_block: Option<usize>,
@@ -295,18 +303,22 @@ struct Scope {
     conditional: bool,
     no_implicit_prelude: bool,
     may_shadow_assert: bool,
-    may_shadow_vec: bool,
+    may_shadow_macro: MacroSet,
     unexpanded_items: bool,
     unknown_trait_items: bool,
     conversion_members: HashSet<String>,
     imports_try_from: bool,
 }
 impl Scope {
-    fn vec_unbound(&self) -> bool {
-        !self.may_shadow_vec
-            && !self.glob
-            && !self.imports.contains_key("vec")
-            && !self.imports.contains_key("r#vec")
+    fn standard_macros(&self, inherited: MacroSet) -> MacroSet {
+        std::array::from_fn(|i| {
+            let (name, raw) = LOWERED_MACROS[i];
+            inherited[i]
+                && !self.may_shadow_macro[i]
+                && !self.glob
+                && !self.imports.contains_key(name)
+                && !self.imports.contains_key(raw)
+        })
     }
 
     fn import_sources(
@@ -383,7 +395,9 @@ impl Scope {
                 _ => false,
             };
             scope.may_shadow_assert |= shadows("assert", "r#assert");
-            scope.may_shadow_vec |= shadows("vec", "r#vec");
+            for (shadow, (name, raw)) in scope.may_shadow_macro.iter_mut().zip(LOWERED_MACROS) {
+                *shadow |= shadows(name, raw);
+            }
             let named = match item {
                 syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
                     scope.unexpanded_items = true;
@@ -597,7 +611,7 @@ impl Catalog {
             modules: &mut HashMap<Vec<String>, Rc<Scope>>,
             conditional: bool,
             no_implicit_prelude: bool,
-            inherits_vec: bool,
+            inherited: MacroSet,
             mut trait_statics: Option<&mut trait_statics::Index>,
         ) {
             let mut scope = if trait_statics.is_some() {
@@ -619,14 +633,15 @@ impl Catalog {
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
             // Textual macro definitions reach child modules, imports do not.
-            let inherits_vec =
-                inherits_vec && !conditional && !no_implicit_prelude && !scope.may_shadow_vec;
+            let inherited = std::array::from_fn(|i| {
+                inherited[i] && !conditional && !no_implicit_prelude && !scope.may_shadow_macro[i]
+            });
             if let Some(index) = trait_statics.as_deref_mut() {
                 index.collect(
                     items,
                     &module,
                     conditional,
-                    inherits_vec && scope.vec_unbound(),
+                    scope.standard_macros(inherited),
                 );
             }
             modules.insert(module.clone(), Rc::new(scope));
@@ -648,11 +663,15 @@ impl Catalog {
                                 .attrs
                                 .iter()
                                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
-                        inherits_vec
-                            && !item
-                                .attrs
-                                .iter()
-                                .any(|attr| attr.path().is_ident("cfg_attr")),
+                        if item
+                            .attrs
+                            .iter()
+                            .any(|attr| attr.path().is_ident("cfg_attr"))
+                        {
+                            MacroSet::default()
+                        } else {
+                            inherited
+                        },
                         trait_statics.as_deref_mut(),
                     );
                 }
@@ -668,12 +687,12 @@ impl Catalog {
             file.attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
-            owns_crate_root
+            [owns_crate_root
                 && !file.attrs.iter().any(|attr| {
                     attr.path().is_ident("no_core")
                         || attr.path().is_ident("no_std")
                         || attr.path().is_ident("cfg_attr")
-                }),
+                }); LOWERED_MACROS.len()],
             Some(&mut trait_statics),
         );
         if file
@@ -696,7 +715,7 @@ impl Catalog {
                 &mut modules,
                 attrs_presence(&source.attrs) != Presence::Active,
                 false,
-                false,
+                MacroSet::default(),
                 None,
             );
             Some(name.to_string())

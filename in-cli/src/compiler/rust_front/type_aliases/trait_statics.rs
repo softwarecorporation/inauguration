@@ -25,7 +25,7 @@ pub(super) struct Index {
 }
 struct NestedImpl {
     incomplete: bool,
-    standard_vec: bool,
+    standard_macros: MacroSet,
 }
 impl<'ast> Visit<'ast> for NestedImpl {
     fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
@@ -33,8 +33,8 @@ impl<'ast> Visit<'ast> for NestedImpl {
         self.incomplete = true;
     }
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let outer = self.standard_vec;
-        if outer {
+        let outer = self.standard_macros;
+        if outer.contains(&true) {
             let items = block.stmts.iter().filter_map(|stmt| match stmt {
                 syn::Stmt::Item(
                     item @ (syn::Item::Macro(_)
@@ -44,10 +44,10 @@ impl<'ast> Visit<'ast> for NestedImpl {
                 ) => Some(item),
                 _ => None,
             });
-            self.standard_vec = Scope::items(items, None).vec_unbound();
+            self.standard_macros = Scope::items(items, None).standard_macros(outer);
         }
         syn::visit::visit_block(self, block);
-        self.standard_vec = outer;
+        self.standard_macros = outer;
     }
     fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {
         self.incomplete = true;
@@ -56,24 +56,34 @@ impl<'ast> Visit<'ast> for NestedImpl {
         self.incomplete = true;
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        // The front end lowers literal vec! elements directly. Do not treat
-        // arbitrary token trees (including blocks with local impls) as literals.
-        if self.standard_vec && mac.path.is_ident("vec")
-            && syn::parse::Parser::parse2(
+        if mac.path.is_ident("macro_rules") {
+            return;
+        }
+        if LOWERED_MACROS
+            .iter()
+            .zip(self.standard_macros)
+            .any(|((name, _), standard)| standard && mac.path.is_ident(*name))
+            && let Ok(items) = syn::parse::Parser::parse2(
                 syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
                 mac.tokens.clone(),
             )
-            .is_ok_and(|items| items.iter().all(|item| match item {
+        {
+            // Formatting arguments can contain blocks declaring local impls.
+            if !mac.path.is_ident("vec") {
+                for item in &items {
+                    self.visit_expr(item);
+                }
+                return;
+            }
+            if items.iter().all(|item| match item {
                 syn::Expr::Lit(_) => true,
                 syn::Expr::Unary(expr) if matches!(expr.op, syn::UnOp::Neg(_)) => matches!(expr.expr.as_ref(), syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Int(_))),
                 _ => false,
-            }))
-        {
-            return;
+            }) {
+                return;
+            }
         }
-        if !mac.path.is_ident("macro_rules") {
-            self.incomplete = true;
-        }
+        self.incomplete = true;
     }
 }
 // Derives may add applicable impls even when nested in cfg_attr. Only a
@@ -109,11 +119,11 @@ impl Index {
         items: &[syn::Item],
         module: &[String],
         conditional: bool,
-        standard_vec: bool,
+        standard_macros: MacroSet,
     ) {
         let mut nested = NestedImpl {
             incomplete: false,
-            standard_vec,
+            standard_macros,
         };
         for item in items {
             let presence = item_presence(item);

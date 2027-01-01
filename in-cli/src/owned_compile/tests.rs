@@ -2569,6 +2569,15 @@ fn rust_collect_copied_prefix_requires_standard_iter() {
         format!("fn main() -> i64 {{ {shadow} vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
         format!("{shadow} fn main() -> i64 {{ vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
         format!(
+            "trait Outer {{ fn ignored() {{ println!(\"{{}}\", {{ {numeric} 7 }}); }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "macro_rules! format {{ (0) => {{ {numeric} }}; }}
+                 trait Outer {{ fn ignored() {{ format!(0); }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
             "trait Outer {{ fn ignored() -> i64 {{ {numeric} 7 }} }}
                  fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
         ),
