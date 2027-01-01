@@ -5893,6 +5893,10 @@ fn rust_pathbuf_projections_keep_only_the_selected_loan() {
         "let h=Holder{path:&p}; let r=h.path;",
         "let h=Holder{path:&p}; let r=&**h.path;",
         "let t=(&p,1i64); let r=&**t.0;",
+        "let holder=Holder{path:&p}; let h=&holder; let r=&**h.path;",
+        "let h=Holder{path:&p}; let h2=Holder{path:h.path}; let r=&**h2.path;",
+        "let t=(Holder{path:&p},1i64); let r=&**t.0.path;",
+        "let opt=Some(Holder{path:&p}); let Some(h)=opt else{return 0;}; let r=&**h.path;",
     ] {
         check_rust_refusal(
             &format!(
@@ -5907,6 +5911,17 @@ fn rust_pathbuf_projections_keep_only_the_selected_loan() {
             false,
         );
     }
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           struct Holder<'a> { path: &'a PathBuf }
+           fn main()->i64 {
+               let mut p=PathBuf::from("dir"); let holder=Holder{path:&p}; let h=&holder;
+               let r=&**h.path; p=PathBuf::from("new");
+               if format!("{}",r.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `r`",
+        false,
+    );
     check_rust_execution_cases(&[(
         true,
         r#"use std::path::PathBuf;
@@ -5926,18 +5941,54 @@ fn rust_pathbuf_projected_loans_ignore_shadowed_owner_moves() {
             r#"use std::path::PathBuf;
                struct Holder<'a> { path: &'a PathBuf }
                fn main()->i64 {
-                   let p=PathBuf::from("dir"); let h=Holder{path:&p};
+                   let p=PathBuf::from("dir"); let h=Holder{path:&p}; let r=&**h.path;
                    {let p=PathBuf::from("b"); let moved=p;}
-                   if format!("{}",h.path.display())=="dir" {42} else {0}
+                   if format!("{}",r.display())=="dir" {42} else {0}
                }"#,
         ),
         (
             true,
             r#"use std::path::PathBuf;
                fn main()->i64 {
-                   let p=PathBuf::from("dir"); let t=(&p,1i64);
+                   let p=PathBuf::from("dir"); let t=(&p,1i64); let r=&**t.0;
                    {let p=PathBuf::from("b"); let moved=p;}
-                   if format!("{}",t.0.display())=="dir" {42} else {0}
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_pathbuf_projection_borrows_original_owner_until_last_use() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let h=Holder{path:&p}; let r=&**h.path;
+                   let text=format!("{}",r.display()); let moved=p;
+                   if text=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let q=PathBuf::from("new");
+                   let mut h=Holder{path:&p}; let r=&**h.path; h.path=&q;
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let q=PathBuf::from("other");
+                   let t=(Holder{path:&p},Holder{path:&q}); let r=&**t.0.path; let moved=q;
+                   if format!("{}",r.display())=="dir" {42} else {0}
                }"#,
         ),
     ]);
