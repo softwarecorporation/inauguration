@@ -3693,6 +3693,150 @@ fn rust_as_deref_match_borrow_ends_before_the_final_move() {
 }
 
 #[test]
+fn rust_review_map_err_path_dependency() {
+    check_free_plan(true);
+}
+
+#[test]
+fn rust_review_map_err_sibling_free_function() {
+    check_free_plan(false);
+}
+
+fn check_free_plan(dependency: bool) {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("map-err-dependency");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let library = if dependency {
+        fs::create_dir_all(root.join("planner/src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nplanner = { path = \"planner\" }\n").unwrap();
+        root.join("planner")
+    } else {
+        root.clone()
+    };
+    fs::write(
+        library.join("Cargo.toml"),
+        "[package]\nname = \"planner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        library.join("src/lib.rs"),
+        r#"pub mod api {
+        pub fn plan(out: Option<&str>) -> Result<i64, String> {
+            let Some(text) = out else { return Err(String::new()); };
+            Ok(39 + text.len() as i64)
+        }
+    }"#,
+    )
+    .unwrap();
+    let entry = root.join("src/main.rs");
+    fs::write(
+        &entry,
+        r#"enum Error { Message(String) }
+        fn execute(out: Option<String>) -> Result<i64, Error> {
+            let n = planner::api::plan(out.as_deref()).map_err(Error::Message)?;
+            Ok(n)
+        }
+        fn answer() -> i64 { match execute(Some("πx".to_string())) { Ok(n) => n, Err(_) => 0 } }
+        fn main() { assert_eq!(answer(), 42); }"#,
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        entry,
+        CompileTarget::Jit,
+        Some("answer"),
+        None,
+    ));
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{report:?}");
+}
+
+fn check_mapped_position(plan: &str, body: &str) {
+    let source = format!(
+        r#"enum Error {{ Message(String) }}
+        fn plan(fail: bool) -> Result<{plan}, String> {{
+            if fail {{ return Err("bad".to_string()); }}
+            Ok({})
+        }}
+        fn execute(fail: bool) -> Result<i64, Error> {{ {body} }}
+        fn main() -> i64 {{
+            let a = match execute(true) {{ Ok(_) => 0, Err(_) => 23 }};
+            match execute(false) {{ Ok(n) => a + n, Err(_) => 0 }}
+        }}"#,
+        if plan == "i64" { "19" } else { "(12, 7)" }
+    );
+    check_rust_execution_cases(&[(true, &source)]);
+}
+
+#[test]
+fn rust_review_map_err_statement() {
+    check_mapped_position("i64", "plan(fail).map_err(Error::Message)?; Ok(19)");
+}
+
+#[test]
+fn rust_review_map_err_existing_binding() {
+    check_mapped_position(
+        "i64",
+        "let result = plan(fail); let n = result.map_err(Error::Message)?; Ok(n)",
+    );
+}
+
+#[test]
+fn rust_review_map_err_assignment() {
+    check_mapped_position(
+        "i64",
+        "let n: i64; n = plan(fail).map_err(Error::Message)?; Ok(n)",
+    );
+}
+
+#[test]
+fn rust_review_map_err_tuple() {
+    check_mapped_position(
+        "(i64, i64)",
+        "let (a, b) = plan(fail).map_err(Error::Message)?; Ok(a + b)",
+    );
+}
+
+#[test]
+fn rust_review_map_err_nested() {
+    check_mapped_position("i64", "Ok(23 - plan(fail).map_err(Error::Message)? + 15)");
+}
+
+fn check_match_move(body: &str) {
+    let source = format!(
+        r#"enum Command {{ Build {{ out: Option<String> }} }}
+        fn plan(view: Option<&str>) -> i64 {{ let Some(s) = view else {{return 0;}}; s.len() as i64 }}
+        fn take(out: Option<String>) -> i64 {{ if out.is_some() {{39}} else {{0}} }}
+        fn finish(out: Option<String>) {{}}
+        fn execute(cmd: Command) -> i64 {{ {body} }}
+        fn main() -> i64 {{ execute(Command::Build {{ out: Some("πx".to_string()) }}) }}"#
+    );
+    check_rust_execution_cases(&[(true, &source)]);
+}
+
+#[test]
+fn rust_review_match_move_arithmetic() {
+    check_match_move(
+        "match cmd { Command::Build { out } => { let v = plan(out.as_deref()); let m = take(out); v + m } }",
+    );
+}
+
+#[test]
+fn rust_review_match_move_unit() {
+    check_match_move(
+        "let mut n = 0; match cmd { Command::Build { out } => { n = plan(out.as_deref()); finish(out) } }; 39 + n",
+    );
+}
+
+#[test]
+fn rust_review_match_move_let() {
+    check_match_move(
+        "let n = match cmd { Command::Build { out } => { let v = plan(out.as_deref()); let m = take(out); v + m } }; n",
+    );
+}
+
+#[test]
 fn rust_map_err_constructor_checks_the_linked_library_before_catching() {
     if !super::jit::host_supports_jit() {
         return;
@@ -4895,9 +5039,9 @@ fn rust_match_block_imported_result_discards_only_checked_errors() {
 }
 
 #[test]
-fn rust_wildcard_catch_refuses_untagged_record_throws() {
+fn rust_review_wildcard_catch_discards_flat_record_throws() {
     check_rust_execution_cases(&[(
-        false,
+        true,
         r#"struct Error { code: i64 }
            fn read() -> Result<i64, Error> { Err(Error { code: 7 }) }
            fn main() -> i64 { match read() { Ok(_) => 0, Err(_) => 42 } }"#,
@@ -5213,6 +5357,34 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
             r#"struct String{n:usize}fn main()->i64{let x=String{n:1};let s=format!("{x}");42}"#,
         ),
     ]);
+}
+
+#[test]
+fn rust_review_format_inner_borrow_ends_before_outer_move() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn take(s: String) -> String { s }
+        fn main() -> i64 {
+            let x = String::from("xx");
+            let t = String::from("tt");
+            let text = format!("{}{}{}", x, format!("{}", t), take(t));
+            if text == "xxtttt" { 42 } else { 0 }
+        }"#,
+    )]);
+}
+
+#[test]
+fn rust_review_format_outer_borrow_survives_inner_move() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"fn take(s: String) -> String { s }
+        fn main() -> i64 {
+            let s = String::from("xx");
+            let t = String::from("tt");
+            let text = format!("{}{}", s, format!("{}{}", t, take(s)));
+            if text == "xxttxx" { 42 } else { 0 }
+        }"#,
+    )]);
 }
 
 #[test]
