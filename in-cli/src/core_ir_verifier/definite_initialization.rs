@@ -1091,6 +1091,13 @@ fn statement(
                     .moved_fields
                     .retain(|moved| !moved.starts_with(&path));
             }
+            // Assigning a consuming value moves it out of its source.
+            if state.moving_calls.is_some()
+                && let Some(typ) = expr_type(base, context.facts, &state.types)
+                && consumes_value(&typ, context.facts)
+            {
+                state.transfer(None, Some(&typ), value, false, context.facts);
+            }
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field.or(Some(name)), true);
             }
@@ -1108,6 +1115,13 @@ fn statement(
                 )? {
                     return Ok(false);
                 }
+            }
+            // Assigning a consuming value moves it out of its source.
+            if state.moving_calls.is_some()
+                && let Some(typ) = expr_type(base, context.facts, &state.types)
+                && consumes_value(&typ, context.facts)
+            {
+                state.transfer(None, Some(&typ), value, false, context.facts);
             }
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field, true);
