@@ -96,6 +96,14 @@ pub(super) fn extract_r_lang(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
 }
 
 fn r_function_decl<'a>(src: &[u8], name: String, func_node: Node<'a>) -> Option<Decl> {
+    if !func_node.has_error()
+        && let Some(args) = func_node.child_by_field_name("parameters")
+        && let Some(block) = func_node.child_by_field_name("body")
+        && block.kind() == "braced_expression"
+        && let Some(decl) = super::julia::integer_bindings(src, &name, args, block)
+    {
+        return Some(decl);
+    }
     let params = r_params(src, func_node);
     let body = func_node
         .child_by_field_name("body")
@@ -153,6 +161,24 @@ fn r_params<'a>(src: &[u8], func_node: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn r_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if let Some(stmts) =
+        super::extract::updated_return(src, body, crate::parser_registry::ParserId::R)
+    {
+        return stmts;
+    }
+    // R parses return(value) as a call, not a return_statement.
+    if !body.has_error()
+        && body.named_child_count() == 1
+        && let Some(call) = first_named(body, "call")
+        && call
+            .child_by_field_name("function")
+            .is_some_and(|f| node_txt(src, f) == "return")
+        && let Some(args) = call.child_by_field_name("arguments")
+        && args.named_child_count() == 1
+        && let Some(stmt) = super::extract::integer_return(src, args)
+    {
+        return vec![stmt];
+    }
     let stmts = ast_body(src, body, RAST);
     if stmts.is_empty() {
         simple_bounded_body(node_txt(src, body), "<-").unwrap_or_default()

@@ -261,7 +261,7 @@ fn extract_js(src: &[u8], root: Node<'_>, strict: bool) -> Result<Vec<Decl>, Str
         }
     }
 
-    rewrite_constructor_calls(&mut decls);
+    rewrite_constructor_calls(&mut decls, &HashMap::new());
     Ok(decls)
 }
 
@@ -1043,13 +1043,27 @@ fn rewrite_this_receiver_in_expr(expr: &mut Expr) {
     }
 }
 
-pub(super) fn rewrite_constructor_calls(decls: &mut [Decl]) {
-    let class_fields: HashMap<String, Vec<String>> = decls
+type ClassFields = HashMap<String, Vec<(String, Expr)>>;
+
+pub(super) fn rewrite_constructor_calls(
+    decls: &mut [Decl],
+    defaults: &HashMap<(String, String), Expr>,
+) {
+    let class_fields: ClassFields = decls
         .iter()
         .filter_map(|decl| match decl {
             Decl::Class { name, fields, .. } => Some((
                 name.clone(),
-                fields.iter().map(|(field, _)| field.clone()).collect(),
+                fields
+                    .iter()
+                    .map(|(field, _)| {
+                        let value = defaults
+                            .get(&(name.clone(), field.clone()))
+                            .cloned()
+                            .unwrap_or(Expr::IntLit(0));
+                        (field.clone(), value)
+                    })
+                    .collect(),
             )),
             _ => None,
         })
@@ -1062,7 +1076,7 @@ pub(super) fn rewrite_constructor_calls(decls: &mut [Decl]) {
     }
 }
 
-fn rewrite_constructor_calls_in_decl(decl: &mut Decl, class_fields: &HashMap<String, Vec<String>>) {
+fn rewrite_constructor_calls_in_decl(decl: &mut Decl, class_fields: &ClassFields) {
     match decl {
         Decl::Function { body, .. } => rewrite_constructor_calls_in_body(body, class_fields),
         Decl::Class { methods, .. } => {
@@ -1074,16 +1088,13 @@ fn rewrite_constructor_calls_in_decl(decl: &mut Decl, class_fields: &HashMap<Str
     }
 }
 
-fn rewrite_constructor_calls_in_body(
-    body: &mut [Stmt],
-    class_fields: &HashMap<String, Vec<String>>,
-) {
+fn rewrite_constructor_calls_in_body(body: &mut [Stmt], class_fields: &ClassFields) {
     for stmt in body {
         rewrite_constructor_calls_in_stmt(stmt, class_fields);
     }
 }
 
-fn rewrite_constructor_calls_in_stmt(stmt: &mut Stmt, class_fields: &HashMap<String, Vec<String>>) {
+fn rewrite_constructor_calls_in_stmt(stmt: &mut Stmt, class_fields: &ClassFields) {
     match stmt {
         Stmt::Declare(..) => {}
         Stmt::Let(_, _, expr)
@@ -1134,7 +1145,7 @@ fn rewrite_constructor_calls_in_stmt(stmt: &mut Stmt, class_fields: &HashMap<Str
     }
 }
 
-fn rewrite_constructor_calls_in_expr(expr: &mut Expr, class_fields: &HashMap<String, Vec<String>>) {
+fn rewrite_constructor_calls_in_expr(expr: &mut Expr, class_fields: &ClassFields) {
     match expr {
         Expr::MatchValue { scrutinee, arms } => {
             rewrite_constructor_calls_in_expr(scrutinee, class_fields);
@@ -1172,11 +1183,8 @@ fn rewrite_constructor_calls_in_expr(expr: &mut Expr, class_fields: &HashMap<Str
                 let rendered = fields
                     .iter()
                     .enumerate()
-                    .map(|(idx, field)| {
-                        (
-                            field.clone(),
-                            args.get(idx).cloned().unwrap_or(Expr::IntLit(0)),
-                        )
+                    .map(|(idx, (field, default))| {
+                        (field.clone(), args.get(idx).unwrap_or(default).clone())
                     })
                     .collect();
                 *expr = Expr::StructInit {
@@ -1578,7 +1586,7 @@ fn unsupported_node(src: &[u8], node: Node<'_>) -> Option<String> {
 
 /// The type of the first `return`, with the parameters in scope. Parameters the
 /// body has not tied to a string stay `Any` for the language's type pass.
-fn js_return_type(body: &[Stmt], params: &[(String, Typ)]) -> Typ {
+pub(super) fn js_return_type(body: &[Stmt], params: &[(String, Typ)]) -> Typ {
     let Some(expr) = find_return_expr(body) else {
         return Typ::Void;
     };

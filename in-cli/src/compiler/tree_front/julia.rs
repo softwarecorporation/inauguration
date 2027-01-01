@@ -2,7 +2,7 @@ use super::extract::{
     AstShape, ast_body, ast_expr, collect_kinds, decl_fn, extract_fn_nodes, first_named,
     infer_expr_type, last_named, named_descendant, node_txt, normalize_entry, simple_bounded_body,
 };
-use crate::core_ir::{Decl, Stmt, Typ, Visibility};
+use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
 const JULIAAST: AstShape = AstShape {
@@ -157,13 +157,22 @@ fn julia_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     })?;
     let name = normalize_entry(node_txt(src, id).trim());
 
+    if let Some(call) = first_named(sig, "call_expression")
+        && call.named_child(0) == Some(id)
+        && let Some(args) = first_named(call, "argument_list")
+        && let Some(decl) = integer_bindings(src, &name, args, n)
+    {
+        return Some(decl);
+    }
     let params = julia_params(src, &sig);
 
-    let body = n
-        .child_by_field_name("body")
-        .or_else(|| first_named(n, "block"))
-        .or_else(|| last_named(n).filter(|child| child.kind() != "signature"))
-        .map(|b| julia_body(src, b))
+    let body = super::extract::updated_return(src, n, crate::parser_registry::ParserId::Julia)
+        .or_else(|| {
+            n.child_by_field_name("body")
+                .or_else(|| first_named(n, "block"))
+                .or_else(|| last_named(n).filter(|child| child.kind() != "signature"))
+                .map(|b| julia_body(src, b))
+        })
         .unwrap_or_default();
     let ret = infer_julia_ret(&body);
 
@@ -171,6 +180,116 @@ fn julia_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
         name,
         params,
         ret,
+        body,
+        type_params: vec![],
+    })
+}
+
+// Julia and R both have untyped parameters and flat statement lists. Only
+// specialize complete, straight-line integer bodies with an explicit return.
+pub(super) fn integer_bindings(
+    src: &[u8],
+    name: &str,
+    args: Node<'_>,
+    block: Node<'_>,
+) -> Option<Decl> {
+    fn value(src: &[u8], node: Node<'_>) -> Option<Expr> {
+        match node.kind() {
+            "identifier" => Some(Expr::Ident(node_txt(src, node).into())),
+            "argument" if node.child_by_field_name("name").is_none() => {
+                value(src, node.child_by_field_name("value")?)
+            }
+            "integer_literal" | "float" => Some(Expr::IntLit(
+                node_txt(src, node).parse::<i32>().ok()?.into(),
+            )),
+            "binary_expression" | "binary_operator" => {
+                let op = node_txt(src, node.child(1)?);
+                if node.child_count() != 3 || !matches!(op, "+" | "-" | "*") {
+                    return None;
+                }
+                Some(Expr::Binary {
+                    op: op.into(),
+                    lhs: Box::new(value(src, node.child(0)?)?),
+                    rhs: Box::new(value(src, node.child(2)?)?),
+                })
+            }
+            "call_expression" | "call" if node.named_child_count() == 2 => {
+                let callee = node.named_child(0).filter(|id| id.kind() == "identifier")?;
+                let args = node.named_child(1)?;
+                if node_txt(src, args).contains(';') || node_txt(src, callee) == "return" {
+                    return None;
+                }
+                Some(Expr::Call {
+                    callee: Box::new(value(src, callee)?),
+                    args: args
+                        .named_children(&mut args.walk())
+                        .map(|arg| value(src, arg))
+                        .collect::<Option<_>>()?,
+                })
+            }
+            _ => None,
+        }
+    }
+    if block.has_error() || args.has_error() || node_txt(src, args).contains(';') {
+        return None;
+    }
+    let mut locals = std::collections::HashSet::from(["return"]);
+    let mut params = Vec::new();
+    for arg in args.named_children(&mut args.walk()) {
+        let id = if arg.kind() == "parameter" && arg.named_child_count() == 1 {
+            arg.named_child(0)?
+        } else {
+            arg
+        };
+        if id.kind() != "identifier" || !locals.insert(node_txt(src, id)) {
+            return None;
+        }
+        params.push((node_txt(src, id).into(), Typ::Int));
+    }
+    let mut body = Vec::new();
+    let mut stmt = block.named_child(0)?;
+    if stmt.kind() == "signature" {
+        stmt = stmt.next_named_sibling()?;
+    }
+    while let Some(next) = stmt.next_named_sibling() {
+        let lhs = stmt.child(0)?;
+        if !matches!(
+            (stmt.kind(), node_txt(src, stmt.child(1)?)),
+            ("assignment", "=") | ("binary_operator", "<-")
+        ) || lhs.kind() != "identifier"
+            || stmt.child_count() != 3
+        {
+            return None;
+        }
+        if !locals.insert(node_txt(src, lhs)) {
+            return None;
+        }
+        body.push(Stmt::Let(
+            node_txt(src, lhs).into(),
+            Some(Typ::Int),
+            value(src, stmt.child(2)?)?,
+        ));
+        stmt = next;
+    }
+    let result = match stmt.kind() {
+        "return_statement" if stmt.named_child_count() == 1 => value(src, stmt.named_child(0)?)?,
+        "call" if node_txt(src, stmt.child_by_field_name("function")?) == "return" => {
+            let args = stmt.child_by_field_name("arguments")?;
+            if args.named_child_count() != 1 {
+                return None;
+            }
+            value(src, args.named_child(0)?)?
+        }
+        _ => return None,
+    };
+    if params.is_empty() && body.is_empty() && !matches!(result, Expr::Call { .. }) {
+        return None; // Keep closed arithmetic on the checked constant path.
+    }
+    body.push(Stmt::Return(Some(result)));
+    Some(Decl::Function {
+        name: name.into(),
+        params,
+        ret: Typ::Int,
         body,
         type_params: vec![],
     })
@@ -228,6 +347,18 @@ fn julia_params<'a>(src: &[u8], sig: &Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn julia_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if body.kind() == "return_statement"
+        && !body.has_error()
+        && body.named_child_count() == 1
+        && body
+            .prev_named_sibling()
+            .is_some_and(|prev| prev.kind() == "signature")
+        && let Some(stmt) = body
+            .named_child(0)
+            .and_then(|v| super::extract::integer_return(src, v))
+    {
+        return vec![stmt];
+    }
     // ponytail: try expression first (covers call_expression, juxtaposition_expression, etc.)
     if let Some(expr) = ast_expr(src, body, JULIAAST) {
         return vec![Stmt::Expr(expr)];

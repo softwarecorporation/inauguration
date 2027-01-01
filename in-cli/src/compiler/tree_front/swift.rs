@@ -67,7 +67,18 @@ pub(super) fn extract_swift(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, Str
             .unwrap_or(Typ::Void);
         let body = n
             .child_by_field_name("body")
-            .map(|b| swift_body(src, b))
+            .map(|b| {
+                if first_named(n, "user_type").is_some_and(|t| node_txt(src, t) == "Int")
+                    && let Some(stmts) = super::extract::updated_return(
+                        src,
+                        b,
+                        crate::parser_registry::ParserId::Swift,
+                    )
+                {
+                    return stmts;
+                }
+                swift_body(src, b)
+            })
             .unwrap_or_default();
         Some(Decl::Function {
             name,
