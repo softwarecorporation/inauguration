@@ -200,7 +200,10 @@ pub(crate) fn lower_string_adapter(
     else {
         return Ok(false);
     };
-    if *ret != Typ::String || params.iter().any(|(_, ty)| *ty != Typ::String) {
+    if !matches!(runtime.returns.as_str(), "string" | "String")
+        || *ret != Typ::String
+        || params.iter().any(|(_, ty)| *ty != Typ::String)
+    {
         return Ok(false);
     }
     let mut statements = Vec::with_capacity(params.len() + 3);

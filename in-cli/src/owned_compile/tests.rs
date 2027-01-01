@@ -14614,6 +14614,7 @@ fn installed_string_adapter_rejects_only_unsupported_calls() {
             {"symbol":"demo_count","params":["string"],"returns":"int","invoke":{"program":"echo","args":["7"]}},
             {"symbol":"demo_ready","returns":"bool","invoke":{"program":"echo","args":["true"]}},
             {"symbol":"demo_missing","returns":"int","invoke":{"program":"echo","args":["3"]}},
+            {"symbol":"env-temp-dir","returns":"float","invoke":{"program":"echo","args":["1.5"]}},
             {"symbol":"demo_name","returns":"string","invoke":{"program":"echo","args":["-n","demo"]}}
         ]}"#,
     )
@@ -14635,6 +14636,21 @@ fn installed_string_adapter_rejects_only_unsupported_calls() {
         serde_json::to_vec(&metadata).unwrap(),
     )
     .unwrap();
+    let manifest = crate::package_manifest::load_package_manifest(&root).unwrap();
+    let decls = crate::package_extern::package_import_decls_for_semantic_import(
+        "npm:demo",
+        &root,
+        &manifest,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        !decls
+            .iter()
+            .any(|decl| matches!(decl, Decl::Function { name, .. } if name == "env-temp-dir")),
+        "float adapter inherited the standard library signature"
+    );
     let compile = |ret: &str, call: &str| {
         let source = root.join("main.in");
         fs::write(
