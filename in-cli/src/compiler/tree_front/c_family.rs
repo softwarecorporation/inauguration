@@ -21,7 +21,7 @@ pub(crate) fn parse_c_header(
             .any(|child| child.kind().starts_with("preproc_") || has_nested_directive(child))
     }
 
-    super::extract::parse_lang(tree_sitter_c::LANGUAGE.into(), source, |src, root| {
+    super::extract::parse_module(tree_sitter_c::LANGUAGE.into(), source, |src, root| {
         if root.has_error() {
             return Err("invalid C header syntax".into());
         }
@@ -157,6 +157,14 @@ pub(crate) fn parse_c_header(
         }
         Ok(decls)
     })
+}
+
+#[test]
+fn c_header_accepts_types_without_relaxing_source_parsing() {
+    let source = "typedef struct Surface Surface;";
+    assert!(parse_c_header(source, false).unwrap().decls.is_empty());
+    assert!(parse_c_header("typedef struct Surface {", false).is_err());
+    assert!(super::extract::parse_lang(tree_sitter_c::LANGUAGE.into(), source, extract_c).is_err());
 }
 
 #[test]

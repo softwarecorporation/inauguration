@@ -409,11 +409,9 @@ pub struct LoweredModule {
     /// External symbol names referenced by the code (for native linking).
     /// Each entry is (instruction_offset, symbol_name).
     pub external_refs: Vec<(u32, String)>,
-    /// Calls from one function of the module to another, as the instruction
-    /// offset and the name of the function called. The code holds each call
-    /// as a distance already. An object also keeps it as a relocation, so
-    /// that a linker which moves or removes code keeps the call on its
-    /// function.
+    /// Calls and function addresses within the module, as instruction offset
+    /// and function name. Lowering patches both distances. The object writer
+    /// can relocate direct calls but must preserve the distance for addresses.
     pub internal_refs: Vec<(u32, String)>,
     /// Code the lowerer could not compile. Each entry corresponds to a trap
     /// body in `code`, so an empty list means nothing was substituted.

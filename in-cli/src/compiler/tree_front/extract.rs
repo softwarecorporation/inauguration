@@ -593,6 +593,21 @@ pub(super) fn parse_lang(
     src: &str,
     extract: impl FnOnce(&[u8], Node<'_>) -> Result<Vec<Decl>, String>,
 ) -> Result<UnifiedModule, String> {
+    let module = parse_module(lang, src, extract)?;
+    if module.decls.is_empty() {
+        return Err(
+            "parsed successfully but extracted zero functions — file may contain only types/data"
+                .into(),
+        );
+    }
+    Ok(module)
+}
+
+pub(super) fn parse_module(
+    lang: Language,
+    src: &str,
+    extract: impl FnOnce(&[u8], Node<'_>) -> Result<Vec<Decl>, String>,
+) -> Result<UnifiedModule, String> {
     let mut parser = Parser::new();
     parser
         .set_language(&lang)
@@ -608,14 +623,7 @@ pub(super) fn parse_lang(
             "Tree-sitter parse tree contains syntax errors (zero functions extracted)".into(),
         );
     }
-    let decls = dedup_fns(extracted);
-    if decls.is_empty() {
-        return Err(
-            "parsed successfully but extracted zero functions — file may contain only types/data"
-                .into(),
-        );
-    }
-    Ok(UnifiedModule::new(decls))
+    Ok(UnifiedModule::new(dedup_fns(extracted)))
 }
 
 pub fn parse_zig_artifact(path: &Path) -> Result<CompileArtifact, String> {

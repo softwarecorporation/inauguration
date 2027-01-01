@@ -54,8 +54,7 @@ pub struct MachOImage {
     pub exports: Vec<ExportSymbol>,
     /// External symbol references: (instruction_offset_in_code, symbol_name)
     pub external_refs: Vec<(u32, String)>,
-    /// Calls to functions of the same image: (instruction_offset_in_code,
-    /// function name).
+    /// Calls and addresses within the image: (instruction offset, function name).
     pub internal_refs: Vec<(u32, String)>,
 }
 
@@ -558,7 +557,7 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
 
     // Each call to a public function of the object is a relocation to that function,
     // with no distance of its own. A linker then keeps the call on its function
-    // when it moves or removes code. Private calls keep their patched distances.
+    // when it moves or removes code. Private calls and ADR keep their patched distances.
     let mut code = code.clone();
     let internal: Vec<(u32, u32)> = image
         .internal_refs
@@ -567,14 +566,16 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
             let index = exports_sorted
                 .iter()
                 .position(|export| &export.name == name)?;
-            let insn =
-                u32::from_le_bytes(code[*site as usize..*site as usize + 4].try_into().ok()?);
-            code[*site as usize..*site as usize + 4]
-                .copy_from_slice(&(insn & 0xfc00_0000).to_le_bytes());
+            let bytes: &mut [u8; 4] = code[*site as usize..].first_chunk_mut()?;
+            let call = super::aarch64::bl(0);
+            if u32::from_le_bytes(*bytes) & 0xfc00_0000 != call {
+                return None;
+            }
+            *bytes = call.to_le_bytes();
             Some((*site, index as u32))
         })
         .collect();
-    let has_private_calls = internal.len() != image.internal_refs.len();
+    let has_fixed_offsets = internal.len() != image.internal_refs.len();
     let mut reloc_data: Vec<(u32, u32)> = image
         .external_refs
         .iter()
@@ -594,12 +595,12 @@ fn relocatable_object(image: &MachOImage, target: AppleTarget) -> Vec<u8> {
 
     // Mach-O 64 header: magic + cputype + cpusubtype + filetype + ncmds + sizeofcmds + flags + reserved = 32 bytes
     out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
-    // Intel internal calls, SysV entry thunks and private ARM64 calls already have relative displacements.
+    // Intel calls, SysV entry thunks, private ARM64 calls and ADR use fixed displacements.
     // Keep the whole section together instead of allowing dead stripping by symbol.
     let (cpu, subtype, flags) = if target.is_intel() {
         (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL, 0u32)
     } else {
-        let flags = if has_private_calls { 0 } else { 0x2000 }; // MH_SUBSECTIONS_VIA_SYMBOLS
+        let flags = if has_fixed_offsets { 0 } else { 0x2000 }; // MH_SUBSECTIONS_VIA_SYMBOLS
         (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, flags)
     };
     out.extend_from_slice(&cpu.to_le_bytes());
@@ -800,6 +801,26 @@ mod tests {
             &object[object.len() - 8..object.len() - 4],
             &0u32.to_le_bytes()
         );
+
+        // Taking that same function's address requires its original distance.
+        let mut mixed = image;
+        let address = crate::native_emit::aarch64::adr(9, -4).to_le_bytes();
+        mixed.code[4..8].copy_from_slice(&address);
+        mixed.internal_refs.push((4, "callee".into()));
+        for target in [
+            AppleTarget::MacOS,
+            AppleTarget::Ios,
+            AppleTarget::IosSimulator,
+            AppleTarget::MacCatalyst,
+        ] {
+            let bytes = relocatable_object(&mixed, target);
+            let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+            assert_eq!(flags & 0x2000, 0, "the linker must keep the section intact");
+            let text = 32 + u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+            assert_eq!(&bytes[text + 4..text + 8], &address);
+            assert_eq!(bytes.len(), object.len());
+            assert_eq!(&bytes[bytes.len() - 8..], &object[object.len() - 8..]);
+        }
     }
 
     #[test]
