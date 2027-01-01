@@ -155,6 +155,20 @@ pub(crate) fn resolve_module_dependencies_with_bindings(
     crate::lower_core::desugar_module(&mut validation);
     if let Some(entry) = entry {
         validation = super::native::native_entry_module(&validation, entry);
+        // Import only the functions selected for validation. Otherwise the caller's
+        // verifier sees unrelated Rust bodies that dependency resolution skipped.
+        let reachable: std::collections::HashSet<_> = validation
+            .decls
+            .iter()
+            .filter_map(|decl| match decl {
+                Decl::Function { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        normalized.decls.retain(|decl| match decl {
+            Decl::Function { name, .. } => reachable.contains(name.as_str()),
+            _ => true,
+        });
     }
     for decl in &mut validation.decls {
         match decl {
@@ -646,6 +660,27 @@ pub(super) fn rust_entry_can_execute_for_target(
                         )
                         .is_ok()))
     };
+    let parameter_words = |typ: &Typ| {
+        // Only callers keep the borrowed slice alive. Do not extend this
+        // parameter ABI to aggregate returns or x86 pointer staging.
+        if target == ExecutionAbiTarget::Aarch64
+            && let Typ::Named(name) = typ.canonical()
+            && matches!(
+                crate::core_ir::rust_options::payload(&name).map(|t| t.canonical()),
+                Some(Typ::Array(_))
+            )
+        {
+            return crate::native_emit::struct_layout::arm_fields(&return_structs, &name)
+                .ok()
+                .map(|fields| fields.len());
+        }
+        layout_words(
+            typ,
+            &structs,
+            &mut std::collections::HashSet::new(),
+            &mut std::collections::HashSet::new(),
+        )
+    };
     let supported_return = |ret: &Typ| {
         if internal_type(ret) {
             return true;
@@ -696,14 +731,7 @@ pub(super) fn rust_entry_can_execute_for_target(
             // vectors of records still require their own element-transfer ABI.
             if params.iter().any(|(_, typ)| {
                 !internal_parameter(typ)
-                    && (!matches!(typ.canonical(), Typ::Named(_))
-                        || layout_words(
-                            typ,
-                            &structs,
-                            &mut std::collections::HashSet::new(),
-                            &mut std::collections::HashSet::new(),
-                        )
-                        .is_none())
+                    && (!matches!(typ.canonical(), Typ::Named(_)) || parameter_words(typ).is_none())
             }) {
                 return false;
             }
@@ -741,12 +769,7 @@ pub(super) fn rust_entry_can_execute_for_target(
                         if matches!(typ.canonical(), Typ::Array(_)) {
                             return (total != 7).then(|| total.checked_add(2)).flatten();
                         }
-                        let layout = layout_words(
-                            typ,
-                            &structs,
-                            &mut std::collections::HashSet::new(),
-                            &mut std::collections::HashSet::new(),
-                        )?;
+                        let layout = parameter_words(typ)?;
                         let words = if (name == "self" && matches!(typ.canonical(), Typ::Named(_)))
                             || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
                         {

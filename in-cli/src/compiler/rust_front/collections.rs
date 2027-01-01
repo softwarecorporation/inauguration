@@ -1,9 +1,85 @@
 //! Source collection types and concrete storage for ordered maps and stored Results.
 use super::*;
 use crate::core_ir::rust_references as references;
+use type_aliases::CollectionUse;
 
 const MAP: &str = "#rust-btree-map:";
 const RESULT: &str = "#rust-stored-result:";
+
+pub(super) fn copied_prefix(
+    call: &syn::ExprMethodCall,
+    locals: &mut HashMap<String, String>,
+) -> Option<Expr> {
+    let arguments = call.turbofish.as_ref()?;
+    let syn::GenericArgument::Type(syn::Type::Path(vector)) = arguments.args.first()? else {
+        return None;
+    };
+    let mut owner = vector.path.clone();
+    let segment = owner.segments.last_mut()?;
+    let syn::PathArguments::AngleBracketed(items) = &segment.arguments else {
+        return None;
+    };
+    if !call.args.is_empty()
+        || arguments.args.len() != 1
+        || vector.qself.is_some()
+        || items.args.len() != 1
+        || !matches!(
+            items.args.first(),
+            Some(syn::GenericArgument::Type(syn::Type::Infer(_)))
+        )
+    {
+        return None;
+    }
+    segment.arguments = syn::PathArguments::None;
+    let mut source = call.receiver.as_ref();
+    let mut limit = None;
+    for method in ["copied", "take", "iter"] {
+        let syn::Expr::MethodCall(step) = unparenthesized(source) else {
+            return None;
+        };
+        if step.method != method
+            || step.turbofish.is_some()
+            || !step.attrs.is_empty()
+            || step.args.len() != usize::from(method == "take")
+        {
+            return None;
+        }
+        if method == "take" {
+            let count = unparenthesized(&step.args[0]);
+            if !matches!(count, syn::Expr::Lit(_) | syn::Expr::Path(_)) {
+                return None;
+            }
+            limit = fixed_array_length(count).ok()?;
+        }
+        source = step.receiver.as_ref();
+    }
+    // Clamping reads the length twice. Only repeat a local place, never a call.
+    let syn::Expr::Path(place) = unparenthesized(source) else {
+        return None;
+    };
+    if place.qself.is_some()
+        || !place.attrs.is_empty()
+        || !locals.contains_key(&format!("{LENGTH_LOCAL}{}", place.path.get_ident()?))
+        || owner
+            .segments
+            .iter()
+            .any(|part| !matches!(part.arguments, syn::PathArguments::None))
+        || !type_aliases::standard_collection(&owner, CollectionUse::CopiedPrefix)
+    {
+        return None;
+    }
+    let limit = limit?;
+    let slice: syn::Expr =
+        syn::parse_quote!(#place[..if #place.len() < #limit { #place.len() } else { #limit }]);
+    Some(Expr::Call {
+        callee: Box::new(Expr::Ident(COPIED_PREFIX.into())),
+        args: vec![lower_expr_in_position(
+            &slice,
+            locals,
+            ExprPosition::SharedPlace,
+        )],
+    })
+}
 
 /// Preserve the source pair before nominal lowering turns `HashMap<_, _>`
 /// into an opaque name. No call-site destination participates in this proof.
@@ -115,7 +191,7 @@ pub(super) fn infer_cloned_pair_maps(function: &mut syn::ItemFn) -> bool {
                     .segments
                     .iter()
                     .any(|part| !matches!(part.arguments, syn::PathArguments::None))
-                || !type_aliases::standard_pair_map(&owner)
+                || !type_aliases::standard_collection(&owner, CollectionUse::ClonedPairMap)
                 || !pair.elems.iter().all(|field| {
                     match type_aliases::source_signature_type(field) {
                         Ok(Typ::Bool) => true,
@@ -195,6 +271,11 @@ pub(super) fn storage(source: &Typ) -> Option<Typ> {
                         }
                         ("#rust-source-signature:slice", [_, item]) => {
                             return Some(Typ::Array(Box::new(storage(item)?)));
+                        }
+                        ("#rust-source-signature:std:vec:Vec", [_, item]) => {
+                            let element =
+                                type_aliases::owned_vector_scalar((*item).clone()).ok()?;
+                            return Some(Typ::Vector(Box::new(element)));
                         }
                         ("#rust-source-signature:std:option:Option", [_, value]) => {
                             return Some(crate::core_ir::rust_options::typ(storage(value)?));

@@ -93,6 +93,89 @@ pub(super) fn consuming_result(typ: &Typ) -> bool {
     }
 }
 
+// At an Option<&str> argument, Some(s.as_str()) has the same coercion as
+// Some(&s). Keep the ordinary borrow marker so a moved owner stays invalid.
+pub(super) fn borrow_string_arguments(
+    target: &str,
+    args: &mut [Expr],
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) {
+    use crate::compiler::rust_front::{source_owned_string, source_result};
+    let arity = args.len();
+    for index in 0..arity {
+        let (prior, rest) = args.split_at_mut(index);
+        let (arg, later) = rest.split_first_mut().unwrap();
+        let Expr::Call {
+            callee,
+            args: payload,
+        } = arg
+        else {
+            continue;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(name) if name == rust_options::SOME) {
+            continue;
+        }
+        let [
+            Expr::Call {
+                callee,
+                args: receiver,
+            },
+        ] = payload.as_slice()
+        else {
+            continue;
+        };
+        let [Expr::Ident(owner)] = receiver.as_slice() else {
+            continue;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(name) if receiver_name(name) == Some("as_str"))
+            || env.get(owner) != Some(&Typ::String)
+            || env.contains_key(target)
+        {
+            continue;
+        }
+        let Some(signature) = facts.callable_signatures.get(target) else {
+            continue;
+        };
+        let Some((params, _)) = facts.function_signature(target) else {
+            continue;
+        };
+        if !signature.ordinary_rust_form()
+            || !facts
+                .generic_parameters
+                .get(target)
+                .is_some_and(Vec::is_empty)
+            || params.len() != arity
+            || signature.parameters.len() != arity
+            || !rust_options::accepts_view(&signature.parameters[index], &params[index].1)
+            || !rust_options::text_option(&params[index].1)
+        {
+            continue;
+        }
+        // A non-generic record and an owned String error cannot carry the view.
+        if !consuming_result(&signature.result)
+            && !matches!(source_result(&signature.result), Some((Typ::Named(ok), error))
+                if crate::core_ir::source_types::nominal_identity(&ok).is_some()
+                    && source_owned_string(&error))
+        {
+            continue;
+        }
+        let mut other_uses = HashSet::new();
+        for arg in prior.iter().chain(later.iter()) {
+            crate::core_bindings::reserve_expr(arg, &mut other_uses);
+        }
+        if !other_uses.contains(owner) {
+            payload[0] = Expr::Unary {
+                op: rust_references::SHARED_VALUE.into(),
+                expr: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident(BORROW.into())),
+                    args: vec![Expr::Ident(owner.clone())],
+                }),
+            };
+        }
+    }
+}
+
 // Only authorize the exact chain leading into a proven consumer. Type
 // resolution still owns the receiver, fallback type and normal method lookup.
 fn permit(
@@ -332,6 +415,14 @@ fn method_target<'a>(
     Some(target)
 }
 
+fn method_args<'a>(expr: &'a mut Expr, method: &str) -> Option<&'a mut [Expr]> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    matches!(callee.as_ref(), Expr::Ident(name) if receiver_name(name) == Some(method))
+        .then_some(args.as_mut_slice())
+}
+
 fn prepare_body(
     body: &mut [Stmt],
     params: &[(String, Typ)],
@@ -364,9 +455,13 @@ fn prepare_body(
     }
     let mut env: HashMap<_, _> = params.iter().cloned().collect();
     let mut matched = Vec::new();
+    let mut trim_reads = HashMap::<String, usize>::new();
     let checker = TypeChecker::new();
     for stmt in body.iter_mut() {
         if let Stmt::Let(name, typ, value) = stmt {
+            if typ.is_none() && method_args(value, "trim").is_some() {
+                trim_reads.insert(name.clone(), 0);
+            }
             if let Some(typ) = typ
                 .clone()
                 .or_else(|| checker.expr_type(value, facts, &env))
@@ -408,6 +503,13 @@ fn prepare_body(
                 let Expr::Ident(name) = callee.as_mut() else {
                     return;
                 };
+                if matches!(receiver_name(name), Some("is_empty" | "to_string"))
+                    && !name.ends_with(METHOD_MUTABLE_PLACE)
+                    && let [Expr::Ident(local)] = args.as_slice()
+                    && let Some(count) = trim_reads.get_mut(local)
+                {
+                    *count += 1;
+                }
                 if let Some(uses) = unmatched.get_mut(spelling(name)) {
                     // Move a resolved method use from its provisional spelling
                     // to its actual owner. An unrelated method can consume self.
@@ -521,6 +623,25 @@ fn prepare_body(
         }
     }
     for stmt in body {
+        // trim reborrows its input. A shared parameter outlives the local;
+        // every read must consume the view without forwarding it.
+        if let Stmt::Let(local, None, value) = stmt
+            && let Some(&count) = trim_reads.get(local)
+            && count > 0
+            && reads.get(local).is_some_and(|&(total, _)| total == count)
+            && !assigned.contains(local)
+            && let Some([chain]) = method_args(value, "trim")
+            && let Some([view, fallback]) = method_args(chain, "unwrap_or")
+            && string_literal(fallback)
+            && let Some([receiver]) = method_args(view, "as_deref")
+            && matches!(receiver, Expr::Ident(_) | Expr::Field { .. })
+            && let Some(root) = place(receiver)
+            && params
+                .iter()
+                .any(|(name, typ)| name == root && rust_references::shared_view(typ))
+        {
+            permit(chain, None, &stable, sources);
+        }
         map_stmt_exprs_mut(stmt, &mut |expr| {
             consumers(expr, facts, &env, |arg| {
                 if let Expr::Call { callee, args } = arg

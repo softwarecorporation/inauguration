@@ -1172,6 +1172,9 @@ fn collect_strings_from_expr(expr: &Expr, out: &mut Vec<String>) {
         Expr::MatchValue { scrutinee, arms } => {
             collect_strings_from_expr(scrutinee, out);
             for arm in arms {
+                if let Some(value) = parse_string_match_pattern(&arm.pattern) {
+                    out.push(value);
+                }
                 if let Some(guard) = &arm.guard {
                     collect_strings_from_expr(guard, out);
                 }
@@ -1271,6 +1274,9 @@ fn collect_strings_from_stmt(stmt: &Stmt, out: &mut Vec<String>) {
             for arm in arms {
                 if let Some(value) = parse_string_match_pattern(&arm.pattern) {
                     out.push(value);
+                }
+                if let Some(guard) = &arm.guard {
+                    collect_strings_from_expr(guard, out);
                 }
                 for s in &arm.body {
                     collect_strings_from_stmt(s, out);
@@ -5864,33 +5870,23 @@ fn lower_unary_expr(
     if let Some(count) = crate::core_ir::array_copy::count(op) {
         return lower_array_copy(emitter, ctx, target_reg, expr, count, pending_calls);
     }
-    if op == "vector-clone"
-        && !matches!(scalar_expr_type(expr, ctx), Some(Typ::Vector(item)) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
-    {
-        return Err("x86_64-lower: vector clone requires scalar vector elements".into());
+    if op == "vector-clone" {
+        if !matches!(scalar_expr_type(expr, ctx), Some(Typ::Vector(item)) if matches!(item.canonical(), Typ::Int | Typ::Float | Typ::Bool))
+        {
+            return Err("x86_64-lower: vector clone requires scalar vector elements".into());
+        }
+        // Cloning a scalar vector copies its live words, not its spare capacity.
+        return lower_shared_slice(
+            emitter,
+            ctx,
+            target_reg,
+            std::slice::from_ref(expr),
+            crate::core_ir::rust_arrays::TO_VEC,
+            pending_calls,
+        );
     }
     lower_expr_into(emitter, ctx, expr, RAX, pending_calls)?;
     match op {
-        "vector-clone" => {
-            if ctx.runtime != RuntimeAbi::Jit || x86_64::is_32bit() || ctx.is_interrupt {
-                return Err("x86_64-lower: vector clone requires the 64-bit JIT runtime".into());
-            }
-            emitter.emit_insns(&x86_64::mov_r_m(RDX, RAX, 0));
-            emitter.emit_insns(&x86_64::mov_rr(RSI, RAX));
-            emitter.emit_insns(&x86_64::add_rmi8(RSI, 16));
-            emitter.emit_insns(&x86_64::mov_rr(RDI, 15));
-            emitter.emit_insns(&x86_64::load_i64(
-                RAX,
-                crate::jit_runtime::clone_array as *const () as i64,
-            ));
-            emitter.emit_insns(&x86_64::mov_rr(11, x86_64::REG_SP));
-            emitter.emit_insns(&x86_64::load_i64(10, -16));
-            emitter.emit_insns(&x86_64::and_rr(x86_64::REG_SP, 10));
-            emitter.emit_insns(&x86_64::sub_rsp_i8(16));
-            emitter.emit_insns(&x86_64::mov_m_r(x86_64::REG_SP, 0, 11));
-            emitter.emit_insns(&[0xFF, 0xD0]);
-            emitter.emit_insns(&x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0));
-        }
         "float-cast-f32" | "float-cast-f64" => {
             if scalar_expr_type(expr, ctx) != Some(Typ::Float) {
                 return Err("x86_64-lower: floating width cast needs Float".into());
@@ -7017,6 +7013,53 @@ fn lower_expr_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn string_match_emits_all_misses_only_in_64_bit_mode() {
+        let mut emitter = CodeEmitter::new();
+        let old = x86_64::is_32bit();
+        x86_64::set_32bit(true);
+        let unsupported = emit_string_match_test(&mut emitter, X86StringLayout::Instring);
+        x86_64::set_32bit(old);
+        assert!(unsupported.is_err());
+        assert!(emitter.bytes.is_empty());
+
+        for (layout, conditions) in [
+            (X86StringLayout::Cstring, &[4, 4, 5][..]),
+            (X86StringLayout::Instring, &[4, 4, 5, 5][..]),
+        ] {
+            let sites = emit_string_match_test(&mut emitter, layout).unwrap();
+            assert_eq!(sites.len(), conditions.len());
+            for (site, &condition) in sites.into_iter().zip(conditions) {
+                let offset = site as usize;
+                assert_eq!(
+                    &emitter.bytes[offset..offset + 6],
+                    &x86_64::jcc_near(condition, 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_call_relocation_points_at_opcode_before_stack_restore() {
+        let mut direct = CodeEmitter::new();
+        direct.emit_u8(0x90);
+        let mut site = 0;
+        emit_aligned_register_call(&mut direct, |emitter| {
+            site = emitter.len() as usize;
+            emitter.emit_insns(&x86_64::call_rel32(0));
+        });
+        assert_eq!(&direct.bytes[site..site + 5], &[0xE8, 0, 0, 0, 0]);
+        let restore = x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 0);
+        assert_eq!(&direct.bytes[site + 5..], restore.as_slice());
+
+        let mut indirect = CodeEmitter::new();
+        indirect.emit_u8(0x90);
+        emit_aligned_indirect_host_call(&mut indirect);
+        assert_eq!(&indirect.bytes[..site], &direct.bytes[..site]);
+        assert_eq!(&indirect.bytes[site..site + 2], &[0xFF, 0xD0]);
+        assert_eq!(&indirect.bytes[site + 2..], restore.as_slice());
+    }
+
     /// A call that puts arguments on the stack finds the stack aligned to 16
     /// bytes there, as the ABI of System V asks. A function of C keeps a local
     /// that asks for that alignment where the pointer of its caller says it

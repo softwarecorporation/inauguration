@@ -232,7 +232,7 @@ impl State<'_> {
             }
             _ => {
                 if let (Some(dest), Some(typ)) = (dest, typ) {
-                    self.bind_view(dest, typ, value, inferred);
+                    self.bind_view(dest, typ, value, inferred, facts);
                 }
             }
         }
@@ -254,7 +254,23 @@ impl State<'_> {
         self.flow.loans.extend(copies);
     }
 
-    fn bind_view(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
+    fn transfer_record(&mut self, dest: &str, value: &Expr, facts: &ModuleFacts<'_>) {
+        if !facts.result_records.is_empty()
+            && matches!(expr_type(value, facts, &self.types), Some(Typ::Named(owner))
+                if facts.result_records.contains(owner.as_str()))
+        {
+            self.transfer(Some(dest), None, value, false, facts);
+        }
+    }
+
+    fn bind_view(
+        &mut self,
+        holder: &str,
+        typ: &Typ,
+        value: &Expr,
+        inferred: bool,
+        facts: &ModuleFacts<'_>,
+    ) {
         let Typ::Named(name) = typ else { return };
         let array = array_borrow(typ);
         let direct = rust_references::decode(name);
@@ -319,7 +335,8 @@ impl State<'_> {
             && field.is_none()
             && !matches!(self.types.get(root), Some(Typ::Vector(_) | Typ::String))
             && !matches!(self.types.get(root), Some(Typ::Named(ty))
-            if rust_references::decode(ty).is_some_and(|r| r.mutable))
+            if facts.structs.contains_key(ty.as_str())
+                || rust_references::decode(ty).is_some_and(|r| r.mutable))
         {
             return;
         }
@@ -771,6 +788,11 @@ fn expression_result(
                         loop_control.as_deref_mut(),
                         memo,
                     );
+                    if matches!(result, Ok(true))
+                        && matches!(value, Expr::StructInit { .. } | Expr::ArrayLit(_))
+                    {
+                        state.transfer_record(owner, child, context.facts);
+                    }
                 }
             });
             if !result? {
@@ -1072,6 +1094,7 @@ fn statement(
                 return Ok(false);
             }
             let normal = expression(value, state, context, owner, loop_control, memo)?;
+            state.transfer_record(name, value, context.facts);
             if let Some(path) = target {
                 state
                     .flow
@@ -1096,6 +1119,7 @@ fn statement(
                     return Ok(false);
                 }
             }
+            state.transfer_record(owner, value, context.facts);
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field, true);
             }
@@ -1325,6 +1349,10 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     if let Some(fields) = result_fields(name) {
         return fields.iter().any(|(_, field)| !copy_payload(field, facts));
     }
+    // Scalar fields establish a return layout, not Copy for their owner.
+    if facts.result_records.contains(name.as_str()) {
+        return true;
+    }
     matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
         && !copy_payload(typ, facts)
 }
@@ -1337,7 +1365,20 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         matches!(decl, Decl::Struct { name, .. } if rust_options::payload(name)
             .is_some_and(|typ| rust_references::has_reference_proof(&typ)))
     });
-    let facts = module_type_facts(module);
+    let mut facts = module_type_facts(module);
+    for decl in &module.decls {
+        if let Decl::Function {
+            ret: Typ::Named(owner),
+            body,
+            ..
+        } = decl
+            && body
+                .iter()
+                .any(crate::compiler::rust_front::record_result_marker)
+        {
+            facts.result_records.insert(owner.as_str());
+        }
+    }
     let moving_calls: HashSet<_> = facts
         .functions
         .iter()

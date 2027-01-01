@@ -356,12 +356,54 @@ pub(super) fn join(types: &[Option<Typ>]) -> Option<Typ> {
     Some(if identical { first.clone() } else { pointer })
 }
 
-// A discarded unit result needs no carrier, but only an exact, unborrowed
-// function item supplies a direct target. A signature alone is not evidence.
+// Signatures encode source constructors, while a parameter in the body
+// carries a reference to the record's layout. Keep the nominal identity.
+// The compiler cannot yet translate `?` on Option in its own sources, so
+// the two `Option` steps are matches that yield the same value.
+pub(super) fn mutable_visitor(signature: &Signature) -> Option<Typ> {
+    use crate::core_ir::{rust_references, source_types, tuples};
+    let [Typ::Named(name)] = signature.parameters.as_slice() else {
+        return None;
+    };
+    if !signature.ordinary_rust_form() || signature.result != Typ::Void {
+        return None;
+    }
+    match tuples::fields(name) {
+        Some(fields) => {
+            let [(_, Typ::Named(kind)), (_, Typ::Named(owner))] = fields.as_slice() else {
+                return None;
+            };
+            if kind != "#rust-source-signature:ref-mut" {
+                return None;
+            }
+            match source_types::nominal_identity(owner) {
+                Some(identity) => rust_references::value_type(
+                    rust_references::MUTABLE_VALUE,
+                    Typ::Named(identity.into()),
+                ),
+                None => None,
+            }
+        }
+        None => None,
+    }
+}
+
+// A discarded unit result needs no carrier. Only an exact item supplies
+// a direct target, never a pointer with the same signature.
 pub(super) fn unit_item(typ: &Typ) -> Option<rust_callables::Item> {
     let Typ::Named(name) = typ else { return None };
+    if let Some(reference) = crate::core_ir::rust_references::decode(name)
+        && reference.mutable
+        && let Typ::Named(item) = reference.referent
+    {
+        let item = rust_callables::decode_item(&item)?;
+        return mutable_visitor(&item.signature).map(|_| item);
+    }
     let item = rust_callables::decode_item(name)?;
     let signature = &item.signature;
+    if mutable_visitor(signature).is_some() {
+        return Some(item);
+    }
     (signature.result == Typ::Void
         && signature.ordinary_rust_form()
         && signature.parameters.len() <= 2
@@ -579,7 +621,7 @@ pub(super) fn finish(
         let local = !direct
             && (resolved_signature.is_some()
                 || matches!(callee.as_ref(), Expr::Ident(name) if env.get(name).is_some_and(encoded)));
-        if let Some(callable) = resolved_signature {
+        if let Some(mut callable) = resolved_signature {
             callable_result = local;
             failure = type_proofs::prefer_failure(failure, signature_failure(&callable));
             if callable.parameters.len() != args.len() && local {
@@ -602,6 +644,21 @@ pub(super) fn finish(
             } else {
                 None
             };
+            if unit_target.is_some()
+                && let Some(parameter) = mutable_visitor(&callable)
+            {
+                if !matches!(inputs.arguments, Some([Some(actual)])
+                    if crate::core_ir::rust_references::same_source_type(&parameter, actual))
+                {
+                    failure = type_proofs::prefer_failure(
+                        failure,
+                        Some(unsupported(
+                            "mutable visitor requires an exact mutable record reference",
+                        )),
+                    );
+                }
+                callable.parameters[0] = parameter;
+            }
             // A call through a function value is owned only with a Word64
             // Int signature. Outside that domain it is refused below as
             // unsupported. Its arguments and result are then source types

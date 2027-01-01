@@ -38,10 +38,16 @@ fn lower_executable(
             },
             _ => None,
         })
-        .ok_or(if result_channel {
-            "native ELF result channel requires a no-argument Int, Bool, Void, Float or String entry"
-        } else {
-            "native ELF requires a no-argument Int, Bool, Void or String entry"
+        .ok_or_else(|| {
+            if !module.decls.iter().any(|decl| {
+                matches!(decl, Decl::Function { name, body, .. } if name == entry && !body.is_empty())
+            }) {
+                format!("native ELF: missing entry function `{entry}`")
+            } else if result_channel {
+                "native ELF result channel requires a no-argument Int, Bool, Void, Float or String entry".into()
+            } else {
+                "native ELF requires a no-argument Int, Bool, Void or String entry".into()
+            }
         })?;
     let returns_status = matches!(result_tag, 1 | 2);
     struct WidthGuard(bool);

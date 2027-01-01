@@ -1,6 +1,7 @@
 //! Extension-gated mixed `.in` source with explicit, scalar Rust regions.
 
 use crate::core_ir::{Decl, UnifiedModule};
+use crate::in_lang_parse::util::{is_ident_continue, is_ident_start};
 use std::collections::HashSet;
 use std::path::Path;
 use syn::ext::IdentExt;
@@ -173,6 +174,7 @@ fn split_regions(source: &str) -> Result<(String, String, Vec<&str>), String> {
     let mut rust_source = blank(bytes);
     let mut delimiters = Vec::new();
     let mut regions = Vec::new();
+    let mut at_item_start = true;
     let mut cursor = 0;
     while cursor < bytes.len() {
         // Lexical boundaries are ASCII; leave UTF-8 content untouched between them.
@@ -184,14 +186,16 @@ fn split_regions(source: &str) -> Result<(String, String, Vec<&str>), String> {
             cursor = end;
             continue;
         }
-        if bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'_' {
+        if is_ident_start(char::from(bytes[cursor])) {
             let start = cursor;
-            while cursor < bytes.len()
-                && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
-            {
+            while cursor < bytes.len() && is_ident_continue(char::from(bytes[cursor])) {
                 cursor += 1;
             }
-            if &source[start..cursor] != "rust" {
+            // Only a standalone item can introduce a region. In `if rust {`,
+            // the brace belongs to the `.in` statement, not its operand.
+            let region_keyword = at_item_start && &source[start..cursor] == "rust";
+            at_item_start = false;
+            if !region_keyword {
                 continue;
             }
             let mut open = cursor;
@@ -246,9 +250,12 @@ fn split_regions(source: &str) -> Result<(String, String, Vec<&str>), String> {
             rust_source[open + 1..end - 1].copy_from_slice(&bytes[open + 1..end - 1]);
             in_source[start..end].copy_from_slice(&blank(&bytes[start..end]));
             regions.push(&source[start..end]);
+            at_item_start = true;
             cursor = end;
             continue;
         }
+        at_item_start = matches!(bytes[cursor], b'\n' | b';' | b'{' | b'}')
+            || (at_item_start && bytes[cursor].is_ascii_whitespace());
         match bytes[cursor] {
             b'{' | b'(' | b'[' => delimiters.push(bytes[cursor]),
             b'}' | b')' | b']' => {
@@ -580,6 +587,38 @@ mod tests {
         assert_eq!(source.len(), in_source.len());
         assert_eq!(source.len(), rust_source.len());
         assert!(rust_source.contains("42 /* } /* { */ */"));
+    }
+
+    #[test]
+    fn in_conditions_keep_rust_identifiers_alongside_a_region() {
+        let ordinary = "fn main() -> Int {
+  let rust = true;
+  let use-rust = rust;
+  if rust {
+    if use-rust { return answer(); }
+  }
+  return 0;
+}
+";
+        let region = "rust { fn answer() -> i64 { 42 } }";
+        let source = format!("{ordinary}{region}");
+        let (in_source, _, regions) = split_regions(&source).unwrap();
+        assert_eq!(&in_source[..ordinary.len()], ordinary);
+        assert_eq!(regions, [region]);
+    }
+
+    #[test]
+    fn standalone_rust_regions_still_require_column_one_at_top_level() {
+        for source in [
+            "  rust { fn answer() -> i64 { 42 } }",
+            "fn main() -> Int {\nrust { fn answer() -> i64 { 42 } }\nreturn 0; }",
+            "fn main() -> Int { let x = 0; rust { fn answer() -> i64 { 42 } } return x; }",
+        ] {
+            assert!(
+                split_regions(source).unwrap_err().contains("top level"),
+                "{source}"
+            );
+        }
     }
 
     #[test]

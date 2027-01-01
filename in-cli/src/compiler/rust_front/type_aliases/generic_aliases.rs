@@ -568,7 +568,29 @@ pub(super) fn rhs_type(
             )
         }
         syn::Type::Reference(reference) => {
-            let value = rhs_type(&reference.elem, frame, active)?;
+            // A shared slice has a length-bearing runtime header. A bare slice
+            // still has no by-value layout, and a mutable view needs exclusivity.
+            let slice = match reference.elem.as_ref() {
+                syn::Type::Slice(slice) if reference.mutability.is_none() => Some(slice),
+                _ => None,
+            };
+            let target = slice.map_or(reference.elem.as_ref(), |s| s.elem.as_ref());
+            // A placeholder lifetime in a borrowed input does not specialize
+            // the record layout. It cannot prove the lifetime of an output.
+            let parameter = frame
+                .locals
+                .last()
+                .is_some_and(|scope| scope.parameter_type);
+            let placeholder = parameter
+                && reference.lifetime.is_none()
+                && matches!(target, syn::Type::Path(path) if path.qself.is_none()
+                    && path.path.segments.len() == 1
+                    && matches!(&path.path.segments[0].arguments, syn::PathArguments::AngleBracketed(args)
+                        if args.args.len() == 1 && matches!(args.args.first(), Some(syn::GenericArgument::Lifetime(l)) if l.ident == "_")));
+            let value = match target {
+                syn::Type::Path(path) if placeholder => path_type(&path.path, frame, active, true)?,
+                _ => rhs_type(target, frame, active)?,
+            };
             let dependencies = value.dependencies();
             if reference
                 .lifetime
@@ -585,16 +607,30 @@ pub(super) fn rhs_type(
             }
             let referent = concrete(&value)
                 .filter(|typ| {
-                    matches!(
-                        typ.canonical(),
-                        Typ::Int | Typ::Bool | Typ::Float | Typ::String
-                    )
+                    if slice.is_some() {
+                        crate::core_ir::rust_arrays::scalar(typ)
+                            || matches!(typ, Typ::Named(name) if crate::core_ir::rust_options::payload(name).is_some())
+                    } else {
+                        matches!(typ.canonical(), Typ::Int | Typ::Bool | Typ::Float | Typ::String)
+                    }
                 })
                 .or_else(|| match value.clone().visibility().0 {
-                    Resolved::Nominal(obligations) => nominal_runtime_type(&obligations),
+                    Resolved::Nominal(obligations) if placeholder => {
+                        let [NominalObligation::Application(application)] = obligations.as_slice() else { return None; };
+                        let typ = Typ::Named(application.identity.as_ref()?.join("::"));
+                        (single_unbounded_lifetime(&application.generics) && typ.canonical() == typ).then_some(typ)
+                    }
+                    // A caller's storage only proves an elided input borrow,
+                    // not a return lifetime or an explicit bound like 'static.
+                    Resolved::Nominal(obligations) if slice.is_none() || (parameter && reference.lifetime.is_none()) => nominal_runtime_type(&obligations),
                     _ => None,
                 });
             if let Some(typ) = referent {
+                let typ = if slice.is_some() {
+                    Typ::Array(Box::new(typ))
+                } else {
+                    typ
+                };
                 let runtime = crate::core_ir::rust_references::erase_type(typ.clone());
                 return Ok(Resolved::Type(crate::core_ir::rust_references::typ(
                     crate::core_ir::rust_references::ReferenceType {

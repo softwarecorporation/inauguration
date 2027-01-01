@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod conversion_imports;
 mod declarations;
 pub(super) use declarations::uses_primitive_namespace;
 mod enum_variants;
@@ -273,16 +274,22 @@ enum Binding {
     UnknownImport,
     Duplicate,
 }
+
+const PRELUDE_MACROS: [&str; 4] = ["assert", "format", "matches", "vec"];
+
 #[derive(Clone, Default)]
 struct Scope {
     declaration_block: Option<usize>,
     aliases: Vec<syn::Ident>,
+    inherent_owner: Option<String>,
     input_owners: Vec<Typ>,
     elided_output: bool,
+    parameter_type: bool,
     parameters: bool,
     lifetimes: HashMap<String, Presence>,
     bindings: HashMap<String, Binding>,
     imports: HashMap<String, Vec<Binding>>,
+    self_imports: HashSet<String>,
     standard_externs: HashSet<String>,
     values: HashMap<String, Binding>,
     enums: HashMap<String, Rc<derive_macros::DeclaredEnum>>,
@@ -292,26 +299,48 @@ struct Scope {
     glob_sources: Vec<(Vec<String>, bool, Presence, syn::Visibility)>,
     conditional: bool,
     no_implicit_prelude: bool,
-    may_shadow_assert: bool,
+    shadowed_macros: HashSet<&'static str>,
     unexpanded_items: bool,
     unknown_trait_items: bool,
+    conversion_imports: Vec<String>,
+    non_traits: HashMap<String, Extent>,
     conversion_members: HashSet<String>,
     imports_try_from: bool,
 }
 impl Scope {
-    fn glob_sources(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    fn vec_unbound(&self) -> bool {
+        !self.shadowed_macros.contains("vec")
+            && !self.glob
+            && !self.imports.contains_key("vec")
+            && !self.imports.contains_key("r#vec")
+    }
+
+    fn import_sources(
+        &mut self,
+        tree: &syn::UseTree,
+        prefix: &mut Vec<String>,
+        out: &mut Vec<Vec<String>>,
+    ) {
         match tree {
             syn::UseTree::Path(path) => {
                 prefix.push(path.ident.to_string());
-                Self::glob_sources(&path.tree, prefix, out);
+                self.import_sources(&path.tree, prefix, out);
                 prefix.pop();
             }
             syn::UseTree::Group(group) => {
                 for tree in &group.items {
-                    Self::glob_sources(tree, prefix, out);
+                    self.import_sources(tree, prefix, out);
                 }
             }
             syn::UseTree::Glob(_) => out.push(prefix.clone()),
+            syn::UseTree::Name(leaf) if leaf.ident == "self" => {
+                if let Some(name) = prefix.last() {
+                    self.self_imports.insert(name.clone());
+                }
+            }
+            syn::UseTree::Rename(leaf) if leaf.ident == "self" => {
+                self.self_imports.insert(leaf.rename.to_string());
+            }
             _ => {}
         }
     }
@@ -351,14 +380,27 @@ impl Scope {
                     attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
                 })
             };
-            scope.may_shadow_assert |= match item {
-                syn::Item::Macro(item) => item.ident.as_ref().is_none_or(|id| {
-                    id == "assert" || id == "r#assert" || !item.mac.path.is_ident("macro_rules")
-                }),
-                syn::Item::Mod(item) => may_import(&item.attrs),
-                syn::Item::ExternCrate(item) => may_import(&item.attrs),
-                _ => false,
-            };
+            match item {
+                syn::Item::Macro(syn::ItemMacro {
+                    ident: Some(id),
+                    mac,
+                    ..
+                }) if mac.path.is_ident("macro_rules") => {
+                    use syn::ext::IdentExt;
+                    let id = id.unraw();
+                    scope
+                        .shadowed_macros
+                        .extend(PRELUDE_MACROS.into_iter().filter(|name| id == *name));
+                }
+                syn::Item::Macro(_) => scope.shadowed_macros.extend(PRELUDE_MACROS),
+                syn::Item::Mod(item) if may_import(&item.attrs) => {
+                    scope.shadowed_macros.extend(PRELUDE_MACROS)
+                }
+                syn::Item::ExternCrate(item) if may_import(&item.attrs) => {
+                    scope.shadowed_macros.extend(PRELUDE_MACROS)
+                }
+                _ => {}
+            }
             let named = match item {
                 syn::Item::Macro(item) if !item.mac.path.is_ident("macro_rules") => {
                     scope.unexpanded_items = true;
@@ -437,7 +479,7 @@ impl Scope {
                         &mut leaves,
                     );
                     let mut globs = Vec::new();
-                    Self::glob_sources(&item.tree, &mut Vec::new(), &mut globs);
+                    scope.import_sources(&item.tree, &mut Vec::new(), &mut globs);
                     scope.glob_sources.extend(globs.into_iter().map(|path| {
                         (
                             path,
@@ -450,10 +492,12 @@ impl Scope {
                         // Conditional imports lose their path below. A standard
                         // import cannot introduce a competing trait in either arm
                         // provided the standard roots are unshadowed at the call.
-                        scope.unknown_trait_items |= !matches!(
+                        if !matches!(
                             &target, Some((path, _))
                                 if matches!(path.first().map(String::as_str), Some("std" | "core"))
-                        );
+                        ) {
+                            scope.conversion_imports.push(name.clone());
+                        }
                         scope.imports_try_from |= presence == Presence::Active
                             && matches!(&target, Some((path, _)) if path == &["std", "convert", "TryFrom"]);
                         let binding = target.map_or(Binding::UnknownImport, |(path, absolute)| {
@@ -572,25 +616,40 @@ impl Catalog {
             modules: &mut HashMap<Vec<String>, Rc<Scope>>,
             conditional: bool,
             no_implicit_prelude: bool,
+            inherits_vec: bool,
             mut trait_statics: Option<&mut trait_statics::Index>,
         ) {
-            let mut scope = if let Some(index) = trait_statics.as_deref_mut() {
-                index.collect(items, &module, conditional);
+            let mut scope = if trait_statics.is_some() {
                 Scope::items(items.iter(), Some(&module))
             } else {
-                // Only the sibling's module and enum declarations are indexed.
+                // Index the sibling's module paths and nominal receiver types.
                 // Its implementations and values belong to the separately linked crate.
                 Scope::items(
-                    items
-                        .iter()
-                        .filter(|item| matches!(item, syn::Item::Mod(_) | syn::Item::Enum(_))),
+                    items.iter().filter(|item| {
+                        matches!(
+                            item,
+                            syn::Item::Mod(_) | syn::Item::Enum(_) | syn::Item::Struct(_)
+                        )
+                    }),
                     Some(&module),
                 )
             };
             scope.enums = derive_macros::enum_items(items);
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
-            modules.insert(module.clone(), Rc::new(scope));
+            // Textual macro definitions reach child modules, imports do not.
+            let inherits_vec = inherits_vec
+                && !conditional
+                && !no_implicit_prelude
+                && !scope.shadowed_macros.contains("vec");
+            if let Some(index) = trait_statics.as_deref_mut() {
+                index.collect(
+                    items,
+                    &module,
+                    conditional,
+                    inherits_vec && scope.vec_unbound(),
+                );
+            }
             for source_item in items {
                 let presence = item_presence(source_item);
                 if let syn::Item::Mod(item) = source_item
@@ -609,10 +668,19 @@ impl Catalog {
                                 .attrs
                                 .iter()
                                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
+                        inherits_vec
+                            && !item
+                                .attrs
+                                .iter()
+                                .any(|attr| attr.path().is_ident("cfg_attr")),
                         trait_statics.as_deref_mut(),
                     );
                 }
             }
+            if !conditional {
+                scope.non_traits = conversion_imports::non_traits(items, &module, modules);
+            }
+            modules.insert(module, Rc::new(scope));
         }
         let mut modules = HashMap::new();
         let mut trait_statics = trait_statics::Index::default();
@@ -624,6 +692,12 @@ impl Catalog {
             file.attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("no_implicit_prelude")),
+            owns_crate_root
+                && !file.attrs.iter().any(|attr| {
+                    attr.path().is_ident("no_core")
+                        || attr.path().is_ident("no_std")
+                        || attr.path().is_ident("cfg_attr")
+                }),
             Some(&mut trait_statics),
         );
         if file
@@ -632,7 +706,7 @@ impl Catalog {
             .any(|attr| attr.path().is_ident("no_core") || attr.path().is_ident("cfg_attr"))
             && let Some(root) = modules.get_mut(&Vec::new())
         {
-            Rc::make_mut(root).may_shadow_assert = true;
+            Rc::make_mut(root).shadowed_macros.extend(PRELUDE_MACROS);
         }
         let library = library.and_then(|(name, source)| {
             let root = vec![name.to_string()];
@@ -645,6 +719,7 @@ impl Catalog {
                 root,
                 &mut modules,
                 attrs_presence(&source.attrs) != Presence::Active,
+                false,
                 false,
                 None,
             );
@@ -683,6 +758,13 @@ pub(super) struct Frame {
     locals: Vec<Rc<Scope>>,
 }
 impl Frame {
+    fn inherent_owner(&self) -> Option<&str> {
+        self.locals
+            .iter()
+            .rev()
+            .find_map(|scope| scope.inherent_owner.as_deref())
+    }
+
     pub(super) fn with_type_arguments(&self, generics: &syn::Generics, arguments: &[Typ]) -> Self {
         let mut frame = self.clone();
         let mut scope = Scope::default();
@@ -846,17 +928,18 @@ impl Frame {
             locals: vec![],
         }
     }
-    pub(super) fn standard_assert(&self) -> bool {
+    pub(super) fn standard_macro(&self, name: &str) -> bool {
         if !self.catalog.owns_crate_root || !self.source_is_active() || !self.implicit_prelude() {
             return false;
         }
         // Textual macro definitions reach descendants; ordinary imports do
-        // not. Neither a local value nor a function named `assert` shadows it.
+        // not. Values and functions live in a different namespace.
+        let raw = format!("r#{name}");
         let unbound = |scope: &Rc<Scope>| {
-            !scope.may_shadow_assert
+            !scope.shadowed_macros.contains(name)
                 && !scope.glob
-                && !scope.imports.contains_key("assert")
-                && !scope.imports.contains_key("r#assert")
+                && !scope.imports.contains_key(name)
+                && !scope.imports.contains_key(&raw)
         };
         self.locals.iter().all(unbound)
             && self.catalog.modules.get(&self.module).is_some_and(unbound)
@@ -864,7 +947,7 @@ impl Frame {
                 self.catalog
                     .modules
                     .get(&self.module[..i])
-                    .is_some_and(|scope| !scope.may_shadow_assert)
+                    .is_some_and(|scope| !scope.shadowed_macros.contains(name))
             })
     }
     pub(super) fn source_is_active(&self) -> bool {
@@ -912,6 +995,10 @@ impl Frame {
         {
             if scope.glob
                 || scope.unknown_trait_items
+                || scope
+                    .conversion_imports
+                    .iter()
+                    .any(|name| !self.non_trait_import(scope, name))
                 || scope.conversion_members.contains(method)
                 || method == "try_from" && scope.bindings.contains_key("TryFrom")
                 || scope
@@ -936,7 +1023,7 @@ impl Frame {
         }
     }
     pub(super) fn block(&self, block: &syn::Block) -> Self {
-        let mut scope = Scope::items(
+        let scope = Scope::items(
             block.stmts.iter().filter_map(|stmt| {
                 if let syn::Stmt::Item(item) = stmt {
                     Some(item)
@@ -946,12 +1033,23 @@ impl Frame {
             }),
             None,
         );
-        scope.may_shadow_assert |= block.stmts.iter().any(|stmt| {
-            matches!(stmt, syn::Stmt::Macro(m) if !m.mac.path.is_ident("assert")
-                && attrs_presence(&m.attrs) != Presence::Inactive)
-        });
         let mut frame = self.clone();
         frame.locals.push(Rc::new(scope));
+        // A standard assertion can contain matches! and precede format!.
+        // An unknown expansion can introduce bindings for any of them.
+        for stmt in &block.stmts {
+            if let syn::Stmt::Macro(m) = stmt
+                && attrs_presence(&m.attrs) != Presence::Inactive
+                && !PRELUDE_MACROS
+                    .into_iter()
+                    .any(|name| m.mac.path.is_ident(name) && frame.standard_macro(name))
+            {
+                Rc::make_mut(&mut frame.locals[self.locals.len()])
+                    .shadowed_macros
+                    .extend(PRELUDE_MACROS);
+                break;
+            }
+        }
         frame
     }
     pub(super) fn generics(&self, generics: &syn::Generics) -> Self {
@@ -1054,17 +1152,31 @@ pub(super) enum VariantUse {
     StructPattern,
 }
 
+pub(super) enum PatternValue {
+    Variant(Box<(String, syn::Variant, i64)>),
+    Text { key: Key, value: String },
+}
+
 pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path, VariantUse::Expression)
+    resolve_enum_variant(path, VariantUse::Expression)
         .ok()
         .flatten()
+}
+
+pub(super) fn resolve_pattern_value(path: &syn::Path) -> Result<Option<PatternValue>, Failure> {
+    enum_variants::resolve(path, VariantUse::ValuePattern)
 }
 
 pub(super) fn resolve_enum_variant(
     path: &syn::Path,
     usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path, usage)
+    match enum_variants::resolve(path, usage)? {
+        Some(PatternValue::Variant(variant)) => Ok(Some(*variant)),
+        // Callers checking whether a name is a binder must not mistake a constant for one.
+        Some(PatternValue::Text { .. }) => Err(unsupported("constant value pattern")),
+        None => Ok(None),
+    }
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
@@ -1078,7 +1190,12 @@ fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64
         qself: None,
         path: owner.clone(),
     });
-    let Typ::Named(identity) = source_signature_type(&typ).ok()? else {
+    let source = if owner.is_ident("Self") {
+        crate::core_ir::source_types::nominal(current()?.inherent_owner()?)
+    } else {
+        source_signature_type(&typ).ok()?
+    };
+    let Typ::Named(identity) = source else {
         return None;
     };
     let identity = crate::core_ir::source_types::nominal_identity(&identity)?;
@@ -1111,9 +1228,45 @@ pub(super) fn generic_scope(generics: &syn::Generics) -> Option<Guard> {
     current().map(|frame| frame.generics(generics).enter())
 }
 
-/// Give the existing output lookup the signature's input owners. The guard
-/// restores the original generic frame before any body annotations resolve.
-pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]) -> Option<Guard> {
+/// Nested payloads and unit variants need the owner before the impl rewrite.
+pub(super) fn inherent_scope(implementation: &syn::ItemImpl) -> Option<Guard> {
+    let mut frame = current()?;
+    let syn::Type::Path(owner) = implementation.self_ty.as_ref() else {
+        return None;
+    };
+    if owner.qself.is_some() {
+        return None;
+    }
+    let resolved = path_type(&owner.path, &frame, &mut HashSet::new(), false).ok()?;
+    let Resolved::Nominal(obligations) = resolved.visibility().0 else {
+        return None;
+    };
+    let Typ::Named(owner) = nominal_runtime_type(&obligations)? else {
+        return None;
+    };
+    frame.locals.push(Rc::new(Scope {
+        inherent_owner: Some(owner),
+        ..Scope::default()
+    }));
+    Some(frame.enter())
+}
+
+pub(super) enum SignaturePart<'a> {
+    Inputs,
+    Output(&'a [(String, Typ)]),
+}
+
+/// Inputs borrow caller storage. Output lookup gets only the proven input
+/// owners, and neither scope extends to annotations inside the body.
+pub(super) fn signature_scope(
+    signature: &syn::Signature,
+    part: SignaturePart<'_>,
+) -> Option<Guard> {
+    let SignaturePart::Output(params) = part else {
+        let mut frame = current()?;
+        Rc::make_mut(frame.locals.last_mut()?).parameter_type = true;
+        return Some(frame.enter());
+    };
     // A single, non-generic borrowed input supplies the lifetime of an
     // anonymous nominal result. A second borrow (even inside an alias) may
     // make that choice ambiguous, so require a proven plain referent.
@@ -2007,10 +2160,7 @@ fn resolve_parts(
             Binding::Nominal(generics)
                 if parts.len() == 1
                     && depth == 0
-                    && generics.where_clause.is_none()
-                    && generics.params.len() == 1
-                    && matches!(generics.params.first(), Some(syn::GenericParam::Lifetime(p))
-                        if p.bounds.is_empty() && attrs_presence(&p.attrs) == Presence::Active)
+                    && single_unbounded_lifetime(&generics)
                     && context.arguments.is_some_and(|(args, caller)| {
                         caller.locals.last().is_some_and(|scope| scope.elided_output)
                             && match args {
@@ -2258,6 +2408,13 @@ fn runtime_map(
     ))
 }
 
+fn single_unbounded_lifetime(generics: &syn::Generics) -> bool {
+    generics.where_clause.is_none()
+        && generics.params.len() == 1
+        && matches!(generics.params.first(), Some(syn::GenericParam::Lifetime(p))
+            if p.bounds.is_empty() && attrs_presence(&p.attrs) == Presence::Active)
+}
+
 fn nominal_runtime_type(obligations: &[NominalObligation]) -> Option<Typ> {
     let [NominalObligation::Application(application)] = obligations else {
         return None;
@@ -2274,7 +2431,7 @@ fn vector_numeric_or_bool(typ: &Typ) -> bool {
             || crate::core_ir::rust_floats::is_proof(name))
 }
 
-fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
+pub(super) fn owned_vector_scalar(source: Typ) -> Result<Typ, Failure> {
     match source {
         Typ::Named(name) if name == "#rust-source-signature:std:string:String" => Ok(Typ::String),
         scalar if vector_numeric_or_bool(&scalar) => Ok(scalar),
@@ -2341,6 +2498,17 @@ fn runtime_enum(
         let syn::GenericArgument::Type(argument) = argument else {
             return Err(Failure::Invalid(format!("{name} requires type arguments")));
         };
+        if name == "Option"
+            && context.origin == LookupOrigin::Direct
+            && (parts.len() > 1 || frame.implicit_prelude())
+            && let syn::Type::Path(path) = argument
+            && path.qself.is_none()
+            && path.path.is_ident("Self")
+            && let Some(owner) = frame.inherent_owner()
+        {
+            payload = Some(Typ::Named(owner.into()));
+            continue;
+        }
         if name == "Vec" {
             // Parameters substituted in runtime mode no longer have source identity.
             if frame.locals.iter().any(|scope| scope.parameters) {
@@ -2596,12 +2764,25 @@ fn source_constructor(path: &syn::Path) -> Option<Typ> {
     Some(source)
 }
 
-pub(super) fn standard_pair_map(owner: &syn::Path) -> bool {
-    matches!(source_constructor(owner), Some(Typ::Named(name)) if name == "#rust-source-signature:std:collections:HashMap")
+#[derive(Clone, Copy)]
+pub(super) enum CollectionUse {
+    CopiedPrefix,
+    ClonedPairMap,
+}
+
+pub(super) fn standard_collection(owner: &syn::Path, usage: CollectionUse) -> bool {
+    let constructor = match usage {
+        CollectionUse::CopiedPrefix => "#rust-source-signature:std:vec:Vec",
+        CollectionUse::ClonedPairMap => "#rust-source-signature:std:collections:HashMap",
+    };
+    matches!(source_constructor(owner), Some(Typ::Named(name)) if name == constructor)
         && current().is_some_and(|frame| {
             frame.catalog.owns_crate_root
                 && frame.implicit_prelude()
-                && frame.catalog.trait_statics.uncontested_iterator(&frame)
+                && frame
+                    .catalog
+                    .trait_statics
+                    .uncontested_iterator(&frame, usage)
         })
 }
 
@@ -2673,6 +2854,18 @@ pub(super) fn source_module_path(path: &syn::Path) -> Result<Option<Vec<String>>
         Resolved::Module(module) => Ok(Some(module)),
         _ => Ok(None),
     }
+}
+
+pub(super) fn imported_module(name: &syn::Ident) -> Option<String> {
+    let frame = current()?;
+    let scope = frame.catalog.modules.get(&frame.module)?;
+    // A grouped `self` leaf imports only the type namespace. Ordinary use
+    // leaves can also import values and retain their existing call resolution.
+    if !frame.catalog.owns_crate_root || !scope.self_imports.contains(&name.to_string()) {
+        return None;
+    }
+    let module = source_module_path(&syn::Path::from(name.clone())).ok()??;
+    (!module.is_empty()).then(|| module.join("::"))
 }
 
 /// Exact current source module identity; an owned crate root is Some(empty).
@@ -3580,6 +3773,20 @@ mod tests {
         assert!(!proofs.contains_key("empty"), "{proofs:?}");
         assert!(!proofs.contains_key("strings"), "{proofs:?}");
         assert!(!proofs.contains_key("bytes"), "{proofs:?}");
+    }
+
+    #[test]
+    fn borrowed_record_input_does_not_prove_static_slice_return_storage() {
+        let source = "struct Row { n: i64 }
+            fn rows(input: Option<&[Row]>) -> Option<&'static [Row]> {
+                Some(&[Row { n: 42 }])
+            }";
+        let parsed = super::super::parse_rust_artifact_source(source, "rows").unwrap();
+        let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&parsed.semantic.decls);
+        assert!(
+            matches!(proofs.get("rows"), Some(Failure::Unsupported(_))),
+            "{proofs:?}"
+        );
     }
 
     #[test]

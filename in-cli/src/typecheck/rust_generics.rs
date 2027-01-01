@@ -667,7 +667,106 @@ fn concrete_source_agreement(
 }
 
 pub(super) fn normalize(module: &mut UnifiedModule) {
+    lift_borrowed_visitors(module);
     normalize_with_checks(module, true);
+}
+
+// An inline visitor without captures needs no environment. Give it an exact
+// item identity before generic inference, leaving the borrow at the call site.
+fn lift_borrowed_visitors(module: &mut UnifiedModule) {
+    use crate::core_ir::{Stmt, rust_callables};
+    let mut visitors = HashMap::new();
+    for decl in &module.decls {
+        let Decl::Function {
+            name, params, body, ..
+        } = decl
+        else {
+            continue;
+        };
+        for statement in body {
+            let Stmt::Expr(Expr::Unary { op, .. }) = statement else {
+                continue;
+            };
+            let Some(bounds) = rust_generics::decode_callable_bounds(op) else {
+                continue;
+            };
+            let [bound] = bounds.as_slice() else { continue };
+            if let Some(parameter) = super::rust_callables::mutable_visitor(&bound.signature)
+                && let Some(index) = params.iter().position(|(_, typ)| {
+                    matches!(typ, Typ::Named(id) if rust_references::decode(id)
+                        .is_some_and(|r| r.mutable && r.referent == bound.receiver))
+                })
+            {
+                visitors.insert(name.clone(), (index, parameter, bound.signature.clone()));
+            }
+        }
+    }
+    if visitors.is_empty() {
+        return;
+    }
+    let mut items = Vec::new();
+    let mut names = crate::core_bindings::module_names(&module.decls);
+    let mut next = 0;
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(target) = callee.as_ref()
+            && let Some((index, parameter, signature)) = visitors.get(target)
+            && let Some(Expr::Unary { op, expr }) = args.get_mut(*index)
+            && op == rust_references::MUTABLE_VALUE
+            && let Expr::Call { callee, args } = expr.as_mut()
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+            && let [
+                Expr::Closure {
+                    params,
+                    ret,
+                    body,
+                    captures,
+                },
+            ] = args.as_mut_slice()
+            && captures.is_empty()
+            && matches!(params.as_slice(), [(_, Typ::Generic(hole))] if hole == "_")
+            && matches!(ret, Typ::Generic(hole) if hole == "_")
+            && matches!(body.last(), Some(Stmt::Return(None)))
+            && {
+                // Lift only a callback that mentions no name other than its
+                // parameters and names declared inside it. Writes, assignment
+                // bases and nested closures all count as mentions.
+                let mut mentioned = HashSet::new();
+                crate::core_bindings::reserve_body(body, &mut mentioned);
+                let mut bound: HashSet<String> =
+                    params.iter().map(|(name, _)| name.clone()).collect();
+                crate::lower_core::collect_bound_names_in_body(body, &mut bound);
+                mentioned
+                    .into_iter()
+                    .all(|name| bound.contains(&name) || crate::core_ir::is_compiler_callee(&name))
+            }
+        {
+            // One underscore per earlier visitor keeps every name distinct.
+            let mut name = String::from("#rust-visitor:");
+            for _ in 0..next {
+                name.push('_');
+            }
+            next += 1;
+            names.insert(name.clone());
+            params[0].1 = parameter.clone();
+            body.insert(
+                0,
+                Stmt::Expr(Expr::Unary {
+                    op: rust_callables::declaration(signature),
+                    expr: Box::new(Expr::UnitLit),
+                }),
+            );
+            items.push(Decl::Function {
+                name: name.clone(),
+                params: std::mem::take(params),
+                ret: Typ::Void,
+                body: std::mem::take(body),
+                type_params: vec![],
+            });
+            args[0] = Expr::Ident(name);
+        }
+    });
+    module.decls.extend(items);
 }
 
 fn normalize_with_checks(module: &mut UnifiedModule, check_templates: bool) {
@@ -1065,7 +1164,7 @@ fn instantiate(
     Ok(instance_name)
 }
 
-fn contains_generic(typ: &Typ) -> bool {
+pub(super) fn contains_generic(typ: &Typ) -> bool {
     match typ {
         Typ::Generic(_) => true,
         Typ::Array(item) | Typ::Vector(item) => contains_generic(item),
@@ -1181,13 +1280,20 @@ fn validate_template(
     type_params.clear();
     crate::core_bindings::substitute_type_parameters(&mut rigid, &bindings);
     let mut callable_bounds = HashMap::new();
+    let mut original_bounds = HashMap::new();
+    let storage = || {
+        ResolutionFailure::Unsupported(
+            "generic callable audit requires owned source argument and result storage".into(),
+        )
+    };
+    let mut exempted_visitor = false;
     if let Decl::Function { body, .. } = &rigid {
         for statement in body {
             if let crate::core_ir::Stmt::Expr(Expr::Unary { op, expr }) = statement
                 && matches!(expr.as_ref(), Expr::UnitLit)
                 && let Some(obligations) = rust_generics::decode_callable_bounds(op)
             {
-                for obligation in obligations {
+                for mut obligation in obligations {
                     let Typ::Named(receiver) = obligation.receiver else {
                         return Some(constraint_failure());
                     };
@@ -1197,14 +1303,24 @@ fn validate_template(
                         rust_generics::is_rigid_type(typ)
                             || matches!(typ, Typ::Named(name) if crate::core_ir::rust_integer_type_name(name).is_some())
                     };
-                    if !obligation.signature.parameters.iter().all(owned)
+                    if obligation.signature.result == Typ::Void {
+                        original_bounds.insert(receiver.clone(), obligation.signature.clone());
+                    }
+                    if let Some(parameter) =
+                        super::rust_callables::mutable_visitor(&obligation.signature)
+                        && let Some(Typ::Named(record)) =
+                            rust_references::aggregate_referent(&parameter)
+                        && facts.structs.contains_key(&record)
+                    {
+                        // A visitor borrows one record. Audit its body with
+                        // the same reference the call passes.
+                        exempted_visitor = true;
+                        obligation.signature.parameters[0] = parameter;
+                    } else if !obligation.signature.parameters.iter().all(owned)
                         || (obligation.signature.result != Typ::Void
                             && !owned(&obligation.signature.result))
                     {
-                        return Some(ResolutionFailure::Unsupported(
-                            "generic callable audit requires owned source argument and result storage"
-                                .into(),
-                        ));
+                        return Some(storage());
                     }
                     if let Some(previous) =
                         callable_bounds.insert(receiver, obligation.signature.clone())
@@ -1236,7 +1352,11 @@ fn validate_template(
             .iter()
             .filter_map(|name| templates.get(name).cloned()),
     );
+    // A nested generic call receives this audit's rigid parameter. Its own
+    // bound is the one recorded here, so let the audit discharge it.
+    let previous_bounds = RIGID_BOUNDS.with(|bounds| bounds.replace(Some(original_bounds)));
     normalize_with_checks(&mut audit, false);
+    RIGID_BOUNDS.with(|bounds| *bounds.borrow_mut() = previous_bounds);
     // Check the same ordered stores as emission, not unresolved field/index
     // modification markers which are not source function calls.
     crate::lower_core::lower_value_spills(&mut audit.decls);
@@ -1293,6 +1413,12 @@ fn validate_template(
     }
     if errors.is_empty() {
         return ownership;
+    }
+    if exempted_visitor {
+        // The audit reached a shape it does not model, such as a Box
+        // argument Rust deref-coerces. Keep the refusal this body had
+        // before its visitor bound was admitted to the audit.
+        return Some(storage());
     }
 
     let message = format!("generic definition `{name}` is not valid for every type: {errors:?}");
@@ -1432,6 +1558,12 @@ fn collect_neg_implementations(module: &UnifiedModule) -> Vec<rust_generics::Neg
         })
         .collect()
 }
+thread_local! {
+    // Source callable bounds of the rigid parameters a generic audit substitutes.
+    static RIGID_BOUNDS: std::cell::RefCell<Option<HashMap<String, crate::core_ir::rust_callables::Signature>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn discharge_obligations(
     instance: &Decl,
     implementations: &[rust_generics::NegImplementation],
@@ -1493,9 +1625,20 @@ fn discharge_obligations(
             seen = true;
             for obligation in obligations {
                 if obligation.signature.result == Typ::Void {
-                    if super::rust_callables::unit_item(&obligation.receiver)
-                        .is_none_or(|item| item.signature != obligation.signature)
-                    {
+                    let discharged =
+                        match super::rust_callables::unit_item(&obligation.receiver) {
+                            Some(item) => item.signature == obligation.signature,
+                            // A rigid audit substitutes a bounded parameter.
+                            None => RIGID_BOUNDS.with(|bounds| {
+                                bounds.borrow().as_ref().and_then(|bounds| {
+                                    match &obligation.receiver {
+                                        Typ::Named(name) => bounds.get(name),
+                                        _ => None,
+                                    }
+                                }) == Some(&obligation.signature)
+                            }),
+                        };
+                    if !discharged {
                         return false;
                     }
                     continue;
@@ -2000,6 +2143,7 @@ mod implicit_argument_tests {
                 mod ir {{ #[derive(Clone)] pub enum Typ {{ Number, Text }} }}
                 use crate::ir::Typ;
                 use std::collections::{{HashMap, HashSet}};
+                fn is_text(value: Typ) -> bool {{ matches!(value, Typ::Text) }}
                 fn consume(map: &{expected}, mut visit: impl FnMut(&mut i64)) {{}}
                 fn prepare(params: &[(String, Typ)]) {{
                     let mut env: HashMap<_, _> = params.iter().cloned().collect();
