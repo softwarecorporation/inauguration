@@ -56,6 +56,8 @@ Start with [the `.in` language](docs/in-language.md) or [the language matrix](do
 
 The Rust frontend compiles a subset of `.rs` directly, including functions, structs and some generic calls. It specializes generic functions when argument types are known. For imported traits, a method call must resolve to one implementation. An unused deferred bound can go unchecked, unlike in rustc. See [Rust associated function lookup](docs/multi-frontend-ir.md#rust-associated-function-lookup). Compiling the entire compiler with itself is still work in progress.
 
+For a call such as `compact(&item.self_ty)`, the Rust front can read a public field type from a direct Cargo dependency's source. This helps infer the generic argument even when the compiler skips building that dependency. It supplies neither the field's memory offset nor an implementation of the trait.
+
 Packages have two distinct ways to use external code:
 
 - For [Rust crate dependencies](docs/in-language.md#rust-crates-in-native-packages), Cargo builds a static library and `in build` links it through C-compatible exports. This requires Cargo and a system linker. It does not extend the Rust frontend or work through `in execute`.

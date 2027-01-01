@@ -4,6 +4,54 @@ use crate::core_ir::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
+fn borrowed_dependency_field(
+    arg: &Expr,
+    declared: &Typ,
+    bindings: &HashMap<String, Typ>,
+    facts: &super::Facts,
+    env: &HashMap<String, Typ>,
+) -> Option<Typ> {
+    use crate::core_ir::rust_references as refs;
+    let Expr::Unary { op, expr } = arg else {
+        return None;
+    };
+    let Expr::Call { callee, args } = expr.as_ref() else {
+        return None;
+    };
+    if op != refs::SHARED_VALUE
+        || !matches!(callee.as_ref(), Expr::Ident(n) if n == crate::core_ir::BORROW)
+    {
+        return None;
+    }
+    let [Expr::Field { base, name }] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Ident(local) = base.as_ref() else {
+        return None;
+    };
+    let Typ::Named(owner) = refs::dereferenced(env.get(local)?) else {
+        return None;
+    };
+    if facts.structs.contains_key(&owner) {
+        return None;
+    }
+    let field = crate::cargo_linker::dependency_field(&owner, name)?;
+    // An earlier argument can fix &T to &U. A field of type Box<U>
+    // can then deref-coerce, so its declared type is not contrary evidence.
+    if let Typ::Named(reference) = declared
+        && let Some(view) = refs::decode(reference)
+        && !view.mutable
+        && let Typ::Generic(parameter) = view.referent
+        && let Some(bound) = bindings.get(&parameter)
+        && let Typ::Named(owner) = &field
+        && let Some(payload) = crate::core_ir::rust_boxes::payload(owner)
+        && refs::same_source_type(bound, &payload)
+    {
+        return None;
+    }
+    refs::value_type(op, field)
+}
+
 /// Bind a generic dot call before specialization. Project an ordinary
 /// inherent result for chained calls, without bypassing later dispatch.
 pub(super) fn bind_method(
@@ -116,8 +164,15 @@ pub(super) fn infer_call(
             unify_source(result, expected, &names, &mut bindings, 0).err(),
         );
     }
-    for (((_, declared), actual), arg) in signature.iter().zip(arguments).zip(args) {
-        if let Some(actual) = actual {
+    let mut evidence = std::borrow::Cow::Borrowed(arguments);
+    for (index, ((_, declared), arg)) in signature.iter().zip(args).enumerate() {
+        if arguments[index].is_none()
+            && contains_generic(declared)
+            && let Some(typ) = borrowed_dependency_field(arg, declared, &bindings, facts, env)
+        {
+            evidence.to_mut()[index] = Some(typ);
+        }
+        if let Some(actual) = &evidence[index] {
             let view = shared_call_argument(declared, actual, arg, result, context);
             let actual = view.as_ref().unwrap_or(actual);
             failures = crate::core_ir::type_proofs::prefer_failure(
@@ -133,6 +188,7 @@ pub(super) fn infer_call(
     if let Some(failure) = failures {
         return Some(Err(failure));
     }
+    let arguments = evidence.as_ref();
     let mut projected = Decl::Function {
         name: "#inferred-result".into(),
         params: signature.to_vec(),
@@ -1706,6 +1762,106 @@ mod implicit_argument_tests {
         // Source-identity checks must precede the semantic-only API's erasure.
         crate::compiler::rust_front::parse_rust_artifact_source(source, "implicit-generics")
             .map(|artifact| artifact.semantic)
+    }
+    #[test]
+    fn borrowed_dependency_field_specializes_only_with_source_evidence() {
+        let source = r#"
+            use quote::ToTokens;
+            fn compact_rust_tokens(value: &impl ToTokens) -> String {
+                value.to_token_stream().to_string().chars().filter(|c| !c.is_whitespace()).collect()
+            }
+            fn caller(i: &syn::ItemImpl) -> String { compact_rust_tokens(&i.self_ty) }
+        "#;
+        let check = || {
+            let mut module = source_module(source).unwrap();
+            normalize(&mut module);
+            let expected = rust_generics::arguments(&[crate::core_ir::rust_boxes::typ(
+                Typ::Named("syn::Type".into()),
+            )]);
+            assert!(
+                !module
+                    .decls
+                    .iter()
+                    .any(|decl| matches!(decl, Decl::Struct {name,..} if name == "syn::ItemImpl"))
+            );
+            let target = Expr::Ident(format!(
+                "#rust-specialization:compact_rust_tokens:{expected}"
+            ));
+            let body = module
+                .decls
+                .iter()
+                .find_map(|decl| match decl {
+                    Decl::Function { name, body, .. } if name == "caller" => Some(body),
+                    _ => None,
+                })
+                .unwrap();
+            matches!(body.last(), Some(crate::core_ir::Stmt::Return(Some(Expr::Call {callee,..}))) if callee.as_ref() == &target)
+        };
+        assert!(!check());
+        {
+            let _fields = crate::cargo_linker::dependency_field_scope(
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+                None,
+            );
+            assert!(check());
+        }
+        assert!(!check());
+    }
+
+    #[test]
+    fn dependency_fields_defer_after_shadowing_or_bound_box_coercion() {
+        let _fields = crate::cargo_linker::dependency_field_scope(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            None,
+        );
+        let mut module = source_module(
+            r#"
+            fn consume<T>(value: &T) -> bool { true }
+            fn concrete<T>(value: T, node: &syn::Type) -> bool { true }
+            fn same<T>(a: &T, b: &T) -> bool { true }
+            fn fixed(node: &syn::Type, i: &syn::ItemImpl) -> bool { same(node, &i.self_ty) }
+            fn mismatch(node: &syn::Expr, i: &syn::ItemImpl) -> bool { same(node, &i.self_ty) }
+            fn shadow(i: &syn::ItemImpl, other: &other::Holder) -> bool {
+                let i = &other.child;
+                consume(&i.self_ty)
+            }
+            fn coerce(i: &syn::ItemImpl) -> bool { concrete(true, &i.self_ty) }
+            fn direct(i: &syn::ItemImpl) -> bool { consume(&i.self_ty) }
+        "#,
+        )
+        .unwrap();
+        normalize(&mut module);
+        let callee = |caller: &str| {
+            module
+                .decls
+                .iter()
+                .find_map(|decl| {
+                    let Decl::Function { name, body, .. } = decl else {
+                        return None;
+                    };
+                    if name != caller {
+                        return None;
+                    }
+                    let crate::core_ir::Stmt::Return(Some(Expr::Call { callee, .. })) =
+                        body.last()?
+                    else {
+                        return None;
+                    };
+                    let Expr::Ident(target) = callee.as_ref() else {
+                        return None;
+                    };
+                    Some(target.as_str())
+                })
+                .unwrap()
+        };
+        assert!(callee("direct").starts_with("#rust-specialization:consume:"));
+        assert_eq!(callee("shadow"), "consume");
+        assert_eq!(callee("coerce"), "concrete");
+        assert_eq!(callee("fixed"), "same");
+        assert!(
+            crate::core_ir::type_proofs::decode(callee("mismatch"))
+                .is_some_and(|failure| failure.is_invalid())
+        );
     }
     fn infer(
         source: &str,

@@ -18,6 +18,7 @@ use syn::parse::Parser;
 
 mod callable_bounds;
 mod collections;
+pub(crate) mod dependency_fields;
 mod derive_macros;
 mod enums;
 mod function_access;
