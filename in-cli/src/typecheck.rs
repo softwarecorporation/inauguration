@@ -2717,6 +2717,34 @@ impl TypeChecker {
                 .symbol();
             }
         }
+        // Closure lifting can supply the receiver type and resolve an inherent
+        // display method. Only standard paths may bypass the method call.
+        if matches!(
+            policy,
+            ResolvePolicy::RustCallables { lower: false, .. } | ResolvePolicy::ClosureValidate
+        ) && let Expr::Call { callee, args } = expr
+            && let Expr::Ident(name) = callee.as_mut()
+            && name == crate::compiler::rust_front::FORMAT_VALUE
+        {
+            use crate::core_ir::{self, type_proofs::ResolutionFailure};
+            if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
+            {
+                *expr = args.remove(0);
+            } else if let [Expr::Call { callee, args }] = args.as_mut_slice()
+                && matches!(callee.as_ref(), Expr::Ident(method) if core_ir::receiver_name(method) == Some("display"))
+                && let [path] = args.as_slice()
+                && self
+                    .expr_type(path, facts, env)
+                    .as_ref()
+                    .is_some_and(core_ir::source_types::path_view)
+            {
+                *expr = args.remove(0);
+            } else if policy == ResolvePolicy::ClosureValidate {
+                *name = ResolutionFailure::unsupported_symbol(
+                    "Rust format! requires a proven text or usize operand",
+                );
+            }
+        }
         // Resolve while arguments still retain their source references, before place spills.
         if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
             && let Expr::Call { callee, args } = expr
@@ -2728,28 +2756,7 @@ impl TypeChecker {
             let shared_text =
                 |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
-            if name == crate::compiler::rust_front::FORMAT_VALUE {
-                // The enclosing concat copies text. Never dispatch an arbitrary
-                // Display or ToString implementation on a lookalike type.
-                if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if core_ir::string_view(typ))
-                {
-                    *expr = args.remove(0);
-                } else if let [Expr::Call { callee, args }] = args.as_mut_slice()
-                    && matches!(callee.as_ref(), Expr::Ident(method) if core_ir::receiver_name(method) == Some("display"))
-                    && let [path] = args.as_slice()
-                    && self
-                        .expr_type(path, facts, env)
-                        .as_ref()
-                        .is_some_and(core_ir::source_types::path_view)
-                {
-                    *expr = args.remove(0);
-                } else {
-                    *name = ResolutionFailure::Unsupported(
-                        "Rust format! requires a proven text or usize operand".into(),
-                    )
-                    .symbol();
-                }
-            } else if name == rust_references::PATH_BUFFER {
+            if name == rust_references::PATH_BUFFER {
                 if resolved_arguments.as_deref().is_some_and(borrowed_string) {
                     *name = rust_arrays::SLICE_FROM.into();
                     args.push(Expr::IntLit(0));
@@ -3643,6 +3650,8 @@ impl TypeChecker {
                     values: None,
                 };
             }
+            let path_display =
+                method == "display" && crate::core_ir::source_types::path_view(&receiver);
             let receiver = receiver.canonical();
             let sequence_method =
                 matches!(method, "iter" | "count" | "to_vec" | "len" | "is_empty")
@@ -3845,8 +3854,9 @@ impl TypeChecker {
                 } else {
                     tag
                 };
-            } else if crate::core_atomic::Kind::from_type(&receiver).is_some()
-                || matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String)
+            } else if !path_display
+                && (crate::core_atomic::Kind::from_type(&receiver).is_some()
+                    || matches!(receiver, Typ::Array(_) | Typ::Vector(_) | Typ::String))
             {
                 **callee = Expr::Ident(if matches!(receiver, Typ::Vector(_)) {
                     format!("Vec::{method}")

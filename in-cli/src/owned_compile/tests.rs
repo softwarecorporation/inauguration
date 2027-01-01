@@ -6065,6 +6065,35 @@ fn rust_first_propagates_borrowed_record_fields() {
 }
 
 #[test]
+fn rust_pathbuf_display_resolves_after_closure_lifting() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn main()->i64{let fallback=||Path::new(".");let path=fallback();
+                   if format!("{}",path.display())=="."{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("custom")}}
+               fn main()->i64{let fallback=||Path{n:1};let path=fallback();
+                   if format!("{}",path.display())=="custom"{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("direct")}}
+               fn main()->i64{let path=Path{n:1};
+                   if format!("{}",path.display())=="direct"{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"struct Path{n:i64} fn main()->i64{let fallback=||Path{n:1};let path=fallback();
+                   let text=format!("{}",path.display());42}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_format_displays_standard_paths_without_normalizing() {
     check_rust_execution_cases(&[
         (
