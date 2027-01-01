@@ -769,6 +769,8 @@ fn slice_lines(lines: &[&str], start: usize, end: usize) -> String {
 fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String> {
     let d = id == ParserId::D;
     let mut chars = src.char_indices().peekable();
+    // Keep scanner offsets and token boundaries intact, including UTF-8 comments.
+    let mut code = std::borrow::Cow::Borrowed(src);
     let mut stack = Vec::new();
     let mut start = 0;
     let mut decls = Vec::new();
@@ -779,6 +781,8 @@ fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String>
                 if matches!(c, '\n' | '\r') {
                     if stack.is_empty() {
                         start = end + 1;
+                    } else {
+                        code.to_mut().replace_range(at..end, &" ".repeat(end - at));
                     }
                     break;
                 }
@@ -798,8 +802,11 @@ fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String>
                     depth += 1;
                 }
             }
+            let end = chars.peek().map_or(src.len(), |&(i, _)| i);
             if stack.is_empty() {
-                start = chars.peek().map_or(src.len(), |&(i, _)| i);
+                start = end;
+            } else {
+                code.to_mut().replace_range(at..end, &" ".repeat(end - at));
             }
             continue;
         }
@@ -835,7 +842,7 @@ fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String>
                 if !stack.is_empty() || (d && ch != '}') {
                     continue;
                 }
-                let form = src[start..=at].trim();
+                let form = code[start..=at].trim();
                 start = at + 1;
                 let name = if d {
                     form.split_once('{')
@@ -2633,6 +2640,81 @@ mod tests {
     use crate::boundary_ir::{BoundaryRepr, BoundaryTransfer};
     use crate::core_ir::Visibility;
     use std::path::PathBuf;
+
+    #[test]
+    fn empty_reader_d_comment() {
+        let module = textual_definitions(ParserId::D, "void main() { /* TODO */ }").unwrap();
+        assert_eq!(main_body(&module), &[Stmt::Return(None)]);
+    }
+
+    #[test]
+    fn empty_reader_clojure_comment() {
+        let module = textual_definitions(ParserId::Clojure, "(defn main [] ; TODO\n nil)").unwrap();
+        assert_eq!(main_body(&module), &[Stmt::Return(None)]);
+    }
+
+    #[test]
+    fn empty_reader_python_ellipsis() {
+        let module = dispatch(ParserId::Python, Path::new("main.py"), "def main(): ...\n").unwrap();
+        assert_eq!(main_body(&module), &[Stmt::Return(None)]);
+    }
+
+    #[test]
+    fn empty_reader_python_pass() {
+        let module =
+            dispatch(ParserId::Python, Path::new("main.py"), "def main(): pass\n").unwrap();
+        assert_eq!(main_body(&module), &[Stmt::Return(None)]);
+    }
+
+    #[cfg(feature = "parse-extended")]
+    #[test]
+    fn empty_reader_php_semicolon() {
+        let module = dispatch(
+            ParserId::Php,
+            Path::new("main.php"),
+            "<?php function main(): void { ; }",
+        )
+        .unwrap();
+        assert_eq!(main_body(&module), &[Stmt::Return(None)]);
+    }
+
+    #[cfg(feature = "parse-extended")]
+    #[test]
+    fn empty_reader_php_abstract_method() {
+        let module = dispatch(
+            ParserId::Php,
+            Path::new("main.php"),
+            "<?php abstract class A { abstract public function missing(): void; }",
+        )
+        .unwrap();
+        assert!(module.decls.iter().any(|decl| matches!(decl,
+            Decl::Class {methods, ..} if methods.iter().any(|method| matches!(method,
+                Decl::Function {name, body, ..} if name == "missing" && body.is_empty())))));
+    }
+
+    #[cfg(feature = "parse-extended")]
+    #[test]
+    fn empty_reader_php_interface_signature_only() {
+        let module = dispatch(
+            ParserId::Php,
+            Path::new("main.php"),
+            "<?php interface A { public function missing(): void; }",
+        )
+        .unwrap();
+        assert!(
+            matches!(module.decls.as_slice(), [Decl::Interface {methods, ..}] if methods.len() == 1 && methods[0].name == "missing")
+        );
+    }
+
+    #[cfg(feature = "parse-extended")]
+    #[test]
+    fn empty_reader_v_declaration() {
+        let path = std::env::temp_dir().join(format!("in-v-declaration-{}.v", std::process::id()));
+        std::fs::write(&path, "module main\nfn missing() int\n").unwrap();
+        let module = parse_polyglot_file(ParserId::V, &path);
+        std::fs::remove_file(path).unwrap();
+        assert!(module.unwrap().decls.iter().any(|decl| matches!(decl, Decl::Function { name, body, .. } if name == "missing" && body.is_empty())));
+    }
 
     #[test]
     fn textual_empty_definitions_return_without_a_value() {

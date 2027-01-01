@@ -244,9 +244,11 @@ fn simple_param_names<'a>(src: &[u8], plist: Node<'a>) -> Vec<(String, Typ)> {
 
 fn python_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     if !body.has_error()
-        && body
-            .named_children(&mut body.walk())
-            .all(|child| child.is_extra() || child.kind() == "pass_statement")
+        && body.named_children(&mut body.walk()).all(|child| {
+            child.is_extra()
+                || child.kind() == "pass_statement"
+                || (child.kind() == "expression_statement" && node_txt(src, child) == "...")
+        })
     {
         return vec![Stmt::Return(None)];
     }

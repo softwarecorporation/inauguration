@@ -247,7 +247,7 @@ fn php_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
     if !body.has_error()
         && body
             .named_children(&mut body.walk())
-            .all(|child| child.is_extra())
+            .all(|child| child.is_extra() || child.kind() == "empty_statement")
     {
         return vec![Stmt::Return(None)];
     }
