@@ -450,9 +450,13 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
 /// from it. The instruction does. A call is `call rel32`, which ends in the
 /// byte `0xE8`, or a call through the table, which ends in the bytes
 /// `0xFF 0x15`, each before the four bytes of the relocation. A compiler may
-/// also load the address into a register and call through that register:
-/// the instruction before the relocation loads from the table into the
-/// register, and the one after the relocation calls through it.
+/// end a function with a jump to another function in the place of calling
+/// it; the bytes `0xFF 0x25` end such a jump through the table. A stub
+/// answers a jump as it answers a call, since it returns to the caller of
+/// the function that jumped. A compiler may also load the address into a
+/// register and call or jump through that register: the instruction before
+/// the relocation loads from the table into the register, and the one after
+/// the relocation calls or jumps through it.
 pub(super) fn live_references(
     listed: &str,
     text: &[u8],
@@ -543,11 +547,11 @@ fn holds_a_call(bytes: &[u8]) -> bool {
     let Some([first, opcode, last]) = bytes.get(..3) else {
         return false;
     };
-    // call rel32, or a call through the table of addresses.
-    if *last == 0xE8 || bytes[1..3] == [0xFF, 0x15] {
+    // call rel32, or a call or a jump through the table of addresses.
+    if *last == 0xE8 || bytes[1..3] == [0xFF, 0x15] || bytes[1..3] == [0xFF, 0x25] {
         return true;
     }
-    // The call through the register follows the displacement.
+    // The call or the jump through the register follows the displacement.
     let Some(after) = bytes.get(7..10) else {
         return false;
     };
@@ -560,11 +564,16 @@ fn holds_a_call(bytes: &[u8]) -> bool {
     }
     let high = usize::from((first >> 2) & 1) & usize::from((0x40..=0x4F).contains(first));
     let register = usize::from((last >> 3) & 7) | high << 3;
-    // A call through that register follows the displacement.
-    match register {
-        0..=7 => after.starts_with(&[0xFF, 0xD0 + register as u8]),
-        _ => after.starts_with(&[0x41, 0xFF, 0xD0 + (register & 7) as u8]),
-    }
+    // A call or a jump through that register follows the displacement.
+    let [prefix, call, jump] = match register {
+        0..=7 => [0xFF, 0xD0 + register as u8, 0xE0 + register as u8],
+        _ => [
+            0x41,
+            0xD0 + (register & 7) as u8,
+            0xE0 + (register & 7) as u8,
+        ],
+    };
+    after[0] == prefix && after[1] == 0xFF && (after[2] == call || after[2] == jump)
 }
 
 /// The names that `nm -A -P -g --defined-only` lists for an archive, each
