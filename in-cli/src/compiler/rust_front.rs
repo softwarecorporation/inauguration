@@ -35,6 +35,7 @@ mod vector_borrows;
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
+pub(crate) const MATCH_TEXT: &str = "#rust-match-text";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -5148,11 +5149,10 @@ fn lower_match_with_types(
         out.push(Stmt::Expr(expr));
         return;
     }
-    let scrutinee = lower_expr_with_types(&value.expr, local_types);
-    let arms = enums::match_arms(&value.arms)
-        .map(|(arm, pattern)| {
+    let (scrutinee, arms) = enums::match_parts(value, local_types);
+    let arms = arms
+        .map(|(arm, pattern, mut inner)| {
             let mut body = Vec::new();
-            let mut inner = match_locals(&arm.pat, &value.expr, local_types);
             let guard = arm
                 .guard
                 .as_ref()
@@ -6773,21 +6773,21 @@ fn lower_expr_with_types_inner(
         },
         syn::Expr::Match(value) => {
             stored_results::matched(value, local_types, stored_results::Position::Value)
-                .unwrap_or_else(|| Expr::MatchValue {
-                    scrutinee: Box::new(lower_expr_with_types(&value.expr, local_types)),
-                    arms: enums::match_arms(&value.arms)
-                        .map(|(arm, pattern)| {
-                            let mut inner = match_locals(&arm.pat, &value.expr, local_types);
-                            MatchValueArm {
+                .unwrap_or_else(|| {
+                    let (scrutinee, arms) = enums::match_parts(value, local_types);
+                    Expr::MatchValue {
+                        scrutinee: Box::new(scrutinee),
+                        arms: arms
+                            .map(|(arm, pattern, mut inner)| MatchValueArm {
                                 pattern,
                                 guard: arm
                                     .guard
                                     .as_ref()
                                     .map(|(_, value)| lower_expr_with_types(value, &mut inner)),
                                 value: lower_match_arm_value(&arm.body, &inner),
-                            }
-                        })
-                        .collect(),
+                            })
+                            .collect(),
+                    }
                 })
         }
         syn::Expr::Group(g) => lower_expr_with_types(&g.expr, local_types),

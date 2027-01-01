@@ -2691,6 +2691,19 @@ impl TypeChecker {
                 .symbol();
             }
         }
+        // Some(match ...) needs arm types before the callable pass checks and
+        // removes the text-pattern marker. Preserve the actual scrutinee type.
+        if policy == ResolvePolicy::RustGenericArguments
+            && let Expr::Call { callee, .. } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::compiler::rust_front::MATCH_TEXT)
+            && let Some([typ]) = resolved_arguments.as_deref()
+        {
+            return ResolvedValue {
+                typ: typ.clone(),
+                c_kind,
+                values: None,
+            };
+        }
         // Resolve while arguments still retain their source references, before place spills.
         if matches!(policy, ResolvePolicy::RustCallables { lower: false, .. })
             && let Expr::Call { callee, args } = expr
@@ -2702,6 +2715,23 @@ impl TypeChecker {
             let shared_text =
                 |typ: &Typ| rust_references::shared_view(typ) && core_ir::string_view(typ);
             let borrowed_string = |patterns: &[Option<Typ>]| matches!(patterns, [Some(pattern)] if shared_text(pattern));
+            if name == crate::compiler::rust_front::MATCH_TEXT {
+                // String and &str have the same storage, but a literal pattern
+                // accepts only the latter. Check before erasing references.
+                let text = rust_references::shared_str();
+                if matches!(resolved_arguments.as_deref(), Some([Some(typ)]) if typ == &text) {
+                    *expr = args.remove(0);
+                } else {
+                    *name = ResolutionFailure::unsupported_symbol(
+                        "Rust text patterns require a proven &str scrutinee",
+                    );
+                }
+                return ResolvedValue {
+                    typ: Some(text),
+                    c_kind,
+                    values: None,
+                };
+            }
             if name == crate::compiler::rust_front::FORMAT_VALUE {
                 // The enclosing concat copies text. Never dispatch an arbitrary
                 // Display or ToString implementation on a lookalike type.

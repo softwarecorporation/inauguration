@@ -1054,17 +1054,31 @@ pub(super) enum VariantUse {
     StructPattern,
 }
 
+pub(super) enum PatternValue {
+    Variant(Box<(String, syn::Variant, i64)>),
+    Text { key: Key, value: String },
+}
+
 pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
-    enum_variants::resolve(path, VariantUse::Expression)
+    resolve_enum_variant(path, VariantUse::Expression)
         .ok()
         .flatten()
+}
+
+pub(super) fn resolve_pattern_value(path: &syn::Path) -> Result<Option<PatternValue>, Failure> {
+    enum_variants::resolve(path, VariantUse::ValuePattern)
 }
 
 pub(super) fn resolve_enum_variant(
     path: &syn::Path,
     usage: VariantUse,
 ) -> Result<Option<(String, syn::Variant, i64)>, Failure> {
-    enum_variants::resolve(path, usage)
+    match enum_variants::resolve(path, usage)? {
+        Some(PatternValue::Variant(variant)) => Ok(Some(*variant)),
+        // Callers checking whether a name is a binder must not mistake a constant for one.
+        Some(PatternValue::Text { .. }) => Err(unsupported("constant value pattern")),
+        None => Ok(None),
+    }
 }
 
 fn qualified_enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
