@@ -2674,7 +2674,10 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 Ok(owner)
                     if crate::core_ir::rust_floats::kind(&owner)
                         .and_then(|kind| kind.method(member))
-                        .is_some() =>
+                        .is_some()
+                        && (member != "from"
+                            || type_aliases::current()
+                                .is_some_and(|scope| scope.standard_conversion("from"))) =>
                 {
                     let Typ::Named(owner) = owner else {
                         return None;

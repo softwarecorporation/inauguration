@@ -414,9 +414,24 @@ fn invalid_source_utf8_identifies_in_import() {
 }
 
 fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
+    check_rust_refusal_codes(
+        source,
+        diagnostic,
+        if declaration {
+            ["frontend-parse-failed"; 2]
+        } else {
+            ["jit-failed", "native-lowering-failed"]
+        },
+    );
+}
+
+fn check_rust_refusal_codes(source: &str, diagnostic: &str, codes: [&str; 2]) {
     let path = temp_path("refusal.rs");
     fs::write(&path, source).unwrap();
-    for target in [CompileTarget::Jit, CompileTarget::Native] {
+    for (target, code) in [CompileTarget::Jit, CompileTarget::Native]
+        .into_iter()
+        .zip(codes)
+    {
         let out = temp_path("refusal-native");
         let report = compile_owned(&default_request(
             path.clone(),
@@ -424,13 +439,6 @@ fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
             Some("main"),
             Some(out.clone()),
         ));
-        let code = if declaration {
-            "frontend-parse-failed"
-        } else if target == CompileTarget::Jit {
-            "jit-failed"
-        } else {
-            "native-lowering-failed"
-        };
         assert!(
             !report.success && !report.execution_started && !out.exists(),
             "{source}: {report:?}"
@@ -6338,12 +6346,60 @@ fn rust_float_from_preserves_the_rounded_operand() {
                    match convert(Some(16777217)) { Some(n) => n as i64 - 16777174, None => 7 }
                }"#,
         ),
-        (false, "fn main() -> i64 { f64::from(42i64) as i64 }"),
+        (
+            true,
+            r#"trait Make { type Out; fn value(&self) -> i64; }
+               struct Factory { n: i64 }
+               impl Make for Factory {
+                   type Out = f64;
+                   fn value(&self) -> i64 { Self::Out::from(41.5f32) as i64 + self.n }
+               }
+               fn main() -> i64 { (Factory { n: 1 }).value() }"#,
+        ),
     ]);
+    check_rust_refusal(
+        "fn main() -> i64 { f64::from(42i64) as i64 }",
+        "f64::from requires a proven float source",
+        false,
+    );
+    check_rust_refusal(
+        r#"trait Other { fn from(x: f32) -> f64; }
+           impl Other for f64 { fn from(_: f32) -> f64 { 0.0 } }
+           trait Make { type Out; fn value(&self) -> i64; }
+           struct Factory { n: i64 }
+           impl Make for Factory {
+               type Out = f64;
+               fn value(&self) -> i64 { (Self::Out::from(41.5f32) * 2.0f64) as i64 }
+           }
+           fn main() -> i64 { (Factory { n: 1 }).value() }"#,
+        "Rust float source identity is unresolved",
+        false,
+    );
 }
 
 #[test]
 fn rust_nested_option_try_returns_from_the_enclosing_function() {
+    check_rust_refusal(
+        r#"struct Config { dir: Option<String> }
+           impl Config {
+               fn size(&self) -> Option<usize> { let dir = self.dir?; Some(dir.len()) }
+           }
+           fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
+        "Option ? requires an owned Option operand and Option return",
+        false,
+    );
+    check_rust_refusal_codes(
+        r#"struct Config { dir: Option<String> }
+           impl Config {
+               fn size(&self) -> Option<usize> {
+                   let dir: &String = self.dir.as_deref()?;
+                   Some(dir.len())
+               }
+           }
+           fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
+        "shared Rust str cannot supply an owned String or a different borrow",
+        ["rust-invalid-associated-type"; 2],
+    );
     check_rust_execution_cases(&[
         (
             true,
@@ -6360,25 +6416,6 @@ fn rust_nested_option_try_returns_from_the_enclosing_function() {
                    let bias = match empty.size() { None => 39, Some(_) => 1 };
                    match set.size() { Some(n) => bias + n as i64, None => 7 }
                }"#,
-        ),
-        (
-            false,
-            r#"struct Config { dir: Option<String> }
-               impl Config {
-                   fn size(&self) -> Option<usize> { let dir = self.dir?; Some(dir.len()) }
-               }
-               fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
-        ),
-        (
-            false,
-            r#"struct Config { dir: Option<String> }
-               impl Config {
-                   fn size(&self) -> Option<usize> {
-                       let dir: &String = self.dir.as_deref()?;
-                       Some(dir.len())
-                   }
-               }
-               fn main() -> i64 { let c = Config { dir: None }; let n = c.size(); 42 }"#,
         ),
         (
             true,
