@@ -38,6 +38,10 @@ pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
 pub(crate) const FORMAT_HEX: &str = "#rust-format-lower-hex";
 pub(crate) const MATCH_TEXT: &str = "#rust-match-text";
+pub(crate) const COPIED_PREFIX: &str = "#rust-copied-prefix";
+/// Prefix of the binding that holds one explicit `format!` argument from its
+/// evaluation until the call's result has been built.
+pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -145,7 +149,7 @@ fn lower_source_unit(
     } else {
         type_aliases::Catalog::module_source(&file)
     };
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
     let mut artifact = lower_file_items_at(&file, base_dir, owns_crate_root)?;
@@ -939,17 +943,21 @@ fn reject_integer_primitive_shadowing(items: &[syn::Item]) -> Result<(), String>
         }
         match item {
             syn::Item::ExternCrate(value) => {
+                use syn::ext::IdentExt;
                 let alias = value
                     .rename
                     .as_ref()
                     .map(|(_, name)| name)
                     .unwrap_or(&value.ident);
                 check_name(alias)?;
-                // shortcut: external aliases need crate identity resolution before primitive folding.
-                if (alias == "std" || alias == "core")
-                    && value.ident != "std"
-                    && value.ident != "core"
-                {
+                let alias = alias.unraw();
+                let source = value.ident.unraw();
+                // A self alias has a known identity. Keep the folding guard if
+                // the source actually refers to its primitive namespace.
+                if (alias == "std" || alias == "core") && source != "std" && source != "core" {
+                    if source == "self" && !type_aliases::uses_primitive_namespace(items, &alias) {
+                        continue;
+                    }
                     return Err(format!(
                         "rust front: external primitive root `{alias}` requires crate identity resolution"
                     ));
@@ -1220,7 +1228,6 @@ fn lower_file_items_at_visited(
                 decls.push(declaration);
             }
             syn::Item::Impl(i) => {
-                derive_macros::validate_copy_clone_impl(i, file)?;
                 let proof = unary_methods::neg_implementation_proof(file, i, &unary_methods);
                 for mut method in lower_impl(i) {
                     option_try::lower_method(file, i, &mut method);
@@ -1483,7 +1490,7 @@ fn load_external_module(
     let file = syn::parse_file(&source)
         .map_err(|error| format!("parse Rust module {}: {error}", path.display()))?;
     let catalog = type_aliases::Catalog::module_source_with_presence(&file, presence);
-    let failures = type_aliases::validate_declarations(&file, catalog.clone());
+    let failures = type_aliases::validate_source_declarations(&file, catalog.clone())?;
     let frame = type_aliases::Frame::root(catalog);
     let _aliases = frame.enter();
     let mut artifact =
@@ -2515,6 +2522,8 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
             let _length_shadows = LengthShadowScope::new(&signature_locals);
             // Trait methods retain their receiver/trait namespace.
             let method_name = impl_method_symbol(i, &f.sig.ident);
+            let input_scope =
+                type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Inputs);
             // Prepend self param if present
             let mut params: Vec<(String, Typ)> = f
                 .sig
@@ -2553,10 +2562,14 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                     }
                 })
                 .collect();
+            drop(input_scope);
             let ret = match &f.sig.output {
                 syn::ReturnType::Default => Typ::Void,
                 syn::ReturnType::Type(_, ty) => {
-                    let _inputs = type_aliases::return_inputs(&f.sig, &params);
+                    let _inputs = type_aliases::signature_scope(
+                        &f.sig,
+                        type_aliases::SignaturePart::Output(&params),
+                    );
                     map_type(ty)
                 }
             };
@@ -2786,7 +2799,7 @@ fn source_signature(body: &[Stmt]) -> Option<crate::core_ir::rust_callables::Sig
     crate::core_ir::rust_callables::decode_declaration(op)
 }
 
-fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
+pub(crate) fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     let Typ::Named(name) = source else {
         return None;
     };
@@ -2797,7 +2810,7 @@ fn source_result(source: &Typ) -> Option<(Typ, Typ)> {
     (owner == "#rust-source-signature:std:result:Result").then(|| (ok.clone(), error.clone()))
 }
 
-fn source_owned_string(source: &Typ) -> bool {
+pub(crate) fn source_owned_string(source: &Typ) -> bool {
     matches!(source, Typ::Named(name) if name == SOURCE_STRING)
 }
 
@@ -2931,6 +2944,7 @@ fn ref_parameter_failure(sig: &syn::Signature) -> Option<Stmt> {
 
 fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl {
     let _type_parameters = type_aliases::generic_scope(&f.sig.generics);
+    let _owner = implementation.and_then(type_aliases::inherent_scope);
     let _primitive_roots = PrimitiveRootScope::new(primitive_root_generics(&f.sig.generics), true);
     let name = implementation.map_or_else(
         || f.sig.ident.to_string(),
@@ -2938,6 +2952,7 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
     );
     let mut local_types = signature_length_locals(&f.sig);
     let _length_shadows = LengthShadowScope::new(&local_types);
+    let input_scope = type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Inputs);
     let params: Vec<_> = f
         .sig
         .inputs
@@ -2954,8 +2969,10 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
             syn::FnArg::Receiver(_) => ("self".to_string(), Typ::Named("Self".to_string())),
         })
         .collect();
+    drop(input_scope);
     let (ret, signature) = {
-        let _inputs = type_aliases::return_inputs(&f.sig, &params);
+        let _inputs =
+            type_aliases::signature_scope(&f.sig, type_aliases::SignaturePart::Output(&params));
         let ret = match &f.sig.output {
             syn::ReturnType::Default => Typ::Void,
             syn::ReturnType::Type(_, ty) => map_type(ty),
@@ -5853,7 +5870,7 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if width.is_some() {
                 arg
             } else {
-                let name = format!("#format-arg-{}", body.len());
+                let name = format!("{FORMAT_ARGUMENT}{}", body.len());
                 body.push(Stmt::Let(name.clone(), None, format_value(arg)));
                 Expr::Ident(name)
             }
@@ -6078,6 +6095,16 @@ fn lower_expr_with_types_inner(
                     target
                 } else if let Some(value) = enums::path_value(&scoped_path, call_target) {
                     return value;
+                } else if call_target
+                    && scoped_path.leading_colon.is_none()
+                    && scoped_path.segments.len() == 2
+                    && matches!(scoped_path.segments[0].arguments, syn::PathArguments::None)
+                    && let Some(module) =
+                        type_aliases::imported_module(&scoped_path.segments[0].ident)
+                {
+                    // Keep the crate anchor until all declarations are prefixed and
+                    // the normal function visibility check can validate the target.
+                    format!("crate::{module}::{}", scoped_path.segments[1].ident)
                 } else {
                     path
                 }
@@ -6345,6 +6372,11 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::MethodCall(m) => {
+            if m.method == "collect"
+                && let Some(prefix) = collections::copied_prefix(m, local_types)
+            {
+                return prefix;
+            }
             if let Some(value) = integer_try::consumer(m, local_types, fallible_result) {
                 return value;
             }
@@ -7693,6 +7725,8 @@ fn main() -> Result<i64, i64> {
 
     #[test]
     fn lowers_simple_format_macro() {
+        // The existing format contract binds explicit arguments in source order
+        // before reading captures. Check the entire block, not just its final call.
         let module = parse_rust_source(
             r#"fn main(prefix: &str) -> String { format!("{prefix}{}:{}", "a", "b") }"#,
         )
@@ -9735,6 +9769,10 @@ mod primitive_constant_tests {
         for source in [
             "extern crate alloc as std;fn main()->u8{::std::primitive::u8::MAX}",
             "extern crate alloc as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as r#core;fn main()->u8{::core::primitive::u8::MAX}",
+            "extern crate self as core;use ::core::{primitive::u8};",
+            "extern crate self as r#core;use r#core::primitive::*;",
         ] {
             assert!(
                 parse_rust_source(source)

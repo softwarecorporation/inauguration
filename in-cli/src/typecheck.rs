@@ -2375,6 +2375,11 @@ impl TypeChecker {
             );
             resolved_callee = Some(callee_value.typ);
             let arity = args.len();
+            if policy == ResolvePolicy::RustGenericArguments
+                && let Expr::Ident(target) = callee.as_ref()
+            {
+                rust_option_views::borrow_string_arguments(target, args, facts, env);
+            }
             let mut destinations = params.as_deref();
             let mut argument_types = Vec::with_capacity(arity);
             for (index, arg) in args.iter_mut().enumerate() {
@@ -3075,13 +3080,19 @@ impl TypeChecker {
                 } else {
                     *name = format!("str-{}", method.replace('_', "-"));
                 }
-            } else if core_ir::receiver_name(name) == Some("to_vec")
+            } else if (core_ir::receiver_name(name) == Some("to_vec")
+                || name == crate::compiler::rust_front::COPIED_PREFIX)
                 && let Some([Some(receiver)]) = resolved_arguments.as_deref()
                 && let Some(result) = rust_arrays::slice_type(rust_arrays::TO_VEC, receiver.clone())
             {
                 // A slice copy cannot change element widths or turn borrows into
                 // owned values. Both can look identical after normalization.
-                *name = if context.destination()
+                *name = if name == crate::compiler::rust_front::COPIED_PREFIX
+                    && !matches!(&result, Typ::Vector(item) if rust_arrays::scalar(item))
+                {
+                    ResolutionFailure::Unsupported("copied requires proven Copy elements".into())
+                        .symbol()
+                } else if context.destination()
                     && rust_generics::proven_operator_result_failure(&result, expected).is_some()
                 {
                     ResolutionFailure::Invalid(
@@ -3111,6 +3122,10 @@ impl TypeChecker {
                     }
                     rust_arrays::TO_VEC.into()
                 };
+            } else if name == crate::compiler::rust_front::COPIED_PREFIX {
+                *name = ResolutionFailure::unsupported_symbol(
+                    "copied prefix requires a slice with proven scalar elements",
+                );
             } else if matches!(
                 name.as_str(),
                 core_ir::INDEX_ASSIGN_VALUE_FIRST
