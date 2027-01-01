@@ -5034,6 +5034,51 @@ fn rust_stored_result_ok_preserves_copy_reuse() {
 }
 
 #[test]
+fn rust_result_ok_propagates_from_associated_calls_and_method_bodies() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Pattern { n:i64 }
+               impl Pattern { fn parse(n:i64)->Result<i64,i64>{if n>0{Ok(n)}else{Err(8)}} }
+               fn read(n:i64)->Option<i64>{let value=Pattern::parse(n).ok()?;Some(value+1)}
+               fn main()->i64{read(33).unwrap_or(0)+read(0).unwrap_or(8)}"#,
+        ),
+        (
+            true,
+            r#"struct Reader { n:i64 }
+               fn parse(n:i64)->Result<i64,i64>{if n>0{Ok(n)}else{Err(9)}}
+               impl Reader { fn read(&self)->Option<i64>{let value=parse(self.n).ok()?;Some(value+1)} }
+               fn main()->i64{let a=Reader{n:32};let b=Reader{n:0};let x:Option<i64>=a.read();let y:Option<i64>=b.read();x.unwrap_or(0)+y.unwrap_or(9)}"#,
+        ),
+        (
+            false,
+            r#"struct Pattern { n:i64 } impl Pattern { fn parse()->i64{42} }
+               fn read()->Option<i64>{Some(Pattern::parse().ok()?)}
+               fn main()->i64{read().unwrap_or(0)}"#,
+        ),
+        (
+            false,
+            r#"mod inner { pub struct Pattern { pub n:i64 }
+                   impl Pattern { fn parse()->Result<i64,i64>{Ok(42)} } }
+               fn read()->Option<i64>{let value=inner::Pattern::parse().ok()?;Some(value)}
+               fn main()->i64{read().unwrap_or(0)}"#,
+        ),
+        (
+            false,
+            r#"struct Reader { n:i64 } fn parse(n:i64)->i64{n}
+               impl Reader { fn read(&self)->Option<i64>{let value=parse(self.n).ok()?;Some(value)} }
+               fn main()->i64{let r=Reader{n:42};let x:Option<i64>=r.read();x.unwrap_or(0)}"#,
+        ),
+        (
+            false,
+            r#"struct Reader { n:i64 }
+               impl Reader { fn read(&self)->Result<Option<i64>,i64>{Ok(Some(self.n))} }
+               fn main()->i64{let r=Reader{n:42};let x:Option<i64>=r.read();x.unwrap_or(0)}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_result_ok_catches_the_receiver_but_not_its_arguments() {
     check_rust_execution_cases(&[
         (

@@ -395,6 +395,7 @@ fn lower_file_items_at(
                 if let Some(target) = name
                     .strip_prefix(LET_OK)
                     .or_else(|| name.strip_prefix(RESULT_OK))
+                    .or_else(|| name.strip_prefix(PROPAGATED_OK))
                     .or_else(|| name.strip_prefix(stored_results::CAPTURE))
                     .or_else(|| name.strip_prefix(stored_results::CAPTURE_DISCARD_ERR))
                 {
@@ -4430,6 +4431,8 @@ fn lower_tuple_let_bindings(pattern: &syn::Pat, value: Expr, out: &mut Vec<Stmt>
 // the expected source path until module prefixes and access checks are final.
 const LET_OK: &str = "#rust-let-ok:";
 const RESULT_OK: &str = "#rust-result-ok:";
+const PROPAGATED_OK: &str = "#rust-propagated-ok:";
+const ASSOCIATED_OK: &str = "#rust-associated-ok:";
 const OK_OPTION: &str = "#rust-ok-option";
 
 fn result_pattern_call(
@@ -4527,10 +4530,18 @@ fn resolve_result_patterns(
             else {
                 return None;
             };
-            if !targets.contains(name) || !type_params.is_empty() || !access.contains_function(name)
-            {
+            if !type_params.is_empty() {
                 return None;
             }
+            // Associated dispatch has already proved visibility and the exact
+            // impl symbol. Keep that proof separate from free-function access.
+            let key = if targets.contains(name) && access.contains_function(name) {
+                name.clone()
+            } else if name.contains("::") && targets.contains(&format!("{ASSOCIATED_OK}{name}")) {
+                format!("{ASSOCIATED_OK}{name}")
+            } else {
+                return None;
+            };
             let signature = source_signature(body)?;
             if !signature.ordinary_rust_form() {
                 return None;
@@ -4539,7 +4550,7 @@ fn resolve_result_patterns(
             let destinations = params.iter().zip(&signature.parameters)
                 .map(|((_, typ), source)| collections::storage(source).filter(|storage| storage == typ))
                 .collect::<Vec<_>>();
-            parameters.insert(name.clone(), destinations);
+            parameters.insert(key.clone(), destinations);
             let (payload, _) = source_result(&signature.result)?;
             let success = collections::storage(&payload)?;
             let discard_err = source_scalar_result(&signature.result).is_some() && success == *ret;
@@ -4548,7 +4559,7 @@ fn resolve_result_patterns(
                     && matches!(ret, Typ::Named(name) if name == crate::core_ir::rust_references::STRING_RESULT)))
                 .then(|| {
                     (
-                        name.clone(),
+                        key,
                         (success, collections::storage(&signature.result), discard_err),
                     )
                 })
@@ -4620,13 +4631,17 @@ fn resolve_result_patterns(
             }
             return;
         }
-        let as_option = marker.starts_with(RESULT_OK);
-        let Some(target) = marker.strip_prefix(if as_option { RESULT_OK } else { LET_OK }) else {
+        let Some(target) = marker
+            .strip_prefix(RESULT_OK)
+            .or_else(|| marker.strip_prefix(PROPAGATED_OK))
+            .or_else(|| marker.strip_prefix(LET_OK))
+        else {
             return;
         };
+        let symbol = target.strip_prefix(ASSOCIATED_OK).unwrap_or(target);
         if let Some((typ, _, _)) = payloads.get(target)
             && let [call, otherwise @ ..] = args.as_mut_slice()
-            && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == target))
+            && matches!(call, Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(name) if name == symbol))
         {
             *expr = catch_result_call(
                 std::mem::replace(call, Expr::UnitLit),
@@ -4636,9 +4651,14 @@ fn resolve_result_patterns(
                     .first_mut()
                     .map(|value| std::mem::replace(value, Expr::UnitLit)),
             );
-        } else if as_option {
+        } else if marker.starts_with(RESULT_OK) {
             // A user-defined `ok` on a different receiver still uses dot lookup.
             *marker = format!("{}ok", crate::core_ir::METHOD_PREFIX);
+        } else if marker.starts_with(PROPAGATED_OK) {
+            *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                "propagating ok() requires a proven source Result call".into(),
+            )
+            .symbol();
         } else {
             *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                 "let Ok requires an owned source Result call".into(),
@@ -6091,9 +6111,16 @@ fn lower_call_expr(
                             None,
                         );
                     }
-                    let name = match result_call_target(receiver, local_types) {
-                        Some(target) => format!("{RESULT_OK}{target}"),
-                        None => format!("{}ok", crate::core_ir::METHOD_PREFIX),
+                    let name = if let Some(target) = result_call_target(receiver, local_types) {
+                        format!("{RESULT_OK}{target}")
+                    } else if let syn::Expr::Call(source) = receiver
+                        && let syn::Expr::Path(path) = unparenthesized(&source.func)
+                        && path.qself.is_none()
+                        && let Some(Ok(target)) = type_aliases::resolve_trait_static(&path.path)
+                    {
+                        format!("{RESULT_OK}{ASSOCIATED_OK}{target}")
+                    } else {
+                        format!("{}ok", crate::core_ir::METHOD_PREFIX)
                     };
                     return Expr::Call {
                         callee: Box::new(Expr::Ident(name)),
