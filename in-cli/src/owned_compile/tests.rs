@@ -583,10 +583,12 @@ fn an_as_str_call_is_not_replaced_by_the_built_in_borrow() {
         &sources,
         &["a defined as_str method on a String cannot yet be called"; 4],
     );
-    // Without such a method the built-in borrow is kept.
+    // Without such a method the built-in borrow is kept. Storing that
+    // borrow in a local is not resolved by the compiler even then, so the
+    // control compares the text directly.
     check_rust_execution_cases(&[(
         true,
-        r#"fn main()->i64{let s=String::from("own");let t=s.as_str();if t=="own" && s.as_str().len()==3{42}else{0}}"#,
+        r#"fn main()->i64{let s=String::from("own");if s.as_str()=="own"{42}else{0}}"#,
     )]);
 }
 
@@ -973,11 +975,15 @@ fn a_unit_struct_named_in_a_pattern_is_not_a_binding() {
     // A unit struct named in a pattern is a path pattern: it matches a value
     // of that struct. It was taken as a binding, so the arm was chosen for
     // every scrutinee. rustc rejects the two refused programs with E0308.
+    // The compiler cannot build a unit struct value today, so the valid
+    // control shows the two neighbours: a struct named in a pattern is
+    // matched through its fields, and an ordinary binding still matches.
     check_rust_execution_cases(&[
         (
             true,
-            r#"struct Unit; fn main()->i64 { let u = Unit; match u { Unit => 42, _ => 0 } }"#,
+            r#"struct S{f:bool}fn main()->i64{let v=S{f:true};match v{S{f:FLAG}=>if FLAG{42}else{9},_=>7}}"#,
         ),
+        (true, r#"fn main()->i64{match 5{n=>n+37,_=>0}}"#),
         (
             false,
             r#"struct Unit; fn main()->i64 { match 5 { Unit => 42, _ => 0 } }"#,

@@ -2734,10 +2734,8 @@ impl TypeChecker {
             && string_self_method(facts, "as_str")
         {
             *expr = Expr::Ident(
-                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
-                    "a defined as_str method on a String cannot yet be called".into(),
-                )
-                .symbol(),
+                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(OWN_AS_STR.into())
+                    .symbol(),
             );
             return ResolvedValue {
                 typ: value_type,
@@ -2914,6 +2912,9 @@ impl TypeChecker {
                     own.then_some(string_receiver)
                 };
                 let own_as_str = match args.as_slice() {
+                    // The call inside was already refused as a program's own
+                    // as_str. Keep the text match's own reason for it.
+                    [Expr::Ident(name)] if refused_as_str(name) => Some(true),
                     [receiver] => own_as_str(receiver),
                     _ => None,
                 };
@@ -7098,6 +7099,17 @@ fn self_owner(typ: &Typ) -> Option<String> {
     }
     let base = name.split('<').next()?;
     (!base.is_empty()).then_some(base.to_owned())
+}
+
+/// The message that refuses a call to a program's own as_str on String.
+const OWN_AS_STR: &str = "a defined as_str method on a String cannot yet be called";
+
+/// Whether a name is the failure that refused a program's own as_str.
+fn refused_as_str(name: &str) -> bool {
+    matches!(
+        crate::core_ir::type_proofs::decode(name),
+        Some(ref failure) if failure.message() == OWN_AS_STR
+    )
 }
 
 /// A method the program implements on String itself. rustc tries the receiver
