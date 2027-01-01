@@ -3871,6 +3871,29 @@ impl TypeChecker {
                 };
             }
             let receiver = receiver.canonical();
+            // Tuple names encode field widths. Give pending integer literals
+            // their push destination before the exact element check below;
+            // integer normalization still checks each literal's range.
+            if method == "push"
+                && let Typ::Vector(item) = &receiver
+                && let Typ::Named(element) = item.as_ref()
+                && let [_, Expr::StructInit { name, fields }] = args.as_mut_slice()
+                && name != element
+                && let Some(expected) = crate::core_ir::tuples::fields(element)
+                && let Some(actual) = crate::core_ir::tuples::fields(name)
+                && actual.len() == expected.len()
+                && fields.len() == expected.len()
+                && expected.iter().zip(&actual).zip(fields.iter()).all(
+                    |(((key, dest), (source, typ)), (field, value))| {
+                        key == source && key == field && (dest == typ
+                            || (*typ == Typ::Int
+                                && matches!(dest, Typ::Named(n) if crate::core_ir::rust_integer_type_name(n).is_some())
+                                && rust_integers::direct_unsuffixed_cast_source(value)))
+                    },
+                )
+            {
+                name.clone_from(element);
+            }
             let sequence_method =
                 matches!(method, "iter" | "count" | "to_vec" | "len" | "is_empty")
                     && matches!(receiver, Typ::Array(_) | Typ::Vector(_));

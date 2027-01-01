@@ -2249,6 +2249,18 @@ fn rust_aggregate_vector_refuses_invalid_writes() {
     check_rust_execution_cases(&[
         (
             false,
+            "fn main()->i64 {let mut v:Vec<(u8,u64,bool)>=Vec::new();v.push((3,42));v[0].1 as i64}",
+        ),
+        (
+            false,
+            "fn main()->i64 {let mut v:Vec<(u8,u64,bool)>=Vec::new();v.push((3u16,42,true));v[0].1 as i64}",
+        ),
+        (
+            false,
+            "fn main()->i64 {let mut v:Vec<(u8,u64,bool)>=Vec::new();v.push((256,42,true));v[0].1 as i64}",
+        ),
+        (
+            false,
             "fn work(v:Vec<i64>)->i64 {v=vec![42];v[0]} fn main()->i64 {work(vec![1])}",
         ),
         (
@@ -2574,7 +2586,8 @@ fn rust_option_and_then_checked_neg_requires_the_exact_signed_item() {
 }
 
 macro_rules! range_probe {
-    ($name:ident, $($program:item),+) => {
+    ($(#[$attr:meta])* $name:ident, $($program:item),+) => {
+        $(#[$attr])*
         #[test]
         fn $name() {
             $($program)*
@@ -2585,7 +2598,29 @@ macro_rules! range_probe {
 }
 
 range_probe!(
+    // The match expression itself is under test, as are the literal pushes
+    // that force growth from capacity one. Keep both in the compiler input.
+    #[allow(clippy::manual_unwrap_or, clippy::vec_init_then_push)]
     rust_aggregate_vector_direct_result_after_growth,
+    fn rows() -> Result<Vec<(i64, i64)>, String> {
+        let mut v: Vec<(i64, i64)> = Vec::with_capacity(1);
+        let first = 19i64;
+        v.push((first, 5i64));
+        v.push((11i64, 23i64));
+        Ok(v)
+    },
+    fn read() -> Result<i64, String> {
+        let v = rows()?;
+        Ok(v[0].0 + v[1].1)
+    },
+    fn main() -> i64 {
+        let Ok(value) = read() else { return 7 };
+        value
+    }
+);
+
+range_probe!(
+    rust_aggregate_vector_let_else_result_after_growth,
     fn rows() -> Result<Vec<(i64, i64)>, String> {
         let mut v: Vec<(i64, i64)> = Vec::with_capacity(1);
         let first = 19i64;
