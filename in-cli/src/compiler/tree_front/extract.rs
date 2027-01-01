@@ -635,6 +635,86 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
+fn d_return_value(body: &str) -> Option<i32> {
+    let rest = body.trim().strip_prefix("return")?.strip_suffix(';')?;
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with('(') {
+        return None;
+    }
+    let text = rest.trim();
+    let expression = match text.strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?,
+        None => text,
+    };
+    let mut product = 1i32;
+    for factor in expression.split('*') {
+        let factor = factor.trim();
+        let value = if let Some(hex) = factor
+            .strip_prefix("0x")
+            .or_else(|| factor.strip_prefix("0X"))
+        {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            i32::from_str_radix(hex, 16).ok()?
+        } else {
+            let digits = factor.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            factor.parse::<i32>().ok()?
+        };
+        product = product.checked_mul(value)?;
+    }
+    Some(product)
+}
+
+fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
+    let header = source
+        .strip_prefix("(defn ")
+        .or_else(|| source.strip_prefix("(defn- "))?;
+    let header = header.trim_start();
+    let mut args = header.strip_prefix(name)?.trim_start();
+    // A docstring may itself contain [] or an escaped quote.
+    if let Some(doc) = args.strip_prefix('"') {
+        let mut chars = doc.chars();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        }
+        args = chars.as_str().trim_start();
+    }
+    let body = args.strip_prefix("[]")?;
+    let value = body.strip_suffix(')')?;
+    let value = value.trim();
+    let value = value.strip_suffix('N').unwrap_or(value);
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if digits.starts_with('0') {
+        (digits, 8)
+    } else {
+        return value.parse().ok();
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(digits, radix).ok()?;
+    i64::try_from(if value.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
 fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
     let source = source.trim();
     let value = match id {
@@ -644,33 +724,13 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
             if function.trim() != name {
                 return None;
             }
-            body.strip_suffix('}')?
-                .trim()
-                .strip_prefix("return ")?
-                .strip_suffix(';')?
+            let body = body.strip_suffix('}')?;
+            i64::from(d_return_value(body)?)
         }
-        ParserId::Clojure => {
-            let (header, body) = source.strip_suffix(')')?.split_once("[]")?;
-            let function = header
-                .strip_prefix("(defn ")
-                .or_else(|| header.strip_prefix("(defn- "))?;
-            if function.trim() != name {
-                return None;
-            }
-            body
-        }
+        ParserId::Clojure => clojure_return_value(name, source)?,
         _ => return None,
-    }
-    .trim();
-    let digits = value.trim_start_matches(['+', '-']);
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    let n = value.parse::<i64>().ok()?;
-    if id == ParserId::D {
-        i32::try_from(n).ok()?;
-    }
-    Some(Expr::IntLit(n))
+    };
+    Some(Expr::IntLit(value))
 }
 
 fn textual_fn(name: String, body_src: &str) -> Decl {
@@ -693,7 +753,123 @@ fn slice_lines(lines: &[&str], start: usize, end: usize) -> String {
         .join("\n")
 }
 
+// A line is not a declaration boundary: strings and nested definitions can
+// span lines, and two top-level forms can share one line.
+fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String> {
+    let d = id == ParserId::D;
+    let mut chars = src.char_indices().peekable();
+    let mut stack = Vec::new();
+    let mut start = 0;
+    let mut decls = Vec::new();
+    while let Some((at, ch)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        if (d && ch == '/' && next == Some('/')) || (!d && ch == ';') {
+            for (end, c) in chars.by_ref() {
+                if matches!(c, '\n' | '\r') {
+                    if stack.is_empty() {
+                        start = end + 1;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if d && ch == '/'
+            && let Some(mark @ ('*' | '+')) = next
+        {
+            chars.next();
+            let mut depth = 1;
+            while depth != 0 {
+                let (_, c) = chars.next().ok_or("unterminated D comment")?;
+                if c == mark && chars.next_if(|&(_, c)| c == '/').is_some() {
+                    depth -= 1;
+                } else if mark == '+' && c == '/' && chars.next_if(|&(_, c)| c == '+').is_some() {
+                    depth += 1;
+                }
+            }
+            if stack.is_empty() {
+                start = chars.peek().map_or(src.len(), |&(i, _)| i);
+            }
+            continue;
+        }
+        if ch == '"' || (d && matches!(ch, '\'' | '`')) {
+            let raw = d && (ch == '`' || src[..at].ends_with('r'));
+            loop {
+                let (end, c) = chars.next().ok_or("unterminated quoted text")?;
+                if c == ch {
+                    if !d && stack.is_empty() {
+                        start = end + 1;
+                    }
+                    break;
+                }
+                if !raw && c == '\\' {
+                    chars.next();
+                }
+            }
+            continue;
+        }
+        if !d && ch == '\\' {
+            chars.next(); // Clojure character literals such as \)
+            continue;
+        }
+        match ch {
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '{' => stack.push('}'),
+            ';' if d && stack.is_empty() => start = at + 1,
+            ')' | ']' | '}' => {
+                if stack.pop() != Some(ch) {
+                    return Err("unbalanced definition".into());
+                }
+                if !stack.is_empty() || (d && ch != '}') {
+                    continue;
+                }
+                let form = src[start..=at].trim();
+                start = at + 1;
+                let name = if d {
+                    form.split_once('{')
+                        .and_then(|(header, _)| header.split_once('('))
+                        .and_then(|(prefix, _)| prefix.split_whitespace().nth(1))
+                } else {
+                    form.strip_prefix("(defn ")
+                        .or_else(|| form.strip_prefix("(defn- "))
+                        .and_then(|header| header.split_whitespace().next())
+                };
+                let Some(name) = name else { continue };
+                let name = normalize_entry(name);
+                let decl = match textual_integer_return(id, &name, form) {
+                    Some(value) => Decl::Function {
+                        name,
+                        params: vec![],
+                        ret: Typ::Int,
+                        body: vec![Stmt::Return(Some(value))],
+                        type_params: vec![],
+                    },
+                    None => textual_fn(name, ""),
+                };
+                decls.push(decl);
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err("unterminated definition".into());
+    }
+    // Clojure rebinds a var on each defn. Preserve source order among survivors.
+    if !d {
+        decls.reverse();
+    }
+    let mut decls = dedup_fns(decls);
+    if !d {
+        decls.reverse();
+    }
+    Ok(UnifiedModule::new(decls))
+}
+
 pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedModule, String> {
+    if matches!(id, ParserId::D | ParserId::Clojure) {
+        return textual_definitions(id, src);
+    }
     let lines: Vec<&str> = src.lines().collect();
     let mut headers: Vec<(String, usize)> = Vec::new();
 
@@ -772,59 +948,13 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
                 }
             }
         }
-        ParserId::D => {
-            for (i, line) in lines.iter().enumerate() {
-                let trimmed = line.trim();
-                if (trimmed.contains('(') && trimmed.ends_with('{'))
-                    || trimmed.starts_with("void ")
-                    || trimmed.starts_with("int ")
-                {
-                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        let name_part = parts[1].split('(').next().unwrap_or(parts[1]);
-                        let name = normalize_entry(name_part.trim());
-                        if !name.is_empty() && !name.contains('=') {
-                            headers.push((name, i));
-                        }
-                    }
-                }
-            }
-        }
-        ParserId::Clojure => {
-            for (i, line) in lines.iter().enumerate() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed
-                    .strip_prefix("(defn ")
-                    .or_else(|| trimmed.strip_prefix("(defn- "))
-                {
-                    let name =
-                        normalize_entry(rest.split_whitespace().next().unwrap_or(rest).trim());
-                    if !name.is_empty() {
-                        headers.push((name, i));
-                    }
-                }
-            }
-        }
         _ => {}
     }
 
     let mut decls = Vec::new();
     for (idx, (name, start)) in headers.iter().enumerate() {
         let end = headers.get(idx + 1).map(|(_, n)| *n).unwrap_or(lines.len());
-        // Both forms can put the entire body on the header line, which slice_lines omits.
-        if matches!(id, ParserId::D | ParserId::Clojure)
-            && let Some(value) = textual_integer_return(id, name, &lines[*start..end].join("\n"))
-        {
-            decls.push(Decl::Function {
-                name: name.clone(),
-                params: vec![],
-                ret: Typ::Int,
-                body: vec![Stmt::Return(Some(value))],
-                type_params: vec![],
-            });
-        } else {
-            decls.push(textual_fn(name.clone(), &slice_lines(&lines, *start, end)));
-        }
+        decls.push(textual_fn(name.clone(), &slice_lines(&lines, *start, end)));
     }
 
     if decls.is_empty() {
