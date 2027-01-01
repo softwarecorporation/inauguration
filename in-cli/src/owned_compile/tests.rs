@@ -1071,19 +1071,19 @@ fn rust_invalid_standard_impls_fail_without_a_copy_use() {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn generic_record_programs() -> [(String, String, String); 2] {
+fn generic_record_programs() -> [(String, String, String, String); 2] {
     [
         ("struct Pair<T>{a:T,b:T}", "Pair<i64>"),
         ("struct Pair<const N:usize>{a:i64,b:i64}", "Pair<2>"),
     ]
     .map(|(declaration, result)| {
-        let trace = |fields: &str| {
+        let trace = |fields: &str, body: &str| {
             format!(
                 r#"{declaration}
                 static mut TRACE:i64=0;
                 fn record(n:i64)->i64 {{ unsafe {{ TRACE=TRACE*10+n; }} n }}
                 fn make()->{result} {{ Pair {{ {fields} }} }}
-                fn main()->i64 {{ make(); unsafe {{ TRACE }} }}"#
+                fn main()->i64 {{ {body} }}"#
             )
         };
         let read_back = format!(
@@ -1091,33 +1091,52 @@ fn generic_record_programs() -> [(String, String, String); 2] {
              fn main()->i64 {{ let pair = make(); pair.a*10 + pair.b }}"
         );
         (
-            trace("b:record(4),a:record(2)"),
-            trace("a:record(2),b:record(4)"),
+            trace("b:record(4),a:record(2)", "make(); unsafe { TRACE }"),
+            trace("a:record(2),b:record(4)", "make(); unsafe { TRACE }"),
+            trace(
+                "b:record(2),a:record(4)",
+                "let pair=make(); (unsafe { TRACE })*100+pair.a*10+pair.b",
+            ),
             read_back,
         )
     })
 }
 
 #[test]
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn rust_generic_record_returns_preserve_initializer_order() {
-    for (reverse, forward, read_back) in generic_record_programs() {
-        for (source, expected) in [(reverse, 42), (forward, 24), (read_back, 42)] {
-            let path = temp_path("generic-record.rs");
-            let out = temp_path("generic-record-native");
-            fs::write(&path, &source).unwrap();
-            let report = compile_owned(&default_request(
-                path.clone(),
-                CompileTarget::Native,
-                Some("main"),
-                Some(out.clone()),
-            ));
-            fs::remove_file(path).unwrap();
-            assert!(report.success, "{source}: {report:?}");
-            let status = std::process::Command::new(&out).status().unwrap();
-            fs::remove_file(out).unwrap();
-            assert_eq!(status.code(), Some(expected), "{source}");
-        }
+    let nested = r#"struct Two<A,B>{x:A,y:B}
+        struct One<T>{v:T}
+        static mut TRACE:i64=0;
+        fn record(n:i64)->i64{unsafe{TRACE=TRACE*10+n;}n}
+        fn make()->One<Two<i64,i64>>{One{v:Two{x:record(4),y:record(2)}}}
+        fn main()->i64{let o=make();(unsafe { TRACE })*100+o.v.x*10+o.v.y}"#;
+    let negative = r#"struct C<const N:i64>{a:i64}
+        static mut TRACE:i64=0;
+        fn record(n:i64)->i64{unsafe{TRACE=TRACE*10+n;}n}
+        fn make()->C<-1>{record(1);C{a:5}}
+        fn main()->i64{let c=make();c.a+(unsafe { TRACE })*100}"#;
+    let cases =
+        generic_record_programs()
+            .into_iter()
+            .flat_map(|(reverse, forward, read_back, _)| {
+                [(reverse, 42), (forward, 24), (read_back, 2442)]
+            });
+    for (source, expected) in cases.chain([(nested.into(), 4242), (negative.into(), 105)]) {
+        let path = temp_path("generic-record.rs");
+        let out = temp_path("generic-record-native");
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        fs::remove_file(path).unwrap();
+        assert!(report.success, "{source}: {report:?}");
+        let status = std::process::Command::new(&out).status().unwrap();
+        fs::remove_file(out).unwrap();
+        assert_eq!(status.code(), Some(expected % 256), "{source}");
     }
 }
 
@@ -1140,8 +1159,8 @@ fn rust_generic_record_returns_jit_execution_boundary() {
         report
     };
     let [
-        (typed_reverse, typed_forward, typed_read),
-        (const_reverse, const_forward, const_read),
+        (typed_reverse, typed_forward, _, typed_read),
+        (const_reverse, const_forward, _, const_read),
     ] = generic_record_programs();
     for source in [typed_reverse, typed_forward, const_reverse, const_forward] {
         let report = jit(&source);

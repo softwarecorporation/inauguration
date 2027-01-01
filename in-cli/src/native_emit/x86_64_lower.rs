@@ -1122,57 +1122,75 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
     // Return types retain their concrete arguments, while the declaration
     // and an inferred constructor use the bare record name. Keep each
     // specialization separate so callers use the same layout as the callee.
-    let mut returns = HashMap::<&str, Vec<&str>>::new();
+    let mut declarations = HashMap::new();
+    let mut returns = Vec::new();
     for decl in &module.decls {
-        if let Decl::Function {
-            ret: Typ::Named(name),
-            ..
-        } = decl
-            && name.ends_with('>')
-            && !structs.contains_key(name)
-        {
-            returns
-                .entry(super::lower::base_struct_name(name))
-                .or_default()
-                .push(name);
+        match decl {
+            Decl::Struct {
+                name,
+                type_params,
+                fields,
+            } => {
+                declarations.insert(name.as_str(), (type_params, fields));
+            }
+            Decl::Function {
+                ret: Typ::Named(name),
+                ..
+            } if name.ends_with('>') => {
+                returns.push(name.as_str());
+            }
+            _ => {}
         }
     }
-    for decl in &module.decls {
-        let Decl::Struct {
-            name,
-            type_params,
-            fields,
-        } = decl
+    while let Some(instance) = returns.pop() {
+        if structs.contains_key(instance) {
+            continue;
+        }
+        let Some(&(type_params, fields)) =
+            declarations.get(super::lower::base_struct_name(instance))
         else {
             continue;
         };
-        let Some(instances) = returns.get(name.as_str()) else {
+        let Some((_, args)) = instance.strip_suffix('>').and_then(|s| s.split_once('<')) else {
             continue;
         };
-        for &instance in instances {
-            let Some((_, args)) = instance.strip_suffix('>').and_then(|s| s.split_once('<')) else {
-                continue;
-            };
-            let mut schema = fields.clone();
-            // Const parameters have no type slot. A numeric argument can
-            // only reuse fields whose layout is already concrete.
-            let types: Vec<_> = args
-                .split(',')
-                .map(str::trim)
-                .filter(|arg| arg.parse::<u64>().is_err())
-                .collect();
-            if types.len() != type_params.len() {
-                continue;
-            }
-            for (_, typ) in &mut schema {
-                if let Typ::Generic(parameter) = typ
-                    && let Some(index) = type_params.iter().position(|p| p == parameter)
-                {
-                    *typ = Typ::Named(types[index].into()).canonical();
+        // Nominal arguments retain Rust spelling, including nested commas
+        // and whitespace between a unary minus and its integer literal.
+        let mut depth = 0;
+        let types: Vec<_> = args
+            .split(|ch| {
+                match ch {
+                    '<' | '(' | '[' | '{' => depth += 1,
+                    '>' | ')' | ']' | '}' => depth -= 1,
+                    _ => {}
                 }
-            }
-            structs.insert(instance.into(), schema);
+                ch == ',' && depth == 0
+            })
+            .map(str::trim)
+            .filter(|arg| {
+                arg.strip_prefix('-')
+                    .unwrap_or(arg)
+                    .trim_start()
+                    .parse::<u128>()
+                    .is_err()
+            })
+            .collect();
+        if depth != 0 || types.len() != type_params.len() {
+            continue;
         }
+        let mut schema = fields.clone();
+        for (_, typ) in &mut schema {
+            if let Typ::Generic(parameter) = typ
+                && let Some(index) = type_params.iter().position(|p| p == parameter)
+            {
+                let argument = types[index];
+                if argument.ends_with('>') {
+                    returns.push(argument);
+                }
+                *typ = Typ::Named(argument.into()).canonical();
+            }
+        }
+        structs.insert(instance.into(), schema);
     }
     // Synthetic struct defs for common Rust std types
     if !structs.contains_key("Vec") {
@@ -1761,8 +1779,11 @@ fn lower_stmt(
                     offsets.sort_unstable_by(|a, b| b.cmp(a));
                     lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
                     emitter.emit_insns(&x86_64::add_rmi8(RAX, 16));
-                } else if matches!(ret_typ, Typ::Named(_)) {
-                    emitter.emit_insns(&x86_64::load_i64(RAX, 0));
+                } else if let Typ::Named(name) = &ret_typ {
+                    return Err(format!(
+                        "x86_64-lower: missing return layout for `{name}` in `{}`",
+                        ctx.fn_name
+                    ));
                 } else {
                     lower_typed_sequence_value(emitter, ctx, expr, &ret_typ, RAX, pending_calls)?;
                 }
@@ -7178,6 +7199,17 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
         // 28 comes from the function of C with its seven arguments intact, and
         // 280 from the internal call. An exit status keeps eight bits of it.
         assert_eq!(status.unwrap().code(), Some((28 + 280) % 256));
+    }
+
+    #[test]
+    fn rust_generic_record_returns_refuse_missing_layout_instead_of_zero() {
+        let module =
+            crate::in_lang_parse::parse_in_source("fn main()->Missing{return 42;}").unwrap();
+        let error = lower_module(&module, "main").map(|_| ()).unwrap_err();
+        assert!(
+            error.contains("missing return layout for `Missing`"),
+            "{error}"
+        );
     }
 
     #[test]
