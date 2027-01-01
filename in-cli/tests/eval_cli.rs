@@ -661,6 +661,7 @@ fn polyglot_kotlin_compound_width() {
         assert!(ok, "{rhs}: {report}");
         assert_eq!(report["eval_result"]["Int"], expected, "{rhs}");
     }
+    // kotlinc 2.1.21 reports an assignment type mismatch for each Long RHS.
     for rhs in ["1L", "2147483648", "(1 + 2L)", "y"] {
         let local = if rhs == "y" { "val y = 1L;" } else { "" };
         let (ok, report) = polyglot_report(
@@ -694,7 +695,8 @@ fn polyglot_kotlin_compound_width() {
         "long.kt",
         "fun answer(): Long { var x: Long = 2147483647; x += 1; return x }",
     );
-    assert!(!ok && report["eval_result"].is_null(), "{report}");
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
 }
 
 #[test]

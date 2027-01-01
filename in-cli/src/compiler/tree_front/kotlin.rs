@@ -510,31 +510,28 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
 
     let target = stmt.child_by_field_name("left")?;
     let name = node_txt(src, target);
-    if stmt.has_error()
-        || target.kind() != "identifier"
-        || int_local(src, stmt, name)?.child(0)?.kind() != "var"
-    {
+    let decl = local_decl(src, stmt, name)?;
+    if stmt.has_error() || target.kind() != "identifier" || decl.child(0)?.kind() != "var" {
         return None;
     }
-    let value = operation(
-        Expr::Ident(name.into()),
-        op.kind().strip_suffix('=')?,
-        operand(src, Some(stmt), stmt.child_by_field_name("right")?)?,
-    )?;
-    Some(Stmt::Assign(name.into(), value))
-}
-
-fn int_local<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
-    let decl = local_decl(src, stmt, name)?;
     let var = first_named(decl, "variable_declaration")?;
-    match first_named(var, "user_type") {
-        Some(ty) if node_txt(src, ty) == "Int" => (),
+    let op = op.kind().strip_suffix('=')?;
+    let lhs = Expr::Ident(name.into());
+    let rhs = operand(src, Some(stmt), stmt.child_by_field_name("right")?)?;
+    let value = match first_named(var, "user_type").map(|ty| node_txt(src, ty)) {
+        Some("Long") if matches!(op, "+" | "-" | "*") => Expr::Binary {
+            op: op.into(),
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        Some("Int") => operation(lhs, op, rhs)?,
         None if var.named_child_count() == 1 => {
             int_literal(node_txt(src, first_named(decl, "number_literal")?), false)?;
+            operation(lhs, op, rhs)?
         }
         _ => return None,
-    }
-    Some(decl)
+    };
+    Some(Stmt::Assign(name.into(), value))
 }
 
 fn local_decl<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
