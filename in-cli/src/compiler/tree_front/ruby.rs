@@ -72,6 +72,10 @@ fn ruby_stmt(src: &[u8], stmt: Node<'_>, locals: &mut HashSet<String>) -> Option
     match stmt.kind() {
         "return" => ruby_return_expr(src, stmt).map(Stmt::Return),
         "assignment" => ruby_assignment(src, stmt, locals),
+        "operator_assignment" => Some(
+            ruby_assignment(src, stmt, locals)
+                .unwrap_or_else(|| super::extract::refused_stmt(stmt.kind())),
+        ),
         "call" => ruby_expr(src, stmt).map(Stmt::Expr),
         _ => ruby_expr(src, stmt).map(Stmt::Expr),
     }
@@ -99,6 +103,20 @@ fn ruby_assignment(src: &[u8], expr: Node<'_>, locals: &mut HashSet<String>) -> 
     }
     let name = node_txt(src, left).trim().to_string();
     let value = ruby_expr(src, right)?;
+    if expr.kind() == "operator_assignment" {
+        let op = node_txt(src, expr.child_by_field_name("operator")?).strip_suffix('=')?;
+        if !matches!(op, "+" | "-" | "*") {
+            return None;
+        }
+        return Some(Stmt::Assign(
+            name.clone(),
+            Expr::Binary {
+                op: op.into(),
+                lhs: Box::new(Expr::Ident(name)),
+                rhs: Box::new(value),
+            },
+        ));
+    }
     if locals.insert(name.clone()) {
         Some(Stmt::Let(name, None, value))
     } else {
@@ -109,17 +127,16 @@ fn ruby_assignment(src: &[u8], expr: Node<'_>, locals: &mut HashSet<String>) -> 
 fn ruby_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
     match expr.kind() {
         "identifier" => Some(Expr::Ident(node_txt(src, expr).trim().to_string())),
-        "integer" => node_txt(src, expr)
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .map(Expr::IntLit),
-        "string" => Some(Expr::StringLit(
-            node_txt(src, expr)
-                .trim()
-                .trim_matches(['"', '\''])
-                .to_string(),
-        )),
+        "integer" => Some(
+            ruby_integer(node_txt(src, expr))
+                .map(Expr::IntLit)
+                .unwrap_or_else(|| super::extract::refused_expr("a Ruby integer outside i64")),
+        ),
+        "string" => Some(
+            ruby_string(node_txt(src, expr))
+                .map(Expr::StringLit)
+                .unwrap_or_else(super::extract::refused_expr),
+        ),
         "true" => Some(Expr::BoolLit(true)),
         "false" => Some(Expr::BoolLit(false)),
         "call" => ruby_call_expr(src, expr),
@@ -130,6 +147,71 @@ fn ruby_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {
         "unary" => ruby_unary_expr(src, expr),
         _ => None,
     }
+}
+
+fn ruby_integer(text: &str) -> Option<i64> {
+    let text = text.trim().replace('_', "");
+    let (radix, digits) = if text.starts_with("0x") || text.starts_with("0X") {
+        (16, &text[2..])
+    } else if text.starts_with("0b") || text.starts_with("0B") {
+        (2, &text[2..])
+    } else if text.starts_with("0o") || text.starts_with("0O") {
+        (8, &text[2..])
+    } else if text.starts_with("0d") || text.starts_with("0D") {
+        (10, &text[2..])
+    } else if text.len() > 1 && text.starts_with('0') {
+        (8, &text[1..])
+    } else {
+        (10, text.as_str())
+    };
+    i64::from_str_radix(digits, radix).ok()
+}
+
+fn ruby_string(text: &str) -> Result<String, &'static str> {
+    let (quote, body) =
+        if let Some(body) = text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            ('\'', body)
+        } else if let Some(body) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            ('"', body)
+        } else {
+            return Err("a Ruby string delimiter Inauguration does not decode");
+        };
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quote == '"' && ch == '#' && matches!(chars.peek(), Some('{' | '$' | '@')) {
+            return Err("Ruby string interpolation");
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let escaped = chars
+            .next()
+            .ok_or("an incomplete Ruby string escape sequence")?;
+        if quote == '\'' {
+            if !matches!(escaped, '\\' | '\'') {
+                out.push('\\');
+            }
+            out.push(escaped);
+            continue;
+        }
+        out.push(match escaped {
+            '\\' | '"' | '\'' | '#' => escaped,
+            'a' => '\x07',
+            'b' => '\x08',
+            'e' => '\x1b',
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            's' => ' ',
+            't' => '\t',
+            'v' => '\x0b',
+            '\n' => continue,
+            _ => return Err("a Ruby string escape sequence Inauguration does not decode"),
+        });
+    }
+    Ok(out)
 }
 
 fn ruby_binary_expr(src: &[u8], expr: Node<'_>) -> Option<Expr> {

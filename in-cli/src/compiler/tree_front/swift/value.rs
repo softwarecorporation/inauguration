@@ -48,6 +48,7 @@ fn export(src: &[u8], n: Node<'_>) -> Result<Option<String>, String> {
 struct Function<'a> {
     node: Node<'a>,
     owner: Option<&'a str>,
+    mutating: bool,
     symbol: String,
     labels: Vec<&'a str>,
 }
@@ -55,6 +56,7 @@ struct Function<'a> {
 #[derive(Default)]
 struct Module<'a> {
     fields: HashMap<&'a str, Vec<&'a str>>,
+    mutable_fields: HashSet<(&'a str, &'a str)>,
     functions: HashMap<(Option<&'a str>, &'a str), Function<'a>>,
 }
 
@@ -98,6 +100,11 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
                                 .and_then(|t| field(src, t, "name")),
                         ) {
                             fields.push(key);
+                            if first_named(member, "value_binding_pattern")
+                                .is_some_and(|binding| node_txt(src, binding) == "var")
+                            {
+                                module.mutable_fields.insert((name, key));
+                            }
                         } else {
                             unsupported_member = Some(name);
                         }
@@ -167,6 +174,9 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             Function {
                 node,
                 owner,
+                mutating: first_named(node, "modifiers")
+                    .and_then(|m| first_named(m, "mutation_modifier"))
+                    .is_some_and(|m| node_txt(src, m) == "mutating"),
                 symbol,
                 labels,
             },
@@ -196,12 +206,44 @@ impl Module<'_> {
         let ret = first_named(f.node, "user_type")
             .map(|t| norm_swift_type(node_txt(src, t)))
             .unwrap_or(Typ::Void);
-        let mut locals: HashMap<_, _> = params.iter().cloned().collect();
+        let mut locals: HashMap<_, _> = params
+            .iter()
+            .map(|(name, ty)| (name.clone(), (ty.clone(), name == "self" && f.mutating)))
+            .collect();
         let mut body = vec![];
         let block = first_named(f.node.child_by_field_name("body")?, "statements")?;
         for stmt in children(block) {
             let expr = |node| self.expr(src, node, &locals);
             body.push(match stmt.kind() {
+                "assignment" if f.mutating => {
+                    let target = stmt.child_by_field_name("target")?.named_child(0)?;
+                    let Expr::Field { base, name } = expr(target)? else {
+                        return None;
+                    };
+                    if !matches!(base.as_ref(), Expr::Ident(id) if id == "self")
+                        || !self.mutable_fields.contains(&(f.owner?, name.as_str()))
+                    {
+                        return None;
+                    }
+                    let rhs = expr(stmt.child_by_field_name("result")?)?;
+                    let value = match field(src, stmt, "operator")? {
+                        "=" => rhs,
+                        op @ ("+=" | "-=" | "*=") => Expr::Binary {
+                            op: op[..1].into(),
+                            lhs: Box::new(Expr::Field {
+                                base: base.clone(),
+                                name: name.clone(),
+                            }),
+                            rhs: Box::new(rhs),
+                        },
+                        _ => return None,
+                    };
+                    Stmt::FieldAssign {
+                        base: *base,
+                        name,
+                        value,
+                    }
+                }
                 "property_declaration"
                     if children(stmt).filter(|c| c.kind() == "pattern").count() == 1 =>
                 {
@@ -209,10 +251,12 @@ impl Module<'_> {
                     let value = expr(stmt.child_by_field_name("value")?)?;
                     let ty = match &value {
                         Expr::StructInit { name, .. } => Typ::Named(name.clone()),
-                        Expr::Ident(id) => locals.get(id)?.clone(),
+                        Expr::Ident(id) => locals.get(id)?.0.clone(),
                         _ => Typ::Int,
                     };
-                    locals.insert(name.into(), ty.clone());
+                    let mutable =
+                        node_txt(src, first_named(stmt, "value_binding_pattern")?) == "var";
+                    locals.insert(name.into(), (ty.clone(), mutable));
                     Stmt::Let(name.into(), Some(ty), value)
                 }
                 "control_transfer_statement" if node_txt(src, stmt).starts_with("return") => {
@@ -221,6 +265,7 @@ impl Module<'_> {
                 _ if children(block).count() == 1 && ret != Typ::Void => {
                     Stmt::Return(Some(expr(stmt)?))
                 }
+                "call_expression" => Stmt::Expr(expr(stmt)?),
                 _ => return None,
             });
         }
@@ -233,10 +278,10 @@ impl Module<'_> {
         })
     }
 
-    fn expr(&self, src: &[u8], n: Node<'_>, locals: &HashMap<String, Typ>) -> Option<Expr> {
+    fn expr(&self, src: &[u8], n: Node<'_>, locals: &HashMap<String, (Typ, bool)>) -> Option<Expr> {
         let lower = |node| self.expr(src, node, locals);
         let owner = |id: &str| match locals.get(id) {
-            Some(Typ::Named(ty)) => Some(ty.as_str()),
+            Some((Typ::Named(ty), _)) => Some(ty.as_str()),
             _ => None,
         };
         let member = |base: &str, name: &str| {
@@ -315,7 +360,7 @@ impl Module<'_> {
                     None
                 };
                 let f = self.functions.get(&(ty, name))?;
-                if f.labels != labels {
+                if f.labels != labels || (f.mutating && !locals.get(receiver?)?.1) {
                     return None;
                 }
                 Some(Expr::Call {
