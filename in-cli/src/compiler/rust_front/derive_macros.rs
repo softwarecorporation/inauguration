@@ -471,7 +471,7 @@ impl<'a> CopyObligations<'a> {
     /// The declaration paths of the records with a standard `impl Copy`.
     /// An impl for one instantiation, such as `Wrapper<i64>`, copies no
     /// other, so it marks no record.
-    pub(super) fn copy_owners(&self) -> HashSet<String> {
+    pub(super) fn copy_owners(&self) -> type_aliases::CopyImpls {
         self.copies
             .iter()
             .filter(|owner| {
@@ -479,7 +479,12 @@ impl<'a> CopyObligations<'a> {
                     |argument| matches!(argument, Typ::Generic(name) if name.starts_with('\'')),
                 )
             })
-            .map(|owner| owner.identity.clone())
+            .map(|owner| {
+                let required = owner.arguments.iter().enumerate().filter_map(|(i, arg)| {
+                    matches!(arg, Typ::Generic(name) if name == "'static").then_some(i)
+                });
+                (owner.identity.clone(), required.collect())
+            })
             .collect()
     }
 
@@ -766,15 +771,41 @@ pub(super) fn validate_copy_clone_impl(
             return Err("standard Clone requires a clone method".into());
         }
         if let Typ::Named(ty) = signature
-            && let Some(owner) = CopyOwner::from_signature(&ty)
+            && let Some(mut owner) = CopyOwner::from_signature(&ty)
         {
             // Bounds on generic impls can defer a diagnostic, never prove a copy.
-            // A lifetime bound does not: the record is matched by its
-            // declaration, and a record whose fields borrow is copied alike.
             if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
             {
                 obligations.possible_impls.push((owner, name));
             } else if name == "Copy" {
+                // `impl<'a: 'static>` and `where 'a: 'static` restrict the
+                // same argument as an explicit `Holder<'static>`.
+                let generics = &implementation.generics;
+                let bounds = generics
+                    .lifetimes()
+                    .map(|p| (&p.lifetime, &p.bounds))
+                    .chain(
+                        generics
+                            .where_clause
+                            .iter()
+                            .flat_map(|clause| &clause.predicates)
+                            .filter_map(|predicate| {
+                                let syn::WherePredicate::Lifetime(p) = predicate else {
+                                    return None;
+                                };
+                                Some((&p.lifetime, &p.bounds))
+                            }),
+                    );
+                for (lifetime, bounds) in bounds {
+                    if bounds.iter().any(|bound| bound.ident == "static") {
+                        let bound = format!("'{}", lifetime.ident);
+                        for argument in &mut owner.arguments {
+                            if matches!(argument, Typ::Generic(name) if *name == bound) {
+                                *argument = Typ::Generic("'static".into());
+                            }
+                        }
+                    }
+                }
                 obligations.copies.push(owner);
             } else {
                 obligations.clones.insert(owner);
@@ -935,43 +966,36 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
     })
 }
 
-/// Whether a record is Copy and may still lack a copy function. The proof
-/// declines a lifetime or type parameter, a qualified derive path and a file
-/// that imports `Copy`, `Clone` or `derive` by name. rustc still treats such
-/// a record as a copy, so it must not be read as a move and gets the marker
-/// instead.
-///
-/// A manual `impl Copy` counts when the declaration check resolved it to the
-/// standard trait, wherever the impl is written and whatever path it names
-/// the record by. An impl of another trait that is merely named `Copy` does
-/// not count.
-fn asks_for_copy(
+/// A resolved impl can restrict which lifetime arguments may be copied.
+/// A standard derive or an unconditional copy function needs no such proof.
+fn copy_requirements(
     item: &syn::Ident,
     generics: &syn::Generics,
     attrs: &[syn::Attribute],
     file: &syn::File,
-) -> bool {
+) -> Option<Vec<usize>> {
+    let frame = type_aliases::current()?;
+    let path = frame.item_declaration_path(&item.to_string());
+    if let Some(required) = type_aliases::copy_impl(&path.join("::")) {
+        return Some(required);
+    }
     let mut probe: syn::ItemEnum = syn::parse_quote! {
         enum #item {}
     };
     probe.attrs = attrs.to_vec();
     probe.generics = generics.clone();
-    enum_copy(&probe, file).is_some()
-        || type_aliases::current().is_some_and(|frame| {
-            let path = frame.item_declaration_path(&item.to_string());
-            type_aliases::has_copy_impl(&path.join("::"))
-                || derive_presence(&frame, attrs, "Copy") == type_aliases::Presence::Active
-        })
+    (enum_copy(&probe, file).is_some()
+        || derive_presence(&frame, attrs, "Copy") == type_aliases::Presence::Active)
+        .then(Vec::new)
 }
 
 /// A struct that derives or implements Copy reads as a copy. Carry the proof
 /// as a private operation on this exact nominal owner, where the move proof
 /// reads it. Lowering never calls it.
 pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<Decl> {
-    if !asks_for_copy(&item.ident, &item.generics, &item.attrs, file) {
-        return None;
-    }
+    let required = copy_requirements(&item.ident, &item.generics, &item.attrs, file)?;
     let owner = &item.ident;
+    let mut params = vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))];
     // Each field keeps the name the struct declaration gave it: a
     // tuple-struct field is named by its position, a unit struct has none.
     let fields = item
@@ -983,6 +1007,17 @@ pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<De
                 Some(ident) => ident.to_string(),
                 None => format!("_{index}"),
             };
+            if let syn::Type::Reference(reference) = &field.ty
+                && let Some(lifetime) = &reference.lifetime
+                && let Some(slot) = item
+                    .generics
+                    .lifetimes()
+                    .position(|p| p.lifetime == *lifetime)
+                && required.contains(&slot)
+            {
+                let prefix = crate::core_ir::rust_references::STATIC_COPY_FIELD;
+                params.push((format!("{prefix}{name}"), map_type(&field.ty)));
+            }
             let read = Expr::Field {
                 base: Box::new(Expr::Ident("self".into())),
                 name: name.clone(),
@@ -992,7 +1027,7 @@ pub(super) fn struct_copy(item: &syn::ItemStruct, file: &syn::File) -> Option<De
         .collect();
     Some(Decl::Function {
         name: format!("{owner}::{}", crate::core_ir::rust_references::COPY_RECORD),
-        params: vec![("self".into(), map_type(&syn::parse_quote!(&#owner)))],
+        params,
         ret: Typ::Named(owner.to_string()),
         body: vec![Stmt::Return(Some(Expr::StructInit {
             name: owner.to_string(),
@@ -1017,7 +1052,7 @@ pub(super) fn data_enum_copy(
     {
         return None;
     }
-    if !asks_for_copy(&item.ident, &item.generics, &item.attrs, file) {
+    if !copy_requirements(&item.ident, &item.generics, &item.attrs, file)?.is_empty() {
         return None;
     }
     let owner = &item.ident;
@@ -2966,18 +3001,18 @@ mod tests {
         // The declaration check lists that record, and the marker reads the list
         // under the path it computes inside the record's own parameters.
         crate::compiler::rust_front::parse_rust_source(source).unwrap();
-        assert!(type_aliases::has_copy_impl("Holder"));
+        assert_eq!(type_aliases::copy_impl("Holder"), Some(vec![]));
         let _parameters = frame.generics(&record.generics).enter();
         let path = type_aliases::current()
             .unwrap()
             .item_declaration_path("Holder")
             .join("::");
         assert_eq!(path, "Holder");
-        assert!(type_aliases::has_copy_impl(&path));
+        assert_eq!(type_aliases::copy_impl(&path), Some(vec![]));
     }
 
     #[test]
-    fn a_lifetime_bound_on_a_copy_impl_still_marks_the_record() {
+    fn a_static_bound_restricts_the_matching_copy_argument() {
         for implementation in [
             "impl Copy for Holder<'static> {}",
             "impl<'a: 'static> Copy for Holder<'a> {}",
@@ -2990,7 +3025,11 @@ mod tests {
                  fn main() {{}}"
             );
             crate::compiler::rust_front::parse_rust_source(&source).unwrap();
-            assert!(type_aliases::has_copy_impl("Holder"), "{implementation}");
+            assert_eq!(
+                type_aliases::copy_impl("Holder"),
+                Some(vec![0]),
+                "{implementation}"
+            );
         }
     }
 
@@ -3000,6 +3039,6 @@ mod tests {
             "#[derive(Clone)] struct Wrapper<T>(T); impl Copy for Wrapper<i64> {} fn main() {}",
         )
         .unwrap();
-        assert!(!type_aliases::has_copy_impl("Wrapper"));
+        assert_eq!(type_aliases::copy_impl("Wrapper"), None);
     }
 }

@@ -3768,6 +3768,35 @@ fn rust_sibling_field_reads_keep_a_mutable_field_loan() {
 }
 
 #[test]
+fn rust_projected_field_reads_keep_sibling_loans() {
+    let head = "struct Row { a: i64, b: i64 } fn main() -> i64 {";
+    for (init, place) in [
+        ("let mut rows = [Row { a: 20, b: 22 }];", "rows[0]"),
+        (
+            "let mut row = Row { a: 20, b: 22 }; let p = &mut row;",
+            "(*p)",
+        ),
+    ] {
+        let borrow = format!("{head} {init} let a = &mut {place}.a;");
+        check_rust_execution_cases(&[(true, &format!("{borrow} let b = {place}.b; *a + b }}"))]);
+        check_rust_refusal(
+            &format!("{borrow} let b = {place}.a; *a + b }}"),
+            "use of moved or uninitialized `a`",
+            false,
+        );
+    }
+    // Vec indexing calls Index, which borrows the whole vector.
+    check_rust_refusal(
+        &format!(
+            "{head} let mut rows = vec![Row {{ a: 20, b: 22 }}];
+             let a = &mut rows[0].a; let b = rows[0].b; *a + b }}"
+        ),
+        "use of moved or uninitialized `a`",
+        false,
+    );
+}
+
+#[test]
 fn rust_annotated_optional_borrow_keeps_the_reference_loan() {
     // With an annotation `Some(r)` still borrows through `r`, so a later
     // vector mutation ends it, as it does without the annotation.
@@ -4144,18 +4173,22 @@ fn rust_literals_take_ownership_of_a_consuming_value() {
     )]);
     // The index of a field read is evaluated, so it can move a value the rest
     // of the statement still uses.
-    check_rust_refusal(
-        "struct Row { n: i64 }
-         fn take(s: String) -> usize { 0 }
-         fn main() -> i64 {
-             let s = String::from(\"ab\");
-             let rows = vec![Row { n: 40 }];
-             let n = rows[take(s)].n;
-             n + s.len() as i64
-         }",
-        "use of moved or uninitialized `s`",
-        false,
-    );
+    for rows in ["vec![Row { n: 40 }]", "[Row { n: 40 }]"] {
+        check_rust_refusal(
+            &format!(
+                "struct Row {{ n: i64 }}
+                 fn take(s: String) -> usize {{ 0 }}
+                 fn main() -> i64 {{
+                     let s = String::from(\"ab\");
+                     let rows = {rows};
+                     let n = rows[take(s)].n;
+                     n + s.len() as i64
+                 }}"
+            ),
+            "use of moved or uninitialized `s`",
+            false,
+        );
+    }
 }
 
 #[test]
@@ -4342,29 +4375,30 @@ fn rust_manual_copy_impls_are_read_as_copies() {
     ] {
         check_rust_refusal(source, "use of moved or uninitialized `a`", false);
     }
-    // rustc limits an impl with a `'static` lifetime to records whose lifetime
-    // is `'static` and refuses these programs. The marker matches a record by
-    // its declaration and cannot see the lifetime of one value, so a record
-    // with a shorter lifetime is copied too: a known gap. Copying a record
-    // that only holds references is harmless.
+    // Taking h by value selects the Copy impl and requires its borrowed
+    // field to live for 'static. Merely projecting that field does not.
     let local_main = "fn get(h: Holder) -> i64 { *h.r }
         fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }";
     let head = "struct Holder<'a> { r: &'a i64 }
         impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }";
-    check_rust_execution_cases(&[
-        (
-            true,
-            &format!("{head}\nimpl Copy for Holder<'static> {{}}\n{local_main}"),
+    for implementation in [
+        "impl Copy for Holder<'static> {}",
+        "impl<'a: 'static> Copy for Holder<'a> {}",
+        "impl<'a> Copy for Holder<'a> where 'a: 'static {}",
+    ] {
+        check_rust_refusal(
+            &format!("{head}\n{implementation}\n{local_main}"),
+            "Copy of `Holder` requires a 'static borrow",
+            false,
+        );
+    }
+    check_rust_execution_cases(&[(
+        true,
+        &format!(
+            "{head} impl Copy for Holder<'static> {{}}
+             fn main() -> i64 {{ let n = 20; let h = Holder {{ r: &n }}; *h.r + 22 }}"
         ),
-        (
-            true,
-            &format!("{head}\nimpl<'a: 'static> Copy for Holder<'a> {{}}\n{local_main}"),
-        ),
-        (
-            true,
-            &format!("{head}\nimpl<'a> Copy for Holder<'a> where 'a: 'static {{}}\n{local_main}"),
-        ),
-    ]);
+    )]);
     // An impl for one instantiation copies only that instantiation. As the
     // marker cannot tell instantiations apart, such an impl marks no record,
     // and a program rustc accepts is refused: a known gap.

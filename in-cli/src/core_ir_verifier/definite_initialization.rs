@@ -28,6 +28,9 @@ struct Flow {
     unreadable: HashSet<String>,
     moved_fields: HashSet<Vec<String>>,
     loans: HashSet<Loan>,
+    // A shared reference, or a field required by a Copy impl, may borrow
+    // local storage on at least one path. Reading a field is still legal.
+    short_borrows: HashSet<String>,
     // A move cancels readability, but never permits a second initialization.
     write_once: HashMap<String, bool>,
 }
@@ -36,7 +39,10 @@ impl Flow {
     // Each set tracks facts true on at least one path. Only bindings in the
     // enclosing scope can survive a branch, continue or break.
     fn merge(&mut self, other: &Self, scope: &HashMap<String, Typ>) -> bool {
-        let before = self.unreadable.len() + self.loans.len() + self.moved_fields.len();
+        let size = |f: &Self| {
+            f.unreadable.len() + f.loans.len() + f.moved_fields.len() + f.short_borrows.len()
+        };
+        let before = size(self);
         self.moved_fields.extend(
             other
                 .moved_fields
@@ -58,8 +64,14 @@ impl Flow {
                 .filter(|l| scope.contains_key(&l.holder))
                 .cloned(),
         );
-        let mut changed =
-            before != self.unreadable.len() + self.loans.len() + self.moved_fields.len();
+        self.short_borrows.extend(
+            other
+                .short_borrows
+                .iter()
+                .filter(|n| scope.contains_key(*n))
+                .cloned(),
+        );
+        let mut changed = before != size(self);
         for (name, written) in &other.write_once {
             if scope.contains_key(name) {
                 let seen = self.write_once.entry(name.clone()).or_default();
@@ -129,12 +141,25 @@ fn mutates_place(name: &str) -> bool {
 
 // Only named projections can be moved independently of their siblings.
 fn field_path(expr: &Expr) -> Option<Vec<String>> {
+    projected_path(expr, &mut |_| false)
+}
+
+// A read can cross a dereference or a built-in index. Visit projections
+// from the root out so nested indices are evaluated in source order.
+fn projected_path<'a>(
+    expr: &'a Expr,
+    project: &mut impl FnMut(&'a Expr) -> bool,
+) -> Option<Vec<String>> {
     match expr {
         Expr::Ident(root) => Some(vec![root.clone()]),
         Expr::Field { base, name } => {
-            let mut path = field_path(base)?;
+            let mut path = projected_path(base, project)?;
             path.push(name.clone());
             Some(path)
+        }
+        Expr::Index { base, .. } | Expr::Unary { expr: base, .. } => {
+            let path = projected_path(base, project)?;
+            project(expr).then_some(path)
         }
         _ => None,
     }
@@ -159,8 +184,8 @@ fn field_type(
     Some(typ.clone())
 }
 
-// Sibling fields are disjoint, but an index can alias any other index, so an
-// index ends the path: it borrows everything inside the place it indexes.
+// Indices can alias, but named fields on either side of an index still
+// distinguish sibling places.
 fn borrowed_place(expr: &Expr) -> Option<(&str, Vec<String>)> {
     match expr {
         Expr::Ident(name) => Some((name, Vec::new())),
@@ -180,6 +205,24 @@ fn borrowed_place(expr: &Expr) -> Option<(&str, Vec<String>)> {
     }
 }
 
+fn static_copy_fields<'a>(typ: &Typ, facts: &ModuleFacts<'a>) -> &'a [(String, Typ)] {
+    let Typ::Named(name) = typ else { return &[] };
+    if !facts.structs.contains_key(name.as_str()) {
+        return &[];
+    }
+    facts
+        .functions
+        .get(format!("{name}::{}", rust_references::COPY_RECORD).as_str())
+        .and_then(|sig| sig.params.get(1..))
+        .unwrap_or_default()
+}
+
+// An unconditionally Copy argument needs no transfer check. A restricted
+// copy still needs to prove the lifetimes of the particular value it reads.
+fn needs_transfer(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
+    consumes_value(typ, facts) || !static_copy_fields(typ, facts).is_empty()
+}
+
 impl State<'_> {
     // A write is legal after the last use. Invalidate the old views now and
     // report a conflict only on a subsequent read, including through a copy.
@@ -197,6 +240,47 @@ impl State<'_> {
         }
     }
 
+    // Borrowing a literal can promote it; borrowing a local initialized to
+    // that same literal cannot. A reference binding keeps its origin.
+    fn static_borrow(&self, value: &Expr, facts: &ModuleFacts<'_>) -> bool {
+        fn promotable(value: &Expr, facts: &ModuleFacts<'_>) -> bool {
+            match value {
+                Expr::UnitLit
+                | Expr::IntLit(_)
+                | Expr::FloatLit(_)
+                | Expr::StringLit(_)
+                | Expr::BoolLit(_) => true,
+                Expr::Ident(name) => facts.globals.contains_key(name.as_str()),
+                Expr::Unary { op, expr } if op != rust_references::MUTABLE_VALUE => {
+                    promotable(expr, facts)
+                }
+                Expr::Call { callee, args }
+                    if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+                        && let [place] = args.as_slice() =>
+                {
+                    promotable(place, facts)
+                }
+                Expr::StructInit { fields, .. } => {
+                    fields.iter().all(|(_, value)| promotable(value, facts))
+                }
+                Expr::ArrayLit(items) => items.iter().all(|item| promotable(item, facts)),
+                _ => false,
+            }
+        }
+        match value {
+            Expr::Ident(alias) => {
+                facts.globals.contains_key(alias.as_str())
+                    || self.types.contains_key(alias) && !self.flow.short_borrows.contains(alias)
+            }
+            Expr::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => self.static_borrow(then_expr, facts) && self.static_borrow(else_expr, facts),
+            _ => promotable(value, facts),
+        }
+    }
+
     // A binding takes ownership of its initializer's result, not of every
     // operand used to compute it. At a join, any returning arm can supply it.
     fn transfer(
@@ -206,7 +290,7 @@ impl State<'_> {
         value: &Expr,
         inferred: bool,
         facts: &ModuleFacts<'_>,
-    ) {
+    ) -> Result<(), String> {
         if let Some(dest) = dest
             && dest.starts_with(FORMAT_ARGUMENT)
         {
@@ -217,18 +301,18 @@ impl State<'_> {
         match value {
             Expr::Block {
                 result: Some(tail), ..
-            } => self.transfer(dest, typ, tail, inferred, facts),
+            } => self.transfer(dest, typ, tail, inferred, facts)?,
             Expr::Conditional {
                 then_expr,
                 else_expr,
                 ..
             } => {
-                self.transfer(dest, typ, then_expr, inferred, facts);
-                self.transfer(dest, typ, else_expr, inferred, facts);
+                self.transfer(dest, typ, then_expr, inferred, facts)?;
+                self.transfer(dest, typ, else_expr, inferred, facts)?;
             }
             Expr::MatchValue { arms, .. } => {
                 for arm in arms {
-                    self.transfer(dest, typ, &arm.value, inferred, facts);
+                    self.transfer(dest, typ, &arm.value, inferred, facts)?;
                 }
             }
             // An explicit format! argument keeps the place it reads borrowed
@@ -237,7 +321,7 @@ impl State<'_> {
             // the temporary unreadable instead of the place.
             _ if dest.is_some_and(|dest| dest.starts_with(FORMAT_ARGUMENT))
                 && let Some((root, field)) = borrowed_place(value)
-                && (typ.is_some_and(|t| consumes_value(t, facts))
+                && (typ.is_some_and(|t| needs_transfer(t, facts))
                     || matches!(self.types.get(root), Some(Typ::Vector(_)))) =>
             {
                 self.access(root, &field, false);
@@ -260,6 +344,15 @@ impl State<'_> {
                 self.flow.moved_fields.insert(path);
             }
             Expr::Ident(source)
+                if self.flow.short_borrows.contains(source)
+                    && let Some(t @ Typ::Named(name)) = self.types.get(source)
+                    && !static_copy_fields(t, facts).is_empty() =>
+            {
+                return Err(format!(
+                    "Copy of `{name}` requires a 'static borrow in `{source}`"
+                ));
+            }
+            Expr::Ident(source)
                 if self.types.get(source).is_some_and(|t| {
                     (dest.is_some() || typ.is_none_or(|expected| expected == t))
                         && consumes_value(t, facts)
@@ -273,10 +366,27 @@ impl State<'_> {
             }
             _ => {
                 if let (Some(dest), Some(typ)) = (dest, typ) {
+                    let required = static_copy_fields(typ, facts);
+                    let short = if let Expr::StructInit { fields, .. } = value {
+                        required.iter().any(|(param, _)| {
+                            let field = param.strip_prefix(rust_references::STATIC_COPY_FIELD);
+                            fields
+                                .iter()
+                                .find(|(name, _)| Some(name.as_str()) == field)
+                                .is_none_or(|(_, value)| !self.static_borrow(value, facts))
+                        })
+                    } else {
+                        (!required.is_empty() || rust_references::shared_view(typ))
+                            && !self.static_borrow(value, facts)
+                    };
+                    if short {
+                        self.flow.short_borrows.insert(dest.to_owned());
+                    }
                     self.bind_view(dest, typ, value, inferred, facts);
                 }
             }
         }
+        Ok(())
     }
 
     fn inherit_loans(&mut self, holder: &str, alias: &str, fields: &[String]) {
@@ -654,11 +764,39 @@ fn expression_result(
             read(std::slice::from_ref(name), state, owner)?;
             state.access(name, &[], false);
         }
-        // Only pure field paths can skip the child walk. An index or call in
-        // the base can move a value of its own.
-        Expr::Field { .. } if let Some(path) = field_path(value) => {
-            read(&path, state, owner)?;
-            state.access(&path[0], &path[1..], false);
+        Expr::Field { base, .. } => {
+            let mut indices = Vec::new();
+            let path = projected_path(value, &mut |projection| match projection {
+                Expr::Unary { op, .. } => matches!(op.as_str(), "*" | rust_references::VIEW_READ),
+                Expr::Index { base, index }
+                    if expr_type(base, context.facts, &state.types).is_some_and(|t| {
+                        matches!(t, Typ::Array(_)) || array_borrow(&t).is_some()
+                    }) =>
+                {
+                    indices.push(index.as_ref());
+                    true
+                }
+                _ => false,
+            });
+            if let Some(path) = path {
+                for index in indices {
+                    if !expression(
+                        index,
+                        state,
+                        context,
+                        owner,
+                        loop_control.as_deref_mut(),
+                        memo,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                read(&path, state, owner)?;
+                state.access(&path[0], &path[1..], false);
+            } else if !expression(base, state, context, owner, loop_control, memo)? {
+                // Calls and overloaded indexing (Vec) read their receiver.
+                return Ok(false);
+            }
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
@@ -680,9 +818,9 @@ fn expression_result(
                     return Ok(false);
                 }
                 if let Some((_, typ)) = shape.iter().find(|(field, _)| field == name)
-                    && consumes_value(typ, context.facts)
+                    && needs_transfer(typ, context.facts)
                 {
-                    state.transfer(None, Some(typ), value, false, context.facts);
+                    state.transfer(None, Some(typ), value, false, context.facts)?;
                 }
             }
         }
@@ -710,7 +848,7 @@ fn expression_result(
                 let parameter = signature.params.get(index).map(|(_, typ)| typ);
                 if !expression_result(
                     arg,
-                    parameter.filter(|typ| consumes_value(typ, context.facts)),
+                    parameter.filter(|typ| needs_transfer(typ, context.facts)),
                     state,
                     context,
                     owner,
@@ -997,7 +1135,9 @@ fn expression_result(
                         && let Some(items) = elements
                         && items.iter().any(|item| std::ptr::eq(item, child))
                     {
-                        state.transfer(None, None, child, false, context.facts);
+                        result = state
+                            .transfer(None, None, child, false, context.facts)
+                            .map(|()| true);
                     }
                 }
             });
@@ -1010,10 +1150,10 @@ fn expression_result(
                 && let Expr::Ident(name) = callee.as_ref()
                 && name == crate::core_ir::ARRAY_REPEAT
                 && let [element, count] = args.as_slice()
-                && expr_type(element, context.facts, &state.types)
-                    .is_some_and(|typ| consumes_value(&typ, context.facts))
+                && let Some(typ) = expr_type(element, context.facts, &state.types)
+                && needs_transfer(&typ, context.facts)
             {
-                if !matches!(count, Expr::IntLit(0 | 1)) {
+                if !matches!(count, Expr::IntLit(0 | 1)) && consumes_value(&typ, context.facts) {
                     let place = match element {
                         Expr::Ident(name) => format!(" `{name}`"),
                         _ => String::new(),
@@ -1022,7 +1162,7 @@ fn expression_result(
                         "array repeat requires a Copy element{place} in `{owner}`"
                     ));
                 }
-                state.transfer(None, None, element, false, context.facts);
+                state.transfer(None, None, element, false, context.facts)?;
             }
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
@@ -1031,10 +1171,10 @@ fn expression_result(
                 && let [place, _, item] = args.as_slice()
                 && let Some(typ) = expr_type(place, context.facts, &state.types)
                     .and_then(crate::core_ir::rust_arrays::indexed_element)
-                && consumes_value(&typ, context.facts)
+                && needs_transfer(&typ, context.facts)
             {
                 // Assigning a consuming value into an element moves it.
-                state.transfer(None, Some(&typ), item, false, context.facts);
+                state.transfer(None, Some(&typ), item, false, context.facts)?;
             }
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
@@ -1048,7 +1188,7 @@ fn expression_result(
     }
     let normal = completion_expr(value, &state.types, context).has(Completion::NORMAL);
     if normal && consume.is_some() {
-        state.transfer(None, consume, value, false, context.facts);
+        state.transfer(None, consume, value, false, context.facts)?;
     }
     Ok(normal)
 }
@@ -1162,13 +1302,14 @@ fn statement(
                 .clone()
                 .or_else(|| expr_type(value, context.facts, &state.types));
             if state.moving_calls.is_some() {
+                state.flow.short_borrows.remove(name);
                 state.transfer(
                     Some(name),
                     typ.as_ref(),
                     value,
                     annotation.is_none(),
                     context.facts,
-                );
+                )?;
             }
             if let Some(typ) = typ {
                 state.types.insert(name.clone(), typ);
@@ -1195,7 +1336,8 @@ fn statement(
                     .loans
                     .retain(|loan| loan.holder != *name && loan.source != *name);
                 let typ = state.types.get(name).cloned();
-                state.transfer(Some(name), typ.as_ref(), value, false, context.facts);
+                state.flow.short_borrows.remove(name);
+                state.transfer(Some(name), typ.as_ref(), value, false, context.facts)?;
             }
             state.flow.moved_fields.retain(|path| path[0] != *name);
             state.flow.unreadable.remove(name);
@@ -1340,9 +1482,9 @@ fn statement(
             // Assigning a consuming value moves it out of its source.
             if state.moving_calls.is_some()
                 && let Some(typ) = field_type(base, name, context.facts, &state.types)
-                && consumes_value(&typ, context.facts)
+                && needs_transfer(&typ, context.facts)
             {
-                state.transfer(None, Some(&typ), value, false, context.facts);
+                state.transfer(None, Some(&typ), value, false, context.facts)?;
             }
             if let Some((root, mut fields)) = borrowed_place(base) {
                 fields.push(name.clone());
@@ -1366,9 +1508,9 @@ fn statement(
             // Assigning a consuming value moves it out of its source.
             if state.moving_calls.is_some()
                 && let Some(typ) = expr_type(base, context.facts, &state.types)
-                && consumes_value(&typ, context.facts)
+                && needs_transfer(&typ, context.facts)
             {
-                state.transfer(None, Some(&typ), value, false, context.facts);
+                state.transfer(None, Some(&typ), value, false, context.facts)?;
             }
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, &field, true);
@@ -1640,7 +1782,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
                 .params
                 .iter()
                 .any(|(_, typ)| {
-                    consumes_value(typ, &facts)
+                    needs_transfer(typ, &facts)
                         || array_borrow(typ) == Some(true)
                         || mutable_record(typ)
                 })
@@ -1667,16 +1809,16 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
                     matches!(stmt, Stmt::Let(_, _, Expr::Unary { op, .. })
                 if rust_references::value_kind(op) == Some(true))
                 }));
-        let may_own = params.iter().any(|(_, typ)| consumes_value(typ, &facts))
+        let may_own = params.iter().any(|(_, typ)| needs_transfer(typ, &facts))
             || body.iter().any(|stmt| match stmt {
-                Stmt::Let(_, Some(typ), _) => consumes_value(typ, &facts),
+                Stmt::Let(_, Some(typ), _) => needs_transfer(typ, &facts),
                 Stmt::Let(_, None, value) => {
                     expr_type(value, &facts, &HashMap::new())
-                        .is_some_and(|typ| consumes_value(&typ, &facts))
+                        .is_some_and(|typ| needs_transfer(&typ, &facts))
                         || literal_elements(value).is_some_and(|items| {
                             items.iter().any(|item| {
                                 expr_type(item, &facts, &HashMap::new())
-                                    .is_some_and(|typ| consumes_value(&typ, &facts))
+                                    .is_some_and(|typ| needs_transfer(&typ, &facts))
                             })
                         })
                 }
@@ -1720,6 +1862,11 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
             moving_calls: Some(&moving_calls),
             ..State::default()
         };
+        for (param, typ) in params {
+            if rust_references::shared_view(typ) || !static_copy_fields(typ, &facts).is_empty() {
+                state.flow.short_borrows.insert(param.clone());
+            }
+        }
         let context = context.get_or_init(|| CompletionContext::new(module, &facts));
         if let Err(reason) = statements(body, &mut state, context, name, None, &mut LoopMemo::new())
         {

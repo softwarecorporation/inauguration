@@ -30,26 +30,24 @@ struct SourceCfg {
     role: crate::cargo_linker::CrateRoot,
     try_from_prelude: bool,
 }
+
+/// For each resolved standard Copy impl, the lifetime argument positions
+/// that must be 'static. An empty list means the impl is unconditional.
+pub(super) type CopyImpls = HashMap<String, Vec<usize>>;
+
 thread_local! {
     static SOURCE_CFG: RefCell<Option<SourceCfg>> = const { RefCell::new(None) };
-    /// Declaration paths of the records with an `impl Copy` that the
-    /// declaration check resolved to the standard trait.
-    static COPY_OWNERS: RefCell<Option<HashSet<String>>> = const { RefCell::new(None) };
+    static COPY_OWNERS: RefCell<Option<CopyImpls>> = const { RefCell::new(None) };
 }
 
 /// The records with a standard `impl Copy`, by declaration path. `None`
 /// forgets the records of an earlier file.
-pub(super) fn copy_impl_owners(owners: Option<HashSet<String>>) {
+pub(super) fn copy_impl_owners(owners: Option<CopyImpls>) {
     COPY_OWNERS.with(|cell| *cell.borrow_mut() = owners);
 }
 
-/// Whether the declaration check resolved a standard `impl Copy` to a record.
-pub(super) fn has_copy_impl(owner: &str) -> bool {
-    COPY_OWNERS.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|owners| owners.contains(owner))
-    })
+pub(super) fn copy_impl(owner: &str) -> Option<Vec<usize>> {
+    COPY_OWNERS.with(|cell| cell.borrow().as_ref()?.get(owner).cloned())
 }
 
 pub(super) fn with_cargo_cfg<R>(
