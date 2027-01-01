@@ -23,6 +23,10 @@ fn blood_executes_complete_files_and_refuses_partial_lowering() {
         (include_str!("../../apps/polyglot-sample/sample.blood"), 42),
         // The fresh application in anomalyco/blood tools/k2-stage2.sh.
         ("namespace app;\npub fn main() -> u8 { 37 }", 37),
+        ("pub fn main() -> u8 { 9 + 4 * 3 }", 21),
+        ("pub fn main() -> u8 { (9 + 4) * 3 }", 39),
+        ("pub fn main() -> u8 { 25 - 8 - 3 }", 14),
+        ("pub fn main() -> u8 { 250u8 + 5u8 }", 255),
         (
             "fn main() -> i64 { let masked = 53 & 15; (masked | 32) ^ 15 }",
             42,
@@ -69,6 +73,10 @@ fn blood_executes_complete_files_and_refuses_partial_lowering() {
             "duplicate function",
         ),
         ("pub fn main() -> u8 { 256 }", "literal u8"),
+        ("pub fn main() -> u8 { 255 + 1 - 1 }", "u8 range"),
+        ("pub fn main() -> u8 { 1 - 2 + 3 }", "u8 range"),
+        ("pub fn main() -> u8 { 2 * 128 }", "u8 range"),
+        ("pub fn main() -> u8 { 1i64 + 2 }", "literal u8"),
         ("fn main() -> i64 { true & 1 }", "operand types"),
         (
             "fn main() -> u8 { if 1 { 2 } else { 3 } }",

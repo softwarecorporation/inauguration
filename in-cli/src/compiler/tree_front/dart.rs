@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, ast_defined_body, extract_fn_nodes, first_named, named_descendant, node_txt,
-    normalize_entry,
+    AstShape, ast_defined_body, ast_expr, collect_kinds, extract_fn_nodes, first_named, last_named,
+    named_descendant, node_txt, normalize_entry,
 };
 use crate::core_ir::{Decl, Stmt, Typ};
 use tree_sitter::Node;
@@ -20,11 +20,16 @@ const DART_AST: AstShape = AstShape {
     binary_kinds: &[
         "additive_expression",
         "multiplicative_expression",
+        "shift_expression",
+        "bitwise_and_expression",
+        "bitwise_xor_expression",
+        "bitwise_or_expression",
         "relational_expression",
     ],
     unary_kinds: &["unary_expression"],
     int_kinds: &[
         "decimal_integer_literal",
+        "hex_integer_literal",
         "integer_literal",
         "number_literal",
     ],
@@ -44,6 +49,31 @@ const DART_AST: AstShape = AstShape {
 };
 
 pub(super) fn extract_dart(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    let mut shifts = Vec::new();
+    collect_kinds(
+        root,
+        &["shift_expression", "assignment_expression"],
+        &mut shifts,
+    );
+    for node in shifts {
+        let is_shift = node.kind() == "shift_expression"
+            || node
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(node_txt(src, op), "<<=" | ">>=" | ">>>="));
+        if !is_shift {
+            continue;
+        }
+        let count = node
+            .child_by_field_name("right")
+            .or_else(|| last_named(node))
+            .and_then(|rhs| ast_expr(src, rhs, DART_AST))
+            .and_then(|expr| super::extract::checked_integer(&expr, None));
+        if !matches!(count, Some(0..=63)) {
+            return Err(
+                "unsupported Dart shift count: expected a constant integer in 0..64".into(),
+            );
+        }
+    }
     extract_fn_nodes(
         src,
         root,

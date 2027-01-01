@@ -4,9 +4,11 @@
 mod c_family;
 pub(crate) use c_family::c_typ_from_decl_specifier_text as normalize_c_type;
 mod blood;
+mod cobol;
 mod crystal;
 #[cfg(feature = "parse-extended")]
 mod csharp;
+mod d;
 #[cfg(feature = "parse-extended")]
 mod dart;
 #[cfg(feature = "parse-extended")]
@@ -20,6 +22,7 @@ mod go;
 #[cfg(feature = "parse-extended")]
 mod haskell;
 mod holyc;
+mod integer_functions;
 mod java;
 mod js;
 #[cfg(feature = "parse-extended")]

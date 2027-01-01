@@ -6,6 +6,1290 @@
 use std::process::Command;
 
 #[cfg(feature = "parse-extended")]
+fn check_refused(file: &str, source: &str) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{file}: {}",
+        report["eval_result"]
+    );
+    assert!(report["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(report["eval_result"].is_null());
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_hare_inline_integer_returns() {
+    check_integer_answers(&[
+        ("literal.ha", "fn answer() int = { return 37; };", 37),
+        (
+            "precedence.ha",
+            "fn answer() int = { return 9 + 4 * 3; };",
+            21,
+        ),
+        ("group.ha", "fn answer() int = { return (9 + 4) * 3; };", 39),
+        ("left.ha", "fn answer() int = { return 25 - 8 - 3; };", 14),
+        (
+            "negative.ha",
+            "fn answer() int = { return 7 - 3 * 5; };",
+            -8,
+        ),
+    ]);
+    check_refused(
+        "overflow.ha",
+        "fn answer() int = { return 2147483647 + 1; };",
+    );
+    check_refused("effect.ha", "fn answer() int = { effect(); return 37; };");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_php_incomplete_expressions() {
+    check_diagnostic(
+        "stored.php",
+        "<?php function answer(): int { $fn = function () { return 42; }; return $fn(); }",
+        "#unsupported-syntax:expression_statement",
+    );
+    check_diagnostic(
+        "plain.php",
+        "<?php function answer(): int { return match (7) { 7 => 42, default => 3 }; }",
+        "#unsupported-syntax:return_statement",
+    );
+    check_refused(
+        "match.php",
+        "<?php function answer(): int { return match (7) { 7 => 9223372036854775807 + 1 - 9223372036854775807, default => 3 }; }",
+    );
+    check_refused(
+        "closure.php",
+        "<?php function answer(): int { return (function () { return 19 + 23; })(); return 9; }",
+    );
+    check_refused(
+        "partial.php",
+        "<?php function answer(): int { return 1.5; return 9; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_elixir_signed_minimum() {
+    check_integer_answers(&[(
+        "minimum.ex",
+        "defmodule S do; def answer() do; -9223372036854775808; end; end",
+        i64::MIN,
+    )]);
+    check_refused(
+        "below-minimum.ex",
+        "defmodule S do; def answer() do; -9223372036854775809; end; end",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_integer_proof_branches_calls_and_signs() {
+    check_diagnostic(
+        "branch.php",
+        "<?php function answer(): int { if (1 < 2) { return 9223372036854775807 + 1 - 9223372036854775807; } return 42; }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "recursive.php",
+        "<?php function answer(): int { return answer(); }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "negate-min.php",
+        "<?php function answer(): int { return -(-9223372036854775807 - 1); }",
+        "signed 64-bit integer range",
+    );
+    check_integer_answers(&[
+        (
+            "twice.php",
+            "<?php function seven(): int { return 7; } function answer(): int { return seven() + 1 - seven(); }",
+            1,
+        ),
+        (
+            "twice.ex",
+            "defmodule S do; def twice(n) do; n * 2; end; def answer() do; twice(3) + twice(8); end; end",
+            22,
+        ),
+        (
+            "negative.php",
+            "<?php function answer(): int { return -1; }",
+            -1,
+        ),
+        (
+            "positive.php",
+            "<?php function answer(): int { return +1; }",
+            1,
+        ),
+        (
+            "signed.ex",
+            "defmodule S do; def answer() do; +3 - -4; end; end",
+            7,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_php_and_elixir_integer_range() {
+    check_diagnostic(
+        "promotion.php",
+        "<?php function answer(): int { $x = 9223372036854775807; $y = $x + 1; return $y - $x; }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "bignum.ex",
+        "defmodule S do; def answer() do; x = 2000000000; y = x * x; y * 3; end; end",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "call-promotion.php",
+        "<?php function largest(): int { return 9223372036854775807; } function answer(): int { return largest() + 1 - largest(); }",
+        "signed 64-bit integer range",
+    );
+    check_diagnostic(
+        "call-bignum.ex",
+        "defmodule S do; def product() do; 2000000000 * 2000000000; end; def answer() do; product() * 3; end; end",
+        "signed 64-bit integer range",
+    );
+    check_integer_answers(&[
+        (
+            "call-exact.php",
+            "<?php function large(): int { return 9223372036854775806; } function answer(): int { return large() + 1; }",
+            i64::MAX,
+        ),
+        (
+            "call-exact.ex",
+            "defmodule S do; def product() do; 2000000000 * 2000000000; end; def answer() do; product() * 2; end; end",
+            8_000_000_000_000_000_000,
+        ),
+        (
+            "exact.php",
+            "<?php function answer(): int { $x = 9223372036854775806; $y = $x + 1; return $y - $x; }",
+            1,
+        ),
+        (
+            "exact.ex",
+            "defmodule S do; def answer() do; x = 2000000000; y = x * x; y * 2; end; end",
+            8_000_000_000_000_000_000,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_php_binding_radix() {
+    check_integer_answers(&[
+        (
+            "octal.php",
+            "<?php function answer(): int { $x = 012; $y = $x + 1; return $y; }",
+            11,
+        ),
+        (
+            "decimal.php",
+            "<?php function answer(): int { $x = 12; $y = $x + 1; return $y; }",
+            13,
+        ),
+        (
+            "radix.php",
+            "<?php function answer(): int { $x = 0x10; $y = $x + 0b10; return $y + 0o10; }",
+            26,
+        ),
+    ]);
+    check_refused(
+        "invalid-octal.php",
+        "<?php function answer(): int { $x = 018; return $x; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_integer_bindings_on_every_front() {
+    use inauguration::{
+        language_support::LANGUAGE_SUPPORT, parser_registry::parser_id_from_extension,
+    };
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/polyglot-bindings");
+    let mut cases = Vec::new();
+    for pattern in ["unary", "bound", "derived"] {
+        let sources: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(root.join(format!("{pattern}.json"))).unwrap())
+                .unwrap();
+        for front in LANGUAGE_SUPPORT.iter().filter(|f| f.parser_id.is_some()) {
+            let ext = parser_id_from_extension(front.extensions[0])
+                .unwrap()
+                .default_extension();
+            cases.push((format!("{pattern}.{ext}"), sources[ext].clone()));
+        }
+    }
+    check_integer_answers(
+        &cases
+            .iter()
+            .map(|(file, src)| (file.as_str(), src.as_str(), 42))
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_unproved_bindings_stay_refused() {
+    check_refused(
+        "overflow.cr",
+        "def answer() : Int32\n  x = 2147483647\n  y = x + 1\n  return y\nend",
+    );
+    check_refused("overflow.fs", "let answer () = let x = 2147483647 in x + 1");
+    check_refused(
+        "overflow.ml",
+        "let answer () = let x = 4611686018427387903 in x + 1",
+    );
+    check_refused(
+        "rounded.r",
+        "answer <- function() { x <- 2000000000; y <- x * x; return(y + 1) }",
+    );
+    check_refused(
+        "missing.clj",
+        "(defn seed [] 37)\n(defn answer [] (let [x (missing)] (+ x 5)))",
+    );
+    check_refused(
+        "effect.d",
+        "int answer() { int x = 17; effect(); int y = x + 4; return y * 2; }",
+    );
+    check_refused(
+        "postfix.php",
+        "<?php function answer(): int { $x = 17; $y = $x++; return $y; }",
+    );
+    let programs: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../fixtures/polyglot-bindings/unary.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cobol = programs["cob"].as_str().unwrap();
+    check_diagnostic(
+        "decimal.cob",
+        &cobol.replace("s9(9) comp-5", "9(3)v99"),
+        "COBOL storage",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_octal_index_binding() {
+    check_integer_answers(&[(
+        "octal-index.go",
+        "package main\nfunc answer() int { a := []int{0,1,2,3,4,5,6,7,81}; i := 010; return a[i] }\n",
+        81,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_unproven_collection_indices() {
+    check_refused(
+        "bounds.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(8,2); int i = 2; return a.get(i); } }",
+    );
+    for ty in ["[2]int", "[]int"] {
+        check_refused(
+            "bounds.go",
+            &format!(
+                "package main\nfunc answer() int {{ a := {ty}{{8,2}}; i := 2; return a[i] }}\n"
+            ),
+        );
+    }
+    check_refused(
+        "changed.go",
+        "package main\nfunc answer() int { a := []int{8,2}; i := 1; i += 1; return a[i] }\n",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_refused_composite_argument() {
+    check_diagnostic(
+        "argument.go",
+        "package main\nfunc f(n int, a []string) int { return n }\nfunc answer() int { return f(11, []string{7}) }\n",
+        "composite literal",
+    );
+    check_refused(
+        "extra.go",
+        "package main\nfunc f(n int) int { return n }\nfunc answer() int { return f(11, []string{7}) }\n",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_composite_element_types() {
+    // Unsigned underflow followed by division gives i64::MAX on 64-bit Go.
+    for ty in ["uint64", "uint"] {
+        check_diagnostic(
+            "unsigned-element.go",
+            &format!(
+                "package main\nfunc answer() {ty} {{ a := []{ty}{{0}}; return (a[0] - 1) / 2 }}\n"
+            ),
+            "unsigned Go collection element arithmetic",
+        );
+    }
+    check_integer_answers(&[(
+        "direct-uint64.go",
+        "package main\nfunc answer() uint64 { a := []uint64{42}; return a[0] }\n",
+        42,
+    )]);
+    // Go gives 0, not 256. Until the read carries uint8 through arithmetic,
+    // refuse instead of performing the addition at machine width.
+    check_diagnostic(
+        "wrap-element.go",
+        "package main\nfunc answer() uint8 { a := []uint8{255}; return a[0] + 1 }\n",
+        "narrow Go collection element arithmetic",
+    );
+    check_refused(
+        "element-local.go",
+        "package main\nfunc answer() int8 { a := [1]int8{127}; n := a[0]; return n + 1 }\n",
+    );
+    check_integer_answers(&[(
+        "direct-element.go",
+        "package main\nfunc answer() uint8 { a := []uint8{255}; return a[0] }\n",
+        255,
+    )]);
+    check_refused(
+        "type.go",
+        "package main\nfunc answer() int { a := []string{7}; return len(a) }\n",
+    );
+    check_refused(
+        "overflow.go",
+        "package main\nfunc answer() int { a := [2]uint8{1,256}; return len(a) }\n",
+    );
+    check_integer_answers(&[(
+        "fits.go",
+        "package main\nfunc answer() int { a := [2]uint8{1,255}; return len(a) }\n",
+        2,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_inexact_numbers() {
+    check_refused(
+        "strict.ts",
+        "function answer(): number { if (9007199254740992 === 9007199254740993) return 7; return 3; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_escaped_equals() {
+    check_refused(
+        "escape.java",
+        r#"class Sample { static int answer() { String a = "\141"; if (a.equals("a")) return 7; return 3; } }"#,
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_octal_literals() {
+    check_integer_answers(&[(
+        "octal.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(012); return a.get(0); } }",
+        10,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_long_list_elements() {
+    check_refused(
+        "long.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(7L); return a.get(0); } }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_abstract_instantiation() {
+    check_refused(
+        "abstract.java",
+        "abstract class Sample { int x = 7; int scale(int n) { return x*n; } static int answer() { Sample p = new Sample(); return p.scale(3); } }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+fn check_integer_answers(cases: &[(&str, &str, i64)]) {
+    let mut failures = Vec::new();
+    for &(file, source, expected) in cases {
+        let (ok, report) = polyglot_report(file, source);
+        let actual = &report["eval_result"]["Int"];
+        if !ok || actual != expected {
+            failures.push(format!(
+                "{file}: expected {expected}, got {actual}: {}",
+                report["error"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(feature = "parse-extended")]
+fn check_diagnostic(file: &str, source: &str, reason: &str) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{file}: {}",
+        report["eval_result"]
+    );
+    assert!(
+        report["error"].as_str().is_some_and(|e| e.contains(reason)),
+        "{}",
+        report["error"]
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_ternary_update_operand() {
+    for update in ["n++", "--n"] {
+        check_diagnostic(
+            "operand.java",
+            &format!(
+                "class Sample {{ static int answer() {{ int n = 4; if (true ? {update} > 0 : false) return n; return 1; }} }}"
+            ),
+            "update",
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_unsupported_ternary_condition() {
+    for keyword in ["if", "while"] {
+        check_diagnostic(
+            "condition.java",
+            &format!(
+                "class Sample {{ static int answer() {{ int i = 1; {keyword} (i > 0 ? 1.5 > 1 : false) return 7; return 3; }} }}"
+            ),
+            "ternary",
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_update_before_declaration() {
+    for statement in ["if (true)", "while (x < 3)"] {
+        for binding in ["let", "const"] {
+            check_diagnostic(
+                "shadow.ts",
+                &format!(
+                    "function answer(): number {{ let x = 1; {statement} {{ x++; {binding} x = 2; }} return x; }}"
+                ),
+                "before declaration",
+            );
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_const_updates() {
+    for update in ["x++", "--x"] {
+        check_diagnostic(
+            "constant.ts",
+            &format!("function answer(): number {{ const x = 4; {update}; return x; }}"),
+            "const binding",
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_update_precision() {
+    check_diagnostic(
+        "precision.ts",
+        "function answer(): number { let x = 9007199254740992; x++; return x; }",
+        "Number",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_duplicate_parameters() {
+    check_diagnostic(
+        "duplicate.go",
+        "package main\nfunc f(x, x int) int { return x }\nfunc answer() int { return f(3,7) }\n",
+        "duplicate Go parameter",
+    );
+    check_integer_answers(&[(
+        "blank.go",
+        "package main\nfunc f(_, _ int) int { return 9 }\nfunc answer() int { return f(3,7) }\n",
+        9,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_arithmetic_precedence() {
+    check_integer_answers(&[
+        (
+            "precedence.cr",
+            "def answer : Int\n  return 9 + 4 * 3\nend\n",
+            21,
+        ),
+        (
+            "negative.cr",
+            "def answer : Int\n  return 7 - 3 * 5\nend\n",
+            -8,
+        ),
+        (
+            "precedence.scala",
+            "def answer(): Int = { 9 + 4 * 3 }\n",
+            21,
+        ),
+        ("negative.scala", "def answer(): Int = { 7 - 3 * 5 }\n", -8),
+        ("precedence.hc", "I64 answer() { return 9 + 4 * 3; }\n", 21),
+        ("negative.hc", "I64 answer() { return 7 - 3 * 5; }\n", -8),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_standalone_updates() {
+    check_integer_answers(&[
+        (
+            "postfix.js",
+            "function answer() { let x = 1; x++; return x; }",
+            2,
+        ),
+        (
+            "increment.js",
+            "function answer() { let x = 13; x++; return x; }",
+            14,
+        ),
+        (
+            "decrement.js",
+            "function answer() { let x = 13; --x; return x; }",
+            12,
+        ),
+        (
+            "increment.java",
+            "class Sample { static int answer() { int x = 13; x++; return x; } }\n",
+            14,
+        ),
+        (
+            "decrement.java",
+            "class Sample { static int answer() { int x = 13; --x; return x; } }\n",
+            12,
+        ),
+        (
+            "increment.groovy",
+            "class Sample { static int answer() { int x = 13; x++; return x } }\n",
+            14,
+        ),
+        (
+            "decrement.groovy",
+            "class Sample { static int answer() { int x = 13; --x; return x } }\n",
+            12,
+        ),
+        (
+            "increment.cs",
+            "class Program { public static int answer() { int x = 13; x++; return x; } }\n",
+            14,
+        ),
+        (
+            "decrement.cs",
+            "class Program { public static int answer() { int x = 13; --x; return x; } }\n",
+            12,
+        ),
+        (
+            "increment.dart",
+            "int answer() { int x = 13; x++; return x; }\n",
+            14,
+        ),
+        (
+            "decrement.dart",
+            "int answer() { int x = 13; --x; return x; }\n",
+            12,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_javascript_update_limits() {
+    check_diagnostic(
+        "constant.js",
+        "function answer() { const x = 4; --x; return x; }",
+        "const binding",
+    );
+    check_diagnostic(
+        "precision.js",
+        "function answer() { let x = 9007199254740992; x++; return x; }",
+        "Number",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_dart_bitwise_expressions() {
+    check_integer_answers(&[
+        ("bits.dart", "int answer() { return 13 ^ 6; }\n", 11),
+        ("shiftop.dart", "int answer() { return 3 << 2; }\n", 12),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_ruby_compounds_and_groovy_branch() {
+    check_integer_answers(&[
+        (
+            "add.rb",
+            "def answer\n  x = 13\n    x += 5\n    return x\nend\n",
+            18,
+        ),
+        (
+            "multiply.rb",
+            "def answer\n  x = 13\n    x *= 3\n    return x\nend\n",
+            39,
+        ),
+        (
+            "branch.groovy",
+            "class Sample { static int answer() { int x = 13; if (x > 2) { x = 7; } else { x = 9; }\n return x } }\n",
+            7,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_base_case_only_returns_when_true() {
+    check_integer_answers(&[(
+        "control.go",
+        "package main\nfunc sum(n int, acc int) int { if n == 0 { return acc }; return sum(n-1, acc+n) }\nfunc answer() int { return sum(4, 2) }\n",
+        12,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_grouped_parameters() {
+    check_integer_answers(&[
+        (
+            "recur.go",
+            "package main\nfunc sum(n, acc int) int { if n == 0 { return acc }; return sum(n-1, acc+n) }\nfunc answer() int { return sum(4, 2) }\n",
+            12,
+        ),
+        (
+            "mixed.go",
+            "package main\nfunc mix(a, b int, c int) int { return a-b*c }\nfunc answer() int { return mix(31, 7, 3) }\n",
+            10,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_conditional_values() {
+    check_integer_answers(&[
+        (
+            "ternary.java",
+            "class Sample { static int answer() { return 3 > 5 ? 11 : 19; } }\n",
+            19,
+        ),
+        (
+            "choose.java",
+            "class Sample { static int answer() { int a = 7; return a > 4 ? a * 3 : a - 2; } }\n",
+            21,
+        ),
+        (
+            "nested.java",
+            "class Sample { static int answer() { int a = 2; return a > 5 ? 9 : a == 2 ? 6 : 4; } }\n",
+            6,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_ocaml_operator_boundaries() {
+    check_diagnostic(
+        "operator.ml",
+        "let answer () = 1--2\n",
+        "OCaml infix operator",
+    );
+    check_refused("nested.ml", "let answer () = 4 * (1--2)\n");
+    check_integer_answers(&[("subtract.ml", "let answer () = 1 - -2\n", 3)]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_update_statements() {
+    check_integer_answers(&[
+        (
+            "increment.ts",
+            "function answer(): number { let x = 13; x++; return x; }\n",
+            14,
+        ),
+        (
+            "decrement.ts",
+            "function answer(): number { let x = 13; --x; return x; }\n",
+            12,
+        ),
+        (
+            "nested.ts",
+            "function answer(): number { let a = 9; if (a > 4) { --a; } return a * 2; }\n",
+            16,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_local_integer_updates() {
+    for (file, template) in [
+        (
+            "local.cr",
+            "def answer : Int32\n  total = 7\n  total UPDATE\n  return total\nend\n",
+        ),
+        (
+            "local.d",
+            "int answer() { int total = 7; total UPDATE; return total; }",
+        ),
+        (
+            "local.jl",
+            "function answer()\n  total = 7\n  total UPDATE\n  return total\nend\n",
+        ),
+        (
+            "local.swift",
+            "func answer() -> Int { var total = 7\n total UPDATE\n return total }",
+        ),
+        (
+            "local.pl",
+            "sub answer { my $total = 7; $total UPDATE; return $total; }",
+        ),
+        (
+            "local.php",
+            "<?php function answer(): int { $total = 7; $total UPDATE; return $total; }",
+        ),
+        (
+            "local.lua",
+            "function answer()\n local total = 7\n total UPDATE\n return total\nend",
+        ),
+        (
+            "local.r",
+            "answer <- function() { total <- 7; total UPDATE; return(total) }",
+        ),
+    ] {
+        let assign = if template.contains('$') {
+            "= $total * 5 - 3"
+        } else {
+            "= total * 5 - 3"
+        };
+        check_integer_answers(&[(file, &template.replace("UPDATE", assign), 32)]);
+        if !matches!(file, "local.lua" | "local.r") {
+            check_integer_answers(&[
+                (file, &template.replace("UPDATE", "+= 4"), 11),
+                (file, &template.replace("UPDATE", "*= 6"), 42),
+            ]);
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_grouping_and_precedence() {
+    for (file, template) in [
+        ("expr.cr", "def answer : Int32\n  return EXPR\nend\n"),
+        ("expr.d", "int answer() { return EXPR; }\n"),
+        (
+            "expr.erl",
+            "-module(probe).\n-export([answer/0]).\nanswer() -> EXPR.\n",
+        ),
+        (
+            "expr.ex",
+            "defmodule Sample do\n  def answer do\n    EXPR\n  end\nend\n",
+        ),
+        ("expr.fs", "let answer () = EXPR\n"),
+        ("expr.jl", "function answer()\n  return EXPR\nend\n"),
+        ("expr.lua", "function answer()\n  return EXPR\nend\n"),
+        ("expr.ml", "let answer () = EXPR\n"),
+        (
+            "expr.odin",
+            "package main\nanswer :: proc() -> int { return EXPR }\n",
+        ),
+        ("expr.pl", "sub answer { return EXPR; }\n"),
+        ("expr.r", "answer <- function() { return(EXPR) }\n"),
+        (
+            "expr.vb",
+            "Module Sample\nFunction answer() As Integer\n  Return EXPR\nEnd Function\nEnd Module\n",
+        ),
+    ] {
+        check_integer_answers(&[
+            (file, &template.replace("EXPR", "(9 + 4) * 3"), 39),
+            (file, &template.replace("EXPR", "9 + 4 * 3"), 21),
+        ]);
+    }
+    check_integer_answers(&[
+        ("group.clj", "(defn answer [] (* (+ 9 4) 3))\n", 39),
+        ("precedence.clj", "(defn answer [] (+ 9 (* 4 3)))\n", 21),
+        (
+            "group.cr",
+            "def answer : Int\n  return (9 + 4) * 3\nend\n",
+            39,
+        ),
+        (
+            "both.cr",
+            "def answer : Int32\n  return (7 - 2) * (3 + 2)\nend\n",
+            25,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_d_integer_operations() {
+    for (body, expected) in [
+        ("return 0x20 + 3;", 35),
+        ("return 21 ^ 6;", 19),
+        ("return 7 << 2;", 28),
+        ("return 26 % 7;", 5),
+        ("int n = 8; n++; return n;", 9),
+        ("int n = 8; --n; return n;", 7),
+        ("int n = 8; n %= 3; return n;", 2),
+        ("int n = 8; n ^= 3; return n;", 11),
+        ("int n = 8; n <<= 3; return n;", 64),
+        ("\nint n = 2147483647;\nn++;\nreturn n;\n", -2147483648),
+        ("int n = 8; if (n < 3) { n = 7; } return n;", 8),
+        (
+            "int n = 8; if (n > 3) { n = 7; } else { n = 2; } return n;",
+            7,
+        ),
+        (
+            "int n = 8; if (n < 3) { n = 7; } else { n = 2; } return n;",
+            2,
+        ),
+        ("return 8 < 3 ? 11 : 17;", 17),
+    ] {
+        check_integer_answers(&[(
+            "arithmetic.d",
+            &format!("int answer() {{ {body} }}"),
+            expected,
+        )]);
+    }
+    check_refused(
+        "effects.d",
+        "int answer() { int n = 1; n++; side(); return n; }",
+    );
+    check_refused("effects.d", "int answer() {\nside();\nreturn 1;\n}");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_integer_comparison_ternaries() {
+    for (file, template) in [
+        ("select.c", "int answer(void) { return EXPR; }"),
+        ("select.cpp", "int answer() { return EXPR; }"),
+        (
+            "select.cs",
+            "class Program { public static int answer() { return EXPR; } }",
+        ),
+        (
+            "select.groovy",
+            "class Sample { static int answer() { return EXPR } }",
+        ),
+        ("select.js", "function answer() { return EXPR; }"),
+        ("select.ts", "function answer(): number { return EXPR; }"),
+        ("select.dart", "int answer() { return EXPR; }"),
+    ] {
+        check_integer_answers(&[
+            (file, &template.replace("EXPR", "4 > 9 ? 13 : 21"), 21),
+            (file, &template.replace("EXPR", "4 < 9 ? 13 : 21"), 13),
+        ]);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_dart_integer_operators() {
+    check_integer_answers(&[
+        ("hex.dart", "int answer() { return 0x2a + 1; }", 43),
+        (
+            "remainder.dart",
+            "int answer() { int n = 17; n %= 6; return n; }",
+            5,
+        ),
+        (
+            "negative.dart",
+            "int answer() { int n = -17; n %= 6; return n; }",
+            1,
+        ),
+    ]);
+    check_refused(
+        "zero.dart",
+        "int answer() { int n = 17; n %= 0; return n; }",
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_clojure_integer_forms() {
+    check_integer_answers(&[
+        ("sum.clj", "(defn answer [] (+ 4 6 9))", 19),
+        ("negate.clj", "(defn answer [] (- 13))", -13),
+        ("choice.clj", "(defn answer [] (if (< 3 1) 5 7))", 7),
+        ("binding.clj", "(defn answer [] (let [n 7] (* n 4)))", 28),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_array_length() {
+    check_integer_answers(&[
+        (
+            "length.ts",
+            "function answer(): number { const a: Array<number> = [8,2,13]; return a[a.length-1] + a[0]; }",
+            21,
+        ),
+        (
+            "field.ts",
+            "class Meter { length = 9; } function answer(): number { const m = new Meter(); return m.length; }",
+            9,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_inferred_instance_method() {
+    check_integer_answers(&[(
+        "method.ts",
+        "class Point { x = 7; scale(n: number) { return this.x*n; } } function answer(): number { let p = new Point(); return p.scale(3); }",
+        21,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_typescript_recursive_strict_comparison() {
+    check_integer_answers(&[(
+        "recur.ts",
+        "function sum(n: number, acc: number): number { if (n === 0) return acc; return sum(n-1, acc+n); } function answer(): number { return sum(4, 2); }",
+        12,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_integer_list_reads() {
+    check_integer_answers(&[(
+        "list.java",
+        "class Sample { static int answer() { java.util.List<Integer> a = java.util.List.of(8,2,13); return a.get(a.size()-1) + a.get(0); } }",
+        21,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_implicit_constructor() {
+    check_integer_answers(&[(
+        "method.java",
+        "class Sample { int x = 7; int scale(int n) { return x*n; } static int answer() { Sample p = new Sample(); return p.scale(3); } }",
+        21,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_java_string_equality() {
+    check_integer_answers(&[(
+        "text.java",
+        "class Sample { static int answer() { String a = \"xy\"; if (a.equals(\"xyz\")) return 2; if ((a + \"z\").equals(\"xyz\")) return 7; return 3; } }",
+        7,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_array_and_slice_indices() {
+    check_integer_answers(&[
+        (
+            "offset.go",
+            "package main\nfunc answer() int { a := [3]int{4, 7, 15}; i := 1; return a[i+1] - a[i-1] }\n",
+            11,
+        ),
+        (
+            "slice.go",
+            "package main\nfunc answer() int { a := []int{8, 2, 13}; return a[len(a)-1] + a[0] }\n",
+            21,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_conditional_loop_exit() {
+    check_integer_answers(&[
+        (
+            "exit.go",
+            "package main\nfunc answer() int { i := 0; for i < 7 { i += 1; if i == 4 { break } }; return i }\n",
+            4,
+        ),
+        (
+            "exit.java",
+            "class Sample { static int answer() { int i = 0; while (i < 7) { i++; if (i == 4) break; } return i; } }",
+            4,
+        ),
+        (
+            "exit.ts",
+            "function answer(): number { let i = 0; while (i < 7) { i++; if (i == 4) break; } return i; }",
+            4,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_assignment_reads_previous_local() {
+    check_integer_answers(&[
+        (
+            "assign.go",
+            "package main\nfunc answer() int { x := 13; x = x * 3 + 2; return x }\n",
+            41,
+        ),
+        (
+            "assign.v",
+            "module main\nfn answer() int { mut x := 13\n    x = x * 3 + 2\n    return x }\n",
+            41,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_proven_unsigned_updates() {
+    for ty in ["uint", "uint64", "uintptr"] {
+        check_integer_answers(&[
+            (
+                "unsigned-fits.go",
+                &format!(
+                    "package main\nfunc answer() {ty} {{ var n {ty} = 7; n += 3; return n }}\n"
+                ),
+                10,
+            ),
+            (
+                "parameter.go",
+                &format!(
+                    "package main\nfunc f(n {ty}) {ty} {{ n += 2; return n }}\nfunc answer() {ty} {{ return f(7) }}\n"
+                ),
+                9,
+            ),
+        ]);
+        for update in ["n -= 8", "n += 9223372036854775807"] {
+            let (ok, report) = polyglot_report(
+                "range.go",
+                &format!(
+                    "package main\nfunc answer() {ty} {{ var n {ty} = 7; {update}; return n }}\n"
+                ),
+            );
+            assert!(!ok, "{report}");
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_fixed_width_updates() {
+    check_integer_answers(&[
+        (
+            "wrap.java",
+            "class Sample { static int answer() { int x = 2147483647; x++; return x; } }",
+            -2147483648,
+        ),
+        (
+            "wrap.cs",
+            "class Program { public static int answer() { int x = 2147483647; x += 1; return x; } }",
+            -2147483648,
+        ),
+        (
+            "uint.go",
+            "package main\nfunc f(x uint8) uint8 { x += 1; return x }\nfunc answer() uint8 { return f(255) }\n",
+            0,
+        ),
+        (
+            "signed.go",
+            "package main\nfunc f(x int8) int8 { x = x + 1; return x }\nfunc answer() int8 { return f(127) }\n",
+            -128,
+        ),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_holyc_mixed_initializer_precedence() {
+    for (expr, expected) in [
+        ("1 + 4 & 2", 1),
+        ("2 << 1 * 3", 12),
+        ("7 ^ 3 & 1", 6),
+        ("1 | 2 + 1", 4),
+        ("8 >> 1 + 1", 5),
+    ] {
+        check_integer_answers(&[(
+            "mixed.hc",
+            &format!("I64 answer() {{ I64 x = {expr}; return x; }}"),
+            expected,
+        )]);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_holyc_bitwise_initializers() {
+    check_integer_answers(&[
+        ("bit.hc", "I64 answer() { I64 x = 13 & 6; return x; }", 4),
+        ("shift.hc", "I64 answer() { I64 x = 3 << 2; return x; }", 12),
+    ]);
+}
+
+#[cfg(feature = "parse-extended")]
+fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    let entry = if file.ends_with(".blood") || file.ends_with(".icore") {
+        "main"
+    } else {
+        "answer"
+    };
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            entry,
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    (
+        output.status.success(),
+        serde_json::from_slice(&output.stdout).unwrap(),
+    )
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_dart_constant_shift_counts() {
+    check_integer_answers(&[
+        ("shift.dart", "int answer() { return 3 << (1 + 2); }", 24),
+        (
+            "right.dart",
+            "int answer() { return 32 >> (2 * 3 - 4); }",
+            8,
+        ),
+    ]);
+    for count in ["1 - 2", "8 * 8"] {
+        let (ok, report) = polyglot_report(
+            "unsafe.dart",
+            &format!("int answer() {{ return 3 << ({count}); }}"),
+        );
+        assert!(
+            !ok && report["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("shift")),
+            "{report}"
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_dart_shift_counts() {
+    for count in [-1, 64] {
+        let (ok, report) = polyglot_report(
+            "count.dart",
+            &format!("int answer() {{ return 3 << {count}; }}"),
+        );
+        assert!(
+            !ok && report["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("shift")),
+            "{report}"
+        );
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_go_legacy_octal() {
+    check_integer_answers(&[(
+        "octal.go",
+        "package main\nfunc answer() int { x := 3; x = x + 012; return x }\n",
+        13,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_ruby_octal_update() {
+    check_integer_answers(&[(
+        "octal.rb",
+        "def answer\n x = 3\n x += 012\n return x\nend\n",
+        13,
+    )]);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_ruby_escaped_update() {
+    let (ok, report) = polyglot_report(
+        "compare.rb",
+        "def answer\n x = \"a\"\n x += \"\\nb\"\n return x == \"a\nb\"\nend\n",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Bool"], true);
+}
+
+#[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_d_benchmark_answer() {
     native_benchmark_answer("d");
@@ -135,6 +1419,764 @@ fn invalid_source_utf8_seed_build_reports_path_and_byte() {
     assert!(valid.status.success(), "{valid:?}");
     assert_eq!(Command::new(&out).status().unwrap().code(), Some(42));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn methods_update_receiver_fields_without_capturing_parameters() {
+    let root = std::env::temp_dir().join(format!("in-receiver-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut results = Vec::new();
+    for (file, source) in [
+        (
+            "counter.go",
+            r"package main
+type Counter struct { total int }
+func (c *Counter) Add(self int) int {
+    c.total += self
+    return c.total
+}
+func (c *Counter) Subtract(total int) int {
+    c.total = c.total - total
+    return total
+}
+func answer() int {
+    counter := Counter{total: 7}
+    sum := counter.Add(8)
+    amount := counter.Subtract(4)
+    return sum * 100 + amount * 10 + counter.total
+}",
+        ),
+        (
+            "Counter.kt",
+            r"class Counter {
+    var total: Int = 7
+    fun add(delta: Int): Int {
+        total = total + delta
+        return total
+    }
+    fun subtract(total: Int): Int {
+        this.total = this.total - total
+        return total
+    }
+}
+fun answer(): Int {
+    val counter = Counter()
+    val sum = counter.add(8)
+    val amount = counter.subtract(4)
+    return sum * 100 + amount * 10 + counter.total
+}",
+        ),
+        (
+            "Counter.swift",
+            r"struct Counter {
+    var total: Int
+    mutating func add(_ delta: Int) -> Int {
+        total = total + delta
+        return total
+    }
+    mutating func subtract(_ total: Int) -> Int {
+        self.total = self.total - total
+        return total
+    }
+}
+func answer() -> Int {
+    var counter = Counter(total: 7)
+    let sum = counter.add(8)
+    let amount = counter.subtract(4)
+    let remaining = counter.total
+    return sum * 100 + amount * 10 + remaining
+}",
+        ),
+    ] {
+        std::fs::write(root.join(file), source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--entry",
+                "answer",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        results.push((
+            file,
+            report["eval_result"]["Int"].as_i64(),
+            report["error"].clone(),
+        ));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|(_, value, error)| *value == Some(1551) && error.is_null()),
+        "{results:?}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_field_boundaries() {
+    for (literal, value) in [("1L", 1_i64), ("2147483648", 2147483648_i64)] {
+        for expr in ["total", "take(total)"] {
+            let source = format!(
+                "fun take(n: Int): Int {{ return n }}\nclass Counter {{ var total = {literal}; fun value(): Int {{ return {expr} }} }}\nfun answer(): Int {{ val c = Counter(); return c.value() }}"
+            );
+            let (ok, report) = polyglot_report("wrong-field.kt", &source);
+            assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Kotlin type mismatch"),
+                "{report}"
+            );
+        }
+        for (param, expr, expected) in [
+            ("Int", "total + 1", value + 1),
+            ("Long", "take(total)", value),
+        ] {
+            let source = format!(
+                "fun take(n: {param}): {param} {{ return n }}\nclass Counter {{ var total = {literal}; fun value(): Long {{ return {expr} }} }}\nfun answer(): Long {{ val c = Counter(); return c.value() }}"
+            );
+            let (ok, report) = polyglot_report("long-use.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], expected);
+        }
+    }
+    for source in [
+        "class Counter { var total = 1L; fun value(): Int { val n = 2; total = n; return 42 } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+        "class Counter { var total = 1L; fun value(): Int { return this.total } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+        "class Counter { var total = 1L }\nfun answer(): Int { val c = Counter(); return c.total }",
+        "class Counter { var total: Short = 2; fun value(): Int { return total } }\nfun answer(): Int { val c = Counter(); return c.value() }",
+    ] {
+        let (ok, report) = polyglot_report("field-type.kt", source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+    for (field, result, expected) in [("Long = 1L", "Long", 2), ("Byte = 2", "Int", 3)] {
+        let source = format!(
+            "class Counter {{ var total: {field}; fun value(): {result} {{ return total + 1 }} }}\nfun answer(): {result} {{ val c = Counter(); return c.value() }}"
+        );
+        let (ok, report) = polyglot_report("field-add.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_inferred_long_fields() {
+    for fields in [
+        "var total = 1L",
+        "var total = 2147483648",
+        "var total = 1L\n var offset: Int = 2\n var value = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "inferred.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(ok, "{fields}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 42);
+    }
+    for fields in [
+        "var total = 9223372036854775808",
+        "var total = 1L\n var offset: Int = 2147483648",
+    ] {
+        let (ok, report) = polyglot_report(
+            "invalid-long.kt",
+            &format!("abstract class Counter {{ {fields} }}\nfun answer(): Int {{ return 42 }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{fields}: {report}");
+    }
+    let (ok, report) = polyglot_report(
+        "read-long.kt",
+        "class Counter {\n var total = 2147483648\n fun value(): Long { return total }\n}\nfun answer(): Long { val c = Counter(); return c.value() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_abstract_receiver() {
+    let (ok, report) = polyglot_report(
+        "unused.kt",
+        "abstract class Counter { var total: Int = 7 }\nfun answer(): Int { return 42 }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 42);
+    let (ok, report) = polyglot_report(
+        "empty-constructor.kt",
+        "abstract class Counter() { var total: Int = 0x7fff_ffff }\nfun answer(): Int { return 42 }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 42);
+    for value in ["2147483648", "1L"] {
+        let (ok, report) = polyglot_report(
+            "invalid-field.kt",
+            &format!(
+                "abstract class Counter {{ var total: Int = {value} }}\nfun answer(): Int {{ return 42 }}"
+            ),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{value}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Kotlin Int field initializer"),
+            "{value}: {report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "abstract.kt",
+        "abstract class Counter {\n var total: Int = 7\n fun value(): Int { return total }\n}\nfun answer(): Int { val c = Counter(); return c.value() }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("abstract Kotlin class: Counter"),
+        "{report}"
+    );
+}
+
+#[test]
+fn scalar_compound_assignments_keep_the_previous_value() {
+    let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut results = Vec::new();
+    for (file, source) in [
+        (
+            "sample.go",
+            "package main\nfunc answer() int { x := 13; x += 3; x *= 4; x -= 5; return x }",
+        ),
+        (
+            "sample.v",
+            "module main\nfn answer() int {\n mut x := 13\n x += 3\n x *= 4\n x -= 5\n return x\n}",
+        ),
+        (
+            "sample.kt",
+            "fun answer(): Int { var x: Int = 13; x += 3; x *= 4; x -= 5; return x }",
+        ),
+        (
+            "sample.dart",
+            "int answer() { int x = 13; x += 3; x *= 4; x -= 5; return x; }",
+        ),
+        (
+            "bits.dart",
+            "int answer() { int x = 13; x += 3; x *= 4; x -= 5; x ^= 6; x <<= 2; return x; }",
+        ),
+        (
+            "Sample.java",
+            "class Sample { static int answer() { int x = 13; x += 3; x *= 4; x -= 5; x %= 17; x ^= 6; x <<= 2; return x; } }",
+        ),
+        (
+            "Sample.groovy",
+            "class Sample { static int answer() { int x = 13; x += 3; x *= 4; x -= 5; x %= 17; x ^= 6; x <<= 2; return x } }",
+        ),
+        (
+            "Program.cs",
+            "class Program { public static int answer() { int x = 13; x += 3; x *= 4; x -= 5; x %= 17; x ^= 6; x <<= 2; return x; } }",
+        ),
+        (
+            "sample.zig",
+            "fn answer() i32 { var x: i32 = 13; x += 3; x *= 4; x -= 5; return x; }",
+        ),
+    ] {
+        std::fs::write(root.join(file), source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--entry",
+                "answer",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        results.push(report["eval_result"]["Int"].as_i64().unwrap());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        results,
+        [59, 59, 59, 59, 244, 56, 56, 56, 59],
+        "Go, V, Kotlin, Dart, Dart bits, Java, Groovy, C#, Zig"
+    );
+}
+
+#[test]
+fn c_family_ascii_character_literals_preserve_values() {
+    let root = std::env::temp_dir().join(format!("in-char-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for file in ["main.c", "main.cpp"] {
+        std::fs::write(
+            root.join(file),
+            r"int main(void) {
+                int c = ' ';
+                while (c == ' ' || c == '\t' || c == '\r') c = '7';
+                if (c < '0' || c > '9') return 1;
+                if ('\'' != 39 || '\\' != 92 || '\0' != 0) return 2;
+                if ('\101' != 'A' || '\x7f' != 127) return 3;
+                return (c - '0') * 10 + '\n';
+            }",
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["eval_result"]["Int"], 80, "{file}: {report}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_call_identity() {
+    // Kotlin 2.1.21: top-level pick returns 41 in either order, member 42, local 43.
+    let top = "fun pick(n: Int): Int { return n }";
+    let member = "class Box { fun pick(n: Int): Int { return n + 1 } }";
+    let local = "fun other(): Int { fun pick(n: Int): Int { return n + 2 }; return pick(41) }";
+    // The same Kotlin result holds even when the member has no body.
+    let abstract_member = "abstract class Box {\n    abstract fun pick(n: Int): Int\n}";
+    for nested in [member, local, abstract_member] {
+        for (a, b) in [(nested, top), (top, nested)] {
+            let source = format!("{a}\n{b}\nfun answer(): Int {{ return pick(41) }}");
+            let (ok, report) = polyglot_report("pick.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], 41, "{source}");
+        }
+    }
+    for (nested, body, expected) in [
+        (local, "return other()", 43),
+        (member, "val b = Box(); return b.pick(41)", 42),
+    ] {
+        let source = format!("{top}\n{nested}\nfun answer(): Int {{ {body} }}");
+        let (ok, report) = polyglot_report("pick.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_class_separators() {
+    // Kotlin 2.1.21 rejects all three missing class braces and prints 2
+    // for compact and multiline classes with a real closing brace.
+    for field in ["2 // }", "2 /* } */", "\"}\""] {
+        let source = format!("class Box {{ var value = {field}\nfun answer(): Int {{ return 41 }}");
+        let (ok, report) = polyglot_report("missing-brace.kt", &source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Kotlin syntax"),
+            "{report}"
+        );
+    }
+    for body in [
+        " var value = 2 ",
+        " var value = 2 /* } */ ",
+        "\n    var value = 2 // }\n",
+    ] {
+        let source =
+            format!("class Box {{{body}}}\nfun answer(): Int {{ val b = Box(); return b.value }}");
+        let (ok, report) = polyglot_report("real-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2);
+    }
+    for body in [
+        " fun read(): Int { val text = \"}\"; return 2 } ",
+        "\n    fun read(): Int {\n        val text = \"}\"\n        return 2\n    }\n",
+    ] {
+        let source = format!("class Box {{{body}}}\nfun answer(): Int {{ return Box().read() }}");
+        let (ok, report) = polyglot_report("string-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_constructor_expressions() {
+    // Kotlin 2.1.21 prints 2 in each context and refuses abstract construction.
+    let class = "class Box { var value: Int = 2; }";
+    for program in [
+        "fun answer(): Int { return Box().value }",
+        "fun answer(): Int { if (true) { val b = Box(); return b.value }; return 0 }",
+        "fun answer(): Int { var n = 0; while (n < 2) { val b = Box(); n = n + b.value }; return n }",
+        "class Reader { fun read(): Int { return Box().value } }\nfun answer(): Int { val r = Reader(); return r.read() }",
+    ] {
+        let source = format!("{class}\n{program}");
+        let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
+    let source = format!("abstract {class}\nfun answer(): Int {{ return Box().value }}");
+    let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot construct abstract Kotlin class: Box"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_class_scope() {
+    // Kotlin 2.1.21 resolves read's parameter to the outer Box and prints 2.
+    let source = "class Box { var value: Int = 2 }
+fun read(b: Box): Int { return b.value }
+fun other(): Int { class Box { var value: Byte = 2 }; return 0 }
+fun answer(): Int { val b = Box(); return read(b) }";
+    let (ok, report) = polyglot_report("class-scope.kt", source);
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2);
+    // Kotlin rejects the reverse: the local constructor produces a Byte field.
+    let (ok, report) = polyglot_report(
+        "class-scope.kt",
+        "class Box { var value: Int = 2 }\nfun answer(): Int { class Box { var value: Byte = 3 }; val b = Box(); return b.value }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected Int, got Byte"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_receiver_dispatch() {
+    // Kotlin 2.1.21 prints 17 and 27 and rejects the duplicate in A.
+    for (extra, call, expected) in [
+        ("", "get", 17),
+        ("; fun twice(): Int { return get() + get() }", "twice", 27),
+    ] {
+        let source = format!(
+            "class A {{ var value = 1; fun get(): Int {{ return value }}{extra} }}\nclass B {{ var value = 7; fun get(): Int {{ return value }} }}\nfun answer(): Int {{ val a = A(); val b = B(); return a.{call}() * 10 + b.get() }}"
+        );
+        let (ok, report) = polyglot_report("dispatch.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+    let (ok, report) = polyglot_report(
+        "dispatch.kt",
+        "class A { var value = 1; fun get(): Int { return value }; fun get(): Int { return 7 } }\nfun answer(): Int { return 42 }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous Kotlin function: get"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_local_classes() {
+    // Kotlin 2.1.21 prints 2 for the local field and 5 for the distinct boxes.
+    for (source, expected) in [
+        (
+            "fun answer(): Byte { class Box { var value: Byte = 2 }; val b = Box(); return b.value }",
+            2,
+        ),
+        (
+            "class Box { var value: Int = 2 }\nfun read(b: Box): Int { return b.value }\nfun other(): Byte { class Box { var value: Byte = 3 }; val b: Box = Box(); return b.value }\nfun answer(): Int { val b = Box(); return read(b) + other() }",
+            5,
+        ),
+    ] {
+        let (ok, report) = polyglot_report("local-class.kt", source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_receiver_widths() {
+    // Kotlin 2.1.21 returns 2 at the declared width and rejects each Int return.
+    for ty in ["Byte", "Short"] {
+        for ret in [ty, "Int"] {
+            for body in [
+                format!(
+                    "fun read(b: Box): {ret} {{ return b.value }}\nfun answer(): {ret} {{ val b = Box(); return read(b) }}"
+                ),
+                format!("fun answer(): {ret} {{ val b = Box(); val c = b; return c.value }}"),
+                format!(
+                    "fun answer(): {ret} {{ val b = Box(); val c = b; val d = c; return d.value }}"
+                ),
+            ] {
+                let source = format!("class Box {{ var value: {ty} = 2 }}\n{body}");
+                let (ok, report) = polyglot_report("receiver-width.kt", &source);
+                if ret == ty {
+                    assert!(ok, "{source}: {report}");
+                    assert_eq!(report["eval_result"]["Int"], 2);
+                } else {
+                    assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+                    assert!(
+                        report["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("expected Int, got {ty}")),
+                        "{report}"
+                    );
+                }
+            }
+        }
+    }
+    // Kotlin 2.1.21 preserves the full Long result across a method call.
+    let (ok, report) = polyglot_report(
+        "receiver-width.kt",
+        "class Box { var value: Long = 2147483648; fun get(): Long { return value } }\nfun answer(): Long { val b = Box(); return b.get() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_integer_boundaries() {
+    for ty in ["Byte", "Short"] {
+        for body in [
+            "return y",
+            "val z = y; return z",
+            "var x: Int = 0; x = y; return x",
+        ] {
+            let (ok, report) = polyglot_report(
+                "narrow-return.kt",
+                &format!("fun answer(): Int {{ val y: {ty} = 2; {body} }}"),
+            );
+            assert!(!ok && report["eval_result"].is_null(), "{ty}: {report}");
+        }
+        let (ok, report) = polyglot_report(
+            "narrow-call.kt",
+            &format!(
+                "fun take(n: Int): Int {{ return n }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y) }}"
+            ),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{ty}: {report}");
+        for (source, expected) in [
+            (
+                format!("fun answer(): {ty} {{ val y: {ty} = 2; return y }}"),
+                2,
+            ),
+            (
+                format!(
+                    "fun take(n: {ty}): Int {{ return n + 1 }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y) }}"
+                ),
+                3,
+            ),
+            (
+                format!(
+                    "fun take(n: Int): Int {{ return n }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y + 1) }}"
+                ),
+                3,
+            ),
+        ] {
+            let (ok, report) = polyglot_report("narrow.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], expected);
+        }
+    }
+    for source in [
+        "fun answer(): Int { var x: Int = 0; val y = 1L; x = y; return x }",
+        "fun answer(): Long { val y = 2; return y }",
+        "fun answer(): Int { val y = 2; val z: Byte = y; return z + 1 }",
+        "fun answer(): Int { val y = 1L; return y + 1 }",
+    ] {
+        let (ok, report) = polyglot_report("wrong-width.kt", source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_val_reassignment() {
+    for body in [
+        "val y = 2; y = 0; return y",
+        "var x: Int = 8; val y: Int = 2; y = 0; x /= y; return x",
+        "var x: Int = 8; val y: Int = 2; if (x > 0) { y = 0 }; x /= y; return x",
+    ] {
+        let (ok, report) =
+            polyglot_report("reassigned.kt", &format!("fun answer(): Int {{ {body} }}"));
+        assert!(!ok && report["eval_result"].is_null(), "{body}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin val reassignment"),
+            "{report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "shadow.kt",
+        "fun answer(): Int { var x: Int = 8; val y: Int = 2; if (x > 0) { var y: Int = 1; y = 0 }; x /= y; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 4);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_compound_divisors() {
+    for (start, op, expected) in [(8, "/=", -2), (8, "%=", 2), (-8, "%=", -2)] {
+        let (ok, report) = polyglot_report(
+            "negative.kt",
+            &format!("fun answer(): Int {{ var x: Int = {start}; x {op} -3; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+    for (local, update, expected) in [
+        ("val y: Byte = (2)", "/=", 4),
+        ("val y: Short = (2)", "/=", 4),
+        ("var y: Int = 2; if (false) { y = 0 }", "/=", 4),
+        ("var y: Int = 2; if ((false)) { y = 0 }", "/=", 4),
+        ("val y: Int = -2", "/=", -4),
+        ("val y = -2", "/=", -4),
+        ("val y: Int = (1 + 1)", "/=", 4),
+        ("val y = (1 + 1)", "/=", 4),
+        ("var y: Int = 2", "/=", 4),
+        ("val y: Byte = 2", "/=", 4),
+        ("val y: Short = 3", "%=", 2),
+        ("var y: Byte = -2", "/=", -4),
+    ] {
+        let (ok, report) = polyglot_report(
+            "local-divisor.kt",
+            &format!("fun answer(): Int {{ var x: Int = 8; {local}; x {update} y; return x }}"),
+        );
+        assert!(ok, "{local}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{local}");
+    }
+    for local in [
+        "val y: Byte = (1 + 1)",
+        "val y: Short = (1 + 1)",
+        "var y: Int = 2; y = 0",
+        "var y: Int = 2; if (x > 0) { y = 0 }",
+        "val y: Int = (1 - 1)",
+        "val y: Long = 2L",
+        "val y = 2L",
+        "val y: Byte = 128",
+    ] {
+        let (ok, report) = polyglot_report(
+            "unsafe-divisor.kt",
+            &format!("fun answer(): Int {{ var x: Int = 8; {local}; x /= y; return x }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{local}: {report}");
+    }
+    for (update, expected) in [
+        ("/= y", 4),
+        ("%= y", 0),
+        ("+= 8 / (1 + 1)", 12),
+        ("%= (y + 1)", 2),
+    ] {
+        let (ok, report) = polyglot_report(
+            "divisor.kt",
+            &format!(
+                "fun answer(): Int {{ var x: Int = 8; val y: Int = 2; x {update}; return x }}"
+            ),
+        );
+        assert!(ok, "{update}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{update}");
+    }
+    for update in ["/= y", "%= (1 - 1)", "/= (65536 * 65536)"] {
+        let (ok, report) = polyglot_report(
+            "zero.kt",
+            &format!(
+                "fun answer(): Int {{ var x: Int = 8; val y: Int = 0; x {update}; return x }}"
+            ),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{update}: {report}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_compound_width() {
+    for (rhs, expected) in [
+        ("-1", 1),
+        ("0x1", 3),
+        ("0b1", 3),
+        ("1_0", 12),
+        ("-(x + 1)", -1),
+        ("-2147483648", -2147483646),
+    ] {
+        let (ok, report) = polyglot_report(
+            "int-operand.kt",
+            &format!("fun answer(): Int {{ var x: Int = 2; x += {rhs}; return x }}"),
+        );
+        assert!(ok, "{rhs}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{rhs}");
+    }
+    for rhs in ["1L", "2147483648", "(1 + 2L)", "y"] {
+        let local = if rhs == "y" { "val y = 1L;" } else { "" };
+        let (ok, report) = polyglot_report(
+            "wide-operand.kt",
+            &format!("fun answer(): Int {{ var x: Int = 0; {local} x += {rhs}; return x }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{rhs}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin compound assignment"),
+            "{rhs}: {report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "intermediate.kt",
+        "fun answer(): Int { var x: Int = 1; val y: Int = 2147483647; x += (y + 1) / 2; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], -1073741823);
+    for decl in ["var x: Int", "var x"] {
+        let (ok, report) = polyglot_report(
+            "wrap.kt",
+            &format!("fun answer(): Int {{ {decl} = 2147483647; x += 1; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], -2147483648_i64);
+    }
+    let (ok, report) = polyglot_report(
+        "long.kt",
+        "fun answer(): Long { var x: Long = 2147483647; x += 1; return x }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
 }
 
 #[test]

@@ -48,6 +48,7 @@ fn export(src: &[u8], n: Node<'_>) -> Result<Option<String>, String> {
 struct Function<'a> {
     node: Node<'a>,
     owner: Option<&'a str>,
+    mutating: bool,
     symbol: String,
     labels: Vec<&'a str>,
 }
@@ -55,6 +56,7 @@ struct Function<'a> {
 #[derive(Default)]
 struct Module<'a> {
     fields: HashMap<&'a str, Vec<&'a str>>,
+    mutable_fields: HashSet<(&'a str, &'a str)>,
     functions: HashMap<(Option<&'a str>, &'a str), Function<'a>>,
 }
 
@@ -68,6 +70,19 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
         if n.kind() == "function_declaration" {
             let alias = export(src, n)?;
             active |= alias.is_some();
+            // Ordinary integer functions with initialized locals need the same
+            // ordered bindings and argument-label checks as exported functions.
+            // Leave mutable updates to the existing update lowering.
+            if first_named(n, "user_type")
+                .is_some_and(|t| matches!(node_txt(src, t), "Int" | "Int64"))
+                && let Some(block) = n
+                    .child_by_field_name("body")
+                    .and_then(|b| first_named(b, "statements"))
+                && first_named(block, "property_declaration").is_some()
+                && first_named(block, "assignment").is_none()
+            {
+                active = true;
+            }
             functions.push((None, n, alias));
         } else if field(src, n, "declaration_kind") == Some("struct") {
             let Some(name) = field(src, n, "name") else {
@@ -98,6 +113,11 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
                                 .and_then(|t| field(src, t, "name")),
                         ) {
                             fields.push(key);
+                            if first_named(member, "value_binding_pattern")
+                                .is_some_and(|binding| node_txt(src, binding) == "var")
+                            {
+                                module.mutable_fields.insert((name, key));
+                            }
                         } else {
                             unsupported_member = Some(name);
                         }
@@ -167,6 +187,9 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             Function {
                 node,
                 owner,
+                mutating: first_named(node, "modifiers")
+                    .and_then(|m| first_named(m, "mutation_modifier"))
+                    .is_some_and(|m| node_txt(src, m) == "mutating"),
                 symbol,
                 labels,
             },
@@ -196,23 +219,70 @@ impl Module<'_> {
         let ret = first_named(f.node, "user_type")
             .map(|t| norm_swift_type(node_txt(src, t)))
             .unwrap_or(Typ::Void);
-        let mut locals: HashMap<_, _> = params.iter().cloned().collect();
+        let mut locals: HashMap<_, _> = params
+            .iter()
+            .map(|(name, ty)| (name.clone(), (ty.clone(), name == "self" && f.mutating)))
+            .collect();
         let mut body = vec![];
         let block = first_named(f.node.child_by_field_name("body")?, "statements")?;
         for stmt in children(block) {
             let expr = |node| self.expr(src, node, &locals);
             body.push(match stmt.kind() {
-                "property_declaration"
-                    if children(stmt).filter(|c| c.kind() == "pattern").count() == 1 =>
-                {
-                    let name = field(src, stmt, "name")?;
+                "assignment" if f.mutating => {
+                    let target = stmt.child_by_field_name("target")?.named_child(0)?;
+                    let Expr::Field { base, name } = expr(target)? else {
+                        return None;
+                    };
+                    if !matches!(base.as_ref(), Expr::Ident(id) if id == "self")
+                        || !self.mutable_fields.contains(&(f.owner?, name.as_str()))
+                    {
+                        return None;
+                    }
+                    let rhs = expr(stmt.child_by_field_name("result")?)?;
+                    let value = match field(src, stmt, "operator")? {
+                        "=" => rhs,
+                        op @ ("+=" | "-=" | "*=") => Expr::Binary {
+                            op: op[..1].into(),
+                            lhs: Box::new(Expr::Field {
+                                base: base.clone(),
+                                name: name.clone(),
+                            }),
+                            rhs: Box::new(rhs),
+                        },
+                        _ => return None,
+                    };
+                    Stmt::FieldAssign {
+                        base: *base,
+                        name,
+                        value,
+                    }
+                }
+                "property_declaration" => {
+                    let pattern = stmt.child_by_field_name("name")?;
+                    let name = field(src, pattern, "bound_identifier")?;
+                    let annotation = first_named(stmt, "type_annotation");
+                    if children(stmt).count() != 3 + usize::from(annotation.is_some())
+                        || node_txt(src, pattern) != name
+                        || locals.contains_key(name)
+                    {
+                        return None;
+                    }
                     let value = expr(stmt.child_by_field_name("value")?)?;
                     let ty = match &value {
                         Expr::StructInit { name, .. } => Typ::Named(name.clone()),
-                        Expr::Ident(id) => locals.get(id)?.clone(),
+                        Expr::Ident(id) => locals.get(id)?.0.clone(),
                         _ => Typ::Int,
                     };
-                    locals.insert(name.into(), ty.clone());
+                    if let Some(annotation) = annotation {
+                        match (&ty, field(src, annotation, "name")?) {
+                            (Typ::Int, "Int" | "Int64") => {}
+                            (Typ::Named(expected), actual) if expected == actual => {}
+                            _ => return None,
+                        }
+                    }
+                    let mutable =
+                        node_txt(src, first_named(stmt, "value_binding_pattern")?) == "var";
+                    locals.insert(name.into(), (ty.clone(), mutable));
                     Stmt::Let(name.into(), Some(ty), value)
                 }
                 "control_transfer_statement" if node_txt(src, stmt).starts_with("return") => {
@@ -221,6 +291,7 @@ impl Module<'_> {
                 _ if children(block).count() == 1 && ret != Typ::Void => {
                     Stmt::Return(Some(expr(stmt)?))
                 }
+                "call_expression" => Stmt::Expr(expr(stmt)?),
                 _ => return None,
             });
         }
@@ -233,10 +304,10 @@ impl Module<'_> {
         })
     }
 
-    fn expr(&self, src: &[u8], n: Node<'_>, locals: &HashMap<String, Typ>) -> Option<Expr> {
+    fn expr(&self, src: &[u8], n: Node<'_>, locals: &HashMap<String, (Typ, bool)>) -> Option<Expr> {
         let lower = |node| self.expr(src, node, locals);
         let owner = |id: &str| match locals.get(id) {
-            Some(Typ::Named(ty)) => Some(ty.as_str()),
+            Some((Typ::Named(ty), _)) => Some(ty.as_str()),
             _ => None,
         };
         let member = |base: &str, name: &str| {
@@ -276,10 +347,11 @@ impl Module<'_> {
                 let callee = n.named_child(0)?;
                 let mut labels = vec![];
                 let mut args = vec![];
-                for arg in children(first_named(
-                    first_named(n, "call_suffix")?,
-                    "value_arguments",
-                )?) {
+                let suffix = first_named(n, "call_suffix")?;
+                if children(suffix).count() != 1 {
+                    return None;
+                }
+                for arg in children(first_named(suffix, "value_arguments")?) {
                     labels.push(field(src, arg, "name").unwrap_or("_"));
                     args.push(lower(arg.child_by_field_name("value")?)?);
                 }
@@ -315,7 +387,7 @@ impl Module<'_> {
                     None
                 };
                 let f = self.functions.get(&(ty, name))?;
-                if f.labels != labels {
+                if f.labels != labels || (f.mutating && !locals.get(receiver?)?.1) {
                     return None;
                 }
                 Some(Expr::Call {

@@ -1,8 +1,8 @@
 use super::extract::{
-    AstShape, ast_body, ast_expr, collect_kinds, first_named, named_descendant, node_txt,
-    normalize_entry, simple_bounded_expr,
+    AstShape, ast_body, ast_expr, ast_stmt, collect_kinds, first_named, named_descendant, node_txt,
+    normalize_entry, refused_stmt, simple_bounded_expr,
 };
-use crate::core_ir::{Decl, MethodSig, Stmt, Typ, Visibility};
+use crate::core_ir::{Decl, Expr, MethodSig, Stmt, Typ, Visibility};
 use tree_sitter::Node;
 
 const PHPAST: AstShape = AstShape {
@@ -29,11 +29,27 @@ const PHPAST: AstShape = AstShape {
     catch_kinds: &[],
     match_kinds: &[],
     first_assignment_is_let: false,
-    strict_args: false,
+    strict_args: true,
     binary_precedence: None,
     string_decoder: None,
-    number_decoder: None,
+    number_decoder: Some(php_integer),
 };
+
+fn php_integer(raw: &str) -> Option<Expr> {
+    let literal = raw.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = if let Some(s) = literal.strip_prefix("0x") {
+        (s, 16)
+    } else if let Some(s) = literal.strip_prefix("0b") {
+        (s, 2)
+    } else if let Some(s) = literal.strip_prefix("0o") {
+        (s, 8)
+    } else if literal.starts_with('0') {
+        (literal.as_str(), 8)
+    } else {
+        (literal.as_str(), 10)
+    };
+    i64::from_str_radix(digits, radix).ok().map(Expr::IntLit)
+}
 
 pub(super) fn extract_php(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
     let mut decls = Vec::new();
@@ -66,6 +82,10 @@ pub(super) fn extract_php(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, Strin
         }
     }
 
+    super::integer_functions::check_wide_bindings(
+        crate::parser_registry::ParserId::Php,
+        &mut decls,
+    )?;
     Ok(decls)
 }
 
@@ -189,7 +209,7 @@ fn php_method_decl<'a>(src: &[u8], m: Node<'a>) -> Option<Decl> {
     };
     let body = m
         .child_by_field_name("body")
-        .map(|b| php_body(src, b))
+        .map(|b| php_body(src, b, &params))
         .unwrap_or_default();
     Some(Decl::Function {
         name,
@@ -214,7 +234,15 @@ fn php_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
     };
     let body = n
         .child_by_field_name("body")
-        .map(|b| php_body(src, b))
+        .map(|b| {
+            if matches!(&ret, Typ::Named(t) if t == "int")
+                && let Some(stmts) =
+                    super::extract::updated_return(src, b, crate::parser_registry::ParserId::Php)
+            {
+                return stmts;
+            }
+            php_body(src, b, &params)
+        })
         .unwrap_or_default();
     Some(Decl::Function {
         name,
@@ -230,8 +258,12 @@ fn php_params<'a>(src: &[u8], plist: Node<'a>) -> Vec<(String, Typ)> {
     let mut w = plist.walk();
     for ch in plist.named_children(&mut w) {
         if ch.kind().contains("parameter") && ch.kind() != "variadic_parameter" {
-            let ty = named_descendant(ch, "type")
-                .map(|t| Typ::Named(node_txt(src, t).trim().to_string()))
+            let ty = ch
+                .child_by_field_name("type")
+                .map(|t| match node_txt(src, t).trim() {
+                    name if name.eq_ignore_ascii_case("int") => Typ::Int,
+                    name => Typ::Named(name.to_string()),
+                })
                 .unwrap_or(Typ::Named("Any".into()));
             let pname = named_descendant(ch, "variable_name")
                 .or_else(|| named_descendant(ch, "name"))
@@ -243,7 +275,75 @@ fn php_params<'a>(src: &[u8], plist: Node<'a>) -> Vec<(String, Typ)> {
     out
 }
 
-fn php_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+// The shared expression fallback unwraps unknown nodes. Do not turn e.g.
+// an update, a dynamic call or an unpacked argument into a scalar binding.
+fn scalar_value(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    let mut children = node.named_children(&mut cursor).filter(|n| !n.is_extra());
+    match node.kind() {
+        "integer" | "variable_name" => true,
+        "binary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.kind(), "+" | "-" | "*"))
+                && children.all(scalar_value)
+        }
+        "argument" | "parenthesized_expression" | "return_statement" => {
+            node.named_child_count() == 1 && children.next().is_some_and(scalar_value)
+        }
+        "function_call_expression" => {
+            node.child_by_field_name("function")
+                .is_some_and(|n| n.kind() == "name")
+                && node.child_by_field_name("arguments").is_some_and(|args| {
+                    args.named_children(&mut args.walk())
+                        .filter(|n| !n.is_extra())
+                        .all(|n| n.kind() == "argument" && scalar_value(n))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn php_body(src: &[u8], body: Node<'_>, params: &[(String, Typ)]) -> Vec<Stmt> {
+    // A value-returning straight-line body can introduce locals by assignment.
+    // Parameters and subsequent writes already have a slot.
+    if first_named(body, "return_statement").is_some_and(|r| r.named_child_count() != 0)
+        && body
+            .named_children(&mut body.walk())
+            .any(|s| first_named(s, "assignment_expression").is_some())
+    {
+        let mut locals = params.iter().map(|(name, _)| name.clone()).collect();
+        let shape = AstShape {
+            first_assignment_is_let: true,
+            ..PHPAST
+        };
+        let mut out = vec![];
+        for stmt in body
+            .named_children(&mut body.walk())
+            .filter(|s| !s.is_extra())
+        {
+            let valid = match stmt.kind() {
+                "expression_statement" => stmt.named_child(0).is_some_and(|expr| {
+                    if expr.kind() == "assignment_expression" {
+                        expr.child_by_field_name("left")
+                            .is_some_and(|n| n.kind() == "variable_name")
+                            && expr.child_by_field_name("right").is_some_and(scalar_value)
+                    } else {
+                        scalar_value(expr)
+                    }
+                }),
+                "return_statement" => scalar_value(stmt),
+                _ => false,
+            };
+            if !valid || stmt.has_error() {
+                return vec![refused_stmt(stmt.kind())];
+            }
+            out.push(
+                ast_stmt(src, stmt, shape, &mut locals)
+                    .unwrap_or_else(|| refused_stmt(stmt.kind())),
+            );
+        }
+        return out;
+    }
     let stmts = ast_body(src, body, PHPAST);
     if !stmts.is_empty() {
         return stmts;

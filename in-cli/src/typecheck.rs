@@ -98,6 +98,7 @@ fn resolved_closure_type(typ: &Typ) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResolvePolicy {
     Ordinary,
+    TypeScript,
     ClosureInfer,
     ClosureValidate,
     CValues,
@@ -1795,6 +1796,17 @@ impl TypeChecker {
                 Box::new(Expr::UnitLit),
             ));
         }
+        if policy == ResolvePolicy::TypeScript
+            && !matches!(context, ValueContext::Place)
+            && let Expr::Field { base, name } = expr
+            && name == "length"
+            && matches!(self.expr_type(base, facts, env), Some(Typ::Array(_)))
+        {
+            *expr = Expr::Call {
+                callee: Box::new(Expr::Ident("array-len".into())),
+                args: vec![std::mem::replace(base.as_mut(), Expr::UnitLit)],
+            };
+        }
         if let Expr::Field { base, name } = expr
             && name != crate::core_ir::rust_boxes::DATA
         {
@@ -2042,6 +2054,13 @@ impl TypeChecker {
                     context: operand,
                 },
             );
+            if policy == ResolvePolicy::TypeScript
+                && matches!(op.as_str(), "===" | "!==")
+                && left.typ == Some(Typ::Int)
+                && right.typ == Some(Typ::Int)
+            {
+                op.pop();
+            }
             if policy == ResolvePolicy::RustGenericArguments && matches!(op.as_str(), "==" | "!=") {
                 use crate::core_ir::rust_references::TextPlace::{self, Str, StrRef, StringRef};
                 let infer = |value: &Expr| self.expr_type(value, facts, env);
@@ -6886,11 +6905,11 @@ pub fn typecheck_resolved(
     typecheck_executable(module)
 }
 
-/// Numeric C-family normalization is independent of full frontend typechecking support.
+/// Numeric alias normalization is independent of full frontend typechecking support.
 pub fn uses_family_normalization(parser_id: ParserId) -> bool {
     matches!(
         parser_id,
-        ParserId::C | ParserId::Cpp | ParserId::ObjC | ParserId::ObjCpp
+        ParserId::C | ParserId::Cpp | ParserId::ObjC | ParserId::ObjCpp | ParserId::Crystal
     ) || uses_family_typecheck(parser_id)
 }
 
@@ -6982,6 +7001,14 @@ pub fn normalize_module_with_semantics(
         .collect();
     let mut normalized = UnifiedModule::with_identity(decls, module.identity.clone());
     normalized.regions.clone_from(&module.regions);
+    if parser_id == ParserId::TypeScript {
+        let _ = TypeChecker::new().resolve_typed_operators(
+            &mut normalized,
+            ResolvePolicy::TypeScript,
+            None,
+            None,
+        );
+    }
     if parser_id == ParserId::Lua {
         crate::core_opt::map_decl_exprs_mut(&mut normalized.decls, &mut |expr| {
             match expr {

@@ -1,5 +1,5 @@
 use super::extract::{
-    AstShape, ast_body, collect_kinds, decl_fn, extract_fn_nodes, infer_expr_type,
+    AstShape, ast_body, collect_kinds, decl_fn, extract_fn_nodes, infer_expr_type, integer_return,
     named_descendant, node_txt, normalize_entry, simple_bounded_body, strict_simple_bounded_body,
 };
 use crate::core_ir::{Decl, Expr, Stmt, Typ, Visibility};
@@ -36,6 +36,11 @@ const ERLANGAST: AstShape = AstShape {
 };
 
 pub(super) fn extract_erlang(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, String> {
+    if !root.has_error()
+        && let Some(decls) = integer_module(src, root)
+    {
+        return Ok(decls);
+    }
     let mut decls = Vec::new();
 
     let mut mod_nodes = Vec::new();
@@ -81,6 +86,93 @@ pub(super) fn extract_erlang(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, St
     } else {
         Ok(decls)
     }
+}
+
+fn integer_module(src: &[u8], root: Node<'_>) -> Option<Vec<Decl>> {
+    let mut decls = Vec::new();
+    for (index, form) in root.named_children(&mut root.walk()).enumerate() {
+        match form.kind() {
+            "module_attribute" if index == 0 => continue,
+            "export_attribute" => {
+                // External callers of unary functions need not pass an integer.
+                for export in form.named_children(&mut form.walk()) {
+                    let arity = export
+                        .child_by_field_name("arity")?
+                        .child_by_field_name("value")?;
+                    if node_txt(src, arity) != "0" {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            "fun_decl" if form.child(1)?.kind() == "." => (),
+            _ => return None,
+        }
+        let clause = form.child_by_field_name("clause")?;
+        let name = clause.child_by_field_name("name")?;
+        if name.kind() != "atom" || clause.child_by_field_name("guard").is_some() {
+            return None;
+        }
+        let name = normalize_entry(node_txt(src, name));
+        let mut params = Vec::new();
+        let args = clause.child_by_field_name("args")?;
+        for arg in args.named_children(&mut args.walk()) {
+            params.push((variable(src, arg)?, Typ::Int));
+        }
+        let exprs = clause.child_by_field_name("body")?;
+        let mut body = Vec::new();
+        for (i, expr) in exprs.named_children(&mut exprs.walk()).enumerate() {
+            if i + 1 == exprs.named_child_count() {
+                body.push(Stmt::Return(Some(integer_expr(src, expr)?)));
+            } else if expr.kind() == "match_expr" {
+                let id = variable(src, expr.child_by_field_name("lhs")?)?;
+                let value = integer_expr(src, expr.child_by_field_name("rhs")?)?;
+                body.push(Stmt::Let(id, Some(Typ::Int), value));
+            } else {
+                return None;
+            }
+        }
+        decls.push(Decl::Function {
+            name,
+            params,
+            body,
+            ret: Typ::Int,
+            type_params: vec![],
+        });
+    }
+    super::integer_functions::checked_integer_functions(decls)
+}
+
+fn variable(src: &[u8], n: Node<'_>) -> Option<String> {
+    (n.kind() == "var" && node_txt(src, n) != "_").then(|| node_txt(src, n).to_string())
+}
+
+fn integer_expr(src: &[u8], n: Node<'_>) -> Option<Expr> {
+    Some(match n.kind() {
+        "integer" => Expr::IntLit(node_txt(src, n).parse().ok()?),
+        "var" => Expr::Ident(variable(src, n)?),
+        "paren_expr" => return integer_expr(src, n.child_by_field_name("expr")?),
+        "binary_op_expr" if n.child_count() == 3 => Expr::Binary {
+            op: node_txt(src, n.child(1)?).into(),
+            lhs: Box::new(integer_expr(src, n.child_by_field_name("lhs")?)?),
+            rhs: Box::new(integer_expr(src, n.child_by_field_name("rhs")?)?),
+        },
+        "call" => {
+            let name = n.child_by_field_name("expr")?;
+            if name.kind() != "atom" {
+                return None;
+            }
+            let args = n.child_by_field_name("args")?;
+            Expr::Call {
+                callee: Box::new(Expr::Ident(node_txt(src, name).into())),
+                args: args
+                    .named_children(&mut args.walk())
+                    .map(|arg| integer_expr(src, arg))
+                    .collect::<Option<_>>()?,
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn erlang_module_body<'a>(src: &[u8], mod_node: Node<'a>) -> (Vec<(String, Typ)>, Vec<Decl>) {
@@ -200,6 +292,13 @@ fn erlang_params<'a>(src: &[u8], n: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn erlang_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if !body.has_error()
+        && body.named_child_count() == 1
+        && let Some(value) = body.child_by_field_name("exprs")
+        && let Some(stmt) = integer_return(src, value)
+    {
+        return vec![stmt];
+    }
     if let Some(stmts) = strict_simple_bounded_body(node_txt(src, body), "=") {
         return clean_erlang_stmts(stmts);
     }

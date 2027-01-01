@@ -194,6 +194,20 @@ fn fsharp_function_decl<'a>(src: &[u8], n: Node<'a>) -> Option<Decl> {
         .find(|c| matches!(c.kind(), "identifier" | "op_identifier"))?;
     let name = normalize_entry(node_txt(src, name_node).trim());
 
+    if name_node.kind() == "identifier"
+        && n.named_child_count() == 2
+        && let Some(args) = first_named(left, "argument_patterns")
+        && args.named_child_count() == 1
+        && let Some(decl) = super::ocaml::ml_integer_function(
+            src,
+            &name,
+            args.named_child(0)?,
+            n.child_by_field_name("body")?,
+        )
+    {
+        return Some(decl);
+    }
+
     let params = fsharp_params(src, n);
     let body = n
         .child_by_field_name("body")
@@ -254,6 +268,9 @@ fn infer_fsharp_ret(body: &[Stmt]) -> Typ {
 }
 
 fn fsharp_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    if let Some(stmt) = super::extract::integer_return(src, body) {
+        return vec![stmt];
+    }
     // ponytail: unit literal () = empty body
     if body.kind() == "unit" {
         return vec![];
