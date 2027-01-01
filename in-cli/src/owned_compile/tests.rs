@@ -4036,6 +4036,27 @@ fn rust_user_record_names_are_not_mistaken_for_generated_ones() {
 }
 
 #[test]
+fn rust_copy_derive_requires_copy_fields_in_a_record() {
+    // rustc rejects a Copy derive on a record with a field that is not Copy.
+    check_rust_refusal(
+        "#[derive(Clone, Copy)] struct Bad { s: String } fn main() -> i64 { 42 }",
+        "standard Copy requires Copy fields in `Bad`",
+        true,
+    );
+    check_rust_execution_cases(&[
+        (
+            true,
+            "#[derive(Clone, Copy)] struct Word { reject: i64, ratio: f64, flag: bool }
+             fn main() -> i64 { 42 }",
+        ),
+        (
+            true,
+            "#[derive(Clone, Copy)] enum Op { Add(i64), Sub(i64) } fn main() -> i64 { 42 }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

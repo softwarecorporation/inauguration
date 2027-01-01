@@ -502,6 +502,22 @@ impl<'a> CopyObligations<'a> {
             .cloned()
             .map(|ty| (ty, Vec::new()))
             .collect();
+        // A Copy derive on its own is checked the same way: Copy requires
+        // Copy fields. An inactive or conditional declaration is not built.
+        for (owner, item) in &self.declarations {
+            if may_derive(item.attrs, "Copy")
+                && type_aliases::attrs_presence(item.attrs) == Presence::Active
+                && item.scope.source_is_active()
+            {
+                pending.push((
+                    CopyOwner {
+                        identity: owner.clone(),
+                        arguments: Vec::new(),
+                    },
+                    Vec::new(),
+                ));
+            }
+        }
         let mut seen = HashSet::new();
         while let Some((ty, mut ancestors)) = pending.pop() {
             if !seen.insert(ty.clone()) {
