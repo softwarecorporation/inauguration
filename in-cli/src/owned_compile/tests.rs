@@ -961,6 +961,50 @@ fn a_static_is_not_a_pattern_constant() {
 }
 
 #[test]
+fn a_unit_struct_named_in_a_pattern_is_not_a_binding() {
+    // A unit struct named in a pattern is a path pattern: it matches a value
+    // of that struct. It was taken as a binding, so the arm was chosen for
+    // every scrutinee. rustc rejects the two refused programs with E0308.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"struct Unit; fn main()->i64 { let u = Unit; match u { Unit => 42, _ => 0 } }"#,
+        ),
+        (
+            false,
+            r#"struct Unit; fn main()->i64 { match 5 { Unit => 42, _ => 0 } }"#,
+        ),
+        (
+            false,
+            r#"struct Unit; fn main()->i64 { if let Unit = "x" { 42 } else { 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_literal_text_pattern_does_not_match_an_owned_string_field() {
+    // A string literal pattern is borrowed text. It cannot match a String
+    // owned by a variant or a field: rustc rejects that with E0308. It was
+    // accepted and compared the String's storage.
+    check_rust_execution_cases(&[
+        (
+            false,
+            r#"fn main()->i64 { match Some(String::from("ab")) { Some("ab") => 42, _ => 0 } }"#,
+        ),
+        (
+            false,
+            r#"enum E{S(String)} fn f(e:E)->i64{match e{E::S("ab")=>42,_=>0}}
+               fn main()->i64{f(E::S(String::from("ab")))}"#,
+        ),
+        // A binding still reads the String the variant owns.
+        (
+            true,
+            r#"fn main()->i64 { match Some(String::from("ab")) { Some(text) => text.len() as i64 + 40, _ => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_match_alternatives_retry_guards_and_bind_the_matching_payload() {
     check_rust_execution_cases(&[
         (

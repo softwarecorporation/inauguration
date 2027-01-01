@@ -283,6 +283,11 @@ fn lookup(
             if !variants.is_empty() {
                 return unique(variants);
             }
+            if matches!(usage, VariantUse::ValuePattern) && scope.unit_structs.contains(&name) {
+                // A unit struct named in a pattern is a path pattern, not a
+                // binding that matches every scrutinee.
+                return Ok(Some(PatternValue::Unit(name.clone())));
+            }
         }
         Ok(if matches!(origin, Origin::Direct) {
             option_variant(&name)

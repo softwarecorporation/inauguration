@@ -1966,6 +1966,12 @@ fn lower_pattern_into(
             }
             bindings
         }
+        MatchPattern::StructPat { name: _, fields } if fields.is_empty() => {
+            // A unit struct pattern has no field to test. It matches a value
+            // of that struct, which the verifier has already checked.
+            out.push_str(&format!("br {success_label}\n"));
+            vec![]
+        }
         MatchPattern::StructPat { name: _, fields } => {
             let mut bindings = Vec::new();
             for (i, (field_name, subpat)) in fields.iter().enumerate() {

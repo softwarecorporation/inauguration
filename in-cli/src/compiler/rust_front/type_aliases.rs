@@ -291,6 +291,8 @@ struct Scope {
     standard_externs: HashSet<String>,
     values: HashMap<String, Binding>,
     enums: HashMap<String, Rc<derive_macros::DeclaredEnum>>,
+    // Unit structs, which a pattern names by their bare name.
+    unit_structs: HashSet<String>,
     active_types: HashSet<String>,
     active_values: HashSet<String>,
     glob: bool,
@@ -613,6 +615,19 @@ impl Catalog {
                 )
             };
             scope.enums = derive_macros::enum_items(items);
+            // Only the program's own structs are known by shape. A linked
+            // library's declarations belong to that library.
+            if trait_statics.is_some() {
+                scope.unit_structs = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        syn::Item::Struct(item) if matches!(item.fields, syn::Fields::Unit) => {
+                            Some(item.ident.to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
             scope.conditional = conditional;
             scope.no_implicit_prelude = no_implicit_prelude;
             for source_item in items {
@@ -1100,7 +1115,13 @@ pub(super) enum VariantUse {
 
 pub(super) enum PatternValue {
     Variant(Box<(String, syn::Variant, i64)>),
-    Text { key: Key, value: String },
+    Text {
+        key: Key,
+        value: String,
+    },
+    /// A unit struct named by a pattern. It matches a value of that struct
+    /// and no other type.
+    Unit(String),
 }
 
 pub(super) fn enum_variant(path: &syn::Path) -> Option<(String, syn::Variant, i64)> {
@@ -1121,6 +1142,8 @@ pub(super) fn resolve_enum_variant(
         Some(PatternValue::Variant(variant)) => Ok(Some(*variant)),
         // Callers checking whether a name is a binder must not mistake a constant for one.
         Some(PatternValue::Text { .. }) => Err(unsupported("constant value pattern")),
+        // A unit struct is no variant. The pattern lowering handles it first.
+        Some(PatternValue::Unit(_)) => Ok(None),
         None => Ok(None),
     }
 }

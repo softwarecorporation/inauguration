@@ -1932,6 +1932,23 @@ impl TypeChecker {
                     crate::core_ir::rust_options::pattern(&mut arm.pattern, typ, &|name| {
                         facts.structs.get(name).cloned()
                     });
+                    // A string literal inside a structural pattern is
+                    // borrowed text. It cannot match a field that owns a
+                    // String.
+                    if policy == ResolvePolicy::RustGenericArguments
+                        && crate::core_ir::rust_options::owned_text_literal(
+                            &arm.pattern,
+                            typ,
+                            &|name| facts.structs.get(name).cloned(),
+                        )
+                    {
+                        *scrutinee = Expr::Ident(
+                            crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                                "a string literal pattern cannot match an owned String inside a structural pattern".into(),
+                            )
+                            .symbol(),
+                        );
+                    }
                 }
                 let inner = typ
                     .as_ref()
@@ -5064,6 +5081,23 @@ impl TypeChecker {
                         crate::core_ir::rust_options::pattern(&mut arm.pattern, &typ, &|name| {
                             facts.structs.get(name).cloned()
                         });
+                        // A string literal inside a structural pattern is
+                        // borrowed text. It cannot match a field that owns a
+                        // String.
+                        if policy == ResolvePolicy::RustGenericArguments
+                            && crate::core_ir::rust_options::owned_text_literal(
+                                &arm.pattern,
+                                &typ,
+                                &|name| facts.structs.get(name).cloned(),
+                            )
+                        {
+                            *scrutinee = Expr::Ident(
+                                crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                                    "a string literal pattern cannot match an owned String inside a structural pattern".into(),
+                                )
+                                .symbol(),
+                            );
+                        }
                         let mut inner =
                             match self.pattern_environment(&arm.pattern, &typ, facts, env) {
                                 Some(inner) => inner,

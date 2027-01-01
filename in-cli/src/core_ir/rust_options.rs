@@ -1079,3 +1079,55 @@ pub(crate) fn pattern(
         *source = crate::core_bindings::render_pattern(&parsed);
     }
 }
+
+/// Whether a string literal pattern lies under a field that owns a String.
+/// Such a literal is borrowed text and cannot match an owned String: rustc
+/// rejects it with E0308. A literal at the top level is checked separately.
+pub(crate) fn owned_text_literal(
+    source: &str,
+    typ: &Typ,
+    schema: &impl Fn(&str) -> Option<Vec<(String, Typ)>>,
+) -> bool {
+    fn walk(
+        pattern: &MatchPattern,
+        typ: &Typ,
+        owned: bool,
+        schema: &impl Fn(&str) -> Option<Vec<(String, Typ)>>,
+    ) -> bool {
+        if let Typ::Named(owner) = typ
+            && let Some(reference) = super::rust_references::decode(owner)
+        {
+            return walk(pattern, &reference.referent, owned, schema);
+        }
+        match pattern {
+            MatchPattern::StringPat(_) => owned,
+            MatchPattern::TuplePat(items) => {
+                let Typ::Named(owner) = typ else {
+                    return false;
+                };
+                let Some(fields) = super::tuples::fields(owner) else {
+                    return false;
+                };
+                items
+                    .iter()
+                    .zip(fields.iter())
+                    .any(|(item, (_, typ))| walk(item, typ, typ == &Typ::String, schema))
+            }
+            MatchPattern::StructPat { name, fields } => fields.iter().any(|(field, inner)| {
+                // A resolved Option pattern names its payload in `value`.
+                let field_type = match payload(name) {
+                    Some(payload) if field == "value" => Some(payload),
+                    _ => schema(name).and_then(|declared| {
+                        declared
+                            .iter()
+                            .find(|(name, _)| name == field)
+                            .map(|(_, typ)| typ.clone())
+                    }),
+                };
+                field_type.is_some_and(|typ| walk(inner, &typ, typ == Typ::String, schema))
+            }),
+            _ => false,
+        }
+    }
+    MatchPattern::parse(source).is_ok_and(|parsed| walk(&parsed, typ, false, schema))
+}

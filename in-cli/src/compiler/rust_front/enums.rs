@@ -246,7 +246,15 @@ pub(super) fn match_parts<'a>(
             push(&arm.pat);
         }
     }
-    if result.iter().any(|(_, _, binding)| binding.is_none()) {
+    // Only a literal text pattern needs the scrutinee check. A unit struct
+    // pattern binds nothing either, but it is checked by its own name.
+    if result.iter().any(|(_, pattern, binding)| {
+        binding.is_none()
+            && matches!(
+                crate::core_ir::MatchPattern::parse(pattern),
+                Ok(crate::core_ir::MatchPattern::StringPat(_))
+            )
+    }) {
         scrutinee = text_scrutinee(scrutinee);
     }
     let arms = result.into_iter().map(move |(arm, pattern, binding)| {
@@ -311,6 +319,9 @@ fn lower_arm_pattern<'a>(
             variant_pattern(pattern, *variant, vec![], covered),
             Some(pattern),
         )),
+        // A unit struct matches a value of that struct. The verifier checks
+        // the scrutinee's type against the pattern's name.
+        Some(PatternValue::Unit(name)) => Ok((format!("{name}{{}}"), None)),
         None => {
             let source = match pattern {
                 syn::Pat::Ident(binding) => binding.ident.to_string(),
@@ -445,6 +456,11 @@ fn lower_pattern(
     } else {
         VariantUse::ValuePattern
     };
+    // A unit struct matches a value of that struct. The verifier checks the
+    // scrutinee's type against the pattern's name.
+    if let Ok(Some(PatternValue::Unit(name))) = type_aliases::resolve_pattern_value(path) {
+        return Ok(format!("{name}{{}}"));
+    }
     let Some(variant) = type_aliases::resolve_enum_variant(path, usage)? else {
         if let syn::Pat::Ident(binding) = pattern {
             // `mut` belongs to the lexical binding, not its match name.
