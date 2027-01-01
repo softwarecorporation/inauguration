@@ -305,6 +305,54 @@ fn invalid_source_utf8_seed_build_reports_path_and_byte() {
 }
 
 #[test]
+fn scalar_compound_assignments_keep_the_previous_value() {
+    let root = std::env::temp_dir().join(format!("in-compound-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut results = Vec::new();
+    for (file, source) in [
+        (
+            "sample.go",
+            "package main\nfunc answer() int { x := 13; x += 3; x *= 4; x -= 5; return x }",
+        ),
+        (
+            "sample.v",
+            "module main\nfn answer() int {\n mut x := 13\n x += 3\n x *= 4\n x -= 5\n return x\n}",
+        ),
+        (
+            "sample.kt",
+            "fun answer(): Int { var x: Int = 13; x += 3; x *= 4; x -= 5; return x }",
+        ),
+        (
+            "sample.dart",
+            "int answer() { int x = 13; x += 3; x *= 4; x -= 5; return x; }",
+        ),
+    ] {
+        std::fs::write(root.join(file), source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--entry",
+                "answer",
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        results.push(report["eval_result"]["Int"].as_i64().unwrap());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(results, [59; 4], "Go, V, Kotlin, Dart");
+}
+
+#[test]
 fn c_family_ascii_character_literals_preserve_values() {
     let root = std::env::temp_dir().join(format!("in-char-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
