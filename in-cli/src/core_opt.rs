@@ -694,13 +694,26 @@ fn inline_call_expression(
     if !candidates.contains(&name) {
         return None;
     }
-    let Decl::Function { params, body, .. } = functions.get(name)? else {
+    let Decl::Function {
+        params, body, ret, ..
+    } = functions.get(name)?
+    else {
         return None;
     };
     if params.len() != args.len() {
         return None;
     }
     let result = fold_body_to_expr(body, params)?;
+    // A bare nested constructor has no type arguments of its own. Keep the
+    // signature that determines which fields occupy the returned record.
+    if matches!(ret, Typ::Named(ty) if ty.ends_with('>'))
+        && let Expr::StructInit { fields, .. } = &result
+        && fields
+            .iter()
+            .any(|(_, value)| matches!(value, Expr::StructInit { .. }))
+    {
+        return None;
+    }
     if !args.iter().any(expr_has_effects) {
         let substitution = params
             .iter()

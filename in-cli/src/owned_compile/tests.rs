@@ -1162,6 +1162,14 @@ fn rust_generic_record_returns_nested_field() {
         fn main()->i64{let o=make();o.inner.v}",
         Ok(7),
     );
+    check_native_record(
+        "struct Leaf<T>{a:T,b:T}
+        struct Wrap<T>{value:T}
+        struct Outer<T>{inner:Wrap<Leaf<T>>}
+        fn make()->Outer<i64>{Outer{inner:Wrap{value:Leaf{b:2,a:4}}}}
+        fn main()->i64{let o=make();o.inner.value.a*10+o.inner.value.b}",
+        Ok(42),
+    );
 }
 
 #[test]
