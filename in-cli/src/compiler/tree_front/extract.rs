@@ -644,20 +644,21 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
             if function.trim() != name {
                 return None;
             }
-            body.strip_suffix('}')?
+            body.split_once('}')?
+                .0
                 .trim()
                 .strip_prefix("return ")?
                 .strip_suffix(';')?
         }
         ParserId::Clojure => {
-            let (header, body) = source.strip_suffix(')')?.split_once("[]")?;
+            let (header, body) = source.split_once("[]")?;
             let function = header
                 .strip_prefix("(defn ")
                 .or_else(|| header.strip_prefix("(defn- "))?;
             if function.trim() != name {
                 return None;
             }
-            body
+            body.split_once(')')?.0
         }
         _ => return None,
     }

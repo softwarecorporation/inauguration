@@ -5,6 +5,98 @@
 
 use std::process::Command;
 
+#[cfg(all(feature = "parse-extended", target_os = "linux"))]
+mod textual_returns {
+    use super::Command;
+
+    fn check(cases: &[(&str, &str, Option<i32>)]) {
+        let mut failures = Vec::new();
+        for &(file, source, expected) in cases {
+            let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+            let out = path.with_added_extension("out");
+            std::fs::write(&path, source).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .args([
+                    "compile", "--target", "native", "--entry", "answer", "--path",
+                ])
+                .arg(&path)
+                .arg("--out")
+                .arg(&out)
+                .arg("--json")
+                .output()
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let actual = if output.status.success() {
+                let status = Command::new(&out).status().unwrap();
+                std::fs::remove_file(&out).unwrap();
+                Some(status.code().unwrap())
+            } else {
+                assert_eq!(output.status.code(), Some(1), "{file}: {report}");
+                assert_eq!(report["success"], false, "{file}: {report}");
+                assert!(!out.exists(), "{file}");
+                None
+            };
+            if actual != expected {
+                failures.push(format!(
+                    "{file}: expected {expected:?}, got {actual:?}: {}",
+                    report["reason"]
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn stops_at_own_closer() {
+        check(&[
+            (
+                "comment.d",
+                "int answer() { return 42; }\n// entry",
+                Some(42),
+            ),
+            ("comment.clj", "(defn answer [] 42)\n;; entry", Some(42)),
+            (
+                "unit.d",
+                "int answer() { return 31; }\nunittest { assert(true); }",
+                Some(31),
+            ),
+            (
+                "auto.d",
+                "int answer() { return 32; }\nauto f() { return 9; }",
+                Some(32),
+            ),
+            (
+                "long.d",
+                "int answer() { return 33; }\nlong f() { return 9; }",
+                Some(33),
+            ),
+            ("def.clj", "(defn answer [] 34)\n(def x 1)", Some(34)),
+            (
+                "block.clj",
+                "(defn answer [] 35)\n(comment (+ 1 2))",
+                Some(35),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn selects_named_entry() {
+        check(&[
+            (
+                "named.d",
+                "int other() { return 11; }\nint answer() { return 53; }\n// entry",
+                Some(53),
+            ),
+            (
+                "named.clj",
+                "(defn other [] 13)\n(defn answer [] 59)\n;; entry",
+                Some(59),
+            ),
+        ]);
+    }
+}
+
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_d_benchmark_answer() {
