@@ -15,6 +15,7 @@ use super::elixir::extract_elixir;
 use super::erlang::extract_erlang;
 #[cfg(feature = "parse-extended")]
 use super::fsharp::extract_fsharp;
+#[cfg(test)]
 use super::go::{go_body, go_params, go_return_type};
 #[cfg(feature = "parse-extended")]
 use super::haskell::extract_haskell;
@@ -392,30 +393,7 @@ fn dispatch(id: ParserId, _path: &Path, src: &str) -> Result<UnifiedModule, Stri
                 )
             })?,
             src,
-            |b, r| {
-                extract_fn_nodes(
-                    b,
-                    r,
-                    &["function_declaration", "method_declaration"],
-                    |src, n| {
-                        let name_n = n.child_by_field_name("name")?;
-                        let name = normalize_entry(node_txt(src, name_n).trim());
-                        let params = go_params(src, n);
-                        let ret = go_return_type(src, n).unwrap_or(Typ::Void);
-                        let body = n
-                            .child_by_field_name("body")
-                            .map(|b| go_body(src, b))
-                            .unwrap_or_default();
-                        Some(Decl::Function {
-                            name,
-                            params,
-                            ret,
-                            body,
-                            type_params: vec![],
-                        })
-                    },
-                )
-            },
+            super::go::extract_go,
         ),
         ParserId::Rust => parse_lang(
             try_lang_for(ParserId::Rust).ok_or_else(|| {
@@ -1585,11 +1563,101 @@ fn ast_assignment(
     if is_javascript(shape) {
         return Some(js_assignment(src, expr, shape));
     }
-    let left = expr
-        .child_by_field_name("left")
-        .or_else(|| expr.named_child(0))?;
-    let right = expr
-        .child_by_field_name("right")
+    let go_field = expr.child_by_field_name("left").filter(|left| {
+        left.kind() == "expression_list"
+            && first_named(*left, "selector_expression").is_some()
+            && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    });
+    if let Some(left) = expr.child_by_field_name("left")
+        && (go_field.is_some()
+            || (left.kind() == "navigation_expression"
+                && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())))
+    {
+        let right = expr.child_by_field_name("right")?;
+        if go_field.is_some() && (left.named_child_count() != 1 || right.named_child_count() != 1) {
+            return Some(refused_stmt(expr.kind()));
+        }
+        let operator = expr.child_by_field_name("operator")?;
+        let value = match node_txt(src, operator) {
+            "=" => ast_expr(src, right, shape),
+            "+=" | "-=" | "*=" => compound_value(src, operator, left, right, shape),
+            _ => None,
+        };
+        if let (Some(Expr::Field { base, name }), Some(value)) = (ast_expr(src, left, shape), value)
+            && matches!(base.as_ref(), Expr::Ident(id) if go_field.is_some() || id == "this")
+        {
+            return Some(Stmt::FieldAssign {
+                base: *base,
+                name,
+                value,
+            });
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
+    // Zig aliases statement assignments to variable_declaration, with no
+    // field names. Only the simple three-token form has one scalar target.
+    let (left, operator, right) = if expr.kind() == "variable_declaration"
+        && try_lang_for(ParserId::Zig).as_ref() == Some(&*expr.language())
+    {
+        let mut cursor = expr.walk();
+        let mut parts = expr
+            .children(&mut cursor)
+            .filter(|n| !n.is_extra() && n.kind() != ";");
+        let operands = (parts.next(), parts.next(), parts.next());
+        if parts.next().is_some() {
+            return Some(refused_stmt(expr.kind()));
+        }
+        operands
+    } else {
+        (
+            expr.child_by_field_name("left"),
+            expr.child_by_field_name("operator"),
+            expr.child_by_field_name("right"),
+        )
+    };
+    if let Some(operator) = operator
+        && node_txt(src, operator) != "="
+        && let Some(parser) = [
+            ParserId::Go,
+            ParserId::V,
+            ParserId::Dart,
+            ParserId::Java,
+            ParserId::Groovy,
+            ParserId::CSharp,
+            ParserId::Zig,
+        ]
+        .into_iter()
+        .find(|id| try_lang_for(*id).as_ref() == Some(&*expr.language()))
+    {
+        // Never fall through to plain assignment for an unsupported operator.
+        // Dart's modulo is Euclidean; its division and Groovy's need non-integer semantics.
+        match node_txt(src, operator) {
+            "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {}
+            "%=" if parser != ParserId::Dart => {}
+            "/=" if !matches!(parser, ParserId::Dart | ParserId::Groovy) => {}
+            _ => return Some(refused_stmt(expr.kind())),
+        }
+        // Go and V wrap both operands in lists. Dart wraps the target, which
+        // may also be a field or index that we must not read twice.
+        fn scalar(node: Node<'_>) -> Option<Node<'_>> {
+            if !matches!(node.kind(), "expression_list" | "assignable_expression") {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            let mut children = node.named_children(&mut cursor).filter(|n| !n.is_extra());
+            let only = children.next()?;
+            children.next().is_none().then_some(only)
+        }
+        if let (Some(left), Some(right)) = (left.and_then(scalar), right.and_then(scalar))
+            && left.kind() == "identifier"
+            && let Some(value) = compound_value(src, operator, left, right, shape)
+        {
+            return Some(Stmt::Assign(node_txt(src, left).into(), value));
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
+    let left = left.or_else(|| expr.named_child(0))?;
+    let right = right
         .or_else(|| expr.child_by_field_name("value"))
         .or_else(|| expr.named_child(expr.named_child_count().saturating_sub(1) as u32))?;
     let left = if matches!(
@@ -1642,9 +1710,11 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
     };
     let (compound, value) = match expr.kind() {
         "assignment_expression" => (false, ast_expr(src, right, shape)),
-        "augmented_assignment_expression" => {
-            (true, js_compound_value(src, expr, left, right, shape))
-        }
+        "augmented_assignment_expression" => (
+            true,
+            expr.child_by_field_name("operator")
+                .and_then(|op| compound_value(src, op, left, right, shape)),
+        ),
         _ => (false, None),
     };
     let Some(value) = value else {
@@ -1669,14 +1739,13 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
 /// The value a compound assignment stores: `x op= y` stores `x op y`.
 /// `&&=`, `||=` and `??=` are refused, because JavaScript skips `y` when `x`
 /// alone decides the result.
-fn js_compound_value(
+fn compound_value(
     src: &[u8],
-    expr: Node<'_>,
+    operator: Node<'_>,
     left: Node<'_>,
     right: Node<'_>,
     shape: AstShape,
 ) -> Option<Expr> {
-    let operator = expr.child_by_field_name("operator")?;
     let operator = node_txt(src, operator).trim();
     let binary = operator.strip_suffix('=')?;
     if matches!(binary, "&&" | "||" | "??") {
@@ -1923,6 +1992,11 @@ fn ast_stmt_or_body(
 }
 
 pub(super) fn ast_expr(src: &[u8], expr: Node<'_>, shape: AstShape) -> Option<Expr> {
+    if expr.kind() == "composite_literal"
+        && try_lang_for(ParserId::Go).as_ref() == Some(&*expr.language())
+    {
+        return super::go::struct_literal(src, expr);
+    }
     if expr.kind() == "print_intrinsic" {
         let inner = expr.named_child(0)?;
         return Some(Expr::Call {
