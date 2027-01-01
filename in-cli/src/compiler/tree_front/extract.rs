@@ -635,6 +635,86 @@ pub(super) fn declared_return_type(src: &[u8], function: Node<'_>) -> Option<Typ
         .map(|node| Typ::Named(node_txt(src, node).trim().to_string()))
 }
 
+fn d_return_value(body: &str) -> Option<i32> {
+    let rest = body.trim().strip_prefix("return")?.strip_suffix(';')?;
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with('(') {
+        return None;
+    }
+    let text = rest.trim();
+    let expression = match text.strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?,
+        None => text,
+    };
+    let mut product = 1i32;
+    for factor in expression.split('*') {
+        let factor = factor.trim();
+        let value = if let Some(hex) = factor
+            .strip_prefix("0x")
+            .or_else(|| factor.strip_prefix("0X"))
+        {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            i32::from_str_radix(hex, 16).ok()?
+        } else {
+            let digits = factor.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            factor.parse::<i32>().ok()?
+        };
+        product = product.checked_mul(value)?;
+    }
+    Some(product)
+}
+
+fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
+    let header = source
+        .strip_prefix("(defn ")
+        .or_else(|| source.strip_prefix("(defn- "))?;
+    let header = header.trim_start();
+    let mut args = header.strip_prefix(name)?.trim_start();
+    // A docstring may itself contain [] or an escaped quote.
+    if let Some(doc) = args.strip_prefix('"') {
+        let mut chars = doc.chars();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        }
+        args = chars.as_str().trim_start();
+    }
+    let body = args.strip_prefix("[]")?;
+    let (value, _) = body.split_once(')')?;
+    let value = value.trim();
+    let value = value.strip_suffix('N').unwrap_or(value);
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if digits.starts_with('0') {
+        (digits, 8)
+    } else {
+        return value.parse().ok();
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(digits, radix).ok()?;
+    i64::try_from(if value.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
 fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
     let source = source.trim();
     let value = match id {
@@ -644,33 +724,13 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
             if function.trim() != name {
                 return None;
             }
-            body.strip_suffix('}')?
-                .trim()
-                .strip_prefix("return ")?
-                .strip_suffix(';')?
+            let (body, _) = body.split_once('}')?;
+            i64::from(d_return_value(body)?)
         }
-        ParserId::Clojure => {
-            let (header, body) = source.strip_suffix(')')?.split_once("[]")?;
-            let function = header
-                .strip_prefix("(defn ")
-                .or_else(|| header.strip_prefix("(defn- "))?;
-            if function.trim() != name {
-                return None;
-            }
-            body
-        }
+        ParserId::Clojure => clojure_return_value(name, source)?,
         _ => return None,
-    }
-    .trim();
-    let digits = value.trim_start_matches(['+', '-']);
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    let n = value.parse::<i64>().ok()?;
-    if id == ParserId::D {
-        i32::try_from(n).ok()?;
-    }
-    Some(Expr::IntLit(n))
+    };
+    Some(Expr::IntLit(value))
 }
 
 fn textual_fn(name: String, body_src: &str) -> Decl {
