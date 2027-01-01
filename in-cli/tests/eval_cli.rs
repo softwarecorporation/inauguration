@@ -5,6 +5,173 @@
 
 use std::process::Command;
 
+#[cfg(all(feature = "parse-extended", target_os = "linux"))]
+mod textual_returns {
+    use super::Command;
+
+    fn check(cases: &[(&str, &str, Option<i32>)]) {
+        let mut failures = Vec::new();
+        for &(file, source, expected) in cases {
+            let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+            let out = path.with_added_extension("out");
+            std::fs::write(&path, source).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_in"))
+                .args([
+                    "compile", "--target", "native", "--entry", "answer", "--path",
+                ])
+                .arg(&path)
+                .arg("--out")
+                .arg(&out)
+                .arg("--json")
+                .output()
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let actual = if output.status.success() {
+                let status = Command::new(&out).status().unwrap();
+                std::fs::remove_file(&out).unwrap();
+                Some(status.code().unwrap())
+            } else {
+                assert_eq!(output.status.code(), Some(1), "{file}: {report}");
+                assert_eq!(report["success"], false, "{file}: {report}");
+                assert!(!out.exists(), "{file}");
+                None
+            };
+            if actual != expected {
+                failures.push(format!(
+                    "{file}: expected {expected:?}, got {actual:?}: {}",
+                    report["reason"]
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn stops_at_own_closer() {
+        check(&[
+            (
+                "comment.d",
+                "int answer() { return 42; }\n// entry",
+                Some(42),
+            ),
+            ("comment.clj", "(defn answer [] 42)\n;; entry", Some(42)),
+            (
+                "unit.d",
+                "int answer() { return 31; }\nunittest { assert(true); }",
+                Some(31),
+            ),
+            (
+                "auto.d",
+                "int answer() { return 32; }\nauto f() { return 9; }",
+                Some(32),
+            ),
+            (
+                "long.d",
+                "int answer() { return 33; }\nlong f() { return 9; }",
+                Some(33),
+            ),
+            ("def.clj", "(defn answer [] 34)\n(def x 1)", Some(34)),
+            (
+                "block.clj",
+                "(defn answer [] 35)\n(comment (+ 1 2))",
+                Some(35),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn selects_named_entry() {
+        check(&[
+            (
+                "named.d",
+                "int other() { return 11; }\nint answer() { return 53; }\n// entry",
+                Some(53),
+            ),
+            (
+                "named.clj",
+                "(defn other [] 13)\n(defn answer [] 59)\n;; entry",
+                Some(59),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn selects_only_top_level_definitions() {
+        check(&[
+            (
+                "member.d",
+                "struct S {\n    int answer() { return 9; }\n}\nint answer() { return 53; }",
+                Some(53),
+            ),
+            (
+                "nested.d",
+                "int other() {\n    int answer() { return 9; }\n    return 11;\n}\nint answer() { return 53; }",
+                Some(53),
+            ),
+            (
+                "old.d",
+                "/* old version:\nint answer() { return 9; } */\nint answer() { return 42; }",
+                Some(42),
+            ),
+            (
+                "string.d",
+                "string old = `}\nint answer() { return 9; }\n`;\nint answer() { return 42; }",
+                Some(42),
+            ),
+            (
+                "old.clj",
+                "(comment\n  (defn answer [] 9))\n(defn answer [] 42)",
+                Some(42),
+            ),
+            (
+                "string.clj",
+                "(defn answer [] 42)\n\"(\n(defn answer [] 9)\n\"",
+                Some(42),
+            ),
+            (
+                "redefined.clj",
+                "(defn answer [] 42) (defn answer [] 43)",
+                Some(43),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn d_integer_expressions() {
+        check(&[
+            ("product.d", "int answer() { return 6 * 7; }", Some(42)),
+            // Linux exposes the low byte of the signed native result.
+            ("negative.d", "int answer() { return -7; }", Some(249)),
+            ("overflow.d", "int answer() { return 65536 * 65536; }", None),
+            ("zero.d", "int answer() { return 42 / 0; }", None),
+            ("hex.d", "int answer() { return 0x2A; }", Some(42)),
+            ("parens.d", "int answer() { return(42); }", Some(42)),
+        ]);
+    }
+
+    #[test]
+    fn clojure_integer_forms() {
+        check(&[
+            ("negative.clj", "(defn answer [] -7)", Some(249)),
+            ("hex.clj", "(defn answer [] 0x2A)", Some(42)),
+            ("big.clj", "(defn answer [] 42N)", Some(42)),
+            ("octal.clj", "(defn answer [] 007)", Some(7)),
+            ("radix.clj", "(defn answer [] 010)", Some(8)),
+            ("doc.clj", "(defn answer \"Returns []\" [] 37)", Some(37)),
+        ]);
+    }
+
+    #[test]
+    fn clojure_reader_controls() {
+        check(&[
+            ("plus.clj", "(defn answer [] +7)", Some(7)),
+            ("separator.clj", "(defn answer [] 1_000)", None),
+            ("invalid.clj", "(defn answer [] 08)", None),
+        ]);
+    }
+}
+
 #[cfg(feature = "parse-extended")]
 #[test]
 fn polyglot_d_benchmark_answer() {
