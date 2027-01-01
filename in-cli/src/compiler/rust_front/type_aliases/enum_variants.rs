@@ -77,6 +77,35 @@ pub(super) fn identity(value: &Resolved, frame: &Frame) -> Option<Vec<String>> {
         .then_some(path)
 }
 
+// A private item contributes nothing to a glob. An explicit import of the
+// same item is invalid, not a fresh pattern binding.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Direct,
+    Qualified,
+    Import(&'a Extent),
+    Glob,
+}
+
+impl Origin<'_> {
+    fn visible(self, extent: &Extent, access: &[String], name: &str) -> Result<bool, Failure> {
+        if !extent.permits(access) {
+            if matches!(self, Self::Glob) {
+                return Ok(false);
+            }
+            return Err(Failure::Invalid(format!("private pattern value `{name}`")));
+        }
+        if let Self::Import(import) = self
+            && !extent.includes(import)
+        {
+            return Err(Failure::Invalid(format!(
+                "source import `{name}` widens target visibility"
+            )));
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn resolve(
     path: &syn::Path,
     usage: VariantUse,
@@ -89,7 +118,7 @@ pub(super) fn resolve(
         &frame,
         &frame.module,
         &mut HashSet::new(),
-        true,
+        Origin::Direct,
         usage,
     )
 }
@@ -99,7 +128,7 @@ fn lookup(
     frame: &Frame,
     access: &[String],
     active: &mut HashSet<Key>,
-    prelude: bool,
+    origin: Origin<'_>,
     usage: VariantUse,
 ) -> Result<Option<PatternValue>, Failure> {
     let _guard = frame.enter();
@@ -126,7 +155,10 @@ fn lookup(
                 &declaring,
                 access,
                 active,
-                false,
+                match origin {
+                    Origin::Direct => Origin::Qualified,
+                    other => other,
+                },
                 usage,
             );
         }
@@ -165,7 +197,8 @@ fn lookup(
                     let Binding::Visible(binding, visibility) = value else {
                         return Err(unsupported("ambiguous value pattern"));
                     };
-                    if visibility_extent(visibility, &frame.module)?.permits(access) {
+                    let extent = visibility_extent(visibility, &frame.module)?;
+                    if origin.visible(&extent, access, &name)? {
                         match binding.as_ref() {
                             Binding::Constant(syntax) => {
                                 return Ok(Some(PatternValue::Text {
@@ -188,7 +221,8 @@ fn lookup(
                     let Binding::Visible(binding, visibility) = import else {
                         return Err(unsupported("conditional enum variant import"));
                     };
-                    if !visibility_extent(visibility, &frame.module)?.permits(access) {
+                    let extent = visibility_extent(visibility, &frame.module)?;
+                    if !origin.visible(&extent, access, &name)? {
                         continue;
                     }
                     let Binding::Import(parts, absolute) = binding.as_ref() else {
@@ -198,9 +232,14 @@ fn lookup(
                         format!("{}{}", if *absolute { "::" } else { "" }, parts.join("::"));
                     let target = syn::parse_str(&source)
                         .map_err(|_| unsupported("enum variant import path"))?;
-                    if let Some(variant) =
-                        lookup(&target, &declaring, &frame.module, active, false, usage)?
-                    {
+                    if let Some(variant) = lookup(
+                        &target,
+                        &declaring,
+                        &frame.module,
+                        active,
+                        Origin::Import(&extent),
+                        usage,
+                    )? {
                         variants.push(variant)
                     }
                 }
@@ -217,9 +256,14 @@ fn lookup(
                 let source = format!("{}{}", if *absolute { "::" } else { "" }, parts.join("::"));
                 let target: syn::Path = syn::parse_str(&format!("{source}::{name}"))
                     .map_err(|_| unsupported("enum glob variant path"))?;
-                if let Some(variant) =
-                    lookup(&target, &declaring, &frame.module, active, false, usage)?
-                {
+                if let Some(variant) = lookup(
+                    &target,
+                    &declaring,
+                    &frame.module,
+                    active,
+                    Origin::Glob,
+                    usage,
+                )? {
                     variants.push(variant)
                 }
             }
@@ -227,7 +271,7 @@ fn lookup(
                 return unique(variants);
             }
         }
-        Ok(if prelude {
+        Ok(if matches!(origin, Origin::Direct) {
             option_variant(&name)
                 .map(Box::new)
                 .map(PatternValue::Variant)
