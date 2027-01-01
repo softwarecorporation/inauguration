@@ -5660,6 +5660,29 @@ fn a_split_on_a_chained_receiver_keeps_its_literal_pattern() {
 }
 
 #[test]
+fn a_stored_string_literal_is_not_saved_as_a_temporary() {
+    // A string literal already names static storage. Saving it as a
+    // temporary would turn it into an owned String that a borrowed slot
+    // refuses, whether it is stored, passed by a borrow, or read in a method.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main()->i64{let mut v:Vec<&'static str>=vec!["a","b"];v[0]="xx";v[0].len() as i64+40}"#,
+        ),
+        (
+            true,
+            r#"fn pick(r:&str,p:&str)->usize{if r.contains(p){p.len()}else{r.len()}}
+               fn main()->i64{pick(" abc ".trim(),&"b") as i64+40}"#,
+        ),
+        (
+            true,
+            r#"struct Row{v:i64} impl Row{fn pick(&self,t:&str,p:&'static str)->&'static str{if t.contains(p){p}else{""}}}
+               fn main()->i64{(Row{v:1}).pick(" abc ".trim(),"b").len() as i64+41}"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_replace_preserves_text_boundaries_evaluation_order_and_method_identity() {
     check_rust_execution_cases(&[
         (

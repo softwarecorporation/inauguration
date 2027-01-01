@@ -310,6 +310,17 @@ impl Lower {
         }
     }
 
+    /// Save a value so that later spills cannot run ahead of it. A string
+    /// literal stays as it is: it already names static storage, and saving it
+    /// as a temporary would turn borrowed text into an owned String.
+    fn save_value(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Expr {
+        if matches!(expr, Expr::StringLit(_)) {
+            expr
+        } else {
+            self.save(expr, out)
+        }
+    }
+
     fn save(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Expr {
         let name = self.fresh();
         let typ = self.expr_type(&expr);
@@ -689,7 +700,7 @@ impl Lower {
         } else {
             crate::core_ir::for_each_expr_child_mut(expr, &mut |child| {
                 self.expr(child, out);
-                *child = self.save(child.clone(), out);
+                *child = self.save_value(child.clone(), out);
             });
         }
     }
@@ -713,7 +724,7 @@ impl Lower {
                 let mut value = args[2].clone();
                 if !place_first {
                     self.expr(&mut value, &mut prefix);
-                    value = self.save(value, &mut prefix);
+                    value = self.save_value(value, &mut prefix);
                 }
                 let mut base = args[0].clone();
                 self.expr(&mut base, &mut prefix);
@@ -729,7 +740,7 @@ impl Lower {
                     // .in compound updates read the place before RHS effects.
                     read = self.save(read, &mut prefix);
                     self.expr(&mut value, &mut prefix);
-                    value = self.save(value, &mut prefix);
+                    value = self.save_value(value, &mut prefix);
                 }
                 let value = if let Some(Expr::StringLit(op)) = args.get(3) {
                     Expr::Binary {
@@ -787,7 +798,7 @@ impl Lower {
                 // materialize it only when RHS prefixes would move ahead of it.
                 if spill_rhs {
                     self.expr(&mut value, &mut prefix);
-                    value = self.save(value, &mut prefix);
+                    value = self.save_value(value, &mut prefix);
                 }
                 if !place_first {
                     // Rust evaluates RHS first, then retains the original place
@@ -831,7 +842,7 @@ impl Lower {
             {
                 let mut value = args[1].clone();
                 self.expr(&mut value, &mut prefix);
-                let value = self.save(value, &mut prefix);
+                let value = self.save_value(value, &mut prefix);
                 stmt = Stmt::Assign(
                     name.clone(),
                     Expr::Binary {
@@ -860,7 +871,7 @@ impl Lower {
                     {
                         for expr in [base, index, value] {
                             self.expr(expr, &mut prefix);
-                            *expr = self.save(expr.clone(), &mut prefix);
+                            *expr = self.save_value(expr.clone(), &mut prefix);
                         }
                     }
                 }
@@ -872,7 +883,7 @@ impl Lower {
                             *base = self.save(base.clone(), &mut prefix);
                         }
                         self.expr(value, &mut prefix);
-                        *value = self.save(value.clone(), &mut prefix);
+                        *value = self.save_value(value.clone(), &mut prefix);
                     }
                 }
                 Stmt::If {
