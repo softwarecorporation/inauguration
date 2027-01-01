@@ -668,11 +668,17 @@ fn d_return_value(body: &str) -> Option<i32> {
     Some(product)
 }
 
+fn clojure_header(source: &str) -> Option<&str> {
+    let header = source.strip_prefix("(defn")?;
+    let header = header.strip_prefix('-').unwrap_or(header);
+    header
+        .strip_prefix(char::is_whitespace)
+        .map(str::trim_start)
+}
+
+// Read only a single integer literal, never evaluate a Clojure body or operator form.
 fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
-    let header = source
-        .strip_prefix("(defn ")
-        .or_else(|| source.strip_prefix("(defn- "))?;
-    let header = header.trim_start();
+    let header = clojure_header(source)?;
     let mut args = header.strip_prefix(name)?.trim_start();
     // A docstring may itself contain [] or an escaped quote.
     if let Some(doc) = args.strip_prefix('"') {
@@ -720,7 +726,11 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
     let value = match id {
         ParserId::D => {
             let (header, body) = source.split_once('{')?;
-            let function = header.trim_end().strip_prefix("int ")?.strip_suffix("()")?;
+            let function = header
+                .trim_end()
+                .strip_prefix("int")?
+                .strip_prefix(char::is_whitespace)?
+                .strip_suffix("()")?;
             if function.trim() != name {
                 return None;
             }
@@ -753,20 +763,42 @@ fn slice_lines(lines: &[&str], start: usize, end: usize) -> String {
         .join("\n")
 }
 
-// A line is not a declaration boundary: strings and nested definitions can
-// span lines, and two top-level forms can share one line.
+fn d_declaration(mut form: &str) -> &str {
+    // Only unconditional attributes may be removed. Dropping arbitrary
+    // header lines could expose a declaration under an inactive condition.
+    while let Some((line, rest)) = form.split_once('\n') {
+        match line.trim().trim_end_matches(':').trim_end() {
+            "private" | "public" | "@safe" | "@nogc" | "extern (C)" | "extern(C)" => {
+                form = rest.trim_start()
+            }
+            _ => break,
+        }
+    }
+    form
+}
+
+// Only top-level definitions count. Active D declaration blocks and Clojure
+// `do` preserve that scope; functions, aggregates and quoted forms do not.
 fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String> {
     let d = id == ParserId::D;
     let mut chars = src.char_indices().peekable();
     let mut stack = Vec::new();
+    let mut wrappers = 0usize;
+    let mut take_else = false;
     let mut start = 0;
     let mut decls = Vec::new();
     while let Some((at, ch)) = chars.next() {
         let next = chars.peek().map(|&(_, c)| c);
-        if (d && ch == '/' && next == Some('/')) || (!d && ch == ';') {
+        if (at == 0 && src.starts_with("#!"))
+            || (d && ch == '/' && next == Some('/'))
+            || (!d && ch == ';')
+        {
             for (end, c) in chars.by_ref() {
                 if matches!(c, '\n' | '\r') {
-                    if stack.is_empty() {
+                    // A reader prefix still applies to the form after a comment.
+                    if stack.is_empty()
+                        && (d || !src[start..at].trim_start().starts_with(['#', '\'', '`']))
+                    {
                         start = end + 1;
                     }
                     break;
@@ -812,6 +844,62 @@ fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String>
             chars.next(); // Clojure character literals such as \)
             continue;
         }
+        if stack.is_empty() {
+            if !d && ch == '#' && next == Some('_') && src[start..at].trim().is_empty() {
+                // Skip a discarded symbol. A discarded collection stays opaque:
+                // its #_ prefix prevents it from matching a definition or do.
+                chars.next();
+                while let Some(&(i, c)) = chars.peek() {
+                    if !(c.is_alphanumeric() || matches!(c, '_' | '-')) {
+                        break;
+                    }
+                    start = i + c.len_utf8();
+                    chars.next();
+                }
+                continue;
+            }
+            if !d
+                && ch == '('
+                && src[start..at].trim().is_empty()
+                && let Some(rest) = src[at..].strip_prefix("(do")
+                && rest.starts_with([' ', '\n', '\r', '\t', '('])
+            {
+                wrappers += 1;
+                chars.next();
+                chars.next();
+                start = at + 3;
+                continue;
+            }
+            if d && ch == '{' {
+                let header = d_declaration(src[start..at].trim());
+                // D defaults to debug disabled. Unknown conditions make both
+                // arms opaque rather than guessing which declaration is live.
+                let condition = header
+                    .strip_suffix(')')
+                    .and_then(|s| s.split_once('('))
+                    .map(|(keyword, arg)| (keyword.trim_end(), arg.trim()));
+                let active = match condition {
+                    Some(("extern", "C") | ("static if", "true" | "1")) => Some(true),
+                    Some(("version", "linux")) => Some(cfg!(target_os = "linux")),
+                    Some(("static if", "false" | "0")) => Some(false),
+                    None if header == "debug" => Some(false),
+                    None if header == "else" => Some(take_else),
+                    _ => None,
+                };
+                take_else = active == Some(false) && header != "else";
+                if active == Some(true) {
+                    wrappers += 1;
+                    start = at + 1;
+                    continue;
+                }
+            }
+            if wrappers > 0 && matches!((d, ch), (true, '}') | (false, ')')) {
+                wrappers -= 1;
+                take_else = false;
+                start = at + 1;
+                continue;
+            }
+        }
         match ch {
             '(' => stack.push(')'),
             '[' => stack.push(']'),
@@ -826,14 +914,13 @@ fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String>
                 }
                 let form = src[start..=at].trim();
                 start = at + 1;
+                let form = if d { d_declaration(form) } else { form };
                 let name = if d {
                     form.split_once('{')
                         .and_then(|(header, _)| header.split_once('('))
                         .and_then(|(prefix, _)| prefix.split_whitespace().nth(1))
                 } else {
-                    form.strip_prefix("(defn ")
-                        .or_else(|| form.strip_prefix("(defn- "))
-                        .and_then(|header| header.split_whitespace().next())
+                    clojure_header(form).and_then(|header| header.split_whitespace().next())
                 };
                 let Some(name) = name else { continue };
                 let name = normalize_entry(name);
@@ -852,7 +939,7 @@ fn textual_definitions(id: ParserId, src: &str) -> Result<UnifiedModule, String>
             _ => {}
         }
     }
-    if !stack.is_empty() {
+    if !stack.is_empty() || wrappers != 0 {
         return Err("unterminated definition".into());
     }
     // Clojure rebinds a var on each defn. Preserve source order among survivors.

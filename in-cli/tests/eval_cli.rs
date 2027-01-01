@@ -138,11 +138,113 @@ mod textual_returns {
     }
 
     #[test]
+    fn d_declaration_prefixes() {
+        check(&[
+            (
+                "private.d",
+                "private:\nint answer() { return 41; }",
+                Some(41),
+            ),
+            ("safe.d", "@safe:\nint answer() { return 42; }", Some(42)),
+            (
+                "linkage.d",
+                "extern (C):\nint answer() { return 43; }",
+                Some(43),
+            ),
+            ("nogc.d", "@nogc:\nint answer() { return 44; }", Some(44)),
+            (
+                "script.d",
+                "#!/usr/bin/env rdmd\nint answer() { return 45; }",
+                Some(45),
+            ),
+            (
+                "attribute.d",
+                "@safe\nint answer() { return 46; }",
+                Some(46),
+            ),
+            ("multiline.d", "int\nanswer()\n{\n return 47;\n}", Some(47)),
+        ]);
+    }
+
+    #[test]
+    fn d_active_declaration_blocks() {
+        check(&[
+            (
+                "linux.d",
+                "version (linux) { int answer() { return 42; } }",
+                Some(42),
+            ),
+            (
+                "extern.d",
+                "extern (C) { int answer() { return 43; } }",
+                Some(43),
+            ),
+            (
+                "static.d",
+                "static if (true) { int answer() { return 44; } }",
+                Some(44),
+            ),
+            // Without -debug, DMD selects the else declaration.
+            (
+                "debug.d",
+                "debug { int answer() { return 9; } } else { int answer() { return 45; } }",
+                Some(45),
+            ),
+            (
+                "disabled.d",
+                "static if (false) { int answer() { return 9; } } int answer() { return 46; }",
+                Some(46),
+            ),
+            (
+                "wrapped.d",
+                "extern(C) { struct S { int answer() { return 9; } } int answer() { return 47; } }",
+                Some(47),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn clojure_top_level_forms() {
+        check(&[
+            ("do.clj", "(do (defn answer [] 42))", Some(42)),
+            (
+                "script.clj",
+                "#!/usr/bin/env clojure\n(defn answer [] 43)",
+                Some(43),
+            ),
+            ("discard.clj", "#_old\n(defn answer [] 44)", Some(44)),
+            ("multiline.clj", "(defn\n answer\n []\n 45)", Some(45)),
+            (
+                "discarded.clj",
+                "(do (defn answer [] 46) #_(defn answer [] 9))",
+                Some(46),
+            ),
+            (
+                "quoted.clj",
+                "(defn answer [] 47) (quote (do (defn answer [] 9)))",
+                Some(47),
+            ),
+            (
+                "nested.clj",
+                "(do (defn answer [] 48) (do (defn answer [] 49)))",
+                Some(49),
+            ),
+            (
+                "ignored-do.clj",
+                "(defn answer [] 50) #_ ; skip\n(do (defn answer [] 9))",
+                Some(50),
+            ),
+        ]);
+    }
+
+    #[test]
     fn d_integer_expressions() {
         check(&[
             ("product.d", "int answer() { return 6 * 7; }", Some(42)),
             // Linux exposes the low byte of the signed native result.
             ("negative.d", "int answer() { return -7; }", Some(249)),
+            // This reader only folds products that fit signed Int32. It cannot
+            // model overflow or produce an integer for division by zero.
             ("overflow.d", "int answer() { return 65536 * 65536; }", None),
             ("zero.d", "int answer() { return 42 / 0; }", None),
             ("hex.d", "int answer() { return 0x2A; }", Some(42)),
