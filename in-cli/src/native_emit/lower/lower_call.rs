@@ -181,7 +181,8 @@ pub(crate) fn lower_call(
     }
     if let Some(arity) = crate::core_ir::rust_arrays::slice_arity(target) {
         use aarch64::{REG_SP, REG_XZR};
-        if args.len() != arity
+        if target == crate::core_ir::rust_arrays::RECORD_ITER_SLICE
+            || args.len() != arity
             || shadowed()
             || args[1..].iter().any(|bound| {
                 native_expr_type(bound, ctx, functions).map(|t| t.canonical()) != Some(Typ::Int)

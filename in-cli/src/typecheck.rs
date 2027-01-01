@@ -5006,6 +5006,9 @@ impl TypeChecker {
                 }
                 Stmt::Loop { kind, cond, body } => {
                     if let Some(cond) = cond {
+                        if matches!(kind, crate::core_ir::LoopKind::For { .. }) {
+                            rust_arrays::shared_record_range(self, cond, body, facts, env);
+                        }
                         self.resolve_typed_expr(cond, facts, env, policy, return_type);
                         if policy == ResolvePolicy::CValues
                             && !matches!(kind, crate::core_ir::LoopKind::For { .. })

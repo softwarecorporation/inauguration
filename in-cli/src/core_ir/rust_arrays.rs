@@ -6,6 +6,7 @@ const VALUE_PREFIX: &str = "#rust-fixed-array-value:";
 pub(crate) const PENDING_REPEAT: &str = "#rust-pending-array-repeat";
 
 pub(crate) const SLICE: &str = "#rust-slice";
+pub(crate) const RECORD_ITER_SLICE: &str = "#rust-record-iter-slice";
 pub(crate) const SLICE_INCLUSIVE: &str = "#rust-slice-inclusive";
 pub(crate) const SLICE_FROM: &str = "#rust-slice-from";
 pub(crate) const JOIN_STRINGS: &str = "#rust-slice-join";
@@ -60,7 +61,7 @@ pub(crate) fn whitespace_words(backwards: bool) -> &'static [Vec<i64>; 4] {
 
 pub(crate) fn slice_arity(name: &str) -> Option<usize> {
     match name {
-        SLICE | SLICE_INCLUSIVE => Some(3),
+        SLICE | SLICE_INCLUSIVE | RECORD_ITER_SLICE => Some(3),
         SLICE_FROM => Some(2),
         TO_VEC | TRIM => Some(1),
         _ => None,
@@ -90,6 +91,10 @@ pub(crate) fn indexed_element(mut base: Typ) -> Option<Typ> {
 /// The owned sequence ABI addresses scalar elements in word slots. Keep
 /// their source identities until reference and integer proofs have run.
 pub(crate) fn slice_type(op: &str, mut base: Typ) -> Option<Typ> {
+    if op == RECORD_ITER_SLICE {
+        let item = indexed_element(base)?;
+        return matches!(item.canonical(), Typ::Named(_)).then(|| Typ::Array(Box::new(item)));
+    }
     while let Typ::Named(name) = &base {
         if name == super::source_types::STR {
             return (op != TO_VEC).then_some(Typ::String);

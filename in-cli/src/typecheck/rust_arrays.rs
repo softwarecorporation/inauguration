@@ -15,6 +15,69 @@ fn fixed(typ: &Typ) -> Option<rust_arrays::FixedArray> {
     }
 }
 
+/// Only an immediate shared loop can borrow the range's record slots. A
+/// stored slice would require tracking aliases beyond the end of this loop.
+pub(super) fn shared_record_range(
+    checker: &TypeChecker,
+    iter: &mut Expr,
+    body: &[crate::core_ir::Stmt],
+    facts: &Facts,
+    env: &HashMap<String, Typ>,
+) {
+    // The source header is loaded before the bounds. A bound may read its
+    // length, but must not reallocate that header before the slots are read.
+    fn stable_bound(bound: &Expr, place: &Expr, owner: &str) -> bool {
+        match bound {
+            Expr::Binary { lhs, rhs, .. } => {
+                stable_bound(lhs, place, owner) && stable_bound(rhs, place, owner)
+            }
+            Expr::Call { callee, args }
+                if matches!(callee.as_ref(), Expr::Ident(name) if name == "array-len" || crate::core_ir::receiver_name(name) == Some("len"))
+                    && matches!(args.as_slice(), [base] if base == place) =>
+            {
+                true
+            }
+            _ => {
+                let mut used = std::collections::HashSet::new();
+                crate::core_bindings::reserve_expr(bound, &mut used);
+                !used.contains(owner)
+            }
+        }
+    }
+    let Expr::Unary { op, expr } = iter else {
+        return;
+    };
+    let range = match (op.as_str(), expr.as_mut()) {
+        (rust_references::ITER_SHARED, range) => range,
+        (rust_references::SHARED_VALUE, Expr::Call { callee, args })
+            if matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+                && args.len() == 1 =>
+        {
+            &mut args[0]
+        }
+        _ => return,
+    };
+    if let Expr::Call { callee, args } = range
+        && let Expr::Ident(name) = callee.as_mut()
+        && name == rust_arrays::SLICE
+        && let [place, start, end] = args.as_slice()
+        && let Some(Expr::Ident(owner)) =
+            TypeChecker::place_projections(place).find(|expr| !matches!(expr, Expr::Field { .. }))
+        && env.contains_key(owner)
+        && let Some(source) = checker.expr_type(place, facts, env)
+        && let Some(item) = rust_arrays::indexed_element(source)
+        && facts.is_record(&item)
+        && stable_bound(start, place, owner)
+        && stable_bound(end, place, owner)
+    {
+        let mut used = std::collections::HashSet::new();
+        crate::core_bindings::reserve_body(body, &mut used);
+        if !used.contains(owner) {
+            *name = rust_arrays::RECORD_ITER_SLICE.into();
+        }
+    }
+}
+
 /// In-place heapsort. Heap construction and extraction share one sift, with
 /// the element type intact so integer lowering selects signed or unsigned order.
 pub(super) fn sort_unstable(vector: &Expr, element: &Typ) -> Expr {
