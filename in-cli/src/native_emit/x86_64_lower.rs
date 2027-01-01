@@ -1109,6 +1109,76 @@ fn rename_calls_in_expr(expr: &mut Expr, name_map: &HashMap<String, String>) {
     }
 }
 
+fn split_type_arguments(args: &str) -> Option<Vec<&str>> {
+    let mut depth = 0;
+    let mut types = Vec::new();
+    let mut start = 0;
+    for (offset, ch) in args.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                types.push(args[start..offset].trim());
+                start = offset + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    types.push(args[start..].trim());
+    Some(types)
+}
+
+fn render_substituted_type(
+    name: &str,
+    parameters: &[String],
+    arguments: &[&str],
+    instances: &mut Vec<String>,
+) -> Option<String> {
+    if let Some(index) = parameters.iter().position(|parameter| parameter == name) {
+        let argument = arguments[index];
+        if argument.ends_with('>') {
+            instances.push(argument.to_string());
+        }
+        return Some(argument.to_string());
+    }
+    let (base, args) = name.strip_suffix('>')?.split_once('<')?;
+    let mut changed = false;
+    let mut rendered = String::new();
+    for argument in split_type_arguments(args)? {
+        if !rendered.is_empty() {
+            rendered.push_str(", ");
+        }
+        let substituted = render_substituted_type(argument, parameters, arguments, instances)
+            .unwrap_or_else(|| argument.to_string());
+        changed |= substituted != argument;
+        rendered.push_str(&substituted);
+    }
+    if !changed {
+        return None;
+    }
+    let specialized = format!("{base}<{rendered}>");
+    instances.push(specialized.clone());
+    Some(specialized)
+}
+
+fn substitute_record_argument(
+    typ: &Typ,
+    parameters: &[String],
+    arguments: &[&str],
+    instances: &mut Vec<String>,
+) -> Option<Typ> {
+    let name = match typ {
+        Typ::Generic(parameter) => parameter.as_str(),
+        Typ::Named(name) => name.as_str(),
+        _ => return None,
+    };
+    render_substituted_type(name, parameters, arguments, instances)
+        .map(|specialized| Typ::Named(specialized).canonical())
+}
+
 fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>> {
     let mut structs: HashMap<String, Vec<(String, Typ)>> = module
         .decls
@@ -1119,6 +1189,72 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
             _ => None,
         })
         .collect();
+    // Signatures retain concrete arguments even when an inferred constructor
+    // uses the bare record name. Collect both sides of the call ABI.
+    let mut declarations = HashMap::new();
+    let mut instances = Vec::new();
+    for decl in &module.decls {
+        match decl {
+            Decl::Struct {
+                name,
+                type_params,
+                fields,
+            } => {
+                declarations.insert(name.as_str(), (type_params, fields));
+            }
+            Decl::Function { params, ret, .. } => {
+                for typ in params.iter().map(|(_, typ)| typ).chain([ret]) {
+                    if let Typ::Named(name) = typ
+                        && name.ends_with('>')
+                    {
+                        instances.push(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(instance) = instances.pop() {
+        if structs.contains_key(&instance) {
+            continue;
+        }
+        let Some(&(type_params, fields)) =
+            declarations.get(super::lower::base_struct_name(&instance))
+        else {
+            continue;
+        };
+        let Some((_, args)) = instance.strip_suffix('>').and_then(|s| s.split_once('<')) else {
+            continue;
+        };
+        // Nominal arguments retain Rust spelling, including nested commas
+        // and whitespace between a unary minus and its integer literal.
+        let Some(arguments) = split_type_arguments(args) else {
+            continue;
+        };
+        let types: Vec<_> = arguments
+            .into_iter()
+            .filter(|arg| {
+                arg.strip_prefix('-')
+                    .unwrap_or(arg)
+                    .trim_start()
+                    .parse::<u128>()
+                    .is_err()
+            })
+            .collect();
+        if types.len() != type_params.len() {
+            continue;
+        }
+        let mut schema = fields.clone();
+        for (_, typ) in &mut schema {
+            let Some(written) =
+                substitute_record_argument(typ, type_params, &types, &mut instances)
+            else {
+                continue;
+            };
+            *typ = written;
+        }
+        structs.insert(instance.into(), schema);
+    }
     // Synthetic struct defs for common Rust std types
     if !structs.contains_key("Vec") {
         structs.insert(
@@ -1341,10 +1477,18 @@ fn lower_function(
     flat_record_array_fields(structs, &func.ret)?;
     for (_, typ) in &func.params {
         record_array_fields(structs, typ)?;
-    }
-
-    for (_, typ) in &func.params {
         super::lower::ensure_unit_sequence_layout(typ)?;
+        // Reject unsupported specializations before allocating parameter slots.
+        if let Typ::Named(name) = crate::core_ir::rust_references::dereferenced(typ)
+            && structs.contains_key(&name)
+            && (x86_64::is_32bit()
+                || crate::native_emit::struct_layout::x86_fields(structs, &name).is_err())
+        {
+            return Err(
+                "x86_64-lower: struct parameter needs a supported scalar-field 64-bit layout"
+                    .into(),
+            );
+        }
     }
     // Validate return type and store for use in Return handling
     let _ret_is_struct = matches!(&func.ret, Typ::Named(_) | Typ::Array(_));
@@ -1420,16 +1564,6 @@ fn lower_function(
     if !is_interrupt {
         for (i, (name, typ)) in func.params.iter().enumerate() {
             if let Some(StackSlot::Struct { fields }) = ctx.locals.get(name).cloned() {
-                let Typ::Named(struct_name) = crate::core_ir::rust_references::dereferenced(typ)
-                else {
-                    unreachable!()
-                };
-                if x86_64::is_32bit()
-                    || crate::native_emit::struct_layout::x86_fields(ctx.structs, &struct_name)
-                        .is_err()
-                {
-                    return Err("x86_64-lower: struct parameter needs a supported scalar-field 64-bit layout".into());
-                }
                 let pointer_slot = ctx.alloc_slot();
                 if name == "self"
                     || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
@@ -1685,19 +1819,14 @@ fn lower_stmt(
                                 .into(),
                         );
                     }
-                    let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, name)?;
-                    let fields: HashMap<_, _> = schema
-                        .iter()
-                        .rev()
-                        .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
-                        .collect();
-                    store_struct_value(emitter, ctx, expr, &fields, pending_calls)?;
-                    let mut offsets: Vec<_> = fields.values().copied().collect();
-                    offsets.sort_unstable_by(|a, b| b.cmp(a));
+                    let offsets = stage_record_value(emitter, ctx, name, expr, pending_calls)?;
                     lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
                     emitter.emit_insns(&x86_64::add_rmi8(RAX, 16));
-                } else if matches!(ret_typ, Typ::Named(_)) {
-                    emitter.emit_insns(&x86_64::load_i64(RAX, 0));
+                } else if let Typ::Named(name) = &ret_typ {
+                    return Err(format!(
+                        "x86_64-lower: missing return layout for `{name}` in `{}`",
+                        ctx.fn_name
+                    ));
                 } else {
                     lower_typed_sequence_value(emitter, ctx, expr, &ret_typ, RAX, pending_calls)?;
                 }
@@ -4505,18 +4634,8 @@ fn lower_call_args(
                     "x86_64-lower: struct argument needs a scalar-field 64-bit layout".into(),
                 );
             }
-            let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, &name)?;
-            let fields: HashMap<_, _> = schema
-                .iter()
-                .rev()
-                .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
-                .collect();
-            store_struct_value(emitter, ctx, arg, &fields, pending_calls)?;
-            let base = fields
-                .values()
-                .copied()
-                .max()
-                .unwrap_or_else(|| ctx.alloc_slot());
+            let offsets = stage_record_value(emitter, ctx, &name, arg, pending_calls)?;
+            let base = offsets.first().copied().unwrap_or_else(|| ctx.alloc_slot());
             emitter.emit_insns(&x86_64::mov_rr(RAX, RBP));
             emitter.emit_insns(&x86_64::sub_rmi32(RAX, base as i32 + 8));
         } else if let Some((param_name, Typ::Named(struct_name))) =
@@ -5107,6 +5226,55 @@ fn lower_call_expr(
         emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
     }
     Ok(())
+}
+
+fn stage_record_value(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    name: &str,
+    expr: &Expr,
+    pending_calls: &mut Vec<PendingCall>,
+) -> Result<Vec<u32>, String> {
+    let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, name)?;
+    let fields: HashMap<_, _> = schema
+        .iter()
+        .rev()
+        .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
+        .collect();
+    let offsets = schema.iter().map(|(field, _)| fields[field]).collect();
+    let base = super::lower::base_struct_name(name);
+    if base != name {
+        if let Expr::StructInit {
+            name: owner,
+            fields: values,
+        } = expr
+            && owner == base
+        {
+            let concrete = Expr::StructInit {
+                name: name.into(),
+                fields: values.clone(),
+            };
+            store_struct_value(emitter, ctx, &concrete, &fields, pending_calls)?;
+            return Ok(offsets);
+        }
+        // An inferred local already has field slots, but its bare declaration
+        // has no concrete layout. Copy only an exact match into fresh ABI slots.
+        if let Expr::Ident(local) = expr
+            && matches!(ctx.scalar_types.get(local), Some(Typ::Named(owner)) if owner == base)
+            && let Some(StackSlot::Struct { fields: source }) = ctx.locals.get(local)
+            && !ctx.receiver_pointers.contains_key(local)
+            && source.len() == fields.len()
+            && fields.keys().all(|field| source.contains_key(field))
+        {
+            for (field, _) in &schema {
+                emitter.emit_insns(&x86_64::ldr64(RAX, source[field] as u16));
+                emitter.emit_insns(&x86_64::str64(RAX, fields[field] as u16));
+            }
+            return Ok(offsets);
+        }
+    }
+    store_struct_value(emitter, ctx, expr, &fields, pending_calls)?;
+    Ok(offsets)
 }
 
 fn store_struct_value(
@@ -7103,6 +7271,28 @@ int main(void) { return nested() == 1 ? (int)probe() : 1; }
         // 28 comes from the function of C with its seven arguments intact, and
         // 280 from the internal call. An exit status keeps eight bits of it.
         assert_eq!(status.unwrap().code(), Some((28 + 280) % 256));
+    }
+
+    #[test]
+    fn rust_generic_record_returns_refuse_missing_layout_instead_of_zero() {
+        let in_module = crate::in_lang_parse::parse_in_source(
+            "struct Row{Int x}\nfn main()->Row{return Row{x:42};}",
+        )
+        .unwrap();
+        let rust_module = crate::compiler::rust_front::parse_rust_source(
+            "struct Row{x:i64} fn main()->Row{Row{x:42}}",
+        )
+        .unwrap();
+        for mut module in [in_module, rust_module] {
+            lower_module(&module, "main").unwrap();
+            // The .in parser rejects undeclared types before lowering. Drop
+            // only the layout after both front ends have accepted the source.
+            module
+                .decls
+                .retain(|decl| !matches!(decl, Decl::Struct { name, .. } if name == "Row"));
+            let error = lower_module(&module, "main").map(|_| ()).unwrap_err();
+            assert!(error.contains("missing return layout for `Row`"), "{error}");
+        }
     }
 
     #[test]

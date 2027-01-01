@@ -1209,6 +1209,212 @@ fn rust_invalid_standard_impls_fail_without_a_copy_use() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+fn generic_record_programs() -> [(String, String, String, String); 2] {
+    [
+        ("struct Pair<T>{a:T,b:T}", "Pair<i64>"),
+        ("struct Pair<const N:usize>{a:i64,b:i64}", "Pair<2>"),
+    ]
+    .map(|(declaration, result)| {
+        let trace = |fields: &str, body: &str| {
+            format!(
+                r#"{declaration}
+                static mut TRACE:i64=0;
+                fn record(n:i64)->i64 {{ unsafe {{ TRACE=TRACE*10+n; }} n }}
+                fn make()->{result} {{ Pair {{ {fields} }} }}
+                fn main()->i64 {{ {body} }}"#
+            )
+        };
+        let read_back = format!(
+            "{declaration} fn make()->{result} {{ Pair {{ b:2, a:4 }} }}
+             fn main()->i64 {{ let pair = make(); pair.a*10 + pair.b }}"
+        );
+        (
+            trace("b:record(4),a:record(2)", "make(); unsafe { TRACE }"),
+            trace("a:record(2),b:record(4)", "make(); unsafe { TRACE }"),
+            trace(
+                "b:record(2),a:record(4)",
+                "let pair=make(); (unsafe { TRACE })*100+pair.a*10+pair.b",
+            ),
+            read_back,
+        )
+    })
+}
+
+// These tests build Linux x86-64 ELF executables and run them on the host.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_native_record(source: &str, expected: Result<i32, &str>) {
+    let path = temp_path("generic-record.rs");
+    let out = temp_path("generic-record-native");
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    ));
+    fs::remove_file(path).unwrap();
+    match expected {
+        Ok(value) => {
+            assert!(report.success, "{source}: {report:?}");
+            let status = std::process::Command::new(&out).status().unwrap();
+            fs::remove_file(out).unwrap();
+            assert_eq!(status.code(), Some(value % 256), "{source}");
+        }
+        Err(error) => {
+            assert!(!report.success && !out.exists(), "{source}: {report:?}");
+            assert_eq!(
+                report.reason_code.as_deref(),
+                Some("native-lowering-failed")
+            );
+            assert_eq!(report.error.as_deref(), Some(error), "{source}");
+        }
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_parameter_without_a_return_layout() {
+    // Both bodies survive inlining, so the callee must unpack the record.
+    for body in [
+        "if p.a>0 { p.a*10+p.b } else { 0 }",
+        "let a=p.a; let b=p.b; let x=a*10; let y=x+b; let z=y+0; let w=z+0; return w;",
+    ] {
+        check_native_record(
+            &format!(
+                "struct Pair<T>{{a:T,b:T}}
+            fn total(p:Pair<i64>)->i64{{ {body} }}
+            fn main()->i64{{let p=Pair{{a:4,b:2}}; total(p)}}"
+            ),
+            Ok(42),
+        );
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_returns_nested_field() {
+    check_native_record(
+        "struct Inner<T>{v:T}
+        struct Outer<T>{inner:Inner<T>}
+        fn make()->Outer<i64>{Outer{inner:Inner{v:7}}}
+        fn main()->i64{let o=make();o.inner.v}",
+        Ok(7),
+    );
+    check_native_record(
+        "struct Leaf<T>{a:T,b:T}
+        struct Wrap<T>{value:T}
+        struct Outer<T>{inner:Wrap<Leaf<T>>}
+        fn make()->Outer<i64>{Outer{inner:Wrap{value:Leaf{b:2,a:4}}}}
+        fn main()->i64{let o=make();o.inner.value.a*10+o.inner.value.b}",
+        Ok(42),
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_returns_distinct_nested_parameters() {
+    check_native_record(
+        "struct Leaf<T>{v:T}
+        struct Inner<T>{leaf:Leaf<T>}
+        struct Pair<T,U>{left:T,right:Inner<U>}
+        fn make()->Pair<i64,bool>{Pair{left:30,right:Inner{leaf:Leaf{v:true}}}}
+        fn main()->i64{let p=make();p.left+(if p.right.leaf.v {12} else {0})}",
+        Ok(42),
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_returns_refuse_reference_argument() {
+    check_native_record(
+        "struct Pair<T>{a:T,b:T}
+        static mut X:i64=3;
+        fn make()->Pair<&i64>{Pair{a:&X,b:&X}}
+        fn main()->i64{let p=make(); unsafe {*p.a} }",
+        Err("x86_64-lower: struct value needs a known scalar-field layout"),
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_returns_preserve_initializer_order() {
+    let nested = r#"struct Two<A,B>{x:A,y:B}
+        struct One<T>{v:T}
+        static mut TRACE:i64=0;
+        fn record(n:i64)->i64{unsafe{TRACE=TRACE*10+n;}n}
+        fn make()->One<Two<i64,i64>>{One{v:Two{x:record(4),y:record(2)}}}
+        fn main()->i64{let o=make();(unsafe { TRACE })*100+o.v.x*10+o.v.y}"#;
+    let negative = r#"struct C<const N:i64>{a:i64}
+        static mut TRACE:i64=0;
+        fn record(n:i64)->i64{unsafe{TRACE=TRACE*10+n;}n}
+        fn make()->C<-1>{record(1);C{a:5}}
+        fn main()->i64{let c=make();c.a+(unsafe { TRACE })*100}"#;
+    let cases =
+        generic_record_programs()
+            .into_iter()
+            .flat_map(|(reverse, forward, read_back, _)| {
+                [(reverse, 42), (forward, 24), (read_back, 2442)]
+            });
+    for (source, expected) in cases.chain([(nested.into(), 4242), (negative.into(), 105)]) {
+        check_native_record(&source, Ok(expected));
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn rust_generic_record_returns_jit_execution_boundary() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let jit = |source: &str| {
+        let path = temp_path("generic-record.rs");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        report
+    };
+    let [
+        (typed_reverse, typed_forward, _, typed_read),
+        (const_reverse, const_forward, _, const_read),
+    ] = generic_record_programs();
+    for source in [typed_reverse, typed_forward, const_reverse, const_forward] {
+        let report = jit(&source);
+        assert!(
+            report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some("jit-compiled-only"),
+            "{report:?}"
+        );
+        assert_eq!(report.eval_result, None);
+        assert_eq!(report.eval_exit_code, None);
+    }
+    let typed = jit(&typed_read);
+    assert!(!typed.success && !typed.execution_started, "{typed:?}");
+    assert!(
+        typed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("jit-verification-failed")
+                && error.contains("field `b` in struct `Pair`: expected T, got Int")),
+        "{typed:?}"
+    );
+    let concrete = jit(&const_read);
+    assert!(
+        concrete.success && concrete.execution_started,
+        "{concrete:?}"
+    );
+    assert_eq!(concrete.eval_result, Some(EvalValue::Int(42)));
+}
+
 #[test]
 fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
     check_rust_execution_cases(&[(
