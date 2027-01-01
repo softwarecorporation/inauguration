@@ -1444,8 +1444,25 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     if let Some(fields) = result_fields(name) {
         return fields.iter().any(|(_, field)| !copy_payload(field, facts));
     }
-    // A declared record moves unless it declared Copy.
-    facts.structs.contains_key(name.as_str()) && !copy_payload(typ, facts)
+    // Only a record the source declares is a source value. The records the
+    // frontend generates for closures, tuples and collections are not.
+    if name.contains('#')
+        || name.contains("_captures")
+        || crate::core_ir::tuples::fields(name).is_some()
+        || crate::core_ir::rust_arrays::decode(name).is_some()
+    {
+        return false;
+    }
+    let Some(fields) = facts.structs.get(name.as_str()).copied() else {
+        return false;
+    };
+    if copy_payload(typ, facts) {
+        return false;
+    }
+    // A fieldless enum moves unless it declared Copy. Any other record moves
+    // unless every field is Copy, which is what a Copy derive requires.
+    matches!(fields, [(field, Typ::Int)] if field == "__discriminant")
+        || !fields.iter().all(|(_, field)| copy_payload(field, facts))
 }
 
 /// Run after Rust method lookup, while both source parameter types and Copy
