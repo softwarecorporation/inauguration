@@ -1585,6 +1585,55 @@ fn ast_assignment(
     if is_javascript(shape) {
         return Some(js_assignment(src, expr, shape));
     }
+    if let Some(left) = expr.child_by_field_name("left")
+        && left.kind() == "navigation_expression"
+        && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*expr.language())
+    {
+        let right = expr.child_by_field_name("right")?;
+        let value = match node_txt(src, expr.child_by_field_name("operator")?) {
+            "=" => ast_expr(src, right, shape),
+            "+=" | "-=" | "*=" => compound_value(src, expr, left, right, shape),
+            _ => None,
+        };
+        if let (Some(Expr::Field { base, name }), Some(value)) = (ast_expr(src, left, shape), value)
+            && matches!(base.as_ref(), Expr::Ident(id) if id == "this")
+        {
+            return Some(Stmt::FieldAssign {
+                base: *base,
+                name,
+                value,
+            });
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
+    if let Some(operator) = expr.child_by_field_name("operator")
+        && matches!(node_txt(src, operator), "+=" | "-=" | "*=")
+        && [ParserId::Go, ParserId::V, ParserId::Dart]
+            .into_iter()
+            .filter_map(try_lang_for)
+            .any(|language| language == *expr.language())
+    {
+        // Go and V wrap both operands in lists. Dart wraps the target, which
+        // may also be a field or index that we must not read twice.
+        fn scalar(node: Node<'_>) -> Option<Node<'_>> {
+            if !matches!(node.kind(), "expression_list" | "assignable_expression") {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            let mut children = node.named_children(&mut cursor).filter(|n| !n.is_extra());
+            let only = children.next()?;
+            children.next().is_none().then_some(only)
+        }
+        let left = expr.child_by_field_name("left").and_then(scalar);
+        let right = expr.child_by_field_name("right").and_then(scalar);
+        if let (Some(left), Some(right)) = (left, right)
+            && left.kind() == "identifier"
+            && let Some(value) = compound_value(src, expr, left, right, shape)
+        {
+            return Some(Stmt::Assign(node_txt(src, left).into(), value));
+        }
+        return Some(refused_stmt(expr.kind()));
+    }
     let left = expr
         .child_by_field_name("left")
         .or_else(|| expr.named_child(0))?;
@@ -1642,9 +1691,7 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
     };
     let (compound, value) = match expr.kind() {
         "assignment_expression" => (false, ast_expr(src, right, shape)),
-        "augmented_assignment_expression" => {
-            (true, js_compound_value(src, expr, left, right, shape))
-        }
+        "augmented_assignment_expression" => (true, compound_value(src, expr, left, right, shape)),
         _ => (false, None),
     };
     let Some(value) = value else {
@@ -1669,7 +1716,7 @@ fn js_assignment(src: &[u8], expr: Node<'_>, shape: AstShape) -> Stmt {
 /// The value a compound assignment stores: `x op= y` stores `x op y`.
 /// `&&=`, `||=` and `??=` are refused, because JavaScript skips `y` when `x`
 /// alone decides the result.
-fn js_compound_value(
+fn compound_value(
     src: &[u8],
     expr: Node<'_>,
     left: Node<'_>,
