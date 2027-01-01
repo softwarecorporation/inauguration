@@ -804,7 +804,7 @@ fn past_group(source: &str, at: usize, open: u8, close: u8) -> Option<usize> {
     loop {
         at += source
             .get(at..)?
-            .find(|c: char| c == open as char || c == close as char || c == '/')?;
+            .find([open as char, close as char, '/'])?;
         if source[at..].starts_with("//") || source[at..].starts_with("/*") {
             at = past_blank(source, at);
             continue;
