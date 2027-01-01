@@ -3393,6 +3393,7 @@ fn rust_float_member(path: &syn::Path, call_target: bool) -> Option<String> {
     if call_target
         && matches!(member.arguments, syn::PathArguments::None)
         && kind.method(&member.ident.to_string()).is_some()
+        && (member.ident != "from" || type_aliases::current()?.standard_conversion("from"))
     {
         Some(format!("#rust-float-{}::{}", kind.name(), member.ident))
     } else {

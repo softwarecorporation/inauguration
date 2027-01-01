@@ -21,6 +21,7 @@ pub(crate) enum Kind {
 pub(crate) enum Method {
     ToBits,
     FromBits,
+    FromFloat,
     Round,
 }
 impl Kind {
@@ -41,6 +42,7 @@ impl Kind {
         match name {
             "to_bits" => Some(Method::ToBits),
             "from_bits" => Some(Method::FromBits),
+            "from" if self == Self::F64 => Some(Method::FromFloat),
             "round" if self == Self::F64 => Some(Method::Round),
             _ => None,
         }
