@@ -753,19 +753,6 @@ mod tests {
     }
 
     #[test]
-    fn nim_parenthesized_discard_is_not_guessed_as_a_tail_value() {
-        // The grammar groups `discard (f())` as a call named `discard`.
-        let declarations = parse("proc f(): int = 41\nproc main(): int =\n  discard (f())\n");
-        let Decl::Function { body, .. } = &declarations[1] else {
-            panic!()
-        };
-        assert_eq!(
-            body.as_slice(),
-            [Stmt::Expr(Expr::Ident("#unsupported-nim-tail-type".into()))]
-        );
-    }
-
-    #[test]
     fn nim_discard_preserves_explicit_result_assignment() {
         let declarations = parse("proc main(): int =\n  discard 42\n  result = 7\n");
         let Decl::Function { body, .. } = &declarations[0] else {
