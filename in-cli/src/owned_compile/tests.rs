@@ -4021,6 +4021,21 @@ fn rust_copy_records_are_read_as_copies() {
 }
 
 #[test]
+fn rust_user_record_names_are_not_mistaken_for_generated_ones() {
+    // rustc refuses: the record moves, whatever its name ends with.
+    check_rust_refusal(
+        "struct Row_captures { s: String }
+         fn main() -> i64 {
+             let row = Row_captures { s: String::from(\"ab\") };
+             let moved = row;
+             moved.s.len() as i64 + row.s.len() as i64
+         }",
+        "use of moved or uninitialized `row`",
+        false,
+    );
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

@@ -1427,6 +1427,14 @@ fn statement(
     }
 }
 
+// The record the frontend generates for a closure's captures is named
+// `__closure_<number>_captures`. A user record keeps its own rules.
+fn closure_captures(name: &str) -> bool {
+    name.strip_prefix("__closure_")
+        .and_then(|rest| rest.strip_suffix("_captures"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit()))
+}
+
 fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     fn copy_payload(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
         match typ {
@@ -1461,7 +1469,7 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     // Only a record the source declares is a source value. The records the
     // frontend generates for closures, tuples and collections are not.
     if name.contains('#')
-        || name.contains("_captures")
+        || closure_captures(name)
         || crate::core_ir::tuples::fields(name).is_some()
         || crate::core_ir::rust_arrays::decode(name).is_some()
     {
