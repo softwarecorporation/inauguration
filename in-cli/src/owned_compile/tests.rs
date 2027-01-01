@@ -5943,6 +5943,7 @@ fn rust_slice_bounds_trap_before_access() {
         "a[2..1].len() as i64",
         "a[..=2].len() as i64",
         "a[..=usize::MAX].len() as i64",
+        "\"abcd\"[3..5].len() as i64",
         "\"π\"[1..].len() as i64",
         "\"π\"[..1].len() as i64",
         "\"π\"[1..].trim().len() as i64",
@@ -6729,14 +6730,87 @@ fn linux_executables_build_the_previously_refused_fixtures() {
     }
 }
 
-// The .in byte-copy builtin returns null on an invalid range. Both String
-// result channels decode null as empty, losing the distinction from a valid
-// empty slice. Rust str::get must return None here and indexing must panic.
-fn invalid_substring_at_string_result_boundary() -> (&'static str, EvalValue) {
+#[test]
+fn rust_str_get_range_is_refused_until_it_can_return_an_option() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"fn main() -> i64 { if "abcd".get(3..5).is_none() { return 1; } return 0; }"#,
+    )]);
+}
+
+#[test]
+fn internal_contains_preserves_each_backends_byte_policy_across_frontends() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    // The second byte of é is not UTF-8 on its own. AArch64 searches raw
+    // bytes; the x86-64 hosted wrapper rejects an invalid UTF-8 needle.
+    let expected = i32::from(cfg!(target_arch = "aarch64"));
+    for (extension, typ) in [("rs", "i64"), ("in", "Int")] {
+        let path = temp_path(&format!("internal-contains.{extension}"));
+        fs::write(
+            &path,
+            format!(
+                r#"fn main() -> {typ} {{
+            let part = __inrt_str_substr("éabc", 1, 1);
+            if __inrt_str_contains("éabc", part) {{ return 1; }}
+            return 0;
+        }}"#
+            ),
+        )
+        .unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        assert!(report.success, "{extension}: {report:?}");
+        assert_eq!(
+            report.eval_result,
+            Some(EvalValue::Int(i64::from(expected))),
+            "{extension}"
+        );
+        let out = temp_path("internal-contains-native");
+        let native = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        assert!(native.success, "{extension}: {native:?}");
+        assert_eq!(
+            std::process::Command::new(&out).status().unwrap().code(),
+            Some(expected),
+            "{extension}"
+        );
+        fs::remove_file(out).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+}
+
+// Only String result channels render the raw builtin's null as empty. Rust
+// indexing traps instead, and str::get(range) is refused until it can return None.
+fn invalid_substring_null_at_string_result_boundary() -> (&'static str, EvalValue) {
     (
         "__inrt_str_substr(\"abcd\", 3, 2)",
         EvalValue::Str(String::new()),
     )
+}
+
+fn string_predicate_boundaries() -> impl Iterator<Item = (&'static str, EvalValue)> {
+    [
+        (r#"__inrt_str_eq("ab","ac")"#, false),
+        (r#"__inrt_str_eq("","")"#, true),
+        (r#"__inrt_str_contains("abc","ac")"#, false),
+        (r#"__inrt_str_contains("abc","")"#, true),
+        (r#"__inrt_str_starts_with("abc","ab")"#, true),
+        (r#"__inrt_str_starts_with("abc","")"#, true),
+        (r#"__inrt_str_ends_with("abc","ab")"#, false),
+        (r#"__inrt_str_ends_with("abc","")"#, true),
+    ]
+    .into_iter()
+    .map(|(expression, value)| (expression, EvalValue::Bool(value)))
 }
 
 #[test]
@@ -6751,7 +6825,7 @@ fn linux_runtime_routines_serve_only_what_the_jit_serves() {
             "__inrt_str_substr(\"éabc\",2,2)",
             EvalValue::Str("ab".into()),
         ),
-        invalid_substring_at_string_result_boundary(),
+        invalid_substring_null_at_string_result_boundary(),
         ("__inrt_str_eq(\"a\",\"a\")", EvalValue::Bool(true)),
         ("__inrt_str_contains(\"ab\",\"a\")", EvalValue::Bool(true)),
         (
@@ -6766,7 +6840,10 @@ fn linux_runtime_routines_serve_only_what_the_jit_serves() {
             "__inrt_str_ends_with(\"abcd\",\"cd\")",
             EvalValue::Bool(true),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(string_predicate_boundaries())
+    {
         let path = temp_path("linux-runtime-parity.in");
         let (typ, tag, word, payload, status) = match &expected {
             EvalValue::Str(s) => ("String", 5, s.len() as u64, s.as_bytes(), 0),
@@ -10266,7 +10343,7 @@ fn owned_jit_uses_runtime_builtin_result_types() {
     if !super::jit::host_supports_jit() {
         return;
     }
-    let (invalid_range, decoded_null) = invalid_substring_at_string_result_boundary();
+    let (invalid_range, decoded_null) = invalid_substring_null_at_string_result_boundary();
     for (typ, expression, expected) in [
         ("String", "\"\"", EvalValue::Str(String::new())),
         ("String", "\"é🙂\"", EvalValue::Str("é🙂".into())),
@@ -10307,7 +10384,10 @@ fn owned_jit_uses_runtime_builtin_result_types() {
             "__inrt_str_ends_with(\"abcd\", \"cd\")",
             EvalValue::Bool(true),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(string_predicate_boundaries().map(|(expr, value)| ("Bool", expr, value)))
+    {
         let source = temp_path("builtin-result.in");
         fs::write(
             &source,
@@ -12947,7 +13027,22 @@ fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
     let aggregate = format!(
         "struct Wide {{\n{fields}\n}}\nfn combine(value: Wide) -> Int {{ for i in 0..1 {{ return value.f0 + value.f9; }} return 0; }}\nfn main() -> Int {{ let value: Wide = Wide {{ {values} }}; return combine(value); }}"
     );
-    for (extension, source) in [("c", scalar), ("in", aggregate)] {
+    let ordered = format!(
+        "int combine({params}) {{ for (int i = 0; i < 1; i++) {{ return p0 + p5 - p6 + p15 - p16 + p30 + p31; }} return 0; }} int main() {{ return combine(1,0,0,0,0,3,5,0,0,0,0,0,0,0,0,7,11,0,0,0,0,0,0,0,0,0,0,0,0,0,17,30); }}"
+    );
+    let prefix = (0..16)
+        .map(|i| format!("p{i}: Int"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let late_aggregate = format!(
+        "struct Wide {{\n{fields}\n}}\nfn combine({prefix}, value: Wide) -> Int {{ for i in 0..1 {{ return value.f0 + value.f9 + p15 - p6; }} return 0; }}\nfn main() -> Int {{ let value: Wide = Wide {{ {values} }}; return combine(0,0,0,0,0,0,9,0,0,0,0,0,0,0,0,9,value); }}"
+    );
+    for (extension, source) in [
+        ("c", scalar),
+        ("in", aggregate),
+        ("c", ordered),
+        ("in", late_aggregate),
+    ] {
         let path = temp_path(&format!("many-argument-words.{extension}"));
         fs::write(&path, &source).unwrap();
         let report = compile_owned(&default_request(

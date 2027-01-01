@@ -21,7 +21,7 @@ use crate::native_emit::x86_64::{self, CodeEmitter, RAX, RBP, RBX, RCX, RDI, RDX
 use crate::native_emit::{AbsoluteReference, NativeSection};
 use std::collections::HashMap;
 
-use crate::native_emit::stdlib_wrappers::wrapper as jit_stdlib_wrapper;
+use crate::native_emit::stdlib_wrappers::x86_wrapper as jit_stdlib_wrapper;
 
 pub const X86_64_TRIPLE: &str = "x86_64-unknown-none";
 

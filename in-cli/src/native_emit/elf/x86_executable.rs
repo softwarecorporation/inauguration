@@ -1268,6 +1268,30 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn substr_copies_bytes_and_returns_null_only_for_invalid_ranges() {
+        let substr: unsafe extern "C" fn(usize, i64, i64) -> *mut u64 =
+            unsafe { std::mem::transmute(routine(&linux_str_substr())) };
+        let (_words, text) = instring("éabc".as_bytes());
+        for (start, count, expected) in [(1, 1, &[0xa9][..]), (2, 3, b"abc"), (5, 0, b"")] {
+            let result = unsafe { substr(text, start, count) };
+            assert!(!result.is_null());
+            unsafe {
+                assert_eq!(*result, expected.len() as u64);
+                assert_eq!(
+                    std::slice::from_raw_parts(result.add(1).cast::<u8>(), expected.len()),
+                    expected
+                );
+                libc::munmap(result.cast(), expected.len() + 8);
+            }
+        }
+        for (start, count) in [(-1, 1), (0, -1), (6, 0), (4, 2), (1, i64::MAX)] {
+            assert!(unsafe { substr(text, start, count) }.is_null());
+        }
+        assert!(unsafe { substr(0, 0, 0) }.is_null());
+    }
+
     #[test]
     fn str_concat_agrees_with_the_jit_wrapper() {
         let native = unsafe { routine(&linux_str_concat()) };
