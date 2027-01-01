@@ -2076,6 +2076,27 @@ impl TypeChecker {
                             values: None,
                         };
                     }
+                    // A program's own as_str on String cannot be bound yet.
+                    // Comparing the String itself would silently take the
+                    // built-in borrow, so refuse the comparison as a text
+                    // match is refused.
+                    let own_as_str = |operand: &Expr| {
+                        matches!(operand, Expr::Call { callee, args }
+                            if matches!(callee.as_ref(), Expr::Ident(name)
+                                if crate::core_ir::receiver_name(name) == Some("as_str"))
+                                && args.len() == 1)
+                    };
+                    if string_self_method(facts, "as_str") && (own_as_str(lhs) || own_as_str(rhs)) {
+                        let failure = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                            "a defined as_str method on a String cannot yet be called for a text comparison".into(),
+                        );
+                        *expr = Expr::Ident(failure.symbol());
+                        return ResolvedValue {
+                            typ: Some(failure.typ()),
+                            c_kind: None,
+                            values: None,
+                        };
+                    }
                     if !std::ptr::eq(x, lhs.as_ref()) || !std::ptr::eq(y, rhs.as_ref()) {
                         let equal = Expr::Call {
                             callee: Box::new(Expr::Ident("str-eq".into())),

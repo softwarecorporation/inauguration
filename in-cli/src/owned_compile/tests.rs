@@ -556,6 +556,34 @@ fn a_string_pattern_search_with_a_method_on_string_is_refused() {
 }
 
 #[test]
+fn a_text_comparison_does_not_take_the_built_in_as_str() {
+    // Boundary of method binding: a program's own as_str on String replaces
+    // the built-in borrow, but the compiler cannot bind it yet. The
+    // comparison lowered `s.as_str()` to the String itself and compared
+    // that, which gave false where rustc runs the program's method and
+    // gives 42. The comparison is refused instead, like a text match.
+    check_rust_refusals(
+        &[
+            r#"trait Own{fn as_str(self)->&'static str;}
+               impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
+               fn main()->i64{let s=String::from("ab");if s.as_str()=="own"{42}else{0}}"#,
+            r#"trait Own{fn as_str(self)->&'static str;}
+               impl Own for std::string::String{fn as_str(self)->&'static str{"own"}}
+               fn main()->i64{let s=String::from("ab");if "own"==s.as_str(){42}else{0}}"#,
+        ],
+        &[
+            "a defined as_str method on a String cannot yet be called for a text comparison",
+            "a defined as_str method on a String cannot yet be called for a text comparison",
+        ],
+    );
+    // Without such a method the comparison reads the lent text.
+    check_rust_execution_cases(&[(
+        true,
+        r#"fn main()->i64{let s=String::from("own");if s.as_str()=="own"{42}else{0}}"#,
+    )]);
+}
+
+#[test]
 fn a_string_inside_a_record_is_matched_through_its_fields() {
     // A String two fields deep, or inside a tuple field, is matched like a
     // top-level one: the binding borrows the outermost field.
