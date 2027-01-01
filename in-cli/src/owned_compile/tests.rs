@@ -1160,7 +1160,7 @@ fn rust_generic_record_returns_refuse_unsubstituted_nested_field() {
         struct Outer<T>{inner:Inner<T>}
         fn make()->Outer<i64>{Outer{inner:Inner{v:7}}}
         fn main()->i64{let o=make();o.inner.v}",
-        Err("x86_64-lower: struct return needs a supported scalar-field layout"),
+        Err("x86_64-lower: struct argument needs a known scalar-field layout"),
     );
 }
 
