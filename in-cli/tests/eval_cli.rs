@@ -305,6 +305,568 @@ fn invalid_source_utf8_seed_build_reports_path_and_byte() {
 }
 
 #[test]
+fn c_family_ascii_character_literals_preserve_values() {
+    let root = std::env::temp_dir().join(format!("in-char-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for file in ["main.c", "main.cpp"] {
+        std::fs::write(
+            root.join(file),
+            r"int main(void) {
+                int c = ' ';
+                while (c == ' ' || c == '\t' || c == '\r') c = '7';
+                if (c < '0' || c > '9') return 1;
+                if ('\'' != 39 || '\\' != 92 || '\0' != 0) return 2;
+                if ('\101' != 'A' || '\x7f' != 127) return 3;
+                return (c - '0') * 10 + '\n';
+            }",
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_in"))
+            .current_dir(&root)
+            .args([
+                "compile",
+                "--path",
+                file,
+                "--target",
+                "jit",
+                "--out",
+                "/dev/null",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["eval_result"]["Int"], 80, "{file}: {report}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "parse-extended")]
+fn polyglot_report(file: &str, source: &str) -> (bool, serde_json::Value) {
+    let path = std::env::temp_dir().join(format!("in-{}-{file}", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_in"))
+        .args(["compile", "--path"])
+        .arg(&path)
+        .args([
+            "--entry",
+            "answer",
+            "--target",
+            "jit",
+            "--out",
+            "/dev/null",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    (
+        output.status.success(),
+        serde_json::from_slice(&output.stdout).unwrap(),
+    )
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_call_identity() {
+    // Kotlin 2.1.21: top-level pick returns 41 in either order, member 42, local 43.
+    let top = "fun pick(n: Int): Int { return n }";
+    let member = "class Box { fun pick(n: Int): Int { return n + 1 } }";
+    let local = "fun other(): Int { fun pick(n: Int): Int { return n + 2 }; return pick(41) }";
+    // The same Kotlin result holds even when the member has no body.
+    let abstract_member = "abstract class Box {\n    abstract fun pick(n: Int): Int\n}";
+    for nested in [member, local, abstract_member] {
+        for (a, b) in [(nested, top), (top, nested)] {
+            let source = format!("{a}\n{b}\nfun answer(): Int {{ return pick(41) }}");
+            let (ok, report) = polyglot_report("pick.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], 41, "{source}");
+        }
+    }
+    for (nested, body, expected) in [
+        (local, "return other()", 43),
+        (member, "val b = Box(); return b.pick(41)", 42),
+    ] {
+        let source = format!("{top}\n{nested}\nfun answer(): Int {{ {body} }}");
+        let (ok, report) = polyglot_report("pick.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_class_separators() {
+    // Kotlin 2.1.21 rejects all three missing class braces and prints 2
+    // for compact and multiline classes with a real closing brace.
+    for field in ["2 // }", "2 /* } */", "\"}\""] {
+        let source = format!("class Box {{ var value = {field}\nfun answer(): Int {{ return 41 }}");
+        let (ok, report) = polyglot_report("missing-brace.kt", &source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Kotlin syntax"),
+            "{report}"
+        );
+    }
+    for body in [
+        " var value = 2 ",
+        " var value = 2 /* } */ ",
+        "\n    var value = 2 // }\n",
+    ] {
+        let source =
+            format!("class Box {{{body}}}\nfun answer(): Int {{ val b = Box(); return b.value }}");
+        let (ok, report) = polyglot_report("real-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2);
+    }
+    for body in [
+        " fun read(): Int { val text = \"}\"; return 2 } ",
+        "\n    fun read(): Int {\n        val text = \"}\"\n        return 2\n    }\n",
+    ] {
+        let source = format!("class Box {{{body}}}\nfun answer(): Int {{ return Box().read() }}");
+        let (ok, report) = polyglot_report("string-brace.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_field_writes_never_return_stale_values() {
+    for (source, expected) in [
+        (
+            "class Box { var value: Int = 2 }\nfun answer(): Int { val b = Box(); b.value = 7; return b.value }",
+            7,
+        ),
+        (
+            "class Box { var count: Int = 0; fun inc(): Int { this.count = this.count + 1; return this.count } }\nfun answer(): Int { return Box().inc() }",
+            1,
+        ),
+    ] {
+        let (ok, report) = polyglot_report("field-write.kt", source);
+        if ok {
+            assert_eq!(report["eval_result"]["Int"], expected, "{source}");
+        } else {
+            assert!(
+                report["eval_result"].is_null()
+                    && report["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("Kotlin assignment target")),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_unused_fields_do_not_block_functions() {
+    for field in [
+        "val name: String = \"in\"",
+        "val value: Int = 1",
+        "var value: Int = -1",
+    ] {
+        let source = format!("class Config {{ {field} }}\nfun answer(): Int {{ return 42 }}");
+        let (ok, report) = polyglot_report("unused-class.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 42);
+    }
+    for invalid in ["2147483648", "1L"] {
+        let source = format!(
+            "abstract class Counter {{ var total: Int = {invalid} }}\nfun answer(): Int {{ return 42 }}"
+        );
+        let (ok, report) = polyglot_report("unused-class.kt", &source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_interface_is_not_a_constructor() {
+    let (ok, report) = polyglot_report(
+        "interface.kt",
+        "interface Shape { fun sides(): Int { return 4 } }\nfun answer(): Int { return Shape().sides() }",
+    );
+    assert!(!ok && report["eval_result"].is_null(), "{report}");
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_empty_then_keeps_the_else_branch() {
+    for (condition, expected) in [("false", 7), ("true", 2)] {
+        let source = format!(
+            "fun answer(): Int {{ var y: Int = 2; if ({condition}) else {{ y = 7 }}; return y }}"
+        );
+        let (ok, report) = polyglot_report("empty-then.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_constructor_expressions() {
+    // Kotlin 2.1.21 prints 2 in each context and refuses abstract construction.
+    let class = "class Box { var value: Int = 2; }";
+    for program in [
+        "fun answer(): Int { return Box().value }",
+        "fun answer(): Int { if (true) { val b = Box(); return b.value }; return 0 }",
+        "fun answer(): Int { var n = 0; while (n < 2) { val b = Box(); n = n + b.value }; return n }",
+        "class Reader { fun read(): Int { return Box().value } }\nfun answer(): Int { val r = Reader(); return r.read() }",
+    ] {
+        let source = format!("{class}\n{program}");
+        let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], 2, "{source}");
+    }
+    let source = format!("abstract {class}\nfun answer(): Int {{ return Box().value }}");
+    let (ok, report) = polyglot_report("constructor-expr.kt", &source);
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot construct abstract Kotlin class: Box"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_class_scope() {
+    // Kotlin 2.1.21 resolves read's parameter to the outer Box and prints 2.
+    let source = "class Box { var value: Int = 2 }
+fun read(b: Box): Int { return b.value }
+fun other(): Int { class Box { var value: Byte = 2 }; return 0 }
+fun answer(): Int { val b = Box(); return read(b) }";
+    let (ok, report) = polyglot_report("class-scope.kt", source);
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2);
+    // Kotlin rejects the reverse: the local constructor produces a Byte field.
+    let (ok, report) = polyglot_report(
+        "class-scope.kt",
+        "class Box { var value: Int = 2 }\nfun answer(): Int { class Box { var value: Byte = 3 }; val b = Box(); return b.value }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected Int, got Byte"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_receiver_dispatch() {
+    // Kotlin 2.1.21 prints 17 and 27 and rejects the duplicate in A.
+    for (extra, call, expected) in [
+        ("", "get", 17),
+        ("; fun twice(): Int { return get() + get() }", "twice", 27),
+    ] {
+        let source = format!(
+            "class A {{ var value = 1; fun get(): Int {{ return value }}{extra} }}\nclass B {{ var value = 7; fun get(): Int {{ return value }} }}\nfun answer(): Int {{ val a = A(); val b = B(); return a.{call}() * 10 + b.get() }}"
+        );
+        let (ok, report) = polyglot_report("dispatch.kt", &source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+    let (ok, report) = polyglot_report(
+        "dispatch.kt",
+        "class A { var value = 1; fun get(): Int { return value }; fun get(): Int { return 7 } }\nfun answer(): Int { return 42 }",
+    );
+    assert!(
+        !ok && report["error"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous Kotlin function: get"),
+        "{report}"
+    );
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_local_classes() {
+    // Kotlin 2.1.21 prints 2 for the local field and 5 for the distinct boxes.
+    for (source, expected) in [
+        (
+            "fun answer(): Byte { class Box { var value: Byte = 2 }; val b = Box(); return b.value }",
+            2,
+        ),
+        (
+            "class Box { var value: Int = 2 }\nfun read(b: Box): Int { return b.value }\nfun other(): Byte { class Box { var value: Byte = 3 }; val b: Box = Box(); return b.value }\nfun answer(): Int { val b = Box(); return read(b) + other() }",
+            5,
+        ),
+    ] {
+        let (ok, report) = polyglot_report("local-class.kt", source);
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_receiver_widths() {
+    // Kotlin 2.1.21 returns 2 at the declared width and rejects each Int return.
+    for ty in ["Byte", "Short"] {
+        for ret in [ty, "Int"] {
+            for body in [
+                format!(
+                    "fun read(b: Box): {ret} {{ return b.value }}\nfun answer(): {ret} {{ val b = Box(); return read(b) }}"
+                ),
+                format!("fun answer(): {ret} {{ val b = Box(); val c = b; return c.value }}"),
+                format!(
+                    "fun answer(): {ret} {{ val b = Box(); val c = b; val d = c; return d.value }}"
+                ),
+            ] {
+                let source = format!("class Box {{ var value: {ty} = 2 }}\n{body}");
+                let (ok, report) = polyglot_report("receiver-width.kt", &source);
+                if ret == ty {
+                    assert!(ok, "{source}: {report}");
+                    assert_eq!(report["eval_result"]["Int"], 2);
+                } else {
+                    assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+                    assert!(
+                        report["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("expected Int, got {ty}")),
+                        "{report}"
+                    );
+                }
+            }
+        }
+    }
+    // Kotlin 2.1.21 preserves the full Long result across a method call.
+    let (ok, report) = polyglot_report(
+        "receiver-width.kt",
+        "class Box { var value: Long = 2147483648; fun get(): Long { return value } }\nfun answer(): Long { val b = Box(); return b.get() }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_integer_boundaries() {
+    for ty in ["Byte", "Short"] {
+        for body in [
+            "return y",
+            "val z = y; return z",
+            "var x: Int = 0; x = y; return x",
+        ] {
+            let (ok, report) = polyglot_report(
+                "narrow-return.kt",
+                &format!("fun answer(): Int {{ val y: {ty} = 2; {body} }}"),
+            );
+            assert!(!ok && report["eval_result"].is_null(), "{ty}: {report}");
+        }
+        let (ok, report) = polyglot_report(
+            "narrow-call.kt",
+            &format!(
+                "fun take(n: Int): Int {{ return n }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y) }}"
+            ),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{ty}: {report}");
+        for (source, expected) in [
+            (
+                format!("fun answer(): {ty} {{ val y: {ty} = 2; return y }}"),
+                2,
+            ),
+            (
+                format!(
+                    "fun take(n: {ty}): Int {{ return n + 1 }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y) }}"
+                ),
+                3,
+            ),
+            (
+                format!(
+                    "fun take(n: Int): Int {{ return n }}\nfun answer(): Int {{ val y: {ty} = 2; return take(y + 1) }}"
+                ),
+                3,
+            ),
+        ] {
+            let (ok, report) = polyglot_report("narrow.kt", &source);
+            assert!(ok, "{source}: {report}");
+            assert_eq!(report["eval_result"]["Int"], expected);
+        }
+    }
+    for source in [
+        "fun answer(): Int { var x: Int = 0; val y = 1L; x = y; return x }",
+        "fun answer(): Long { val y = 2; return y }",
+        "fun answer(): Int { val y = 2; val z: Byte = y; return z + 1 }",
+        "fun answer(): Int { val y = 1L; return y + 1 }",
+    ] {
+        let (ok, report) = polyglot_report("wrong-width.kt", source);
+        assert!(!ok && report["eval_result"].is_null(), "{source}: {report}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_val_reassignment() {
+    for body in [
+        "val y = 2; y = 0; return y",
+        "var x: Int = 8; val y: Int = 2; y = 0; x /= y; return x",
+        "var x: Int = 8; val y: Int = 2; if (x > 0) { y = 0 }; x /= y; return x",
+    ] {
+        let (ok, report) =
+            polyglot_report("reassigned.kt", &format!("fun answer(): Int {{ {body} }}"));
+        assert!(!ok && report["eval_result"].is_null(), "{body}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin val reassignment"),
+            "{report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "shadow.kt",
+        "fun answer(): Int { var x: Int = 8; val y: Int = 2; if (x > 0) { var y: Int = 1; y = 0 }; x /= y; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 4);
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_compound_divisors() {
+    for (start, op, expected) in [(8, "/=", -2), (8, "%=", 2), (-8, "%=", -2)] {
+        let (ok, report) = polyglot_report(
+            "negative.kt",
+            &format!("fun answer(): Int {{ var x: Int = {start}; x {op} -3; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], expected);
+    }
+    for (local, update, expected) in [
+        ("val y: Byte = (2)", "/=", 4),
+        ("val y: Short = (2)", "/=", 4),
+        ("var y: Int = 2; if (false) { y = 0 }", "/=", 4),
+        ("var y: Int = 2; if ((false)) { y = 0 }", "/=", 4),
+        ("val y: Int = -2", "/=", -4),
+        ("val y = -2", "/=", -4),
+        ("val y: Int = (1 + 1)", "/=", 4),
+        ("val y = (1 + 1)", "/=", 4),
+        ("var y: Int = 2", "/=", 4),
+        ("val y: Byte = 2", "/=", 4),
+        ("val y: Short = 3", "%=", 2),
+        ("var y: Byte = -2", "/=", -4),
+    ] {
+        let (ok, report) = polyglot_report(
+            "local-divisor.kt",
+            &format!("fun answer(): Int {{ var x: Int = 8; {local}; x {update} y; return x }}"),
+        );
+        assert!(ok, "{local}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{local}");
+    }
+    for local in [
+        "val y: Byte = (1 + 1)",
+        "val y: Short = (1 + 1)",
+        "val y: Long = 2L",
+        "val y = 2L",
+        "val y: Byte = 128",
+    ] {
+        let (ok, report) = polyglot_report(
+            "unsafe-divisor.kt",
+            &format!("fun answer(): Int {{ var x: Int = 8; {local}; x /= y; return x }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{local}: {report}");
+    }
+    for (update, expected) in [
+        ("/= y", 4),
+        ("%= y", 0),
+        ("+= 8 / (1 + 1)", 12),
+        ("%= (y + 1)", 2),
+    ] {
+        let (ok, report) = polyglot_report(
+            "divisor.kt",
+            &format!(
+                "fun answer(): Int {{ var x: Int = 8; val y: Int = 2; x {update}; return x }}"
+            ),
+        );
+        assert!(ok, "{update}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{update}");
+    }
+    // Kotlin compiles these and throws at runtime. None can yield an integer.
+    for body in [
+        "var y: Int = 2; y = 0; x /= y",
+        "var y: Int = 2; if (x > 0) { y = 0 }; x /= y",
+        "var y: Int = 2; if (false) else { y = 0 }; x /= y",
+        "val y: Int = (1 - 1); x /= y",
+        "val y: Int = 0; x /= y",
+        "x %= (1 - 1)",
+        "x /= (65536 * 65536)",
+    ] {
+        let (_, report) = polyglot_report(
+            "zero.kt",
+            &format!("fun answer(): Int {{ var x: Int = 8; {body}; return x }}"),
+        );
+        assert!(report["eval_result"].is_null(), "{body}: {report}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_compound_width() {
+    for (rhs, expected) in [
+        ("-1", 1),
+        ("0x1", 3),
+        ("0b1", 3),
+        ("1_0", 12),
+        ("-(x + 1)", -1),
+        ("-2147483648", -2147483646),
+    ] {
+        let (ok, report) = polyglot_report(
+            "int-operand.kt",
+            &format!("fun answer(): Int {{ var x: Int = 2; x += {rhs}; return x }}"),
+        );
+        assert!(ok, "{rhs}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{rhs}");
+    }
+    // kotlinc 2.1.21 reports an assignment type mismatch for each Long RHS.
+    for rhs in ["1L", "2147483648", "(1 + 2L)", "y"] {
+        let local = if rhs == "y" { "val y = 1L;" } else { "" };
+        let (ok, report) = polyglot_report(
+            "wide-operand.kt",
+            &format!("fun answer(): Int {{ var x: Int = 0; {local} x += {rhs}; return x }}"),
+        );
+        assert!(!ok && report["eval_result"].is_null(), "{rhs}: {report}");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("Kotlin compound assignment"),
+            "{rhs}: {report}"
+        );
+    }
+    let (ok, report) = polyglot_report(
+        "intermediate.kt",
+        "fun answer(): Int { var x: Int = 1; val y: Int = 2147483647; x += (y + 1) / 2; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], -1073741823);
+    for decl in ["var x: Int", "var x"] {
+        let (ok, report) = polyglot_report(
+            "wrap.kt",
+            &format!("fun answer(): Int {{ {decl} = 2147483647; x += 1; return x }}"),
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["eval_result"]["Int"], -2147483648_i64);
+    }
+    let (ok, report) = polyglot_report(
+        "long.kt",
+        "fun answer(): Long { var x: Long = 2147483647; x += 1; return x }",
+    );
+    assert!(ok, "{report}");
+    assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+}
+
+#[test]
 fn human_and_canonical_sources_share_imports_types_and_results() {
     use std::fs;
     let root = std::env::temp_dir().join(format!("in-human-{}", std::process::id()));
