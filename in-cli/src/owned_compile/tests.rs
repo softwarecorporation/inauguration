@@ -2152,6 +2152,55 @@ fn rust_aggregate_vector_tuple_growth() {
     )]);
 }
 
+const MIXED_TUPLE_GROWTH: &str = "fn main() -> i64 {
+    let mut v: Vec<(u8, u64, bool)> = Vec::with_capacity(1);
+    v.push((3, 7, true));
+    let i = 0usize;
+    v.push((5, 11, false));
+    v[i].1 = 31;
+    v[i].1 as i64 + v[1].1 as i64
+}";
+
+#[test]
+fn rust_aggregate_vector_writes_mixed_tuple_after_growth() {
+    check_rust_execution_cases(&[(true, MIXED_TUPLE_GROWTH)]);
+}
+
+#[test]
+fn rust_aggregate_vector_refuses_untyped_record_transfer() {
+    check_rust_execution_cases(&[(
+        false,
+        "struct Row{x:i64} fn main()->i64 {let v=vec![Row{x:42}];v[0]}",
+    )]);
+}
+
+#[test]
+fn rust_aggregate_vector_callback_requires_a_proven_environment_to_run() {
+    let source = "fn forward(value:i64, slot:&mut Option<String>)->i64 {value}
+        fn main()->i64 {
+            let mut slot = None;
+            let mut callback = |value| forward(value, &mut slot);
+            callback(42i64)
+        }";
+    let parsed = crate::compiler::rust_front::parse_rust_source(source).unwrap();
+    let module =
+        crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+    let proofs = crate::typecheck::TypeChecker::new().typed_proof_nodes(&module.decls);
+    assert_eq!(
+        proofs["main"].message(),
+        "captured closure requires a stable read-only scalar environment"
+    );
+    check_rust_execution_cases(&[
+        (true, &source.replace("callback(42i64)", "42i64")),
+        (false, source),
+        (
+            true,
+            "fn forward(value:i64, bias:i64)->i64 {value+bias}
+             fn main()->i64 {let bias=13i64;let callback=|value|forward(value,bias);callback(29i64)}",
+        ),
+    ]);
+}
+
 #[test]
 fn rust_aggregate_vector_record_argument() {
     check_rust_execution_cases(&[(
@@ -2228,22 +2277,25 @@ fn rust_aggregate_vector_refuses_invalid_writes() {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn rust_aggregate_vector_checks_length_before_field_access() {
-    for init in ["vec![]", "vec![Row{x:17}]", "Vec::with_capacity(3)"] {
+    let reads = ["vec![]", "vec![Row{x:17}]", "Vec::with_capacity(3)"].map(|init| {
+        format!("struct Row{{x:i64}} fn main()->i64 {{let v:Vec<Row>={init};v[v.len()].x+42}}")
+    });
+    let write = MIXED_TUPLE_GROWTH.replace("v[i].1 = 31", "v[2].1 = 31");
+    for source in reads.into_iter().chain([write]) {
         let path = temp_path("record-bound.rs");
         let out = temp_path("record-bound-native");
-        let source =
-            format!("struct Row{{x:i64}} fn main()->i64 {{let v:Vec<Row>={init};v[v.len()].x+42}}");
-        fs::write(&path, source).unwrap();
+        fs::write(&path, &source).unwrap();
         let report = compile_owned(&default_request(
             path.clone(),
             CompileTarget::Native,
             Some("main"),
             Some(out.clone()),
         ));
-        assert!(report.success, "{report:?}");
+        assert!(report.success, "{source}: {report:?}");
         assert_eq!(
             std::process::Command::new(&out).status().unwrap().code(),
-            Some(1)
+            Some(1),
+            "{source}"
         );
         fs::remove_file(path).unwrap();
         fs::remove_file(out).unwrap();
@@ -2531,6 +2583,25 @@ macro_rules! range_probe {
         }
     };
 }
+
+range_probe!(
+    rust_aggregate_vector_direct_result_after_growth,
+    fn rows() -> Result<Vec<(i64, i64)>, String> {
+        let mut v: Vec<(i64, i64)> = Vec::with_capacity(1);
+        let first = 19i64;
+        v.push((first, 5i64));
+        v.push((11i64, 23i64));
+        Ok(v)
+    },
+    fn read() -> Result<i64, String> {
+        let v = rows()?;
+        Ok(v[0].0 + v[1].1)
+    },
+    fn main() -> i64 {
+        let Ok(value) = read() else { return 7 };
+        value
+    }
+);
 
 range_probe!(
     rangeindex_slice_parameter,
