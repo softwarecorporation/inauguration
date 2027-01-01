@@ -4122,6 +4122,40 @@ fn rust_reference_stored_in_a_record_field_holds_a_loan() {
 }
 
 #[test]
+fn rust_manual_copy_impls_are_read_as_copies() {
+    // A manual `impl Copy` is a copy even where the proof that publishes a
+    // copy function declines the file.
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Holder<'a> { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl<'a> Copy for Holder<'a> {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
+            "use std::clone::Clone;
+             struct Point { x: i64 }
+             impl Clone for Point { fn clone(&self) -> Point { Point { x: self.x } } }
+             impl Copy for Point {}
+             fn get(p: Point) -> i64 { p.x }
+             fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        ),
+    ]);
+    // Without Copy the record still moves.
+    check_rust_refusal(
+        "struct Point { x: i64 }
+         impl Clone for Point { fn clone(&self) -> Point { Point { x: self.x } } }
+         fn get(p: Point) -> i64 { p.x }
+         fn main() -> i64 { let a = Point { x: 20 }; let b = a; get(a) + get(b) + 2 }",
+        "use of moved or uninitialized `a`",
+        false,
+    );
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (

@@ -883,10 +883,11 @@ pub(super) fn enum_copy(item: &syn::ItemEnum, file: &syn::File) -> Option<Decl> 
     })
 }
 
-/// Whether a declaration asks for the standard `Copy` derive by name and may
-/// still lack a copy function: the proof for it declines generics, qualified
-/// derive paths and files that import `Copy`, `Clone` or `derive`. Such a
-/// record must not be treated as a move, so it gets the marker instead.
+/// Whether a record asks to be Copy and may still lack a copy function. The
+/// proof declines a lifetime or type parameter, a qualified derive path and
+/// a file that imports `Copy`, `Clone` or `derive` by name. rustc still treats
+/// such a record as a copy, so it must not be read as a move and gets the
+/// marker instead.
 fn asks_for_copy(
     item: &syn::Ident,
     generics: &syn::Generics,
@@ -898,7 +899,25 @@ fn asks_for_copy(
     };
     probe.attrs = attrs.to_vec();
     probe.generics = generics.clone();
-    enum_copy(&probe, file).is_some() || may_derive(attrs, "Copy")
+    enum_copy(&probe, file).is_some() || may_derive(attrs, "Copy") || impls_copy_by_name(item, file)
+}
+
+/// Whether the file holds an `impl Copy` for the record, with any arguments.
+fn impls_copy_by_name(owner: &syn::Ident, file: &syn::File) -> bool {
+    use type_aliases::Presence;
+    file.items.iter().any(|source| {
+        if type_aliases::item_presence(source) == Presence::Inactive {
+            return false;
+        }
+        let syn::Item::Impl(implementation) = source else {
+            return false;
+        };
+        matches!(implementation.trait_.as_ref(), Some((None, path, _)) if path.segments.last().is_some_and(|s| s.ident == "Copy"))
+            && matches!(implementation.self_ty.as_ref(), syn::Type::Path(ty)
+                if ty.qself.is_none()
+                    && ty.path.leading_colon.is_none()
+                    && ty.path.segments.iter().next().is_some_and(|s| s.ident == *owner))
+    })
 }
 
 /// A struct that derives or implements Copy reads as a copy. Carry the proof
