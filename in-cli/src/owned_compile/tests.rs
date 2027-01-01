@@ -3693,6 +3693,72 @@ fn rust_as_deref_match_borrow_ends_before_the_final_move() {
 }
 
 #[test]
+fn rust_map_err_propagates_before_consuming_success() {
+    for (typ, value, body) in [
+        ("i64", "19", "plan(fail).map_err(Error::Message)?; Ok(19)"),
+        (
+            "i64",
+            "19",
+            "let result = plan(fail); let n = result.map_err(Error::Message)?; Ok(n)",
+        ),
+        (
+            "i64",
+            "19",
+            "let n: i64; n = plan(fail).map_err(Error::Message)?; Ok(n)",
+        ),
+        (
+            "(i64, i64)",
+            "(12, 7)",
+            "let (a, b) = plan(fail).map_err(Error::Message)?; Ok(a + b)",
+        ),
+        (
+            "i64",
+            "19",
+            "Ok(23 - plan(fail).map_err(Error::Message)? + 15)",
+        ),
+    ] {
+        let source = format!(
+            r#"enum Error {{ Message(String) }}
+            fn plan(fail: bool) -> Result<{typ}, String> {{
+                if fail {{ return Err("bad".to_string()); }}
+                Ok({value})
+            }}
+            fn execute(fail: bool) -> Result<i64, Error> {{ {body} }}
+            fn main() -> i64 {{
+                let a = match execute(true) {{ Ok(_) => 0, Err(_) => 23 }};
+                match execute(false) {{ Ok(n) => a + n, Err(_) => 0 }}
+            }}"#
+        );
+        check_rust_execution_cases(&[(true, &source)]);
+    }
+}
+
+#[test]
+fn rust_map_err_consumes_a_result_with_the_exact_error_type() {
+    check_rust_execution_cases(&[
+        (
+            false,
+            r#"enum Error { Message(String) }
+            fn plan() -> Result<i64, u8> { Ok(42) }
+            fn execute() -> Result<i64, Error> {
+                let result = plan(); let n = result.map_err(Error::Message)?; Ok(n)
+            }
+            fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String) }
+            fn plan() -> Result<i64, String> { Ok(42) }
+            fn execute() -> Result<i64, Error> {
+                let result = plan(); let n = result.map_err(Error::Message)?;
+                let again = result; Ok(n)
+            }
+            fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_map_err_constructor_checks_the_linked_library_before_catching() {
     if !super::jit::host_supports_jit() {
         return;

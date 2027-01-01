@@ -398,13 +398,15 @@ fn lower_file_items_at(
                 && let Expr::Ident(marker) = callee.as_ref()
                 && matches!(
                     marker.as_str(),
-                    stored_results::CAPTURE_DISCARD_ERR | stored_results::MAP_ERR
+                    stored_results::CAPTURE_DISCARD_ERR
+                        | stored_results::MAP_ERR
+                        | stored_results::MAP_ERR_CAPTURE
                 )
                 && let [Expr::Call { callee, .. }, ..] = args.as_slice()
                 && let Expr::Ident(target) = callee.as_ref()
             {
                 captured.insert(target.clone());
-                if marker == stored_results::MAP_ERR
+                if marker != stored_results::CAPTURE_DISCARD_ERR
                     && (access.contains_function(target)
                         || stored_results::public_static(file, target))
                 {
@@ -4887,17 +4889,17 @@ fn lower_block_inner_with_types_go(
                             continue;
                         }
                         let name = format!("#tuple-let-{}", out.len());
-                        let value = if let syn::Expr::Try(value) = init.expr.as_ref() {
-                            lower_expr_with_types(&value.expr, local_types)
+                        let (value, propagate) = if let syn::Expr::Try(value) = init.expr.as_ref() {
+                            lower_try_operand(value, local_types, out.last_mut())
                         } else {
-                            lower_expr_with_types(&init.expr, local_types)
+                            (lower_expr_with_types(&init.expr, local_types), false)
                         };
                         out.push(Stmt::Let(
                             name.clone(),
                             local_decl_type(&local.pat, local_types),
                             value,
                         ));
-                        if matches!(init.expr.as_ref(), syn::Expr::Try(_)) {
+                        if propagate {
                             out.push(Stmt::Propagate);
                         }
                         // A new binding must not inherit an earlier receiver type hint.
@@ -4952,10 +4954,8 @@ fn lower_block_inner_with_types_go(
                     }
                     if let syn::Expr::Try(try_expr) = init.expr.as_ref() {
                         let typ = local_decl_type(&local.pat, local_types);
-                        let mapped = stored_results::mapped_try(&try_expr.expr, local_types);
-                        let propagate = mapped.is_none();
-                        let value = mapped
-                            .unwrap_or_else(|| lower_fallible_expr(&try_expr.expr, local_types));
+                        let (value, propagate) =
+                            lower_try_operand(try_expr, local_types, out.last_mut());
                         local_types
                             .insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
                         out.push(Stmt::Let(name, typ, value));
@@ -5472,8 +5472,11 @@ fn lower_expr_stmt(
         syn::Expr::Break(_) => out.push(Stmt::Break),
         syn::Expr::Continue(_) => out.push(Stmt::Continue),
         syn::Expr::Try(try_expr) => {
-            out.push(Stmt::Expr(lower_fallible_expr(&try_expr.expr, local_types)));
-            out.push(Stmt::Propagate);
+            let (value, propagate) = lower_try_operand(try_expr, local_types, out.last_mut());
+            out.push(Stmt::Expr(value));
+            if propagate {
+                out.push(Stmt::Propagate);
+            }
         }
         syn::Expr::If(eif) => lower_if_with_types(eif, false, out, local_types),
         syn::Expr::ForLoop(f) => {
@@ -5748,6 +5751,18 @@ fn lower_expr_with_types(expr: &syn::Expr, local_types: &mut HashMap<String, Str
 
 fn lower_fallible_expr(expr: &syn::Expr, local_types: &mut HashMap<String, String>) -> Expr {
     lower_expr_in_position(expr, local_types, ExprPosition::Fallible)
+}
+
+// A checked map_err already throws the converted error in its catch arm.
+fn lower_try_operand(
+    value: &syn::ExprTry,
+    locals: &mut HashMap<String, String>,
+    previous: Option<&mut Stmt>,
+) -> (Expr, bool) {
+    match stored_results::mapped_try(&value.expr, locals, previous) {
+        Some(mapped) => (mapped, false),
+        None => (lower_fallible_expr(&value.expr, locals), true),
+    }
 }
 
 fn lower_expr_in_position(
@@ -6678,18 +6693,15 @@ fn lower_expr_with_types_inner(
             }
         }
         syn::Expr::Try(t) => {
+            let (operand, propagate) = lower_try_operand(t, local_types, None);
+            if !propagate {
+                return operand;
+            }
             // A nested `?` must propagate before its enclosing expression can
             // consume the success payload, just like a statement-level `?`.
             let value = "#rust-result-value".to_string();
             Expr::Block {
-                body: vec![
-                    Stmt::Let(
-                        value.clone(),
-                        None,
-                        lower_fallible_expr(&t.expr, local_types),
-                    ),
-                    Stmt::Propagate,
-                ],
+                body: vec![Stmt::Let(value.clone(), None, operand), Stmt::Propagate],
                 result: Some(Box::new(Expr::Ident(value))),
             }
         }

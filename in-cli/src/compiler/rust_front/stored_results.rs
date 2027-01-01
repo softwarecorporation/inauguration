@@ -4,6 +4,7 @@ use super::*;
 pub(super) const CAPTURE: &str = "#rust-capture-result:";
 pub(super) const CAPTURE_DISCARD_ERR: &str = "#rust-capture-result-discard-err";
 pub(super) const MAP_ERR: &str = "#rust-map-err-constructor";
+pub(super) const MAP_ERR_CAPTURE: &str = "#rust-map-err-capture";
 const CHECKED_MAP_ERR: &str = "#rust-checked-map-err";
 const OK: &str = "#rust-stored-ok";
 const ERR: &str = "#rust-stored-err";
@@ -92,8 +93,12 @@ pub(super) fn materialize(value: &mut Expr, typ: &Typ) {
     }
 }
 
-// Only the immediately propagated form has no first-class Result to store.
-pub(super) fn mapped_try(source: &syn::Expr, locals: &mut HashMap<String, String>) -> Option<Expr> {
+// Direct calls can use the error slot. A prior binding must retain both arms.
+pub(super) fn mapped_try(
+    source: &syn::Expr,
+    locals: &mut HashMap<String, String>,
+    previous: Option<&mut Stmt>,
+) -> Option<Expr> {
     let syn::Expr::MethodCall(method) = unparenthesized(source) else {
         return None;
     };
@@ -103,25 +108,13 @@ pub(super) fn mapped_try(source: &syn::Expr, locals: &mut HashMap<String, String
     let syn::Expr::Path(mapper) = method.args.first()? else {
         return None;
     };
-    let syn::Expr::Call(call) = unparenthesized(&method.receiver) else {
-        return None;
-    };
-    let syn::Expr::Path(function) = call.func.as_ref() else {
-        return None;
-    };
     if mapper.qself.is_some()
         || mapper.path.segments.len() < 2
-        || function.qself.is_some()
-        || function
+        || mapper
             .path
             .segments
             .iter()
-            .chain(&mapper.path.segments)
             .any(|part| !matches!(part.arguments, syn::PathArguments::None))
-        || function
-            .path
-            .get_ident()
-            .is_some_and(|id| locals.contains_key(&format!("{LENGTH_LOCAL}{id}")))
     {
         return None;
     }
@@ -148,11 +141,72 @@ pub(super) fn mapped_try(source: &syn::Expr, locals: &mut HashMap<String, String
             return None;
         }
     }
+    let constructor = format!("{owner}::{}", variant.ident);
+    if let syn::Expr::Path(path) = unparenthesized(&method.receiver) {
+        // Preserve the original call site and move the entire Result into
+        // map_err, even when the success payload itself is Copy.
+        let Stmt::Let(binding, None, value) = previous? else {
+            return None;
+        };
+        let Expr::Call { callee, .. } = value else {
+            return None;
+        };
+        let Expr::Ident(target) = callee.as_ref() else {
+            return None;
+        };
+        if path.qself.is_some()
+            || !path.path.is_ident(binding.as_str())
+            || locals.contains_key(&format!("{LENGTH_LOCAL}{target}"))
+        {
+            return None;
+        }
+        *value = Expr::Call {
+            callee: Box::new(Expr::Ident(MAP_ERR_CAPTURE.into())),
+            args: vec![
+                std::mem::replace(value, Expr::UnitLit),
+                Expr::Ident(constructor.clone()),
+            ],
+        };
+        let field = |name: &str| Expr::Field {
+            base: Box::new(Expr::Ident(MATCHED.into())),
+            name: name.into(),
+        };
+        return Some(Expr::Block {
+            body: vec![
+                Stmt::Let(MATCHED.into(), None, Expr::Ident(binding.clone())),
+                Stmt::If {
+                    cond: field("_0"),
+                    then_body: vec![],
+                    else_body: mapped_throw(&owner, &constructor, field("_2")),
+                },
+            ],
+            result: Some(Box::new(field("_1"))),
+        });
+    }
+    let syn::Expr::Call(call) = unparenthesized(&method.receiver) else {
+        return None;
+    };
+    let syn::Expr::Path(function) = call.func.as_ref() else {
+        return None;
+    };
+    if function.qself.is_some()
+        || function
+            .path
+            .segments
+            .iter()
+            .any(|part| !matches!(part.arguments, syn::PathArguments::None))
+        || function
+            .path
+            .get_ident()
+            .is_some_and(|id| locals.contains_key(&format!("{LENGTH_LOCAL}{id}")))
+    {
+        return None;
+    }
     Some(Expr::Call {
         callee: Box::new(Expr::Ident(MAP_ERR.into())),
         args: vec![
             lower_fallible_expr(&method.receiver, locals),
-            Expr::Ident(format!("{owner}::{}", variant.ident)),
+            Expr::Ident(constructor),
         ],
     })
 }
@@ -284,7 +338,10 @@ pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
             && let Some((ok, error)) = source_result(&signature.result)
             && source_owned_string(&error)
             && (scalar_payload(&ok)
-                || matches!(&ok, Typ::Named(n) if crate::core_ir::source_types::nominal_identity(n).is_some()))
+                || matches!(&ok, Typ::Named(n) if crate::core_ir::source_types::nominal_identity(n).is_some()
+                    || crate::core_ir::tuples::fields(n).is_some_and(|fields| matches!(fields.as_slice(),
+                        [(_, Typ::Named(tag)), items @ ..] if tag == "#rust-source-signature:tuple"
+                            && !items.is_empty() && items.iter().all(|(_, typ)| scalar_payload(typ))))))
             && collections::storage(&ok).as_ref() == Some(ret)
         {
             let inputs = params
@@ -292,13 +349,16 @@ pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
                 .zip(&signature.parameters)
                 .map(|((_, typ), source)| collections::storage(source).filter(|t| t == typ))
                 .collect::<Vec<_>>();
-            proofs.insert(name.clone(), (ret.clone(), inputs));
+            proofs.insert(
+                name.clone(),
+                (ret.clone(), inputs, collections::storage(&signature.result)),
+            );
         }
     }
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(marker) = callee.as_mut()
-            && marker == MAP_ERR
+            && matches!(marker.as_str(), MAP_ERR | MAP_ERR_CAPTURE)
         {
             if let [
                 call @ Expr::Call {
@@ -310,10 +370,15 @@ pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
                 && let Expr::Ident(target) = callee.as_ref()
                 && !duplicates.contains(target)
                 && !duplicates.contains(constructor)
-                && let Some((success, destinations)) = proofs.get(target)
+                && let Some((success, destinations, stored)) = proofs.get(target)
                 && inputs.len() == destinations.len()
-                && let Some(mapped) =
+                && let Some(mapped) = (if marker == MAP_ERR_CAPTURE {
+                    stored
+                        .as_ref()
+                        .and_then(|typ| capture(call.clone(), typ, destinations))
+                } else {
                     mapped_call(call.clone(), constructor, success.clone(), destinations)
+                })
             {
                 if names.contains(constructor) {
                     *expr = mapped;
@@ -333,6 +398,21 @@ pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
     });
 }
 
+fn mapped_throw(owner: &str, constructor: &str, error: Expr) -> Vec<Stmt> {
+    let mapped = "#rust-mapped-error";
+    vec![
+        Stmt::Let(
+            mapped.into(),
+            Some(Typ::Named(owner.into())),
+            Expr::Call {
+                callee: Box::new(Expr::Ident(constructor.into())),
+                args: vec![error],
+            },
+        ),
+        Stmt::Throw(Expr::Ident(mapped.into())),
+    ]
+}
+
 fn mapped_call(
     mut call: Expr,
     constructor: &str,
@@ -343,23 +423,12 @@ fn mapped_call(
     let mut body = stage_result_arguments(&mut call, destinations);
     let value = "#rust-mapped-success";
     let caught = "rust-caught-error";
-    let mapped = "#rust-mapped-error";
     body.push(Stmt::Declare(value.into(), success));
     body.push(Stmt::Try {
         body: vec![Stmt::Assign(value.into(), call)],
         catches: vec![CatchArm {
             pattern: caught.into(),
-            body: vec![
-                Stmt::Let(
-                    mapped.into(),
-                    Some(Typ::Named(owner.into())),
-                    Expr::Call {
-                        callee: Box::new(Expr::Ident(constructor.into())),
-                        args: vec![Expr::Ident(caught.into())],
-                    },
-                ),
-                Stmt::Throw(Expr::Ident(mapped.into())),
-            ],
+            body: mapped_throw(owner, constructor, Expr::Ident(caught.into())),
         }],
     });
     Some(Expr::Block {
