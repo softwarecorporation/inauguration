@@ -963,20 +963,6 @@ fn past_string(source: &str, at: usize) -> usize {
     bytes.len()
 }
 
-/// The place after a literal of a raw string whose hashes or opening quote
-/// start at `at`.
-fn past_raw_string(source: &str, at: usize) -> usize {
-    let hashes = source[at..]
-        .bytes()
-        .take_while(|byte| *byte == b'#')
-        .count();
-    let start = at + hashes + 1;
-    let close = format!("\"{}", "#".repeat(hashes));
-    source[start..]
-        .find(&close)
-        .map_or(source.len(), |to| start + to + close.len())
-}
-
 /// The place after the character that follows an apostrophe at `at`: a
 /// literal of a character, or the name of a lifetime. An apostrophe that
 /// nothing follows ends the text.
