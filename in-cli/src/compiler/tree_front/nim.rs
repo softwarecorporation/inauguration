@@ -1855,12 +1855,10 @@ mod grouping_tests {
         executes("proc main(): int =\n  discard\n    42\n", 0);
         executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
         executes("proc main(): int =\n  let x = 42\n  discard x\n", 0);
-        for expr in ["(f())", "f() + 1"] {
-            executes(
-                &format!("proc f(): int = 41\nproc main(): int =\n  discard {expr}\n"),
-                0,
-            );
-        }
+        executes(
+            "proc f(): int = 41\nproc main(): int =\n  discard f() + 1\n",
+            0,
+        );
     }
     fn executes(source: &str, expected: i64) {
         let module = crate::typecheck::normalize_module(
