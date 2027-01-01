@@ -5886,6 +5886,35 @@ fn rust_pathbuf_static_results_do_not_borrow_the_argument() {
 }
 
 #[test]
+fn rust_pathbuf_derived_places_retain_owner_loans() {
+    for binding in [
+        "let a=[Holder{path:&p},Holder{path:&q}]; let r=&**a[0].path;",
+        "let b=Box::new(Holder{path:&p}); let r=&**b.path;",
+        "let t=(Holder{path:&p},1i64); let h=&t.0; let r=&**h.path;",
+        "let t=(Some(Holder{path:&p}),1i64); let Some(h)=t.0 else{return 0;}; let r=&**h.path;",
+        "let opt=Some((Holder{path:&p},1i64)); let Some((h,n))=opt else{return 0;}; let r=&**h.path;",
+        "let h=Holder{path:&p}; let r=&**get(&h);",
+    ] {
+        for write in ["let moved=p;", "p=PathBuf::from(\"new\");"] {
+            check_rust_refusal(
+                &format!(
+                    r#"use std::path::PathBuf;
+                    struct Holder<'a> {{ path: &'a PathBuf }}
+                    fn get<'a,'b>(h:&'b Holder<'a>)->&'b PathBuf {{ h.path }}
+                    fn main()->i64 {{
+                        let mut p=PathBuf::from("dir"); let q=PathBuf::from("other");
+                        {binding} {write}
+                        if format!("{{}}",r.display())=="dir" {{42}} else {{0}}
+                    }}"#
+                ),
+                "use of moved or uninitialized `r`",
+                false,
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_pathbuf_projections_keep_only_the_selected_loan() {
     for binding in [
         "let t=(&p,1i64); let r=t.0;",
