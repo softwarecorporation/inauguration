@@ -844,14 +844,14 @@ pub fn lower_module_with_jobs(
             // AAPCS64 assigns consecutive SIMD registers to the members of
             // an HFA. Only the pre-carrier signature distinguishes f32 from f64.
             let imported = func.body.is_empty();
-            let record = |ty: &Typ| match ty {
+            let record = |ty: &Typ, receiver: bool| match ty {
                 _ if crate::core_ir::rust_references::aggregate_referent(ty).is_some() => None,
                 Typ::Named(record) => {
                     structs
                         .get_key_value(base_struct_name(record))
                         .filter(|(_, fields)| {
                             imported
-                                || fields.len() > 2
+                                || (!receiver && fields.len() > 2)
                                 || fields.iter().any(|(_, t)| {
                                     matches!(t.canonical(), Typ::Float | Typ::Named(_))
                                 })
@@ -859,7 +859,7 @@ pub fn lower_module_with_jobs(
                 }
                 _ => None,
             };
-            if record(&func.ret).is_some() {
+            if record(&func.ret, false).is_some() {
                 return Err(format!(
                     "native-lower: AArch64 unsupported record return for `{name}`"
                 ));
@@ -867,11 +867,11 @@ pub fn lower_module_with_jobs(
             let mut extra_members = 0;
             let mut indirect_members = 0;
             for (i, (param, ty)) in func.params.iter().enumerate() {
-                let Some((key, fields)) = record(ty) else {
+                let receiver = param == "self";
+                let Some((key, fields)) = record(ty, receiver) else {
                     continue;
                 };
-                let by_value =
-                    !imported && param != "self" && matches!(ty, Typ::Named(n) if n == key);
+                let by_value = !imported && !receiver && matches!(ty, Typ::Named(n) if n == key);
                 // Each Int occupies one eight-byte word. Beyond two words the
                 // caller passes a pointer, including on calls within this object.
                 if by_value && fields.len() > 2 && fields.iter().all(|(_, t)| *t == Typ::Int) {

@@ -1910,20 +1910,22 @@ fn score(first: Int, v: Triple, p: Pair, last: Int) -> Int {
     return first + v.x - 2 * v.y + 3 * v.z + p.a - p.b - last;
 }
 fn forward(v: Triple, p: Pair) -> Int { return score(9, v, p, 2); }
+fn read_z(self: Triple, delta: Int) -> Int { return self.z + delta; }
 "#,
         r#"#include <stdio.h>
 typedef struct { long x, y, z; } Triple;
 typedef struct { long a, b; } Pair;
 extern long score(long, Triple, Pair, long);
 extern long forward(Triple, Pair);
+extern long read_z(const Triple *, long);
 int main(void) {
     Triple v = {37, 11, 5};
     Pair p = {9, 4};
-    printf("%ld %ld", score(8, v, p, 2), forward(v, p));
+    printf("%ld %ld %ld", score(8, v, p, 2), forward(v, p), read_z(&v, 8));
     return 0;
 }"#,
     );
-    assert_eq!(output, "41 42");
+    assert_eq!(output, "41 42 13");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1962,11 +1964,36 @@ int main(void) {
 }
 
 #[test]
+fn arm64_static_library_accepts_a_wide_integer_receiver() {
+    let module = crate::in_lang_parse::parse_in_library_source(
+        "struct Triple { Int x; Int y; Int z }
+         fn read_z(self: Triple, delta: Int) -> Int { return self.z + delta; }",
+    )
+    .unwrap();
+    let lowered = lower_native_module_for_target(
+        &module,
+        "read_z",
+        NativeLinkage::StaticLib,
+        "aarch64-unknown-linux-gnu",
+    )
+    .expect("a named receiver takes one pointer");
+    assert!(lowered.function_offsets.contains_key("read_z"));
+}
+
+#[test]
 fn arm64_static_records_require_known_layouts_and_enough_registers() {
     for (source, message) in [
         (
             "struct P { Int x; Int y; Int z } fn take(p: P) -> P { return p; }",
             "unsupported record return",
+        ),
+        (
+            "struct P { Int x; Int y; Int z } extern c fn other(self: P) -> Int; fn take(p: P) -> Int { return other(p); }",
+            "unsupported record parameter `self`",
+        ),
+        (
+            "struct P { f32 x; f32 y } fn take(self: P) -> Int { return 1; }",
+            "unsupported record parameter `self`",
         ),
         (
             "struct P { f32 x; Int y } fn take(p: P) -> Int { return 1; }",
