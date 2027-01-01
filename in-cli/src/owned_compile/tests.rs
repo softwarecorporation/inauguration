@@ -21457,6 +21457,542 @@ fn sci_package_calls_keep_the_calls_of_their_loader() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// Compiles `program`, which links the crates `crates`, each with a name and
+/// the source of its library, to an SCI image. Returns `None` where rustc has
+/// no standard library for the freestanding target.
+fn compile_guest(
+    name: &str,
+    crates: &[(&str, &str)],
+    program: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    if !freestanding_target_is_installed() {
+        return Ok(None);
+    }
+    let folder = temp_path(name);
+    let _ = fs::remove_dir_all(&folder);
+    let mut manifest = String::from("name: guest\nversion: 0.1.0\ndependencies:\n");
+    for (crate_name, source) in crates {
+        fs::create_dir_all(folder.join(format!("{crate_name}/src"))).unwrap();
+        fs::write(
+            folder.join(format!("{crate_name}/Cargo.toml")),
+            format!(
+                "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(folder.join(format!("{crate_name}/src/lib.rs")), source).unwrap();
+        manifest.push_str(&format!(
+            "  {crate_name}:\n    kind: rust\n    version: 0.1.0\n    source: path:./{crate_name}\n"
+        ));
+    }
+    fs::write(folder.join("inauguration.package"), manifest).unwrap();
+    let source = folder.join("library.in");
+    fs::write(&source, program).unwrap();
+    let mut request = default_request(source, CompileTarget::Native, Some("lib-entry"), None);
+    request.emit = Some(OwnedEmit::Sci { base: 0x100fc0 });
+    request.target_triple = Some("x86_64-unknown-none".to_string());
+    let out = folder.join("library.sci");
+    request.out = Some(out.clone());
+    let report = compile_owned(&request);
+    let image = fs::read(&out).ok();
+    let _ = fs::remove_dir_all(&folder);
+    if !report.success {
+        return Err(report.error.or(report.reason).unwrap_or_default());
+    }
+    // A compile that reports success wrote the image. A test that reads it
+    // must not pass because the file is missing.
+    let image =
+        image.ok_or_else(|| "the compile reported success and wrote no image".to_owned())?;
+    Ok(Some(image))
+}
+
+#[test]
+fn sci_package_imports_what_the_rust_code_of_a_crate_calls() {
+    // The crate calls a function that only the loader of the image supplies.
+    // The program declares it under its link name and does not call it.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-import", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The stub that the call of the crate reaches is the only import.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged-report".to_owned()]
+    );
+    let [site] = sci_sites(&image, imports, imported)[..] else {
+        panic!("one import record");
+    };
+    let site = site as usize;
+    // The stub calls the provider of the import. Its displacement is a
+    // placeholder that the loader writes, as the displacement of a call that
+    // the program makes is.
+    assert_eq!(image[64 + site], 0xE8);
+    assert_eq!(&image[65 + site..69 + site], [0; 4]);
+}
+
+#[test]
+fn sci_package_binds_what_the_rust_code_finds_in_another_crate() {
+    // A crate calls a function that another crate of the build defines. The
+    // linker binds the call to that crate, and the image imports nothing.
+    let base = "#![no_std]\n#[no_mangle]\npub extern \"C\" fn base(x: i64) -> i64 { x + 41 }\n";
+    let guest = "#![no_std]\nextern \"C\" {\n    fn base(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { base(x) }\n}\n";
+    let program =
+        "extern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest(
+        "sci-guest-bound",
+        &[("base", base), ("guest", guest)],
+        program,
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(sci_names(&image, imports, imported), Vec::<String>::new());
+}
+
+#[test]
+fn sci_package_refuses_a_rust_call_to_a_name_the_program_does_not_declare() {
+    // Nothing in the build defines the function that the crate calls, and the
+    // program does not declare it, so no signature of it can be checked.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program =
+        "extern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let error = compile_guest("sci-guest-undeclared", &[("guest", guest)], program)
+        .expect_err("a call of a crate to a name that nothing defines needs a declaration");
+    assert!(
+        error.contains("calls `tagged-report`, which no library of the build defines"),
+        "{error}"
+    );
+}
+
+#[test]
+fn sci_package_refuses_a_rust_call_to_a_declaration_of_other_types() {
+    // The program declares the function with a parameter that an import
+    // cannot pass.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Float) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let error = compile_guest("sci-guest-float", &[("guest", guest)], program)
+        .expect_err("an import must state parameters and a result that can be checked");
+    assert!(
+        error.contains(
+            "binding `tagged-report` is called from Rust code and must take Int parameters"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn sci_package_binds_a_call_to_the_default_version_of_a_symbol() {
+    // A crate defines a symbol under a version that is the default one. The
+    // linker binds a call to the name without the version to it.
+    let guest = r#"#![no_std]
+core::arch::global_asm!(
+    ".globl versioned_hook",
+    ".symver versioned_hook, hook@@V1",
+    "versioned_hook:",
+    "mov eax, edi",
+    "add eax, 41",
+    "ret",
+);
+"#;
+    let program =
+        "extern c fn hook(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return hook(x); }\n";
+    let Some(image) = compile_guest("sci-guest-versioned", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The archive defines the function. The image imports nothing.
+    assert_eq!(sci_names(&image, imports, imported), Vec::<String>::new());
+}
+
+#[test]
+fn sci_package_imports_a_rust_call_under_a_mangled_link_name() {
+    // A link name that has a demangled form is still the name of its
+    // relocation, and that is the name of the import. The program declares
+    // the link name.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"_Z11tagged_hookl\"]\n    fn tagged_hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_hook(x) }\n}\n";
+    let program = "extern c fn _Z11tagged_hookl(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-mangled", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["_Z11tagged_hookl".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
+    // A folder of the package carries the wording of the report of the linker
+    // in its name. Only the symbol of a diagnostic names an import.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest(
+        "sci-guest-path/undefined reference to `bogus`",
+        &[("guest", guest)],
+        program,
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged-report".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_imports_a_rust_call_declared_twice_with_other_counts() {
+    // A crate may declare one name under two configurations with different
+    // counts, as wasip2 declares `now`. The program declares the count of the
+    // declaration that holds, and the import stands although the other
+    // declaration counts other arguments.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[cfg(all())]\n    #[link_name = \"twice-declared\"]\n    fn once(x: i64) -> i64;\n    #[cfg(any())]\n    #[link_name = \"twice-declared\"]\n    fn twice(x: i64, y: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { once(x) }\n}\n";
+    let program = "extern c fn twice-declared(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) =
+        compile_guest("sci-guest-declared-twice", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["twice-declared".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_compares_an_import_declared_under_its_own_name() {
+    // The declaration of the crate has no link name, so the function is
+    // linked under its own name. The program may declare that name when the
+    // declaration lies in a module of the crate, and it must count the
+    // arguments of the declaration.
+    let guest = "#![no_std]\nmod hooks {\n    extern \"C\" {\n        pub fn plain_hook(a: i64, b: i64) -> i64;\n    }\n    pub fn call(a: i64, b: i64) -> i64 {\n        unsafe { plain_hook(a, b) }\n    }\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    hooks::call(x, 1)\n}\n";
+    let program = |parameters: &str| {
+        format!(
+            "extern c fn plain_hook({parameters}) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int {{ return report(x); }}\n"
+        )
+    };
+    let error = compile_guest(
+        "sci-guest-own-name",
+        &[("guest", guest)],
+        &program("a: Int"),
+    )
+    .expect_err("the program declares one argument for a function of two");
+    assert!(
+        error.contains("calls `plain_hook` with 2 arguments and the program declares 1"),
+        "{error}"
+    );
+    let Some(image) = compile_guest(
+        "sci-guest-own-name-agreed",
+        &[("guest", guest)],
+        &program("a: Int, b: Int"),
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["plain_hook".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_compares_an_import_with_a_link_name_under_cfg_attr() {
+    // libc gives most of its link names through `cfg_attr`. The name is read
+    // there, and a program that counts other arguments for it is refused.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[cfg_attr(all(), link_name = \"conditional-hook\")]\n    fn hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { hook(x) }\n}\n";
+    let program = |parameters: &str| {
+        format!(
+            "extern c fn conditional-hook({parameters}) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int {{ return report(x); }}\n"
+        )
+    };
+    let error = compile_guest(
+        "sci-guest-cfg-attr",
+        &[("guest", guest)],
+        &program("a: Int, b: Int"),
+    )
+    .expect_err("the program declares two arguments for a function of one");
+    assert!(
+        error.contains("calls `conditional-hook` with 1 argument and the program declares 2"),
+        "{error}"
+    );
+    let Some(image) = compile_guest(
+        "sci-guest-cfg-attr-agreed",
+        &[("guest", guest)],
+        &program("a: Int"),
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["conditional-hook".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_refuses_an_import_whose_declaration_counts_other_arguments() {
+    // The crate declares eight arguments. A stub moves the arguments that
+    // lie on the stack as the declaration of the program counts them: a
+    // program that declares seven would give the provider a register that the
+    // stub saves in the place of the eighth argument.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"wide-hook\"]\n    fn wide_hook(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { wide_hook(1, 2, 3, 4, 5, 6, 7, x) }\n}\n";
+    let program = |parameters: &str| {
+        format!(
+            "extern c fn wide-hook({parameters}) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int {{ return report(x); }}\n"
+        )
+    };
+    let list = |count: usize| {
+        (0..count)
+            .map(|index| format!("{}: Int", (b'a' + index as u8) as char))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for declared in [7, 9] {
+        let error = compile_guest(
+            "sci-guest-other-count",
+            &[("guest", guest)],
+            &program(&list(declared)),
+        )
+        .expect_err(
+            "the stub of an import cannot move arguments that the program does not declare",
+        );
+        assert!(
+            error.contains(&format!(
+                "calls `wide-hook` with 8 arguments and the program declares {declared}"
+            )),
+            "{error}"
+        );
+    }
+    // Declarations that agree give the import its stub.
+    let Some(image) =
+        compile_guest("sci-guest-eight", &[("guest", guest)], &program(&list(8))).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["wide-hook".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_imports_a_rust_jump_in_the_place_of_a_call() {
+    // A compiler that builds without position independent code ends a
+    // function that calls another one with a direct jump to it, of the
+    // opcode 0xE9. The Rust compiler of a host jumps through its table of
+    // addresses instead, so the guest is written in assembly and the
+    // assembler of the toolchain writes the instruction.
+    let guest = "#![no_std]\ncore::arch::global_asm!(\n    \".globl report\",\n    \"report:\",\n    \"    jmp tagged_hook\",\n);\n";
+    let program = "extern c fn tagged_hook(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-direct-jump", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The jump of the crate reaches the stub of the import, which returns
+    // to the caller of the function that jumped.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged_hook".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_imports_a_rust_call_under_a_link_name_longer_than_readelf_prints() {
+    // A listing of readelf that is not wide cuts a name of more than
+    // twenty-two characters to its first seventeen and `[...]`, and the
+    // import was looked up under that cut name.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"a_long_import_name_over_22_chars\"]\n    fn loader_hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { loader_hook(x) }\n}\n";
+    let program = "extern c fn a_long_import_name_over_22_chars(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-long-name", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The import has the whole link name.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["a_long_import_name_over_22_chars".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_imports_a_rust_call_through_a_low_register() {
+    // A compiler may load the address of a function into rax and then call
+    // it, or jump to it in the place of a call, with an instruction of two
+    // bytes. The Rust compiler of a host calls through its table of
+    // addresses, so the guest is written in assembly and the assembler of the
+    // toolchain writes the instruction. The call ends with a return, and the
+    // jump ends the function.
+    for (through, ends) in [("call rax", "\n    \"    ret\","), ("jmp rax", "")] {
+        let guest = format!(
+            "#![no_std]\ncore::arch::global_asm!(\n    \".globl report\",\n    \"report:\",\n    \"    mov rax, [rip + tagged_hook@GOTPCREL]\",\n    \"    {through}\",{ends}\n);\n"
+        );
+        let program = "extern c fn tagged_hook(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+        let Some(image) = compile_guest(
+            "sci-guest-low-register",
+            &[("guest", guest.as_str())],
+            program,
+        )
+        .unwrap() else {
+            return;
+        };
+        let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+        assert_eq!(
+            sci_names(&image, exports, exported),
+            ["lib-entry".to_owned()]
+        );
+        // The call or the jump of the crate reaches the stub of the import.
+        assert_eq!(
+            sci_names(&image, imports, imported),
+            ["tagged_hook".to_owned()],
+            "{through}"
+        );
+    }
+}
+
+#[test]
+fn the_stub_of_an_import_with_stack_arguments_keeps_a_frame() {
+    // Seven integer arguments place the seventh on the stack. A stub that
+    // returns through a call must keep a frame to move that argument to
+    // where the provider reads it.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"wide-hook\"]\n    fn wide_hook(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { wide_hook(1, 2, 3, 4, 5, 6, x) }\n}\n";
+    let program = "extern c fn wide-hook(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-wide", &[("guest", guest)], program).unwrap() else {
+        return;
+    };
+    let [_, _, _, _, _, _, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["wide-hook".to_owned()]
+    );
+    let [site] = sci_sites(&image, imports, imported)[..] else {
+        panic!("one import record");
+    };
+    let site = site as usize;
+    assert_eq!(image[64 + site], 0xE8);
+    // It copies the stack arguments to the stack pointer that the call
+    // leaves, where the provider reads them: `lea r10, [rsp]`.
+    let before = &image[64 + site - 64..64 + site];
+    assert!(
+        before
+            .windows(4)
+            .any(|bytes| bytes == [0x4C, 0x8D, 0x14, 0x24]),
+        "{before:02x?}"
+    );
+    // The address that is read and the value that is copied are two
+    // registers: `mov rbx, [rax]` and `mov [r10], rbx`. The register rbx is
+    // saved before the call and restored after it.
+    assert!(
+        before
+            .windows(6)
+            .any(|bytes| bytes == [0x48, 0x8B, 0x18, 0x49, 0x89, 0x1A]),
+        "{before:02x?}"
+    );
+    assert!(
+        before
+            .windows(4)
+            .any(|bytes| bytes == [0x48, 0x89, 0x5D, 0xF8]),
+        "{before:02x?}"
+    );
+    // After the call it restores that register, then its frame, and returns.
+    assert_eq!(
+        &image[69 + site..78 + site],
+        [0x48, 0x8B, 0x5D, 0xF8, 0x48, 0x89, 0xEC, 0x5D, 0xC3]
+    );
+}
+
+#[test]
+fn sci_package_ignores_a_dead_reference_to_a_name_the_program_does_not_declare() {
+    // A function of the crate that nothing calls reads a name that the
+    // program does not declare. The linker discards its section, and the
+    // image keeps no reference to the name.
+    let guest = "#![no_std]\nextern \"C\" {\n    fn lost_hook(x: i64) -> i64;\n    #[link_name = \"tagged-report\"]\n    fn tagged_report(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn unused() -> i64 {\n    unsafe { lost_hook(1) }\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { tagged_report(x) }\n}\n";
+    let program = "extern c fn tagged-report(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-dead", &[("guest", guest)], program).unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["tagged-report".to_owned()]
+    );
+}
+
+#[test]
+fn sci_package_refuses_a_rust_reference_to_data_declared_as_a_function() {
+    // A function of the crate reads a cell of data, and the program declares
+    // that name as a function. A stub would answer as code where data is read.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"host-value\"]\n    static host_value: i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { x + host_value }\n}\n";
+    let program = "extern c fn host-value() -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let error = compile_guest("sci-guest-data", &[("guest", guest)], program)
+        .expect_err("a cell of data is no function to import");
+    assert!(
+        error.contains("refers to `host-value` with a relocation that is no call"),
+        "{error}"
+    );
+}
+
 /// The eight fields of eight bytes at the start of an SCI v2 image: its magic,
 /// its version, its entry, its size, the number of its exports, the place of
 /// its table of exports, the number of its imports and the place of its table

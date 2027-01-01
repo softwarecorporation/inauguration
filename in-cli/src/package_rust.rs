@@ -1645,7 +1645,7 @@ mod tests {
 
     #[test]
     fn the_symbol_table_names_what_an_archive_defines() {
-        let listed = "rust_add T 0 5\nshared W 0 5\nshared T 0 10\nin_bytes_adder_sum T 0 5\nvector T 0 2f\nundefined U 0 5\n";
+        let listed = "libadder.a[adder.o]: rust_add T 0 5\nlibadder.a[first.o]: shared W 0 5\nlibadder.a[first.o]: shared T 0 10\nlibadder.a[adder.o]: in_bytes_adder_sum T 0 5\nlibadder.a[adder.o]: vector T 0 2f\nlibadder.a[adder.o]: undefined U 0 5\n";
         let counts = super::boot::symbols_of(listed);
         let mut names = counts.keys().cloned().collect::<Vec<_>>();
         names.sort();
@@ -1658,10 +1658,676 @@ mod tests {
                 "vector".to_owned()
             ]
         );
-        // A name that two members define counts twice.
-        assert_eq!(counts["shared"], 2);
+        // A name that one member defines twice counts once.
+        assert_eq!(counts["shared"], 1);
         assert_eq!(counts["rust_add"], 1);
         assert!(super::boot::symbols_of("").is_empty());
+    }
+
+    #[test]
+    fn a_default_version_of_a_symbol_defines_its_name_once_per_member() {
+        // GNU nm lists a symbol that a `.symver` directive gives a default
+        // version under `name@@version`. The linker binds the name without
+        // the version to it.
+        // A symbol under an alias has no size in the listing.
+        let counts = super::boot::symbols_of("liba.a[first.o]: hook@@V1 T 0 \n");
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook".to_owned()]);
+        assert_eq!(counts["hook"], 1);
+        // Two versions and the plain name in one member are one provider.
+        let counts = super::boot::symbols_of(
+            "liba.a[first.o]: hook@@V1 T 0 5\nliba.a[first.o]: hook@@V2 T 0 5\nliba.a[first.o]: hook T 0 10\nliba.a[first.o]: shared W 0 5\n",
+        );
+        assert_eq!(counts["hook"], 1);
+        // In two members they are two, and the linker would choose.
+        let counts = super::boot::symbols_of(
+            "liba.a[first.o]: hook@@V1 T 0 5\nliba.a[second.o]: hook@@V2 T 0 5\n",
+        );
+        assert_eq!(counts["hook"], 2);
+        let counts = super::boot::symbols_of(
+            "liba.a[first.o]: hook@@V1 T 0 5\nliba.a[second.o]: hook T 0 10\n",
+        );
+        assert_eq!(counts["hook"], 2);
+        // A version that is not the default defines no name without it.
+        let counts = super::boot::symbols_of("liba.a[first.o]: hook@V1 T 0 5\n");
+        let names: Vec<String> = counts.keys().cloned().collect();
+        assert_eq!(names, ["hook@V1".to_owned()]);
+    }
+
+    #[test]
+    fn the_live_references_of_a_linked_image_are_read() {
+        // The relocations that a link with `--emit-relocs` keeps. A symbol of
+        // the image has an address; one that nothing defines has none. The
+        // type of a relocation does not tell a call from a load: the
+        // instruction before it does.
+        let base = 0x101000u64;
+        let entry = |at: usize, kind: &str, value: u64, name: &str| {
+            format!(
+                "{:x}  {:x} {kind} {value:016x} {name} + 0",
+                base + at as u64,
+                5
+            )
+        };
+        let listed = [
+            entry(0x10, "R_X86_64_PLT32", 0, "provider"),
+            entry(0x20, "R_X86_64_GOTPCREL", 0, "tagged-report"),
+            entry(0x30, "R_X86_64_GOTPCREL", 0, "data_cell"),
+            entry(0x40, "R_X86_64_PLT32", base + 8, "bridge"),
+        ]
+        .join("\n");
+        let mut text = vec![0u8; 0x60];
+        // A call rel32 ends in E8. A call through the table ends in FF 15.
+        text[0x0F] = 0xE8;
+        text[0x1E] = 0xFF;
+        text[0x1F] = 0x15;
+        // A load of a cell of data ends in other bytes.
+        text[0x2E] = 0x48;
+        text[0x2F] = 0x8B;
+        // Its refusal names the eight bytes before the relocation, its
+        // displacement and the eight bytes after it. The text goes on.
+        text[0x28] = 0xAA;
+        text[0x3B] = 0xBB;
+        text[0x3C] = 0xCC;
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["provider".to_owned(), "tagged-report".to_owned()]);
+        assert_eq!(
+            calls["tagged-report"],
+            BTreeSet::from(["R_X86_64_GOTPCREL".to_owned()])
+        );
+        let names: Vec<String> = other.keys().cloned().collect();
+        assert_eq!(names, ["data_cell".to_owned()]);
+        assert!(
+            other["data_cell"]
+                .iter()
+                .all(|place| place.contains("at 0x101030"))
+        );
+        let [place] = other["data_cell"].iter().collect::<Vec<_>>()[..] else {
+            panic!("one place names the refusal");
+        };
+        let (_, bytes) = place.split_once("bytes ").expect("the refusal names bytes");
+        let bytes = bytes.split_whitespace().collect::<Vec<_>>();
+        // Eight bytes before the relocation, its four and eight after it.
+        assert_eq!(bytes.len(), 20, "{place}");
+        assert_eq!(bytes[0], "aa");
+        assert_eq!(bytes[19], "bb");
+        // A call that is the last instruction of the text.
+        let listed = entry(0x5B, "R_X86_64_GOTPCREL", 0, "last-call");
+        text[0x59] = 0xFF;
+        text[0x5A] = 0x15;
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["last-call".to_owned()]);
+        assert!(other.is_empty());
+        // A jump through the table of addresses, by which a compiler ends a
+        // function that calls another one in its place.
+        text[0x59] = 0xFF;
+        text[0x5A] = 0x25;
+        let listed = entry(0x5B, "R_X86_64_GOTPCREL", 0, "last-jump");
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["last-jump".to_owned()]);
+        assert!(other.is_empty());
+        // A jump rel32, by which a compiler that builds without position
+        // independent code ends a function that calls another one in its
+        // place. It can be the last instruction of the text.
+        text[0x5A] = 0xE9;
+        let listed = entry(0x5B, "R_X86_64_PLT32", 0, "last-jump-direct");
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["last-jump-direct".to_owned()]);
+        assert!(other.is_empty());
+        // A call through a register that the table of addresses filled:
+        // `mov r11, [rip + disp]` and then `call r11`.
+        text[0x4D] = 0x4C;
+        text[0x4E] = 0x8B;
+        text[0x4F] = 0x1D;
+        text[0x54] = 0x41;
+        text[0x55] = 0xFF;
+        text[0x56] = 0xD3;
+        let listed = entry(0x50, "R_X86_64_GOTPCREL", 0, "through-register");
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["through-register".to_owned()]);
+        assert!(other.is_empty());
+        let (calls, other) = super::boot::live_references("ld: cannot find kernel.o", &[], base);
+        assert!(calls.is_empty() && other.is_empty());
+    }
+
+    #[test]
+    fn the_live_references_know_a_call_through_any_register() {
+        // A compiler loads the address into a register and then calls or
+        // jumps through it. For a register of the low eight that instruction
+        // has two bytes, as `FF D0` for `call rax`, and for one of the high
+        // eight it has three, which begin with the prefix 0x41. Either can be
+        // the last instruction of the text.
+        let base = 0x101000u64;
+        // A text of sixteen bytes, the load of a register, its displacement
+        // and what follows it.
+        let read = |name: &str, load: &[u8; 3], after: &[u8]| {
+            let mut text = vec![0u8; 16];
+            text.extend_from_slice(load);
+            text.extend_from_slice(&[0; 4]);
+            text.extend_from_slice(after);
+            let listed = format!(
+                "{:x}  {:x} R_X86_64_GOTPCREL {:016x} {name} + 0",
+                base + 19,
+                5,
+                0
+            );
+            super::boot::live_references(&listed, &text, base)
+        };
+        // `mov rax, [rip + disp32]`, `mov rdi, [rip + disp32]`,
+        // `mov r10, [rip + disp32]` and `mov r11, [rip + disp32]`.
+        let rax: &[u8; 3] = &[0x48, 0x8B, 0x05];
+        let r10: &[u8; 3] = &[0x4C, 0x8B, 0x15];
+        let r11: &[u8; 3] = &[0x4C, 0x8B, 0x1D];
+        // The call or the jump through the register ends the text.
+        for (name, load, after) in [
+            ("rax-call", rax, &[0xFF, 0xD0][..]),
+            ("rax-jump", rax, &[0xFF, 0xE0]),
+            ("rdi-call", &[0x48, 0x8B, 0x3D], &[0xFF, 0xD7]),
+            ("r10-call", r10, &[0x41, 0xFF, 0xD2]),
+            ("r11-jump", r11, &[0x41, 0xFF, 0xE3]),
+        ] {
+            let (calls, other) = read(name, load, after);
+            assert!(
+                calls.contains_key(name) && !other.contains_key(name),
+                "{name}"
+            );
+        }
+        // Code follows the call through the register.
+        let (calls, other) = read("rax-then-more", rax, &[0xFF, 0xD0, 0xC3, 0x90]);
+        assert!(calls.contains_key("rax-then-more") && !other.contains_key("rax-then-more"));
+        // What follows the load goes through another register, or is no call
+        // at all. The load is a reference of another kind, and it is refused
+        // with its place and the bytes around it.
+        for (name, load, after) in [
+            ("another-register", rax, &[0xFF, 0xD3][..]),
+            ("a-high-register", rax, &[0x41, 0xFF, 0xD0]),
+            ("without-the-prefix", r10, &[0xFF, 0xD2]),
+            ("through-the-table", rax, &[0xFF, 0x15, 0, 0, 0, 0]),
+            ("a-return", rax, &[0xC3]),
+            ("a-move", rax, &[0x48, 0x89, 0xC0]),
+            ("one-byte", rax, &[0xFF]),
+            ("nothing", rax, &[]),
+        ] {
+            let (calls, other) = read(name, load, after);
+            assert!(
+                !calls.contains_key(name) && other.contains_key(name),
+                "{name}"
+            );
+        }
+        // The refusal names the relocation and its place.
+        let (_, other) = read("cut", rax, &[0xC3]);
+        let place = &other["cut"];
+        assert!(
+            place
+                .iter()
+                .any(|place| place.contains("R_X86_64_GOTPCREL at 0x101013, bytes ")),
+            "{place:?}"
+        );
+    }
+
+    #[test]
+    fn the_blocks_extern_of_the_sources_of_a_crate_state_their_functions() {
+        // The toolchain states the signature of a declaration that is private
+        // to a crate in no other way than the plain text of the crate.
+        let declared = super::boot::crate_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // libc, in `src/windows/mod.rs`: a line comment lies between the
+        // attribute and the function, and one function is variadic.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "_execlpe"]
+    pub fn execlpe(path: *const c_char, arg0: *const c_char, ...) -> intptr_t;
+    #[link_name = "_execv"]
+    // DIFF(main): changed to `intptr_t` in e77f551de9
+    pub fn execv(prog: *const c_char, argv: *const *const c_char) -> intptr_t;
+}
+"#
+            ),
+            [function("_execlpe", None), function("_execv", Some(2))]
+        );
+        // apple-cf, in `src/raw/generated.rs`: the link name holds an escape,
+        // a doc comment follows the attribute and the parameters lie on
+        // several lines.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "\u{1}_dispatch_queue_create_with_target$V2"]
+    /// Apple SDK function `dispatch_queue_create_with_target`.
+    pub fn dispatch_queue_create_with_target(
+        label: *const ::core::ffi::c_char,
+        attr: dispatch_queue_attr_t,
+        qos_class: dispatch_qos_class_t,
+        relative_priority: ::core::ffi::c_int,
+    ) -> dispatch_queue_attr_t;
+}
+"#
+            ),
+            [function(
+                "\u{1}_dispatch_queue_create_with_target$V2",
+                Some(4)
+            )]
+        );
+        // A line that holds only a line comment, and comments inside the list.
+        assert_eq!(
+            declared(
+                r#"#[cfg(unix)]
+extern "C" {
+    #[link_name = "bare"]
+    //
+    fn bare(a: i64, // one, with a comma
+        b: (i64, i64), /* two, with a comma */ c: i64) -> i64;
+}
+"#
+            ),
+            [function("bare", Some(3))]
+        );
+        // A function without a link name is declared under its own name.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn r#type(a: i32, b: i32) -> i32;
+}
+"#
+            ),
+            [function("malloc", Some(1)), function("type", Some(2))]
+        );
+        // The forms of a declaration that crates use, and a static that takes
+        // no link name.
+        assert_eq!(
+            declared(
+                r#"pub unsafe extern "C" {
+    safe fn fill(dest: *mut u8, len: usize) -> i32;
+    pub(crate) fn timerfd_create(clockid: c_int, flags: c_int) -> c_int;
+    pub unsafe fn other();
+    #[link_name = "before_static"]
+    pub static S: i32;
+    #[link_name = "after"]
+    fn after(a: i64);
+}
+"#
+            ),
+            [
+                function("fill", Some(2)),
+                function("timerfd_create", Some(2)),
+                function("other", Some(0)),
+                function("after", Some(1)),
+            ]
+        );
+        // wasip2 declares one name under two configurations.
+        assert_eq!(
+            declared(
+                r#"pub fn now() -> Instant { unsafe {
+    #[cfg(target_arch = "wasm32")]
+    #[link(wasm_import_module = "wasi:clocks/monotonic-clock@0.2.12")]
+    unsafe extern "C" {
+        #[link_name = "now"]
+        fn wit_import0() -> i64;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe extern "C" fn wit_import0() -> i64 { unreachable!() }
+    #[cfg(target_arch = "wasm64")]
+    unsafe extern "C" {
+        #[link_name = "now"]
+        fn wit_import1(x: *mut u8) -> i64;
+    }
+    0
+} }
+"#
+            ),
+            [function("now", Some(0)), function("now", Some(1))]
+        );
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "generic"]
+    #[allow(dead_code)]
+    pub fn generic<T: Copy, U>(a: T, b: Vec<U>, c: HashMap<K, Vec<(u8, u8)>, S>, d: Result<fn() -> u8, Error>) -> T;
+}
+"#
+            ),
+            [function("generic", Some(4))]
+        );
+    }
+
+    #[test]
+    fn link_names_under_a_condition_and_the_operators_of_constant_generics_are_read() {
+        // The reader follows the attributes of a function wherever they give
+        // its link name.
+        let declared = super::boot::crate_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // libc gives most of its link names through `cfg_attr`. The function
+        // is then declared under that name and under its own.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(gnu_file_offset_bits64, link_name = "lseek64")]
+    pub fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
+    #[cfg_attr(target_os = "linux", link_name = "fallocate64")]
+    #[cfg(target_os = "linux")]
+    pub fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: off_t) -> c_int;
+}
+"#
+            ),
+            [
+                function("lseek64", Some(3)),
+                function("lseek", Some(3)),
+                function("fallocate64", Some(4)),
+                function("fallocate", Some(4)),
+            ]
+        );
+        // Every link name of the attributes of a function is kept.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "first"]
+    #[link_name = "second"]
+    pub fn twice_named(a: i64) -> i64;
+}
+"#
+            ),
+            [function("first", Some(1)), function("second", Some(1))]
+        );
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg(unix)]
+    #[link_name = "under-cfg"]
+    fn named(a: i64, b: i64) -> i64;
+}
+"#
+            ),
+            [function("under-cfg", Some(2)), function("named", Some(2))]
+        );
+        // The operators of an expression of constant generics end no group.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    fn shl(a: [u8; SIZE << 2], b: u32) -> u32;
+    fn shr(a: [u8; SIZE >> 2], b: u32) -> u32;
+    fn both(a: [u8; (SIZE << 2) >> 1], b: u32) -> u32;
+}
+"#
+            ),
+            [
+                function("shl", Some(2)),
+                function("shr", Some(2)),
+                function("both", Some(2)),
+            ]
+        );
+        // An attribute of the kind that follows another one after the
+        // condition gives its link name too, and the kind may nest.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(unix, doc = "d", link_name = "y")]
+    pub fn f(a: i64);
+    #[cfg_attr(unix, cfg_attr(all(), link_name = "z"))]
+    fn g(a: i64, b: i64);
+}
+"#
+            ),
+            [
+                function("y", Some(1)),
+                function("f", Some(1)),
+                function("z", Some(2)),
+                function("g", Some(2))
+            ]
+        );
+        // The nested kind may follow another attribute after the condition.
+        // A reader that took one attribute after the condition lost this
+        // form.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(a, doc = "x", cfg_attr(b, link_name = "c"))]
+    fn h(a: i64);
+}
+"#
+            ),
+            [function("c", Some(1)), function("h", Some(1))]
+        );
+        // A comma inside the condition of libc lies inside a group.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(all(target_os = "freebsd", freebsd11), link_name = "statfs@FBSD_1.0")]
+    pub fn statfs(buf: *mut statfs_t) -> c_int;
+}
+"#
+            ),
+            [
+                function("statfs@FBSD_1.0", Some(1)),
+                function("statfs", Some(1))
+            ]
+        );
+    }
+
+    #[test]
+    fn every_literal_of_a_string_in_a_block_extern_is_read() {
+        let declared = super::boot::crate_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // A parenthesis inside a string in the attribute of a parameter ends
+        // no group, and a quote is no group either.
+        assert_eq!(
+            declared(
+                r##"extern "C" {
+    fn paren(#[doc = ")"] a: i64, b: i32) -> i32;
+    fn raw(#[doc = r#""quoted" (x)"#] a: i64, b: i32) -> i32;
+    fn life(x: &'a str, y: &'b str) -> &'a str;
+    fn bytes(a: [u8; b"x".len()], b: u8) -> u8;
+}
+"##
+            ),
+            [
+                function("paren", Some(2)),
+                function("raw", Some(2)),
+                function("life", Some(2)),
+                function("bytes", Some(2)),
+            ]
+        );
+        // A macro takes no link name to the next function.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "kept"]
+    some_macro!();
+    fn next(a: i64);
+    #[link_name = "also-kept"]
+    other!(a, b);
+    pub fn last(b: i64, c: i64);
+}
+"#
+            ),
+            [function("next", Some(1)), function("last", Some(2))]
+        );
+        // A raw string is a link name, and a quote inside a raw string does
+        // not end the attribute that holds it.
+        assert_eq!(
+            declared(
+                r##"extern "C" {
+    #[doc = r#"a " b"#]
+    #[link_name = "real"]
+    fn real(a: i64);
+    #[link_name = r#"raw-name"#]
+    fn raw_fn(a: i64, b: i64);
+}
+"##
+            ),
+            [function("real", Some(1)), function("raw-name", Some(2))]
+        );
+        // The reader reads a literal of a C string like any other literal of a
+        // string, although rustc refuses it as a link name.
+        assert_eq!(
+            declared(r#"extern "C" { #[link_name = c"x"] fn y(); fn z(a: i32); }"#),
+            [function("x", Some(0)), function("z", Some(1))]
+        );
+        // A calling convention written as a raw string opens the block.
+        assert_eq!(
+            declared(r##"extern r#"C"# { fn raw_abi(a: i64, b: i64) -> i64; }"##),
+            [function("raw_abi", Some(2))]
+        );
+        // A raw string of two hashes keeps its backslashes, as no escape.
+        assert_eq!(
+            declared(
+                r###"extern "C" {
+    #[link_name = r##"a\nb"##]
+    fn two(a: i64);
+}
+"###
+            ),
+            [super::boot::Declared {
+                name: "a\\nb".to_owned(),
+                parameters: Some(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_nesting_of_cfg_attr_too_deep_states_no_count_and_costs_no_stack() {
+        // Each level of `cfg_attr` costs a frame of the stack, and a file of
+        // a crate could hold more levels than the stack holds frames. The
+        // reader stops after a few levels.
+        let text = |levels: usize| {
+            format!(
+                "extern \"C\" {{ #[{}link_name = \"deep\"{}] fn deep(a: i64, b: i64); }}",
+                "cfg_attr(all(), ".repeat(levels),
+                ")".repeat(levels)
+            )
+        };
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // The link name and the own name, since the link name is conditional.
+        assert_eq!(
+            super::boot::crate_declarations(&text(8)),
+            [function("deep", Some(2)), function("deep", Some(2))]
+        );
+        // Beyond the levels that the reader reads, the function states no
+        // declaration, whatever stack the reader runs on. A thread of 2 MiB
+        // overflowed on 5,000 levels before the reader stopped.
+        assert!(super::boot::crate_declarations(&text(1_000)).is_empty());
+        let deep = text(50_000);
+        let thread = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || super::boot::crate_declarations(&deep))
+            .unwrap();
+        assert!(thread.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_a_comment_a_string_or_a_trait_states_is_no_declaration() {
+        // The text is read as the compiler reads it.
+        let declared = super::boot::crate_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        assert_eq!(
+            declared(
+                r##"extern "C" {
+    /* #[link_name = "hidden"] fn hidden(a: i64, b: i64); /* #[link_name = "nested"] fn nested(); */ */
+    // #[link_name = "commented"] fn commented(a: i64);
+    #[link_name = "real"] fn real(a: i64);
+}
+const TEXT: &str = "extern \"C\" { #[link_name = \"in_string\"] fn in_string(); }";
+const RAW: &str = r#"extern "C" { #[link_name = "in_raw"] fn in_raw(a, b); }"#;
+trait Clock { fn now(&self, a: i64) -> i64; }
+"##
+            ),
+            [function("real", Some(1))]
+        );
+        assert!(
+            declared(
+                r#"fn f() {} // #[link_name = "tail"] fn tail(a: i64, b: i64);
+"#
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_reader_of_declarations_ends_on_text_that_never_closes() {
+        // Text that a comment, a string, a group or a list leaves open runs to
+        // its end, and nothing is read from it that is not there.
+        for (name, source) in [
+            (r"nothing", r""),
+            // An attribute that never closes: on its bracket, on a character
+            // of several bytes and on an apostrophe.
+            (r"open attribute", r#"extern "C" { #["#),
+            (r"multibyte in an attribute", r#"extern "C" { #[doc = "é"#),
+            (r"apostrophe in an attribute", r#"extern "C" { #[doc = ""#),
+            (r"lone apostrophe", r"'"),
+            (r"apostrophe and punctuation", "'\u{2014}"),
+            (r"slashes", r"//"),
+            (r"comment", r"/*"),
+            (r"comment with slash", r"/* /* */"),
+            (r"quote", r#"""#),
+            (r"raw string", r#"r#""#),
+            (r"raw string open", r#"r#"abc"#),
+            (r"apostrophe", r"'"),
+            (r"three", r"'''"),
+            (r"escape", r"'\''"),
+            (r"extern", r"extern"),
+            (r"extern quote", r#"extern ""#),
+            (r"extern brace", r#"extern "C" {"#),
+            (r"function", r#"extern "C" { fn f("#),
+            (r"generics", r#"extern "C" { #[link_name = "g"] fn g<T("#),
+            (r"attribute", r#"#[link_name = ""#),
+            (r"code point", r#"#[link_name = "\u{"#),
+            (r"byte", r#"#[link_name = "\x4"#),
+            (
+                r"macro",
+                r#"macro_rules! m { () => { extern "C" { #[link_name = "lit"] fn $n($t: i64); } } }"#,
+            ),
+        ] {
+            let found = super::boot::crate_declarations(source);
+            assert!(
+                found.iter().all(|found| found.parameters.is_none()),
+                "{name}: {found:?}"
+            );
+        }
+        // A link name that an attribute gives in a form that cannot be read
+        // states no declaration of the function that follows it.
+        assert_eq!(
+            super::boot::crate_declarations(
+                r#"extern "C" { #[link_name = "\q"] fn y(); fn z(a: i32); }"#,
+            ),
+            [super::boot::Declared {
+                name: "z".to_owned(),
+                parameters: Some(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn declarations_that_count_other_arguments_allow_the_program_when_one_agrees() {
+        // A crate may declare one name with different counts under different
+        // configurations, and the declaration that holds is not known.
+        let agree = super::boot::counts_agree;
+        // Nothing states the name, or nothing readable does.
+        assert!(agree(&[], 3));
+        assert!(agree(&[None], 3));
+        assert!(agree(&[Some(1), None], 1));
+        // Readable declarations exist and none counts the arguments.
+        assert!(!agree(&[Some(1), None], 2));
+        assert!(!agree(&[Some(0), Some(1)], 2));
+        assert!(agree(&[Some(0), Some(1)], 1));
     }
 
     /// An archive with one member, as `ar` writes it: a header of 60 bytes
