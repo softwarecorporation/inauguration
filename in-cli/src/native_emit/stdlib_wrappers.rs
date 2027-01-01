@@ -71,6 +71,23 @@ const WRAPPERS: &[(&str, &str)] = &[
     ("std::fs::remove_file", "in_fs_remove_file"),
 ];
 
+// Keep these out of canonical_surface: AArch64 embeds byte-oriented routines
+// under the internal names, while its public wrappers require UTF-8 patterns.
+const X86_RUNTIME: &[(&str, &str)] = &[
+    (crate::inrt::INRT_STR_EQ, "in_str_eq"),
+    (crate::inrt::INRT_STR_CONTAINS, "in_str_contains"),
+    (crate::inrt::INRT_STR_STARTS_WITH, "in_str_starts_with"),
+    (crate::inrt::INRT_STR_ENDS_WITH, "in_str_ends_with"),
+    ("__inrt_str_substr", "in_str_substr"),
+];
+
+pub(crate) fn x86_wrapper(name: &str) -> Option<&'static str> {
+    X86_RUNTIME
+        .iter()
+        .find_map(|(internal, symbol)| (*internal == name).then_some(*symbol))
+        .or_else(|| wrapper(name))
+}
+
 pub(crate) fn wrapper(name: &str) -> Option<&'static str> {
     #[cfg(feature = "inuit")]
     if let Some(&(_, symbol, _, _)) = super::native_link::INUIT
@@ -130,6 +147,7 @@ pub(crate) fn validate_scalar_call(
     }
     let intrinsic = WRAPPERS
         .iter()
+        .chain(X86_RUNTIME)
         .find_map(|(name, candidate)| (*candidate == wrapper).then_some(*name));
     let params = intrinsic.and_then(crate::core_ir_verifier::intrinsic_param_types);
     let ret = intrinsic.and_then(crate::core_ir_verifier::intrinsic_return_type);

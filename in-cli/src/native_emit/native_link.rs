@@ -317,6 +317,10 @@ fn register_str_funcs<S: std::hash::BuildHasher>(
         "in_str_slice".to_string(),
         NativePtr(crate::native_stdlib::in_str_slice as *const u8),
     );
+    c.insert(
+        "in_str_substr".to_string(),
+        NativePtr(crate::native_stdlib::in_str_substr as *const u8),
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]

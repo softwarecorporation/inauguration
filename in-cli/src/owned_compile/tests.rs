@@ -5943,6 +5943,7 @@ fn rust_slice_bounds_trap_before_access() {
         "a[2..1].len() as i64",
         "a[..=2].len() as i64",
         "a[..=usize::MAX].len() as i64",
+        "\"abcd\"[3..5].len() as i64",
         "\"π\"[1..].len() as i64",
         "\"π\"[..1].len() as i64",
         "\"π\"[1..].trim().len() as i64",
@@ -6730,16 +6731,203 @@ fn linux_executables_build_the_previously_refused_fixtures() {
 }
 
 #[test]
+fn rust_str_get_range_is_refused_until_it_can_return_an_option() {
+    check_rust_execution_cases(&[(
+        false,
+        r#"fn main() -> i64 { if "abcd".get(3..5).is_none() { return 1; } return 0; }"#,
+    )]);
+}
+
+#[test]
+fn internal_contains_preserves_each_backends_byte_policy_across_frontends() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    // Splitting é leaves invalid UTF-8 in the needle or the haystack.
+    // AArch64 matches bytes; x86-64 rejects either invalid operand.
+    let byte_match = i32::from(cfg!(target_arch = "aarch64"));
+    for (slice, predicate, expected) in [
+        (
+            r#""éabc", 1, 1"#,
+            r#"__inrt_str_contains("éabc", part)"#,
+            byte_match,
+        ),
+        (
+            r#""abé", 0, 3"#,
+            r#"__inrt_str_starts_with(part, "ab")"#,
+            byte_match,
+        ),
+        // Starting at byte 1, three bytes end in "ab"; four include the final c.
+        (r#""éabc", 1, 3"#, r#"__inrt_str_ends_with(part, "abc")"#, 0),
+        (
+            r#""éabc", 1, 4"#,
+            r#"__inrt_str_ends_with(part, "abc")"#,
+            byte_match,
+        ),
+    ] {
+        for (extension, typ) in [("rs", "i64"), ("in", "Int")] {
+            let path = temp_path(&format!("internal-predicate.{extension}"));
+            fs::write(
+                &path,
+                format!(
+                    r#"fn main() -> {typ} {{
+            let part = __inrt_str_substr({slice});
+            if {predicate} {{ return 1; }}
+            return 0;
+        }}"#
+                ),
+            )
+            .unwrap();
+            let report = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            assert!(
+                report.success,
+                "{extension} {slice} {predicate}: {report:?}"
+            );
+            assert_eq!(
+                report.eval_result,
+                Some(EvalValue::Int(i64::from(expected))),
+                "{extension} {slice} {predicate}"
+            );
+            let out = temp_path("internal-predicate-native");
+            let native = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Native,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            assert!(
+                native.success,
+                "{extension} {slice} {predicate}: {native:?}"
+            );
+            assert_eq!(
+                std::process::Command::new(&out).status().unwrap().code(),
+                Some(expected),
+                "{extension} {slice} {predicate}"
+            );
+            fs::remove_file(out).unwrap();
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+// Only String result channels render the raw builtin's null as empty. Rust
+// indexing traps instead, and str::get(range) is refused until it can return None.
+fn invalid_substring_null_at_string_result_boundary() -> (&'static str, EvalValue) {
+    (
+        "__inrt_str_substr(\"abcd\", 3, 2)",
+        EvalValue::Str(String::new()),
+    )
+}
+
+fn string_predicate_boundaries() -> impl Iterator<Item = (&'static str, EvalValue)> {
+    [
+        (r#"__inrt_str_eq("ab","ac")"#, false),
+        (r#"__inrt_str_eq("","")"#, true),
+        (r#"__inrt_str_contains("abc","ac")"#, false),
+        (r#"__inrt_str_contains("abc","")"#, true),
+        (r#"__inrt_str_starts_with("abc","ab")"#, true),
+        (r#"__inrt_str_starts_with("abc","")"#, true),
+        (r#"__inrt_str_ends_with("abc","ab")"#, false),
+        (r#"__inrt_str_ends_with("abc","")"#, true),
+    ]
+    .into_iter()
+    .map(|(expression, value)| (expression, EvalValue::Bool(value)))
+}
+
+#[test]
 fn linux_runtime_routines_serve_only_what_the_jit_serves() {
     let out = temp_path("linux-runtime-selection");
+    for (expression, expected) in [
+        (
+            "__inrt_str_substr(\"abcd\",1,2)",
+            EvalValue::Str("bc".into()),
+        ),
+        (
+            "__inrt_str_substr(\"éabc\",2,2)",
+            EvalValue::Str("ab".into()),
+        ),
+        invalid_substring_null_at_string_result_boundary(),
+        ("__inrt_str_eq(\"a\",\"a\")", EvalValue::Bool(true)),
+        ("__inrt_str_contains(\"ab\",\"a\")", EvalValue::Bool(true)),
+        (
+            "__inrt_str_contains(\"abcd\",\"bc\")",
+            EvalValue::Bool(true),
+        ),
+        (
+            "__inrt_str_starts_with(\"abcd\",\"cd\")",
+            EvalValue::Bool(false),
+        ),
+        (
+            "__inrt_str_ends_with(\"abcd\",\"cd\")",
+            EvalValue::Bool(true),
+        ),
+    ]
+    .into_iter()
+    .chain(string_predicate_boundaries())
+    {
+        let path = temp_path("linux-runtime-parity.in");
+        let (typ, tag, word, payload, status) = match &expected {
+            EvalValue::Str(s) => ("String", 5, s.len() as u64, s.as_bytes(), 0),
+            EvalValue::Bool(b) => ("Bool", 2, u64::from(*b), &[][..], i32::from(*b)),
+            _ => unreachable!(),
+        };
+        fs::write(&path, format!("fn main()->{typ}{{return {expression};}}")).unwrap();
+        let mut request = default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        );
+        request.target_triple = Some("x86_64-unknown-linux-gnu".to_string());
+        let host = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        if host {
+            request.emit = Some(OwnedEmit::ResultChannel);
+        }
+        let native = compile_owned(&request);
+        assert!(
+            native.success && native.degradations.is_empty(),
+            "{expression}: {native:?}"
+        );
+        if host {
+            let jit = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Jit,
+                Some("main"),
+                None,
+            ));
+            assert!(jit.success, "{expression}: {jit:?}");
+            assert_eq!(jit.eval_result.as_ref(), Some(&expected), "{expression}");
+            let output = std::process::Command::new("sh")
+                .args(["-c", "exec \"$1\" 3>&1", "sh"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(status),
+                "{expression}: {output:?}"
+            );
+            let mut frame = b"INR1".to_vec();
+            frame.push(tag);
+            frame.extend_from_slice(&word.to_le_bytes());
+            frame.extend_from_slice(payload);
+            assert_eq!(output.stdout, frame, "{expression}");
+        }
+        fs::remove_file(&out).unwrap();
+        fs::remove_file(path).unwrap();
+    }
     for (source, error) in [
         // A wrapper with no embedded routine is refused by name.
         (
             "fn main()->Int{let text=read-file(\"x\");return str-len(text);}",
             "native ELF unresolved runtime import `read-file`",
         ),
-        // The runtime's own names are not wrapper calls. The JIT refuses them
-        // as imports, so an executable does too.
+        // The JIT refuses the internal print names, so an executable does too.
         (
             "fn main()->Int{__inrt_print(\"x\");return 0;}",
             "unresolved runtime import `__inrt_print`",
@@ -6747,14 +6935,6 @@ fn linux_runtime_routines_serve_only_what_the_jit_serves() {
         (
             "fn main()->Int{__inrt_print_int(1);return 0;}",
             "unresolved runtime import `__inrt_print_int`",
-        ),
-        (
-            "fn main()->Int{if __inrt_str_eq(\"a\",\"a\"){return 0;}return 1;}",
-            "unresolved runtime import `__inrt_str_eq`",
-        ),
-        (
-            "fn main()->Int{if __inrt_str_contains(\"ab\",\"a\"){return 0;}return 1;}",
-            "unresolved runtime import `__inrt_str_contains`",
         ),
         // A call with another contract never reaches a routine.
         (
@@ -10186,9 +10366,10 @@ fn owned_jit_refuses_reachable_declarations_without_implementations() {
 
 #[test]
 fn owned_jit_uses_runtime_builtin_result_types() {
-    if !native_backend::native_subset_host_available() {
+    if !super::jit::host_supports_jit() {
         return;
     }
+    let (invalid_range, decoded_null) = invalid_substring_null_at_string_result_boundary();
     for (typ, expression, expected) in [
         ("String", "\"\"", EvalValue::Str(String::new())),
         ("String", "\"é🙂\"", EvalValue::Str("é🙂".into())),
@@ -10207,6 +10388,12 @@ fn owned_jit_uses_runtime_builtin_result_types() {
             "__inrt_str_substr(\"abcd\", 1, 2)",
             EvalValue::Str("bc".into()),
         ),
+        (
+            "String",
+            "__inrt_str_substr(\"éabc\", 2, 2)",
+            EvalValue::Str("ab".into()),
+        ),
+        ("String", invalid_range, decoded_null),
         ("Bool", "__inrt_str_eq(\"a\", \"a\")", EvalValue::Bool(true)),
         (
             "Bool",
@@ -10223,7 +10410,10 @@ fn owned_jit_uses_runtime_builtin_result_types() {
             "__inrt_str_ends_with(\"abcd\", \"cd\")",
             EvalValue::Bool(true),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(string_predicate_boundaries().map(|(expr, value)| ("Bool", expr, value)))
+    {
         let source = temp_path("builtin-result.in");
         fs::write(
             &source,
@@ -12833,7 +13023,7 @@ int main() { return combine(0,0,0,0,0,0,0,0,4,helper(0,0,0,0,0,0,0,0,99)); }
 
 #[test]
 fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
-    if !native_backend::native_subset_host_available() {
+    if !super::jit::host_supports_jit() {
         return;
     }
     let params = (0..32)
@@ -12863,7 +13053,22 @@ fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
     let aggregate = format!(
         "struct Wide {{\n{fields}\n}}\nfn combine(value: Wide) -> Int {{ for i in 0..1 {{ return value.f0 + value.f9; }} return 0; }}\nfn main() -> Int {{ let value: Wide = Wide {{ {values} }}; return combine(value); }}"
     );
-    for (extension, source) in [("c", scalar), ("in", aggregate)] {
+    let ordered = format!(
+        "int combine({params}) {{ for (int i = 0; i < 1; i++) {{ return p0 + p5 - p6 + p15 - p16 + p30 + p31; }} return 0; }} int main() {{ return combine(1,0,0,0,0,3,5,0,0,0,0,0,0,0,0,7,11,0,0,0,0,0,0,0,0,0,0,0,0,0,17,30); }}"
+    );
+    let prefix = (0..16)
+        .map(|i| format!("p{i}: Int"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let late_aggregate = format!(
+        "struct Wide {{\n{fields}\n}}\nfn combine({prefix}, value: Wide) -> Int {{ for i in 0..1 {{ return value.f0 + value.f9 + p15 - p6; }} return 0; }}\nfn main() -> Int {{ let value: Wide = Wide {{ {values} }}; return combine(0,0,0,0,0,0,9,0,0,0,0,0,0,0,0,9,value); }}"
+    );
+    for (extension, source) in [
+        ("c", scalar),
+        ("in", aggregate),
+        ("c", ordered),
+        ("in", late_aggregate),
+    ] {
         let path = temp_path(&format!("many-argument-words.{extension}"));
         fs::write(&path, &source).unwrap();
         let report = compile_owned(&default_request(

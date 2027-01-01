@@ -65,6 +65,7 @@ fn lower_executable(
             "@rt_in_vec_extend" => linux_vec_append(true),
             "@rt_in_vec_join" => linux_vec_join(),
             crate::inrt::INRT_STR_CONCAT | "@rt_in_str_concat" => linux_str_concat(),
+            "@rt_in_str_substr" => linux_str_substr(),
             "@rt_in_str_contains" => linux_str_match(StringMatch::Contains),
             "@rt_in_str_starts_with" => linux_str_match(StringMatch::Prefix),
             "@rt_in_str_ends_with" => linux_str_match(StringMatch::Suffix),
@@ -441,6 +442,46 @@ fn linux_vec_join() -> Vec<u8> {
     e.bytes
 }
 
+fn linux_str_substr() -> Vec<u8> {
+    use crate::native_emit::x86_64::{self as x, CodeEmitter};
+    let mut e = CodeEmitter::new();
+    e.emit_insns(&x::mov_rr(8, x::RDX)); // count, before emit_instring loads length
+    let mut invalid = emit_instring(&mut e, x::RDI);
+    // Unsigned bounds also reject negative offsets and counts without adding them.
+    e.emit_insns(&x::sub_rr(x::RDX, x::RSI));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(2, 0)); // start > length
+    e.emit_insns(&x::cmp_rr(x::RDX, 8));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(2, 0)); // count > remaining bytes
+    e.emit_insns(&x::add_rr(x::RSI, x::RDI));
+    e.emit_insns(&x::sub_rsp_i8(24)); // align and save source and count across malloc
+    e.emit_insns(&x::mov_m_r(x::RSP, 0, x::RSI));
+    e.emit_insns(&x::mov_m_r(x::RSP, 8, 8));
+    e.emit_insns(&x::mov_rr(x::RDI, 8));
+    e.emit_insns(&x::add_rmi8(x::RDI, 8));
+    let allocate = e.len();
+    e.emit_insns(&x::call_rel32(0));
+    e.emit_insns(&x::mov_r_m(x::RSI, x::RSP, 0));
+    e.emit_insns(&x::mov_r_m(x::RCX, x::RSP, 8));
+    e.emit_insns(&x::add_rmi8(x::RSP, 24));
+    e.emit_insns(&x::test_rr(x::RAX, x::RAX));
+    invalid.push(e.len());
+    e.emit_insns(&x::jcc_near(4, 0));
+    e.emit_insns(&x::mov_m_r(x::RAX, 0, x::RCX));
+    e.emit_insns(&x::mov_rr(x::RDI, x::RAX));
+    e.emit_insns(&x::add_rmi8(x::RDI, 8));
+    e.emit_insns(&[0xfc, 0xf3, 0xa4, 0xc3]); // cld; rep movsb; ret
+    for branch in invalid {
+        e.patch_u32(branch + 2, e.len() - branch - 6);
+    }
+    e.emit_insns(&x::zero_reg(x::RAX));
+    e.emit_insns(&[0xc3]);
+    e.patch_u32(allocate + 1, e.len() - allocate - 5);
+    e.emit_insns(&linux_malloc());
+    e.bytes
+}
+
 fn linux_str_concat() -> Vec<u8> {
     use crate::native_emit::x86_64::{self as x, CodeEmitter};
     let mut e = CodeEmitter::new();
@@ -537,6 +578,7 @@ const INSTRING_MAX_BYTES: i32 = 64 * 1024 * 1024;
 pub(crate) fn linux_runtime_builtin(wrapper: &str) -> Option<&'static str> {
     match wrapper {
         "in_str_concat" => Some("@rt_in_str_concat"),
+        "in_str_substr" => Some("@rt_in_str_substr"),
         "in_str_contains" => Some("@rt_in_str_contains"),
         "in_str_starts_with" => Some("@rt_in_str_starts_with"),
         "in_str_ends_with" => Some("@rt_in_str_ends_with"),
@@ -1224,6 +1266,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn substr_copies_bytes_and_returns_null_only_for_invalid_ranges() {
+        let substr: unsafe extern "C" fn(usize, i64, i64) -> *mut u64 =
+            unsafe { std::mem::transmute(routine(&linux_str_substr())) };
+        let (_words, text) = instring("éabc".as_bytes());
+        for (start, count, expected) in [(1, 1, &[0xa9][..]), (2, 3, b"abc"), (5, 0, b"")] {
+            let result = unsafe { substr(text, start, count) };
+            assert!(!result.is_null());
+            unsafe {
+                assert_eq!(*result, expected.len() as u64);
+                assert_eq!(
+                    std::slice::from_raw_parts(result.add(1).cast::<u8>(), expected.len()),
+                    expected
+                );
+                libc::munmap(result.cast(), expected.len() + 8);
+            }
+        }
+        for (start, count) in [(-1, 1), (0, -1), (6, 0), (4, 2), (1, i64::MAX)] {
+            assert!(unsafe { substr(text, start, count) }.is_null());
+        }
+        assert!(unsafe { substr(0, 0, 0) }.is_null());
     }
 
     #[test]

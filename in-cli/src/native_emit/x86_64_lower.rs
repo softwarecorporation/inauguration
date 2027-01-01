@@ -21,7 +21,7 @@ use crate::native_emit::x86_64::{self, CodeEmitter, RAX, RBP, RBX, RCX, RDI, RDX
 use crate::native_emit::{AbsoluteReference, NativeSection};
 use std::collections::HashMap;
 
-use crate::native_emit::stdlib_wrappers::wrapper as jit_stdlib_wrapper;
+use crate::native_emit::stdlib_wrappers::x86_wrapper as jit_stdlib_wrapper;
 
 pub const X86_64_TRIPLE: &str = "x86_64-unknown-none";
 
@@ -3400,7 +3400,9 @@ fn lower_builtin_call(
     {
         return Ok(false);
     }
-    if ctx.runtime == RuntimeAbi::Linux && matches!(target_name, "str-eq" | "str_eq") {
+    if ctx.runtime == RuntimeAbi::Linux
+        && matches!(target_name, "str-eq" | "str_eq" | crate::inrt::INRT_STR_EQ)
+    {
         // The JIT wrapper `in_str_eq` compares the two payloads, as `==` does.
         crate::native_emit::stdlib_wrappers::validate_intrinsic_call(
             "str-eq",
@@ -4449,12 +4451,6 @@ fn lower_call_args(
         &[RDI, RSI, RDX, RCX, 8, 9]
     };
     let nreg = arg_regs.len();
-    if args.len() > 16 {
-        return Err(format!(
-            "x86_64-lower: too many arguments in call to `{target_name}` in `{}`",
-            ctx.fn_name
-        ));
-    }
     let params = ctx
         .functions
         .get(target_name)
@@ -8424,6 +8420,25 @@ fn main() -> void { return }
             !code.windows(stosq.len()).any(|w| w == stosq),
             "fast default emit must not wipe the frame with `rep stosq`"
         );
+    }
+
+    #[test]
+    fn seventeenth_argument_precedes_saved_stack_pointer() {
+        let src = r#"
+fn wide(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int, k: Int, l: Int, m: Int, n: Int, o: Int, p: Int, q: Int) -> Int {
+  return q
+}
+fn main() -> Int {
+  return wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)
+}
+"#;
+        let module = crate::in_lang_parse::parse_in_source(src).expect("parse");
+        let result = lower_module(&module, "main").expect("lower");
+        // Six register arguments leave eleven stack words before the saved SP.
+        let last = x86_64::mov_m_r(x86_64::REG_SP, 80, RAX);
+        let restore = x86_64::mov_r_m(x86_64::REG_SP, x86_64::REG_SP, 88);
+        assert!(result.code.windows(last.len()).any(|w| w == last));
+        assert!(result.code.windows(restore.len()).any(|w| w == restore));
     }
 
     #[test]
