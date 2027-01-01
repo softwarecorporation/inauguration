@@ -1,7 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { env, rows } from "../../docs/benchmarks/polyglot-compilers.json";
 import { buildSite } from "../src/build";
 
 const outDir = await mkdtemp(join(tmpdir(), "inauguration-docs-dist-"));
@@ -42,14 +43,104 @@ test("homepage is moonshine landing HTML with softwarecorporation GitHub links",
   expect(homepage).toContain('src="/static/page-switcher.js" defer');
   expect(homepage).toContain("DOCUMENTATION DIRECTORY");
   expect(homepage).not.toContain(
-    "THE STACK: INLANG + CREPUSCULARITYUltrafast compiler pipeline",
+    "THE STACK: INLANG + CREPUSCULARITYNative compiler pipeline",
   );
   expect(homepage).toContain("flex-1 max-w-2xl flex flex-col");
-  expect(homepage).toContain("https://github.com/softwarecorporation/inauguration");
+  expect(homepage).toContain(
+    "https://github.com/softwarecorporation/inauguration",
+  );
   expect(homepage).not.toContain(
     "https://github.com/semitechnological/inauguration",
   );
 });
+
+test("homepage shows only correct native-code wins with disjoint ranges", async () => {
+  const matrix = Bun.file(
+    join(outDir, "docs/benchmarks/polyglot-compilers.json"),
+  );
+  expect(await matrix.json()).toMatchObject({ env, rows });
+  const cells: string[] = [];
+  new HTMLRewriter()
+    .on("#benchmarks tbody tr > *", {
+      element() {
+        cells.push("");
+      },
+      text(chunk) {
+        cells[cells.length - 1] += chunk.text;
+      },
+    })
+    .transform(homepage);
+
+  const wins = rows.filter(
+    (r) =>
+      r.mode === "object" &&
+      r.status === "ok" &&
+      r.native_answer === r.expected &&
+      r.in_answer === r.expected &&
+      r.in_samples_ms &&
+      r.native_samples_ms &&
+      Math.max(...r.in_samples_ms) < Math.min(...r.native_samples_ms),
+  );
+  expect(cells).toHaveLength(wins.length * 5);
+  for (const row of wins) {
+    if (row.native_ms === undefined || row.in_ms === undefined) {
+      throw new Error(`Missing median for ${row.language}`);
+    }
+    const index = cells.indexOf(row.language);
+    expect(cells.slice(index, index + 4)).toEqual([
+      row.language,
+      row.compiler,
+      String(row.native_ms),
+      String(row.in_ms),
+    ]);
+    const speedup = Number.parseFloat(cells[index + 4]);
+    expect(speedup).toBeLessThanOrEqual(row.native_ms / row.in_ms);
+    expect(speedup + 0.1).toBeGreaterThan(row.native_ms / row.in_ms);
+  }
+  expect(homepage).toContain(env.generated_at_utc.slice(0, 10));
+  expect(homepage).toContain(env.cpu);
+  expect(homepage).toContain(env.host);
+  expect(homepage).toContain(env.version);
+});
+
+test("a skipped compiler still typechecks and preserves the full Linux host", async () => {
+  const root = join(outDir, "skipped-compiler");
+  const site = join(root, "docs-site");
+  const source = join(import.meta.dir, "..");
+  const host = "Linux-6.8.0-45-generic-x86_64-with-glibc2.39";
+  const skipped = {
+    language: "Swift",
+    compiler: "swiftc",
+    mode: "object",
+    status: "skipped",
+    expected: "42",
+  };
+  await Bun.write(
+    join(root, "docs/benchmarks/polyglot-compilers.json"),
+    JSON.stringify({
+      env: { ...env, host },
+      rows: [
+        ...rows.filter((row) => row.language !== skipped.language),
+        skipped,
+      ],
+    }),
+  );
+  // TypeScript infers the row union from the JSON file at import time.
+  for (const path of ["src", "test/dist.test.ts", "tsconfig.json"]) {
+    await cp(join(source, path), join(site, path), { recursive: true });
+  }
+  await symlink(
+    join(source, "node_modules"),
+    join(site, "node_modules"),
+    "junction",
+  );
+  await Bun.$`${process.execPath} node_modules/typescript/bin/tsc --noEmit`.cwd(
+    site,
+  );
+  const { benchmarkHtml } = await import(join(site, "src/benchmarks.tsx"));
+  expect(benchmarkHtml).toContain(host);
+  expect(benchmarkHtml).not.toContain(skipped.compiler);
+}, 30_000);
 
 test("docs HTML is generated documentation, not the homepage", () => {
   expect(docsPage).toContain("<!DOCTYPE html>");

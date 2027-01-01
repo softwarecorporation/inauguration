@@ -722,27 +722,40 @@ fn lift_borrowed_visitors(module: &mut UnifiedModule) {
         };
         crate::core_opt::map_decl_exprs_mut(std::slice::from_mut(declaration), &mut |expr| {
             if let Expr::Call { callee, args } = expr
-            && let Expr::Ident(target) = callee.as_ref()
-            && let Some((index, parameter, signature)) = visitors.get(target)
-            && let Some(Expr::Unary { op, expr }) = args.get_mut(*index)
-            && op == rust_references::MUTABLE_VALUE
-            && let Expr::Call { callee, args } = expr.as_mut()
-            && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
-            && let [
-                Expr::Closure {
-                    params,
-                    ret,
-                    body,
-                    captures,
-                },
-            ] = args.as_mut_slice()
-            && captures.is_empty()
-            && matches!(params.as_slice(), [(_, Typ::Generic(hole))] if hole == "_")
-            && matches!(ret, Typ::Generic(hole) if hole == "_")
-            // A call to a module-level function is not a capture.
-            && crate::lower_core::collect_free_vars(body, params)
-                .into_iter()
-                .all(|name| !bound.contains(&name) && names.contains(&name))
+                && let Expr::Ident(target) = callee.as_ref()
+                && let Some((index, parameter, signature)) = visitors.get(target)
+                && let Some(Expr::Unary { op, expr }) = args.get_mut(*index)
+                && op == rust_references::MUTABLE_VALUE
+                && let Expr::Call { callee, args } = expr.as_mut()
+                && matches!(callee.as_ref(), Expr::Ident(name) if name == crate::core_ir::BORROW)
+                && let [
+                    Expr::Closure {
+                        params,
+                        ret,
+                        body,
+                        captures,
+                    },
+                ] = args.as_mut_slice()
+                && captures.is_empty()
+                && matches!(params.as_slice(), [(_, Typ::Generic(hole))] if hole == "_")
+                && matches!(ret, Typ::Generic(hole) if hole == "_")
+                && {
+                    // Lift only a callback that mentions no name other than its
+                    // parameters, names declared inside it, a compiler operation or a
+                    // module-level function that no local in this declaration
+                    // shadows. Writes, assignment bases and nested closures all
+                    // count as mentions.
+                    let mut mentioned = HashSet::new();
+                    crate::core_bindings::reserve_body(body, &mut mentioned);
+                    let mut declared: HashSet<String> =
+                        params.iter().map(|(name, _)| name.clone()).collect();
+                    crate::lower_core::collect_bound_names_in_body(body, &mut declared);
+                    mentioned.into_iter().all(|name| {
+                        declared.contains(&name)
+                            || crate::core_ir::is_compiler_callee(&name)
+                            || (!bound.contains(&name) && names.contains(&name))
+                    })
+                }
             {
                 // A braced body ends in a unit return. An expression body is a
                 // unit visitor only when its expression itself has unit type,
