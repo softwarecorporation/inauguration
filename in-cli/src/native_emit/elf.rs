@@ -121,7 +121,7 @@ pub(super) fn write_aarch64_object_with_calls(
 
 fn build_elf64_exports(object: &ElfObject, primary_offset: u32) -> Vec<(&str, u64)> {
     let mut all_exports = Vec::new();
-    all_exports.push((object.export_name.as_str(), u64::from(primary_offset)));
+    all_exports.push((object.export_name.as_str(), primary_offset as u64));
     for (name, offset) in &object.exports {
         if name == &object.export_name && *offset == primary_offset {
             continue;

@@ -486,14 +486,16 @@ pub(crate) fn parse_artifact_with_imports(
     options: in_lang_parse::module::ImportOptions,
 ) -> Result<Option<crate::boundary_ir::CompileArtifact>, ParserRegistryError> {
     if matches!(resolved, ResolvedBuildParser::CoreIr(ParserId::In)) {
-        return in_lang_parse::module::parse_in_file_with_imports(
+        return match in_lang_parse::module::parse_in_file_with_imports(
             path,
             !options.keep_int_tables,
             options,
-        )
-        .map(crate::boundary_ir::CompileArtifact::from_semantic)
-        .map(Some)
-        .map_err(ParserRegistryError::Msg);
+        ) {
+            Ok(module) => Ok(Some(crate::boundary_ir::CompileArtifact::from_semantic(
+                module,
+            ))),
+            Err(error) => Err(ParserRegistryError::Msg(error)),
+        };
     }
     parse_artifact_with_resolved(resolved, path)
 }
