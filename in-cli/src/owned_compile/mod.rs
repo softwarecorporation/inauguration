@@ -487,6 +487,10 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             if !root_in_inputs {
                 let root_path = root.clone();
                 let root_project = project_dir.clone();
+                let captures = crate::compiler::rust_front::stored_results::sibling_captures(
+                    &mut module,
+                    &crate_name,
+                );
                 let target = (request.target == CompileTarget::Native)
                     .then(|| request.target_triple.clone())
                     .flatten();
@@ -498,7 +502,7 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
                             &root_path,
                             &root_project,
                             target.as_deref(),
-                            crate::cargo_linker::CrateRoot::Linked,
+                            crate::cargo_linker::CrateRoot::Sibling(captures),
                         )
                     })
                     .and_then(|h| h.join().map_err(|_| std::io::Error::other("join")))

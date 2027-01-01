@@ -27,7 +27,7 @@ mod integer_try;
 mod item_macros;
 mod option_try;
 mod scalar_borrows;
-mod stored_results;
+pub(crate) mod stored_results;
 mod type_aliases;
 mod unary_methods;
 mod vector_borrows;
@@ -330,7 +330,9 @@ fn lower_file_items_at(
     rewrite_global_references(&mut module.decls, &references, file);
     let function_names = crate::core_bindings::module_names(&module.decls);
     let mut result_patterns = HashSet::new();
-    let mut captured = HashSet::new();
+    let mut mapped = type_aliases::linked_result_captures();
+    mapped.retain(|target| stored_results::public_static(file, target));
+    let mut captured = mapped.clone();
     let mut checked_callers = HashMap::new();
     for declaration in &mut module.decls {
         let caller = match declaration {
@@ -393,11 +395,21 @@ fn lower_file_items_at(
             // Block imports rewrite the inner call, not a compiler marker.
             // Check the error paths of the same resolved function we catch.
             if let Expr::Call { callee, args } = expr
-                && matches!(callee.as_ref(), Expr::Ident(name) if name == stored_results::CAPTURE_DISCARD_ERR)
-                && let [Expr::Call { callee, .. }] = args.as_slice()
+                && let Expr::Ident(marker) = callee.as_ref()
+                && matches!(
+                    marker.as_str(),
+                    stored_results::CAPTURE_DISCARD_ERR | stored_results::MAP_ERR
+                )
+                && let [Expr::Call { callee, .. }, ..] = args.as_slice()
                 && let Expr::Ident(target) = callee.as_ref()
             {
                 captured.insert(target.clone());
+                if marker == stored_results::MAP_ERR
+                    && (access.contains_function(target)
+                        || stored_results::public_static(file, target))
+                {
+                    mapped.insert(target.clone());
+                }
                 result_patterns.insert(target.clone());
             }
             if let Expr::Ident(name) = expr {
@@ -447,6 +459,7 @@ fn lower_file_items_at(
         resolve_result_patterns(module, &access, &result_patterns);
     }
     option_try::lower(file, &mut module.decls, &mut checked_callers, &captured);
+    stored_results::certify_mappings(&mut module.decls, &mapped);
     if !checked_callers.is_empty() {
         integer_try::resolve(
             file,
@@ -2556,6 +2569,12 @@ fn lower_impl(i: &syn::ItemImpl) -> Vec<Decl> {
                 }
             };
             let mut local_types = signature_locals;
+            if let syn::ReturnType::Type(_, output) = &f.sig.output
+                && let Ok(source) = type_aliases::source_signature_type(output)
+                && let Some((_, error)) = source_result(&source)
+            {
+                local_types.insert(RESULT_RETURN.into(), type_to_string(&error));
+            }
             // Add self type to local types for method dispatch
             for (pname, pty) in &params {
                 local_types.insert(pname.clone(), type_to_string(pty));
@@ -4933,11 +4952,16 @@ fn lower_block_inner_with_types_go(
                     }
                     if let syn::Expr::Try(try_expr) = init.expr.as_ref() {
                         let typ = local_decl_type(&local.pat, local_types);
-                        let value = lower_fallible_expr(&try_expr.expr, local_types);
+                        let mapped = stored_results::mapped_try(&try_expr.expr, local_types);
+                        let propagate = mapped.is_none();
+                        let value = mapped
+                            .unwrap_or_else(|| lower_fallible_expr(&try_expr.expr, local_types));
                         local_types
                             .insert(format!("{LENGTH_LOCAL}{name}"), binding_mode(&local.pat));
                         out.push(Stmt::Let(name, typ, value));
-                        out.push(Stmt::Propagate);
+                        if propagate {
+                            out.push(Stmt::Propagate);
+                        }
                         continue;
                     }
                     let declared = local_decl_type(&local.pat, local_types);

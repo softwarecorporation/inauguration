@@ -3,6 +3,8 @@ use super::*;
 
 pub(super) const CAPTURE: &str = "#rust-capture-result:";
 pub(super) const CAPTURE_DISCARD_ERR: &str = "#rust-capture-result-discard-err";
+pub(super) const MAP_ERR: &str = "#rust-map-err-constructor";
+const CHECKED_MAP_ERR: &str = "#rust-checked-map-err";
 const OK: &str = "#rust-stored-ok";
 const ERR: &str = "#rust-stored-err";
 const MATCHED: &str = "#rust-matched-result";
@@ -88,6 +90,282 @@ pub(super) fn materialize(value: &mut Expr, typ: &Typ) {
     {
         *value = stored;
     }
+}
+
+// Only the immediately propagated form has no first-class Result to store.
+pub(super) fn mapped_try(source: &syn::Expr, locals: &mut HashMap<String, String>) -> Option<Expr> {
+    let syn::Expr::MethodCall(method) = unparenthesized(source) else {
+        return None;
+    };
+    if method.method != "map_err" || method.turbofish.is_some() || method.args.len() != 1 {
+        return None;
+    }
+    let syn::Expr::Path(mapper) = method.args.first()? else {
+        return None;
+    };
+    let syn::Expr::Call(call) = unparenthesized(&method.receiver) else {
+        return None;
+    };
+    let syn::Expr::Path(function) = call.func.as_ref() else {
+        return None;
+    };
+    if mapper.qself.is_some()
+        || mapper.path.segments.len() < 2
+        || function.qself.is_some()
+        || function
+            .path
+            .segments
+            .iter()
+            .chain(&mapper.path.segments)
+            .any(|part| !matches!(part.arguments, syn::PathArguments::None))
+        || function
+            .path
+            .get_ident()
+            .is_some_and(|id| locals.contains_key(&format!("{LENGTH_LOCAL}{id}")))
+    {
+        return None;
+    }
+    let (owner, variant, _) = type_aliases::enum_variant(&mapper.path)?;
+    let syn::Fields::Unnamed(fields) = &variant.fields else {
+        return None;
+    };
+    let (frame, declaration) = type_aliases::enum_declaration(&owner)?;
+    if fields.unnamed.len() != 1
+        || !declaration.item.generics.params.is_empty()
+        || !frame.source_is_active()
+        || frame.in_library()
+        || locals.get(RESULT_RETURN)?
+            != &type_to_string(&crate::core_ir::source_types::nominal(&owner))
+    {
+        return None;
+    }
+    {
+        let _scope = frame.enter();
+        let field = fields.unnamed.first()?;
+        if type_aliases::attrs_presence(&field.attrs) != type_aliases::Presence::Active
+            || !source_owned_string(&type_aliases::source_signature_type(&field.ty).ok()?)
+        {
+            return None;
+        }
+    }
+    Some(Expr::Call {
+        callee: Box::new(Expr::Ident(MAP_ERR.into())),
+        args: vec![
+            lower_fallible_expr(&method.receiver, locals),
+            Expr::Ident(format!("{owner}::{}", variant.ident)),
+        ],
+    })
+}
+
+pub(crate) fn sibling_captures(module: &mut UnifiedModule, library: &str) -> HashSet<String> {
+    let prefix = format!("{library}::");
+    let mut targets = HashSet::new();
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        if let Expr::Call { callee, args } = expr
+            && matches!(callee.as_ref(), Expr::Ident(name) if name == MAP_ERR)
+            && let [Expr::Call { callee, .. }, _] = args.as_slice()
+            && let Expr::Ident(name) = callee.as_ref()
+            && let Some(target) = name.strip_prefix(&prefix)
+        {
+            targets.insert(target.to_owned());
+        }
+    });
+    targets
+}
+
+// An inherent method has no free-function access entry. Only a public static
+// constructor on a public enum through public modules can cross the crate edge.
+pub(super) fn public_static(file: &syn::File, target: &str) -> bool {
+    let Some((path, method)) = target.rsplit_once("::") else {
+        return false;
+    };
+    let mut items = &file.items;
+    let (modules, owner) = path.rsplit_once("::").unwrap_or(("", path));
+    for part in modules.split("::").filter(|part| !part.is_empty()) {
+        let Some((_, inner)) = items.iter().find_map(|item| match item {
+            syn::Item::Mod(m)
+                if m.ident == part
+                    && matches!(m.vis, syn::Visibility::Public(_))
+                    && type_aliases::item_presence(item) == type_aliases::Presence::Active =>
+            {
+                m.content.as_ref()
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        items = inner;
+    }
+    let public_owner = items.iter().any(|item| {
+        matches!(item, syn::Item::Enum(e) if e.ident == owner && matches!(e.vis, syn::Visibility::Public(_)))
+            && type_aliases::item_presence(item) == type_aliases::Presence::Active
+    });
+    public_owner
+        && items.iter().any(|item| {
+            let syn::Item::Impl(i) = item else {
+                return false;
+            };
+            i.trait_.is_none()
+                && i.generics.params.is_empty()
+                && compact_rust_tokens(&i.self_ty) == owner
+                && type_aliases::item_presence(item) == type_aliases::Presence::Active
+                && i.items.iter().any(|member| {
+                    let syn::ImplItem::Fn(f) = member else {
+                        return false;
+                    };
+                    f.sig.ident == method
+                        && matches!(f.vis, syn::Visibility::Public(_))
+                        && f.sig.receiver().is_none()
+                        && type_aliases::attrs_presence(&f.attrs) == type_aliases::Presence::Active
+                })
+        })
+}
+
+pub(super) fn certify_mappings(decls: &mut [Decl], targets: &HashSet<String>) {
+    if targets.is_empty() {
+        return;
+    }
+    // Carry the check on the declaration itself across crate qualification.
+    for decl in decls {
+        if let Decl::Function {
+            name,
+            body,
+            type_params,
+            ..
+        } = decl
+            && targets.contains(name)
+            && type_params.is_empty()
+            && let Some(signature) = source_signature(body)
+            && signature.ordinary_rust_form()
+            && source_result(&signature.result)
+                .is_some_and(|(_, error)| source_owned_string(&error))
+        {
+            body.insert(
+                1,
+                Stmt::Expr(Expr::Unary {
+                    op: CHECKED_MAP_ERR.into(),
+                    expr: Box::new(Expr::UnitLit),
+                }),
+            );
+        }
+    }
+}
+
+// Run after the call has supplied the destination for Some(s.as_str()) and
+// as_deref(), but before spilling arguments or erasing source signatures.
+pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
+    let mut proofs = HashMap::new();
+    let mut names = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for decl in &mut module.decls {
+        let Decl::Function {
+            name,
+            body,
+            params,
+            ret,
+            ..
+        } = decl
+        else {
+            continue;
+        };
+        if !names.insert(name.clone()) {
+            duplicates.insert(name.clone());
+        }
+        if let Some(index) = body.iter().position(
+            |stmt| matches!(stmt, Stmt::Expr(Expr::Unary { op, .. }) if op == CHECKED_MAP_ERR),
+        ) {
+            body.remove(index);
+        } else {
+            continue;
+        }
+        if let Some(signature) = source_signature(body)
+            && signature.ordinary_rust_form()
+            && params.len() == signature.parameters.len()
+            && let Some((ok, error)) = source_result(&signature.result)
+            && source_owned_string(&error)
+            && (scalar_payload(&ok)
+                || matches!(&ok, Typ::Named(n) if crate::core_ir::source_types::nominal_identity(n).is_some()))
+            && collections::storage(&ok).as_ref() == Some(ret)
+        {
+            let inputs = params
+                .iter()
+                .zip(&signature.parameters)
+                .map(|((_, typ), source)| collections::storage(source).filter(|t| t == typ))
+                .collect::<Vec<_>>();
+            proofs.insert(name.clone(), (ret.clone(), inputs));
+        }
+    }
+    crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
+        if let Expr::Call { callee, args } = expr
+            && let Expr::Ident(marker) = callee.as_mut()
+            && marker == MAP_ERR
+        {
+            if let [
+                call @ Expr::Call {
+                    callee,
+                    args: inputs,
+                },
+                Expr::Ident(constructor),
+            ] = args.as_slice()
+                && let Expr::Ident(target) = callee.as_ref()
+                && !duplicates.contains(target)
+                && !duplicates.contains(constructor)
+                && let Some((success, destinations)) = proofs.get(target)
+                && inputs.len() == destinations.len()
+                && let Some(mapped) =
+                    mapped_call(call.clone(), constructor, success.clone(), destinations)
+            {
+                if names.contains(constructor) {
+                    *expr = mapped;
+                } else {
+                    *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
+                        "map_err constructor `{constructor}` lacks owned enum storage"
+                    ))
+                    .symbol();
+                }
+            } else {
+                *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
+                    "map_err requires a checked Result with owned String error".into(),
+                )
+                .symbol();
+            }
+        }
+    });
+}
+
+fn mapped_call(
+    mut call: Expr,
+    constructor: &str,
+    success: Typ,
+    destinations: &[Option<Typ>],
+) -> Option<Expr> {
+    let (owner, _) = constructor.rsplit_once("::")?;
+    let mut body = stage_result_arguments(&mut call, destinations);
+    let value = "#rust-mapped-success";
+    let caught = "rust-caught-error";
+    let mapped = "#rust-mapped-error";
+    body.push(Stmt::Declare(value.into(), success));
+    body.push(Stmt::Try {
+        body: vec![Stmt::Assign(value.into(), call)],
+        catches: vec![CatchArm {
+            pattern: caught.into(),
+            body: vec![
+                Stmt::Let(
+                    mapped.into(),
+                    Some(Typ::Named(owner.into())),
+                    Expr::Call {
+                        callee: Box::new(Expr::Ident(constructor.into())),
+                        args: vec![Expr::Ident(caught.into())],
+                    },
+                ),
+                Stmt::Throw(Expr::Ident(mapped.into())),
+            ],
+        }],
+    });
+    Some(Expr::Block {
+        body,
+        result: Some(Box::new(Expr::Ident(value.into()))),
+    })
 }
 
 pub(super) fn capture(mut call: Expr, typ: &Typ, destinations: &[Option<Typ>]) -> Option<Expr> {

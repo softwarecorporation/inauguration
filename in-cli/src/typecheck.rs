@@ -7046,6 +7046,7 @@ pub fn normalize_module_with_semantics(
         TypeChecker::new().resolve_rust_floats(&mut normalized, ResolvePolicy::RustFloatValidate);
         rust_arrays::validate(&TypeChecker::new(), &mut normalized);
         rust_generics::normalize(&mut normalized);
+        crate::compiler::rust_front::stored_results::resolve_mappings(&mut normalized);
         TypeChecker::new().resolve_rust_callables(&mut normalized, false, semantics);
         rust_arrays::normalize(&TypeChecker::new(), &mut normalized);
         crate::core_bindings::normalize_decls(&mut normalized.decls);

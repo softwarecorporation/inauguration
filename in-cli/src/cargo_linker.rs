@@ -204,10 +204,11 @@ pub(crate) fn crate_library_target(project_dir: &Path) -> Option<(String, PathBu
     Some((name, path))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CrateRoot {
     Primary,
     Linked,
+    Sibling(std::collections::HashSet<String>),
 }
 
 pub(crate) fn parse_crate_root_artifact(
@@ -237,15 +238,14 @@ pub(crate) fn parse_crate_root_artifact(
         .next()
         .and_then(|target| target["edition"].as_str())
         .filter(|_| targets.next().is_none());
+    let primary_binary = role == CrateRoot::Primary && binary;
     rust_front::parse_rust_artifact_with_cargo_cfg(
         path,
         &resolved_features(nodes, root),
         rust_target_cfg(target).as_deref(),
         role,
         edition,
-        (role == CrateRoot::Primary && binary)
-            .then(|| library_target(&metadata))
-            .flatten(),
+        primary_binary.then(|| library_target(&metadata)).flatten(),
     )
 }
 

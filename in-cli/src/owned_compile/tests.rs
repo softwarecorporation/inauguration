@@ -3645,6 +3645,116 @@ fn rust_as_deref_match_borrow_ends_before_the_final_move() {
 }
 
 #[test]
+fn rust_map_err_constructor_checks_the_linked_library_before_catching() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let root = temp_path("cargo-map-error");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"planner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let entry = src.join("main.rs");
+    fs::write(
+        &entry,
+        r#"enum Error { Message(String) }
+        fn execute(out: Option<String>) -> Result<i64, Error> {
+            let p = planner::api::Mode::plan(out.as_deref()).map_err(Error::Message)?;
+            match p { planner::api::Plan::Score(n) => Ok(n) }
+        }
+        fn answer() -> i64 {
+            match execute(Some("πx".to_string())) { Ok(n) => n, Err(_) => 0 }
+        }
+        fn main() { assert_eq!(answer(), 42); }"#,
+    )
+    .unwrap();
+    let request = default_request(entry, CompileTarget::Jit, Some("answer"), None);
+    for (valid, visibility, error) in [
+        (true, "pub", "String::new()"),
+        (false, "", "String::new()"),
+        (false, "pub", "3u8"),
+    ] {
+        fs::write(
+            src.join("lib.rs"),
+            format!(
+                r#"pub mod api {{
+            pub enum Mode {{ Auto }}
+            pub enum Plan {{ Score(i64) }}
+            impl Mode {{
+                {visibility} fn plan(out: Option<&str>) -> Result<Plan, String> {{
+                    let Some(text) = out else {{ return Err({error}); }};
+                    Ok(Plan::Score(39 + text.len() as i64))
+                }}
+            }}
+        }}"#
+            ),
+        )
+        .unwrap();
+        let report = compile_owned(&request);
+        assert_eq!(report.success, valid, "{visibility} {error}: {report:?}");
+        if valid {
+            assert_eq!(report.eval_result, Some(EvalValue::Int(42)));
+        } else {
+            assert!(!report.execution_started);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rust_map_err_constructor_preserves_nominal_success_and_checks_error_types() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Error { Message(String) }
+               struct Plan { score: i64 }
+               fn plan(fail: bool) -> Result<Plan, String> {
+                   if fail { return Err("missing".to_string()); }
+                   Ok(Plan { score: 19 })
+               }
+               fn execute(fail: bool) -> Result<i64, Error> {
+                   let p = plan(fail).map_err(Error::Message)?;
+                   Ok(p.score)
+               }
+               fn main() -> i64 {
+                   let a = match execute(true) { Ok(_) => 0, Err(_) => 23 };
+                   match execute(false) { Ok(n) => a + n, Err(_) => 0 }
+               }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String) }
+               fn plan() -> Result<i64, u8> { Ok(42) }
+               fn execute() -> Result<i64, Error> {
+                   let n = plan().map_err(Error::Message)?; Ok(n)
+               }
+               fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(u8) }
+               fn plan() -> Result<i64, String> { Ok(42) }
+               fn execute() -> Result<i64, Error> {
+                   let n = plan().map_err(Error::Message)?; Ok(n)
+               }
+               fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+        (
+            false,
+            r#"enum Error { Message(String) } enum Other { Message(String) }
+               fn plan() -> Result<i64, String> { Ok(42) }
+               fn execute() -> Result<i64, Other> {
+                   let n = plan().map_err(Error::Message)?; Ok(n)
+               }
+               fn main() -> i64 { match execute() { Ok(n) => n, Err(_) => 0 } }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_as_deref_borrows_match_fields_for_owned_result_calls() {
     check_rust_execution_cases(&[
         (
