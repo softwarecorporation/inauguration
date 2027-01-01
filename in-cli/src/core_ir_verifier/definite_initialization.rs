@@ -108,7 +108,7 @@ fn holds_view(typ: &Typ) -> bool {
         return holds_view(&payload);
     }
     crate::core_ir::tuples::fields(name)
-        .is_some_and(|fields| fields.iter().any(|(_, field)| holds_view(&field)))
+        .is_some_and(|fields| fields.iter().any(|(_, field)| holds_view(field)))
 }
 
 fn mutates_place(name: &str) -> bool {
@@ -876,7 +876,7 @@ fn expression_result(
                 && name == crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
                 && let [place, _, item] = args.as_slice()
                 && let Some(typ) = expr_type(place, context.facts, &state.types)
-                    .and_then(|typ| crate::core_ir::rust_arrays::indexed_element(typ))
+                    .and_then(crate::core_ir::rust_arrays::indexed_element)
                 && consumes_value(&typ, context.facts)
             {
                 // Assigning a consuming value into an element moves it.
