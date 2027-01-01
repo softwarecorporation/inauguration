@@ -23,6 +23,8 @@ mod util;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use jit::host_supports_jit;
 pub use jit::resolve_jit_entry;
 pub use report::report_to_json;
 use report::{

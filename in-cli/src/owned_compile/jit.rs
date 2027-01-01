@@ -214,7 +214,7 @@ pub(crate) fn resolve_module_dependencies_with_bindings(
     Ok(artifact)
 }
 
-pub(super) fn host_supports_jit() -> bool {
+pub(crate) fn host_supports_jit() -> bool {
     lower::host_supports_native_subset() || cfg!(all(target_os = "macos", target_arch = "x86_64"))
 }
 

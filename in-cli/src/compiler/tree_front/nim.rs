@@ -721,8 +721,6 @@ mod tests {
         );
         for source in [
             "proc main() =\n  3\n",
-            "proc main(): int = discard 42\n",
-            "proc main(): int =\n  discard\n    42\n",
             "proc main(): int =\n  42\n  discard\n",
             "proc main() = discarded\n",
             "proc main(): Custom =\n  3\n",
@@ -733,6 +731,67 @@ mod tests {
                 matches!(&declarations[0],Decl::Function{body,..} if matches!(&body[0],Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")))
             );
         }
+    }
+
+    /// Compile a Nim program for the JIT and for the native build, and expect
+    /// `main` to return `expected` on each.
+    fn returns_on_each_target(source: &str, expected: i32) {
+        use crate::owned_compile::CompileTarget;
+        if !crate::owned_compile::host_supports_jit() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("nim-discard-{}.nim", std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        for (index, target) in [CompileTarget::Jit, CompileTarget::Native]
+            .into_iter()
+            .enumerate()
+        {
+            let out =
+                std::env::temp_dir().join(format!("nim-discard-{}-{index}", std::process::id()));
+            let report =
+                crate::owned_compile::compile_owned(&crate::owned_compile::OwnedCompileRequest {
+                    path: path.clone(),
+                    module_id: "App".to_string(),
+                    parser: crate::parser_registry::ParserCli::Auto,
+                    target,
+                    entry: Some("main".to_string()),
+                    out: Some(out.clone()),
+                    linkage: crate::native_emit::NativeLinkage::Executable,
+                    target_triple: None,
+                    jobs: 1,
+                    debug: false,
+                    profile: crate::emit_profile::EmitProfile::Default,
+                    emit: None,
+                    base: None,
+                });
+            assert!(
+                report.success && report.execution_started,
+                "{source}: {target:?}: {report:?}"
+            );
+            if target == CompileTarget::Jit {
+                assert_eq!(
+                    report.eval_result,
+                    Some(crate::owned_compile::EvalValue::Int(i64::from(expected))),
+                    "{source}"
+                );
+            } else {
+                assert_eq!(
+                    std::process::Command::new(&out).status().unwrap().code(),
+                    Some(expected),
+                    "{source}"
+                );
+                let _ = std::fs::remove_file(out);
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn discarded_operand_keeps_its_effect_and_the_default_result() {
+        // Nim reads both forms as `discard 42`: the operand is evaluated for
+        // its effects and the default result is returned.
+        returns_on_each_target("proc main(): int = discard 42\n", 0);
+        returns_on_each_target("proc main(): int =\n  discard\n    42\n", 0);
     }
 }
 
