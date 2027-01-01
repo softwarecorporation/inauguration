@@ -873,6 +873,18 @@ fn expression_result(
             if state.moving_calls.is_some()
                 && let Expr::Call { callee, args } = value
                 && let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::INDEX_ASSIGN_VALUE_FIRST
+                && let [place, _, item] = args.as_slice()
+                && let Some(typ) = expr_type(place, context.facts, &state.types)
+                    .and_then(|typ| crate::core_ir::rust_arrays::indexed_element(typ))
+                && consumes_value(&typ, context.facts)
+            {
+                // Assigning a consuming value into an element moves it.
+                state.transfer(None, Some(&typ), item, false, context.facts);
+            }
+            if state.moving_calls.is_some()
+                && let Expr::Call { callee, args } = value
+                && let Expr::Ident(name) = callee.as_ref()
                 && mutates_place(name)
                 && let Some((root, field)) = args.first().and_then(borrowed_place)
             {
@@ -1138,10 +1150,9 @@ fn statement(
             Ok(join(state, &normal))
         }
         Stmt::FieldAssign { base, name, value } => {
+            // Reading the old field leaves the loans on its siblings alone.
             let mut target = None;
-            if !state.flow.moved_fields.is_empty()
-                && let Some(mut path) = field_path(base)
-            {
+            if let Some(mut path) = field_path(base) {
                 path.push(name.clone());
                 // Writing a field restores it, but its parent must still exist.
                 if state.flow.unreadable.contains(&path[0])
