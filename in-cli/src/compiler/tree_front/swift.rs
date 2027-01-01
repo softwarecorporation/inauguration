@@ -61,7 +61,7 @@ pub(super) fn extract_swift(src: &[u8], root: Node<'_>) -> Result<Vec<Decl>, Str
     extract_fn_nodes(src, root, &["function_declaration"], |src, n| {
         let name_n = n.child_by_field_name("name")?;
         let name = normalize_entry(node_txt(src, name_n).trim());
-        let params = swift_params(src, n);
+        let params = swift_params(src, n, norm_swift_type);
         let ret = first_named(n, "user_type")
             .map(|t| norm_swift_type(node_txt(src, t).trim()))
             .unwrap_or(Typ::Void);
@@ -91,7 +91,7 @@ fn norm_swift_type(raw: &str) -> Typ {
     }
 }
 
-fn swift_params(src: &[u8], func: Node<'_>) -> Vec<(String, Typ)> {
+fn swift_params(src: &[u8], func: Node<'_>, resolve: impl Fn(&str) -> Typ) -> Vec<(String, Typ)> {
     let mut out = Vec::new();
     // ponytail: tree-sitter-swift 0.7.x puts parameter nodes as direct children
     // of function_declaration, not under a named "parameters" field
@@ -110,7 +110,7 @@ fn swift_params(src: &[u8], func: Node<'_>) -> Vec<(String, Typ)> {
             continue;
         }
         let ty = first_named(ch, "user_type")
-            .map(|t| norm_swift_type(node_txt(src, t).trim()))
+            .map(|t| resolve(node_txt(src, t).trim()))
             .unwrap_or(Typ::Named("Any".into()));
         out.push((name, ty));
     }
@@ -184,16 +184,36 @@ mod tests {
 
     #[test]
     fn swift_escaped_types_match_their_declarations() {
+        use crate::{
+            core_ir::UnifiedModule, core_ir_verifier, parser_registry::ParserId, typecheck,
+        };
+
         let src = r#"
-            struct Op { let n: Int; func copy() -> Op { self } }
-            func read(_ x: Op) -> Int { x.n }
+            struct Op { let n: Int64; func copy() -> Op { self } }
+            func read(_ x: Op) -> Int64 { x.n }
+            func main() -> Int64 { let x = Op(n: 42)
+                return read(x) }
         "#;
         let plain = parse(src).unwrap();
         assert_eq!(parse(&src.replace("Op", "`Op`")).unwrap(), plain);
-        let named = parse(&src.replace("Op", "`Int`")).unwrap();
-        assert!(named.iter().any(|decl| matches!(decl,
-            Decl::Function { ret: Typ::Named(name), .. } if name == "Int"
-        )));
+        for name in ["`Int`", "`String`", "Number"] {
+            let decls = parse(&src.replace("Op", name)).unwrap();
+            assert_eq!(
+                decls,
+                parse(&src.replace("Op", value::identifier(name))).unwrap()
+            );
+            let module = typecheck::normalize_module(ParserId::Swift, &UnifiedModule::new(decls));
+            let report = core_ir_verifier::verify_for_entry(&module, "main");
+            assert!(report.ok, "{name}: {report:?}");
+        }
+        let shadowed = src.replace("Op", "`Int`");
+        assert!(parse(&format!("{shadowed}\nstruct Bad {{ let value: Int }}")).is_err());
+        assert!(
+            parse(&format!(
+                "{shadowed}\n@_cdecl(\"bad\") func bad(_ x: Int) -> Int {{ x }}"
+            ))
+            .is_err()
+        );
     }
 
     #[test]

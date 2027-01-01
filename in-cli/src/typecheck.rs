@@ -5748,7 +5748,7 @@ fn body_returns_expression(body: &[Stmt]) -> bool {
         .any(|stmt| matches!(stmt, Stmt::Return(Some(_)) | Stmt::Expr(_) | Stmt::Throw(_)))
 }
 
-fn normalize_type(typ: &Typ) -> Typ {
+pub(crate) fn normalize_type(typ: &Typ) -> Typ {
     match typ {
         Typ::Named(name) => {
             let lower = name.to_ascii_lowercase();

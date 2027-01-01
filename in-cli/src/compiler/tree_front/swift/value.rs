@@ -19,6 +19,15 @@ pub(super) fn identifier(text: &str) -> &str {
     text.trim_matches('`')
 }
 
+// Swift lookup ignores backticks. Keep them in Core IR only when the bare
+// name would be normalized to a primitive, including aliases such as Number.
+fn nominal_name(name: &str) -> String {
+    match crate::typecheck::normalize_type(&Typ::Named(name.into())) {
+        Typ::Named(name) => name,
+        _ => format!("`{name}`"),
+    }
+}
+
 fn parameters(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     children(n).filter(|c| c.kind() == "parameter")
 }
@@ -244,7 +253,7 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
                 }
             }
             decls.push(Decl::Struct {
-                name: name.into(),
+                name: nominal_name(name),
                 fields: fields
                     .iter()
                     .map(|(k, _)| (k.to_string(), Typ::Int))
@@ -264,6 +273,14 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
             "unsupported Swift struct {name}: expected stored Int or Int64 fields and instance methods"
         ));
     }
+    if module
+        .fields
+        .values()
+        .flatten()
+        .any(|(_, ty)| module.fields.contains_key(ty))
+    {
+        return Err("a Swift value field must use the built-in Int or Int64".into());
+    }
     if root.has_error() {
         return Err("invalid Swift value declaration".into());
     }
@@ -272,7 +289,10 @@ pub(super) fn extract(src: &[u8], root: Node<'_>) -> Result<Option<Vec<Decl>>, S
     for (owner, node, alias) in functions {
         let name = field(src, node, "name").ok_or("missing Swift function name")?;
         // The generic front erases narrow integers. Never claim that ABI for a C entry.
-        if alias.is_some() && word_signature(src, node).is_none() {
+        if alias.is_some()
+            && word_signature(src, node)
+                .is_none_or(|types| types.iter().any(|ty| module.fields.contains_key(ty)))
+        {
             return Err(format!(
                 "Swift @_cdecl {name} requires Int or Int64 parameters and result"
             ));
@@ -331,7 +351,15 @@ impl Module<'_> {
     }
 
     fn lower(&self, src: &[u8], f: &Function<'_>) -> Option<Decl> {
-        let mut params = swift_params(src, f.node);
+        let resolve = |raw: &str| {
+            let name = identifier(raw);
+            if self.fields.contains_key(name) {
+                Typ::Named(nominal_name(name))
+            } else {
+                norm_swift_type(raw)
+            }
+        };
+        let mut params = swift_params(src, f.node, resolve);
         if params.len() != f.labels.len() {
             return None;
         }
@@ -342,10 +370,10 @@ impl Module<'_> {
             }
         }
         if let Some(owner) = f.owner {
-            params.insert(0, ("self".into(), Typ::Named(owner.into())));
+            params.insert(0, ("self".into(), resolve(owner)));
         }
         let ret = first_named(f.node, "user_type")
-            .map(|t| norm_swift_type(node_txt(src, t)))
+            .map(|t| resolve(node_txt(src, t)))
             .unwrap_or(Typ::Void);
         let mut locals: HashMap<_, _> = params.iter().cloned().collect();
         let mut body = vec![];
@@ -457,7 +485,7 @@ impl Module<'_> {
         let (&n, suffixes) = parts.split_first()?;
         let lower = |node| self.expr(src, node, locals, method_owner);
         let owner = |id: &str| match locals.get(id) {
-            Some(Typ::Named(ty)) => Some(ty.as_str()),
+            Some(Typ::Named(ty)) => Some(identifier(ty)),
             _ => None,
         };
         let member = |base: &str, name: &str| {
@@ -544,7 +572,7 @@ impl Module<'_> {
                         return None;
                     }
                     return Some(Expr::StructInit {
-                        name: name.into(),
+                        name: nominal_name(name),
                         fields: labels.into_iter().map(String::from).zip(args).collect(),
                     });
                 }
