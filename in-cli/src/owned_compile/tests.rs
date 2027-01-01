@@ -21625,17 +21625,17 @@ fn sci_package_refuses_an_import_whose_declaration_counts_other_arguments() {
             "extern c fn wide-hook({parameters}) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int {{ return report(x); }}\n"
         )
     };
-    for (parameters, declared) in [
-        ("a: Int, b: Int, c: Int, d: Int, e: Int, f: Int", 7),
-        (
-            "a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int",
-            9,
-        ),
-    ] {
+    let list = |count: usize| {
+        (0..count)
+            .map(|index| format!("{}: Int", (b'a' + index as u8) as char))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for declared in [7, 9] {
         let error = compile_guest(
             "sci-guest-other-count",
             &[("guest", guest)],
-            &program(parameters),
+            &program(&list(declared)),
         )
         .expect_err(
             "the stub of an import cannot move arguments that the program does not declare",
@@ -21648,9 +21648,8 @@ fn sci_package_refuses_an_import_whose_declaration_counts_other_arguments() {
         );
     }
     // Declarations that agree give the import its stub.
-    let eight = "a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int";
     let Some(image) =
-        compile_guest("sci-guest-eight", &[("guest", guest)], &program(eight)).unwrap()
+        compile_guest("sci-guest-eight", &[("guest", guest)], &program(&list(8))).unwrap()
     else {
         return;
     };
