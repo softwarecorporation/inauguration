@@ -175,11 +175,41 @@ impl Index {
             ));
         }
         let mut names = HashSet::new();
-        for scope in std::iter::once(module.as_ref()).chain(frame.locals.iter().map(Rc::as_ref)) {
+        let mut visible = HashSet::new();
+        for (depth, scope) in std::iter::once(module).chain(&frame.locals).enumerate() {
             names.extend(scope.bindings.keys().cloned());
             names.extend(scope.imports.keys().cloned());
+            // `_` is not a lookup name. Each anonymous import contributes its
+            // own trait, even when another block also imports one as `_`.
+            let Some(imports) = scope.imports.get("_") else {
+                continue;
+            };
+            let mut declared = frame.clone();
+            declared.locals.truncate(depth);
+            for import in imports {
+                let Binding::Visible(binding, _) = import else {
+                    return Err(unsupported("conditional anonymous import"));
+                };
+                let Binding::Import(parts, absolute) = binding.as_ref() else {
+                    return Err(unsupported("unresolved anonymous import"));
+                };
+                let mut path: syn::Path = syn::parse_str(&parts.join("::"))
+                    .map_err(|_| unsupported("anonymous import path"))?;
+                path.leading_colon = absolute.then(Default::default);
+                let target = trait_target(&path, &declared)?;
+                if matches!(target, Resolved::ImportedTrait(_))
+                    || matches!(target, Resolved::Missing)
+                        && !matches!(parts.first().map(String::as_str), Some("std" | "core"))
+                {
+                    return Err(unsupported("unresolved anonymous import"));
+                }
+                if let Some((identity, _)) = nominal_result(target, &declared)?
+                    && self.traits.contains_key(&identity)
+                {
+                    visible.insert(identity);
+                }
+            }
         }
-        let mut visible = HashSet::new();
         for name in names {
             // A type alias to a trait is not a trait import. Keep the actual
             // lexical winner, including local shadows, before identity lookup.
@@ -266,7 +296,7 @@ impl Index {
     }
 
     pub(super) fn uncontested_iterator(&self, frame: &Frame) -> bool {
-        // An anonymous trait import has no path for visible_traits to query.
+        // Anonymous imports may also bring in external iterator traits.
         if frame
             .locals
             .iter()

@@ -653,6 +653,38 @@ fn a_method_rustc_would_not_pick_does_not_replace_the_built_in_text_method() {
 }
 
 #[test]
+fn an_anonymous_trait_import_keeps_its_string_method_in_scope() {
+    // Construct the receiver outside the import's scope so only method lookup
+    // distinguishes the built-in search from the by-value method taking i64.
+    let module = r#"mod hidden {
+        pub trait Own { fn contains(self, p: i64) -> bool; }
+        impl Own for std::string::String { fn contains(self, _: i64) -> bool { true } }
+        pub trait Other {}
+        pub fn make() -> String { String::from("ab") }
+    }"#;
+    check_rust_refusals(
+        &[
+            &format!(
+                r#"{module} use crate::hidden::Own as _;
+                fn main()->i64 {{ let s=hidden::make(); if s.contains("zz") {{0}} else {{42}} }}"#
+            ),
+            &format!(
+                r#"{module} fn main()->i64 {{ let s=hidden::make();
+                {{ use crate::hidden::Own as _; if s.contains("zz") {{0}} else {{42}} }} }}"#
+            ),
+        ],
+        &["Rust str::contains has a competing receiver method"; 2],
+    );
+    check_rust_execution_cases(&[(
+        true,
+        &format!(
+            r#"{module} fn main()->i64 {{ let s=hidden::make();
+            {{ use crate::hidden::Other as _; if s.contains("zz") {{0}} else {{42}} }} }}"#
+        ),
+    )]);
+}
+
+#[test]
 fn a_string_inside_a_record_is_matched_through_its_fields() {
     // A String two fields deep, or inside a tuple field, is matched like a
     // top-level one: the binding borrows the outermost field.
