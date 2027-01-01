@@ -958,25 +958,109 @@ fn clojure_integer(text: &str) -> Option<Expr> {
     tokens.next().is_none().then_some(Expr::IntLit(n))
 }
 
-fn textual_integer_return(id: ParserId, source: &str) -> Option<Expr> {
-    let source = source.trim();
-    let value = match id {
-        ParserId::D | ParserId::Odin => {
-            let (header, body) = source.split_once('{')?;
-            let header = header.trim();
-            let integer_fn = match id {
-                ParserId::D => header.starts_with("int ") && header.ends_with("()"),
-                _ => header.ends_with("proc() -> int"),
-            };
-            if !integer_fn {
+fn d_return_value(body: &str) -> Option<i32> {
+    let rest = body.trim().strip_prefix("return")?.strip_suffix(';')?;
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with('(') {
+        return None;
+    }
+    let text = rest.trim();
+    let expression = match text.strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?,
+        None => text,
+    };
+    let mut product = 1i32;
+    for factor in expression.split('*') {
+        let factor = factor.trim();
+        let value = if let Some(hex) = factor
+            .strip_prefix("0x")
+            .or_else(|| factor.strip_prefix("0X"))
+        {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
-            if id == ParserId::D {
-                // The line-oriented fallback would discard unsupported statements.
-                return Some(
-                    super::d::integer_return(source)
-                        .unwrap_or_else(|| refused_expr("unsupported D integer body")),
-                );
+            i32::from_str_radix(hex, 16).ok()?
+        } else {
+            let digits = factor.trim_start_matches(['+', '-']);
+            if digits.len() > 1 && digits.starts_with('0') {
+                return None;
+            }
+            factor.parse::<i32>().ok()?
+        };
+        product = product.checked_mul(value)?;
+    }
+    Some(product)
+}
+
+fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
+    let header = source
+        .strip_prefix("(defn ")
+        .or_else(|| source.strip_prefix("(defn- "))?;
+    let header = header.trim_start();
+    let mut args = header.strip_prefix(name)?.trim_start();
+    // A docstring may itself contain [] or an escaped quote.
+    if let Some(doc) = args.strip_prefix('"') {
+        let mut chars = doc.chars();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        }
+        args = chars.as_str().trim_start();
+    }
+    let body = args.strip_prefix("[]")?;
+    let (value, _) = body.split_once(')')?;
+    let value = value.trim();
+    let value = value.strip_suffix('N').unwrap_or(value);
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if digits.starts_with('0') {
+        (digits, 8)
+    } else {
+        return value.parse().ok();
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(digits, radix).ok()?;
+    i64::try_from(if value.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
+fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
+    let source = source.trim();
+    let value = match id {
+        ParserId::D => {
+            let (header, body) = source.split_once('{')?;
+            let function = header.trim_end().strip_prefix("int ")?.strip_suffix("()")?;
+            if function.trim() != name {
+                return None;
+            }
+            let (body, _) = body.split_once('}')?;
+            if let Some(value) = d_return_value(body) {
+                return Some(Expr::IntLit(i64::from(value)));
+            }
+            // The line-oriented fallback would discard unsupported statements.
+            return Some(
+                super::d::integer_return(source)
+                    .unwrap_or_else(|| refused_expr("unsupported D integer body")),
+            );
+        }
+        ParserId::Odin => {
+            let (header, body) = source.split_once('{')?;
+            if !header.trim_end().ends_with("proc() -> int") {
+                return None;
             }
             let body = body.strip_suffix('}')?.trim();
             body.strip_prefix("return ")?.trim_end_matches(';')
@@ -998,7 +1082,11 @@ fn textual_integer_return(id: ParserId, source: &str) -> Option<Expr> {
             value
         }
         ParserId::Clojure => {
-            let (header, body) = source.strip_suffix(')')?.split_once("[]")?;
+            if let Some(value) = clojure_return_value(name, source) {
+                return Some(Expr::IntLit(value));
+            }
+            let source = source.strip_suffix(')')?;
+            let (header, body) = source.split_once("[]")?;
             if header.split_whitespace().count() != 2 || body.matches('(').count() > 64 {
                 return None;
             }
@@ -1180,7 +1268,7 @@ pub fn parse_textual_polyglot_module(id: ParserId, src: &str) -> Result<UnifiedM
         let source = lines[*start..end].join("\n");
         if let Some(function) = super::integer_functions::lower(id, name, &source, &decls) {
             decls.push(function);
-        } else if let Some(value) = textual_integer_return(id, &source) {
+        } else if let Some(value) = textual_integer_return(id, name, &source) {
             decls.push(Decl::Function {
                 name: name.clone(),
                 params: vec![],
