@@ -569,8 +569,8 @@ fn an_as_str_call_is_not_replaced_by_the_built_in_borrow() {
         format!(r#"{own}fn main()->i64{{let s=String::from("ab");if "own"==s.as_str(){{42}}else{{0}}}}"#),
         format!(r#"{own}fn main()->i64{{let s=String::from("ab");let t=s.as_str();if t=="own"{{42}}else{{0}}}}"#),
         format!(r#"{own}fn main()->i64{{let s=String::from("ab");if s.as_str().len()==3{{42}}else{{0}}}}"#),
-    ]
-    .map(String::as_str);
+    ];
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
     check_rust_refusals(
         &sources,
         &["a defined as_str method on a String cannot yet be called"; 4],

@@ -1942,12 +1942,12 @@ impl TypeChecker {
                             &|name| facts.structs.get(name).cloned(),
                         )
                     {
-                        *scrutinee = Expr::Ident(
+                        *scrutinee = Box::new(Expr::Ident(
                             crate::core_ir::type_proofs::ResolutionFailure::Unsupported(
                                 "a string literal pattern cannot match an owned String inside a structural pattern".into(),
                             )
                             .symbol(),
-                        );
+                        ));
                     }
                 }
                 let inner = typ
