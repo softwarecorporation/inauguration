@@ -138,6 +138,25 @@ fn field_path(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+// The type of one field of `base`, a record or a reference to one.
+fn field_type(
+    base: &Expr,
+    name: &str,
+    facts: &ModuleFacts<'_>,
+    env: &HashMap<String, Typ>,
+) -> Option<Typ> {
+    let record = rust_references::dereferenced(&expr_type(base, facts, env)?);
+    let Typ::Named(record) = record else {
+        return None;
+    };
+    let (_, typ) = facts
+        .structs
+        .get(record.as_str())?
+        .iter()
+        .find(|(field, _)| field == name)?;
+    Some(typ.clone())
+}
+
 // Sibling fields are disjoint, but an index can alias any other index.
 fn borrowed_place(expr: &Expr) -> Option<(&str, Option<&str>)> {
     match expr {
@@ -1155,7 +1174,7 @@ fn statement(
             }
             // Assigning a consuming value moves it out of its source.
             if state.moving_calls.is_some()
-                && let Some(typ) = expr_type(base, context.facts, &state.types)
+                && let Some(typ) = field_type(base, name, context.facts, &state.types)
                 && consumes_value(&typ, context.facts)
             {
                 state.transfer(None, Some(&typ), value, false, context.facts);
