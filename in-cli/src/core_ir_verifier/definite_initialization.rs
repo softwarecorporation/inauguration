@@ -1352,8 +1352,8 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     if let Some(fields) = result_fields(name) {
         return fields.iter().any(|(_, field)| !copy_payload(field, facts));
     }
-    matches!(facts.structs.get(name.as_str()).copied(), Some([(field, Typ::Int)]) if field == "__discriminant")
-        && !copy_payload(typ, facts)
+    // A declared record moves unless it declared Copy.
+    facts.structs.contains_key(name.as_str()) && !copy_payload(typ, facts)
 }
 
 /// Run after Rust method lookup, while both source parameter types and Copy
