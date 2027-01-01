@@ -562,6 +562,10 @@ fn main() -> Int {
 
 `for i in 0..8 { … }` is recognized where the front supports bounded ranges.
 
+### Closure captures
+
+Both the JIT and the native compiler reject calls to closures that capture a local record, array, or string, even if the closure only reads it. Captures must be stable, read-only scalar snapshots. For example, if `point` is an outer local record, a closure that reads `point.x` and one that assigns `point.x = 42` both fail before execution.
+
 ### Raw native function pointers
 
 `invoke-native(pointer)`, `invoke-native1(pointer, value)`, and `invoke-native2(pointer, first, second)` call a nonthrowing native function with zero, one, or two `Int` parameters and an `Int` result. Underscore spellings are aliases. Target and arguments are evaluated once, left to right.

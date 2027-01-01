@@ -1802,11 +1802,13 @@ fn collect_expr_reads(e: &Expr, reads: &mut HashSet<String>) {
 fn collect_stmt_reads(st: &Stmt, reads: &mut HashSet<String>) {
     match st {
         Stmt::Declare(_, _) => {}
-        Stmt::Let(_, _, e)
-        | Stmt::Assign(_, e)
-        | Stmt::FieldAssign { value: e, .. }
-        | Stmt::Expr(e)
-        | Stmt::Return(Some(e)) => collect_expr_reads(e, reads),
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
+            collect_expr_reads(e, reads)
+        }
+        Stmt::FieldAssign { base, value, .. } => {
+            collect_expr_reads(base, reads);
+            collect_expr_reads(value, reads);
+        }
         Stmt::IndexAssign {
             base, index, value, ..
         } => {
@@ -3185,6 +3187,120 @@ mod tests {
             })
             .expect("captures struct should exist");
         assert_eq!(cap_struct, vec![("x".into(), Typ::Int)]);
+    }
+
+    #[test]
+    fn closure_field_read_captures_an_outer_record_but_not_a_parameter() {
+        let body = [Stmt::Return(Some(Expr::Field {
+            base: Box::new(Expr::Ident("point".into())),
+            name: "x".into(),
+        }))];
+        assert_eq!(collect_free_vars(&body, &[]), ["point"]);
+        let params = [("point".into(), Typ::Named("Point".into()))];
+        assert!(collect_free_vars(&body, &params).is_empty());
+    }
+
+    #[test]
+    fn desugar_closure_captures_record_used_only_as_field_store_receiver() {
+        let mut module = crate::in_lang_parse::parse_in_source(
+            "struct Point { Int x }
+             fn main() -> void {
+                 let point: Point = Point { x: 0 };
+                 let next: Int = 42;
+                 let update = fn() { point.x = next; };
+                 update();
+             }",
+        )
+        .unwrap();
+        desugar_module(&mut module);
+
+        let fields = module
+            .decls
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Struct { name, fields, .. } if name.ends_with("_captures") => Some(fields),
+                _ => None,
+            })
+            .expect("closure environment");
+        assert_eq!(
+            fields,
+            &[
+                ("next".into(), Typ::Int),
+                ("point".into(), Typ::Named("Point".into()))
+            ]
+        );
+        let captured = |name: &str| Expr::Field {
+            base: Box::new(Expr::Ident("self".into())),
+            name: name.into(),
+        };
+        let store = Stmt::FieldAssign {
+            base: captured("point"),
+            name: "x".into(),
+            value: captured("next"),
+        };
+        assert!(
+            module.decls.iter().any(|decl| matches!(decl,
+                Decl::Function { body, .. } if body.contains(&store)
+            )),
+            "expected self.point.x = self.next: {module:#?}"
+        );
+    }
+
+    #[test]
+    fn desugar_closure_captures_field_store_paths_and_nested_receivers() {
+        let point = Typ::Named("Point".into());
+        for (source, expected) in [
+            (
+                "fn set(a: Wrapper, v: Int) -> void {
+                     let update = fn() { a.b.x = v; };
+                     update();
+                 }",
+                vec![vec![
+                    ("a".into(), Typ::Named("Wrapper".into())),
+                    ("v".into(), Typ::Int),
+                ]],
+            ),
+            (
+                "fn set(points: [Point], v: Int) -> void {
+                     let update = fn() { points[0].x = v; };
+                     update();
+                 }",
+                vec![vec![
+                    ("points".into(), Typ::Array(Box::new(point.clone()))),
+                    ("v".into(), Typ::Int),
+                ]],
+            ),
+            (
+                "fn set(point: Point) -> void {
+                     let outer = fn(v: Int) {
+                         let inner = fn() { point.x = v; };
+                         inner();
+                     };
+                     outer(42);
+                 }",
+                vec![
+                    vec![("point".into(), point.clone()), ("v".into(), Typ::Int)],
+                    vec![("point".into(), point)],
+                ],
+            ),
+        ] {
+            let mut module = crate::in_lang_parse::parse_in_library_source(&format!(
+                "struct Point {{ Int x }}\nstruct Wrapper {{ Point b }}\n{source}"
+            ))
+            .unwrap();
+            desugar_module(&mut module);
+            let environments: Vec<_> = module
+                .decls
+                .into_iter()
+                .filter_map(|decl| match decl {
+                    Decl::Struct { name, fields, .. } if name.ends_with("_captures") => {
+                        Some(fields)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(environments, expected, "{source}");
+        }
     }
 
     #[test]

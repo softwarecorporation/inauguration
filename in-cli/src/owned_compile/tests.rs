@@ -15452,6 +15452,40 @@ fn main()->Int{let whole:Int=999;let result:Int=0;match make(){whole if reject(w
 
 #[test]
 #[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(any(target_os = "macos", target_os = "linux"), target_arch = "x86_64")
+))]
+fn jit_refuses_a_store_through_a_captured_record_before_execution() {
+    let source = temp_path("closure-record-store.in");
+    fs::write(
+        &source,
+        "struct Point { Int x }
+         fn main() -> Int {
+             let point: Point = Point { x: 7 };
+             let update = fn() { point.x = 42; };
+             update();
+             return point.x;
+         }",
+    )
+    .unwrap();
+    let report = compile_owned(&default_request(
+        source.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_file(source).unwrap();
+    assert!(!report.success && !report.execution_started, "{report:?}");
+    assert_eq!(report.eval_result, None);
+    assert!(
+        report.reason.as_deref().is_some_and(|reason| reason
+            .contains("captured closure requires a stable read-only scalar environment")),
+        "{report:?}"
+    );
+}
+
+#[test]
+#[cfg(any(
     all(
         target_os = "macos",
         any(target_arch = "aarch64", target_arch = "x86_64")
