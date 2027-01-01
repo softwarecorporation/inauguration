@@ -1431,6 +1431,9 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
                     || facts
                         .declared_functions
                         .contains(format!("{name}::{}", rust_references::COPY_ENUM).as_str())
+                    || facts
+                        .declared_functions
+                        .contains(format!("{name}::{}", rust_references::COPY_RECORD).as_str())
             }
             _ => false,
         }
@@ -1453,16 +1456,8 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
     {
         return false;
     }
-    let Some(fields) = facts.structs.get(name.as_str()).copied() else {
-        return false;
-    };
-    if copy_payload(typ, facts) {
-        return false;
-    }
-    // A fieldless enum moves unless it declared Copy. Any other record moves
-    // unless every field is Copy, which is what a Copy derive requires.
-    matches!(fields, [(field, Typ::Int)] if field == "__discriminant")
-        || !fields.iter().all(|(_, field)| copy_payload(field, facts))
+    // A declared record moves unless a copy function proves that it is Copy.
+    facts.structs.contains_key(name.as_str()) && !copy_payload(typ, facts)
 }
 
 /// Run after Rust method lookup, while both source parameter types and Copy

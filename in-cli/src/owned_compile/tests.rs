@@ -3849,6 +3849,11 @@ fn rust_shared_optional_borrow_is_checked_without_other_moves() {
         "use of moved or uninitialized `saved`",
         false,
     );
+    check_rust_refusal(
+        &format!("{head} let moved = row; score(saved) }}"),
+        "use of moved or uninitialized `saved`",
+        false,
+    );
     check_rust_execution_cases(&[(true, &format!("{head} score(saved) }}"))]);
 }
 
