@@ -546,7 +546,7 @@ assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
 def records(offset, count):
     for i in range(count):
         name, site = struct.unpack_from('<QQ', image, offset + 16*i)
-        yield image[name:image.index(b'\0', name)], site
+        yield bytes(image[name:image.index(b'\0', name)]), site
 assert sorted(records(exports, ne)) == [(b'kernel-entry', 0)], ne
 sites = dict(records(imports, ni))
 hooks = [b'wide-hook-7', b'wide-hook-8', b'wide-hook-9', b'wide-hook-10', b'frame-hook']
