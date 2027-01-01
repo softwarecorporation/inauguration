@@ -788,6 +788,82 @@ fn rust_copy_followup_identical_or_shadowed_macro_imports() {
 }
 
 #[test]
+fn rust_copy_followup_conditional_import_does_not_force_ambiguity() {
+    let sources = [
+        format!("{CLONE_S} fn f() {{ #[cfg(flag)] use defs::clone_s; clone_s!(); }}"),
+        format!("{CLONE_S} fn f() {{ #[cfg(flag)] use defs::*; clone_s!(); }}"),
+        format!("fn f() {{ {CLONE_S} {{ #[cfg(flag)] use defs::clone_s; clone_s!(); }} }}"),
+    ]
+    .map(|caller| {
+        format!(
+            "struct S; impl Copy for S {{}} {CLONE_Q_MODULE} {caller} fn main() -> i64 {{ 42 }}"
+        )
+    });
+    check_rust_execution_cases(&sources.each_ref().map(|source| (true, source.as_str())));
+}
+
+#[test]
+fn rust_copy_followup_conflicting_imports() {
+    for (imports, diagnostic) in [
+        ("use a::*; use b::*;", "ambiguous source macro `clone_s`"),
+        ("use b::*; use a::*;", "ambiguous source macro `clone_s`"),
+        (
+            "use a::clone_s; use b::clone_s;",
+            "duplicate source macro import `clone_s`",
+        ),
+    ] {
+        check_rust_refusal(
+            &format!(
+                "struct S; impl Copy for S {{}}
+            mod a {{ {CLONE_S} pub(crate) use clone_s; }}
+            mod b {{ {CLONE_S} pub(crate) use clone_s; }}
+            fn f() {{ {imports} clone_s!(); }} fn main() -> i64 {{ 42 }}"
+            ),
+            diagnostic,
+            true,
+        );
+    }
+}
+
+#[test]
+fn rust_copy_followup_private_macro_path() {
+    let source = |visibility: &str, import: &str| {
+        format!("struct S; impl Copy for S {{}}
+        mod a {{ {visibility} mod b {{ {CLONE_S} pub(crate) use clone_s; }} pub(crate) use self::b::clone_s; }}
+        fn f() {{ {import} clone_s!(); }} fn main() -> i64 {{ 42 }}")
+    };
+    for import in ["use a::b::clone_s;", "use a::b::*;"] {
+        check_rust_refusal(
+            &source("", import),
+            "private module in source macro path `clone_s`",
+            true,
+        );
+    }
+    check_rust_execution_cases(&[
+        (true, &source("pub(crate)", "use a::b::clone_s;")),
+        (true, &source("", "use a::clone_s;")),
+    ]);
+}
+
+#[test]
+fn rust_copy_followup_explicit_import_wins_over_glob() {
+    let sources = [
+        "use defs::*; use a::clone_s;",
+        "use a::clone_s; use defs::*;",
+        "use a::*; use b::*;",
+    ]
+    .map(|imports| {
+        format!(
+            "struct S; impl Copy for S {{}} {CLONE_Q_MODULE}
+            mod a {{ {CLONE_S} pub(crate) use clone_s; }}
+            mod b {{ pub(crate) use crate::a::clone_s; }}
+            fn f() {{ {imports} clone_s!(); }} fn main() -> i64 {{ 42 }}"
+        )
+    });
+    check_rust_execution_cases(&sources.each_ref().map(|source| (true, source.as_str())));
+}
+
+#[test]
 fn rust_copy_followup_imported_macro_paths() {
     let sources = [
         "fn f() { #[cfg(not(flag))] use defs::clone_s; clone_s!(); }",

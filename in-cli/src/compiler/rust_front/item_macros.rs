@@ -687,14 +687,18 @@ impl VisitMut for BlockImpls<'_> {
         }
         let mut scope = std::borrow::Cow::Borrowed(self.scope);
         let mut imports = std::borrow::Cow::Borrowed(self.imports);
+        let mut local_imports = Imports::new();
         for stmt in &block.stmts {
             if let syn::Stmt::Item(syn::Item::Use(u)) = stmt
                 && attrs_presence(&u.attrs) != Presence::Inactive
             {
-                imports
-                    .to_mut()
-                    .extend(self.paths.resolve_use(self.module, u));
+                for (name, binding) in self.paths.resolve_use(self.module, u) {
+                    paths::insert(&mut local_imports, name, binding);
+                }
             }
+        }
+        if !local_imports.is_empty() {
+            imports.to_mut().extend(local_imports);
         }
         let mut shadows = HashMap::<String, syn::Attribute>::new();
         for mut stmt in std::mem::take(&mut block.stmts) {
@@ -735,22 +739,35 @@ impl VisitMut for BlockImpls<'_> {
                         .iter()
                         .map(|s| self.hygiene.original(&s.ident).to_string())
                         .collect::<Vec<_>>();
-                    let name = &segments[0];
-                    let (definition, conditions) = if path.leading_colon.is_some() {
-                        (None, &[][..])
-                    } else if path.get_ident().is_some() {
-                        match (scope.get(name), imports.get(name)) {
-                            (Some(textual), Some(imported))
-                                if !Rc::ptr_eq(textual, &imported.definition) =>
-                            {
-                                *self.error = Some(format!("ambiguous source macro `{name}`"));
-                                return;
-                            }
-                            (Some(textual), _) => (Some(textual), &[][..]),
-                            (None, imported) => paths::binding(imported),
-                        }
+                    let name = segments.last().unwrap();
+                    let bare = path.get_ident().is_some();
+                    let qualified = if !bare && path.leading_colon.is_none() {
+                        self.paths.lookup(self.module, &segments)
                     } else {
-                        paths::binding(self.paths.lookup(self.module, &segments))
+                        None
+                    };
+                    let imported = if bare {
+                        imports.get(name)
+                    } else {
+                        qualified.as_ref()
+                    };
+                    let textual = if bare { scope.get(name) } else { None };
+                    if let Some(binding) = imported.filter(|i| i.conditions.is_empty()) {
+                        if let Some(problem) = binding.problem {
+                            *self.error = Some(format!("{problem} `{name}`"));
+                            return;
+                        }
+                        if textual.is_some_and(|def| !Rc::ptr_eq(def, &binding.definition)) {
+                            *self.error = Some(format!("ambiguous source macro `{name}`"));
+                            return;
+                        }
+                    }
+                    let (definition, conditions) = match (textual, imported) {
+                        (Some(def), _) => (Some(def), &[][..]),
+                        (None, Some(binding)) => {
+                            (Some(&binding.definition), binding.conditions.as_slice())
+                        }
+                        (None, None) => (None, &[][..]),
                     };
                     if let Some(definition) = definition
                         && let Ok(rules) = definition.as_ref()
@@ -771,7 +788,7 @@ impl VisitMut for BlockImpls<'_> {
                                 };
                                 attrs.extend(call.attrs.iter().cloned());
                                 attrs.extend(conditions.iter().cloned());
-                                if path.get_ident().is_some() {
+                                if bare {
                                     attrs.extend(shadows.get(name).cloned());
                                 }
                             }

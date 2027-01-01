@@ -1172,12 +1172,12 @@ pub(super) fn return_inputs(signature: &syn::Signature, params: &[(String, Typ)]
 }
 
 #[derive(Clone)]
-enum Extent {
+pub(super) enum Extent {
     Public,
     Module(Vec<String>),
 }
 impl Extent {
-    fn permits(&self, access: &[String]) -> bool {
+    pub(super) fn permits(&self, access: &[String]) -> bool {
         match self {
             Self::Public => true,
             Self::Module(owner) => access.starts_with(owner),
@@ -1287,7 +1287,10 @@ pub(super) fn source_visibility_permits(
     Ok(visibility_extent(&visibility, declared)?.permits(caller))
 }
 
-fn visibility_extent(visibility: &syn::Visibility, declared: &[String]) -> Result<Extent, Failure> {
+pub(super) fn visibility_extent(
+    visibility: &syn::Visibility,
+    declared: &[String],
+) -> Result<Extent, Failure> {
     let owner = match visibility {
         syn::Visibility::Public(_) => return Ok(Extent::Public),
         syn::Visibility::Inherited => declared.to_vec(),

@@ -1,6 +1,7 @@
 //! Macro paths are module-wide. Textual macro_rules bindings start at their
 //! declaration, but an import of the same definition is not a second candidate.
 use super::super::imports::{glob_sources, import_leaves};
+use super::super::type_aliases::{Extent, visibility_extent};
 use super::{Definition, Presence, Scope, attrs_presence, item_presence, rules};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -8,22 +9,46 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub(super) struct Imported {
     pub(super) definition: Definition,
-    conditions: Vec<syn::Attribute>,
-    visible_from: Vec<String>,
+    pub(super) conditions: Vec<syn::Attribute>,
+    pub(super) problem: Option<&'static str>,
+    visibility: Extent,
+    glob: bool,
 }
 pub(super) type Imports = HashMap<String, Imported>;
 
-pub(super) fn binding(import: Option<&Imported>) -> (Option<&Definition>, &[syn::Attribute]) {
-    match import {
-        Some(i) => (Some(&i.definition), &i.conditions),
-        None => (None, &[]),
+// Only merge candidates in the same lexical scope. Two paths to one
+// definition do not compete, and explicit imports take priority over globs.
+pub(super) fn insert(imports: &mut Imports, name: String, candidate: Imported) -> bool {
+    let Some(previous) = imports.get_mut(&name) else {
+        imports.insert(name, candidate);
+        return true;
+    };
+    let rank = |i: &Imported| (i.conditions.is_empty(), !i.glob);
+    if rank(&candidate) > rank(previous) {
+        *previous = candidate;
+        return true;
     }
+    if rank(&candidate) != rank(previous)
+        || previous.problem.is_some()
+        || !previous.conditions.is_empty()
+    {
+        return false;
+    }
+    previous.problem = candidate.problem.or_else(|| {
+        (!Rc::ptr_eq(&previous.definition, &candidate.definition)).then_some(if previous.glob {
+            "ambiguous source macro"
+        } else {
+            "duplicate source macro import"
+        })
+    });
+    previous.problem.is_some()
 }
 
 #[derive(Default)]
 pub(super) struct MacroPaths {
     definitions: HashMap<Vec<String>, HashMap<usize, Definition>>,
     modules: HashMap<Vec<String>, Imports>,
+    visibility: HashMap<Vec<String>, Extent>,
 }
 
 fn absolute(module: &[String], path: &[String]) -> Option<Vec<String>> {
@@ -42,14 +67,6 @@ fn absolute(module: &[String], path: &[String]) -> Option<Vec<String>> {
 }
 
 fn imported(module: &[String], item: &syn::ItemUse, definition: Definition) -> Imported {
-    let mut visible_from = module.to_vec();
-    match &item.vis {
-        syn::Visibility::Restricted(v) if v.path.is_ident("crate") => visible_from.clear(),
-        syn::Visibility::Restricted(v) if v.path.is_ident("super") => {
-            visible_from.pop();
-        }
-        _ => (),
-    }
     let conditions = if attrs_presence(&item.attrs) == Presence::Conditional {
         item.attrs.clone()
     } else {
@@ -58,7 +75,10 @@ fn imported(module: &[String], item: &syn::ItemUse, definition: Definition) -> I
     Imported {
         definition,
         conditions,
-        visible_from,
+        visibility: visibility_extent(&item.vis, module)
+            .unwrap_or_else(|_| Extent::Module(module.to_vec())),
+        problem: None,
+        glob: false,
     }
 }
 
@@ -73,12 +93,11 @@ impl MacroPaths {
             let mut changed = false;
             for (module, item) in &uses {
                 for (name, binding) in paths.resolve_use(module, item) {
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        paths.modules.entry(module.clone()).or_default().entry(name)
-                    {
-                        entry.insert(binding);
-                        changed = true;
-                    }
+                    changed |= insert(
+                        paths.modules.entry(module.clone()).or_default(),
+                        name,
+                        binding,
+                    );
                 }
             }
             if !changed {
@@ -134,6 +153,9 @@ impl MacroPaths {
                     if let Some((_, nested)) = &m.content {
                         let mut child = module.to_vec();
                         child.push(m.ident.to_string());
+                        if let Ok(extent) = visibility_extent(&m.vis, module) {
+                            self.visibility.insert(child.clone(), extent);
+                        }
                         self.collect(nested, &child, uses);
                     }
                 }
@@ -148,10 +170,24 @@ impl MacroPaths {
     pub(super) fn imports(&self, module: &[String]) -> Imports {
         self.modules.get(module).cloned().unwrap_or_default()
     }
-    pub(super) fn lookup(&self, module: &[String], path: &[String]) -> Option<&Imported> {
+    fn private_module(&self, module: &[String], path: &[String]) -> bool {
+        (1..=path.len()).any(|end| {
+            self.visibility
+                .get(&path[..end])
+                .is_some_and(|extent| !extent.permits(module))
+        })
+    }
+
+    pub(super) fn lookup(&self, module: &[String], path: &[String]) -> Option<Imported> {
         let (name, parent) = path.split_last()?;
-        let binding = self.modules.get(&absolute(module, parent)?)?.get(name)?;
-        module.starts_with(&binding.visible_from).then_some(binding)
+        let parent = absolute(module, parent)?;
+        let mut binding = self.modules.get(&parent)?.get(name)?.clone();
+        if self.private_module(module, &parent) {
+            binding.problem = Some("private module in source macro path");
+        } else if !binding.visibility.permits(module) {
+            binding.problem = Some("private source macro");
+        }
+        Some(binding)
     }
 
     pub(super) fn resolve_use(&self, module: &[String], item: &syn::ItemUse) -> Imports {
@@ -164,16 +200,25 @@ impl MacroPaths {
         if import_leaves(&item.tree, &[], false, &mut leaves) {
             glob_sources(&item.tree, &mut vec![], &mut globs);
         }
-        let mut add = |name: String, source: &Imported| {
+        let mut add = |name: String, source: &Imported, glob: bool, private: bool| {
             let mut binding = imported(module, item, source.definition.clone());
             binding.conditions.extend(source.conditions.iter().cloned());
-            result.insert(name, binding);
+            binding.glob = glob;
+            binding.problem = if private {
+                Some("private module in source macro path")
+            } else {
+                source.problem
+            };
+            insert(&mut result, name, binding);
         };
         for path in globs {
-            if let Some(scope) = absolute(module, &path).and_then(|p| self.modules.get(&p)) {
+            if let Some(parent) = absolute(module, &path)
+                && let Some(scope) = self.modules.get(&parent)
+            {
+                let private = self.private_module(module, &parent);
                 for (name, source) in scope {
-                    if module.starts_with(&source.visible_from) {
-                        add(name.clone(), source);
+                    if source.visibility.permits(module) {
+                        add(name.clone(), source, true, private);
                     }
                 }
             }
@@ -182,7 +227,7 @@ impl MacroPaths {
             if let Some((path, _)) = target
                 && let Some(source) = self.lookup(module, &path)
             {
-                add(name, source);
+                add(name, &source, false, false);
             }
         }
         result
