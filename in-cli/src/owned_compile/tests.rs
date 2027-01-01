@@ -21679,6 +21679,45 @@ fn sci_package_compares_an_import_declared_under_its_own_name() {
 }
 
 #[test]
+fn sci_package_compares_an_import_with_a_link_name_under_cfg_attr() {
+    // libc gives most of its link names through `cfg_attr`. The name is read
+    // there, and a program that counts other arguments for it is refused.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[cfg_attr(all(), link_name = \"conditional-hook\")]\n    fn hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { hook(x) }\n}\n";
+    let program = |parameters: &str| {
+        format!(
+            "extern c fn conditional-hook({parameters}) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int {{ return report(x); }}\n"
+        )
+    };
+    let error = compile_guest(
+        "sci-guest-cfg-attr",
+        &[("guest", guest)],
+        &program("a: Int, b: Int"),
+    )
+    .expect_err("the program declares two arguments for a function of one");
+    assert!(
+        error.contains("calls `conditional-hook` with 1 argument and the program declares 2"),
+        "{error}"
+    );
+    let Some(image) = compile_guest(
+        "sci-guest-cfg-attr-agreed",
+        &[("guest", guest)],
+        &program("a: Int"),
+    )
+    .unwrap() else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["conditional-hook".to_owned()]
+    );
+}
+
+#[test]
 fn sci_package_refuses_an_import_whose_declaration_counts_other_arguments() {
     // The crate declares eight arguments. A stub moves the arguments that
     // lie on the stack as the declaration of the program counts them: a

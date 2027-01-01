@@ -638,9 +638,9 @@ pub(super) struct Declared {
 }
 
 /// The functions that the blocks `extern` of the text of a crate declare, in
-/// the order of their text. The toolchain states the signature of a
-/// declaration that is private to a crate in no other way than the plain
-/// text of the crate.
+/// the order of their text and under every name that each may be linked
+/// under. The toolchain states the signature of a declaration that is
+/// private to a crate in no other way than the plain text of the crate.
 ///
 /// The text is read as the compiler reads it. Comments and literals of
 /// strings are skipped, and a group counts as a block `extern` only when the
@@ -654,31 +654,54 @@ pub(super) fn crate_declarations(source: &str) -> Vec<Declared> {
     let mut groups: Vec<bool> = Vec::new();
     // Whether the next brace opens a block `extern`.
     let mut block = false;
-    // The link name that an attribute gives to the next function of a block
-    // `extern`, and `Err` when the attribute gives one that cannot be read.
-    let mut link_name: Option<Result<String, ()>> = None;
+    // The link names that the attributes before a function give it, whether
+    // one of them holds only under a condition, and `Err` when an attribute
+    // of the kind gives a name that cannot be read.
+    let mut link_names: Option<Result<(Vec<String>, bool), ()>> = None;
     let mut at = 0;
     while let Some(c) = source.get(at..).and_then(|rest| rest.chars().next()) {
+        let start = at;
         at += c.len_utf8();
+        // A literal of a string is skipped whole, whatever its prefix.
+        if matches!(c, '"' | 'r' | 'b' | 'c')
+            && let Some(after) = string_literal(source, start).map(|(_, after)| after)
+        {
+            at = after;
+            continue;
+        }
         let rest = |at: usize| source.get(at..).unwrap_or("");
         match c {
             '/' if rest(at).starts_with('/') => at = past_line(source, at + 1),
             '/' if rest(at).starts_with('*') => at = past_comment(source, at + 1),
-            '"' => at = past_string(source, at),
             '\'' => at = past_quote(source, at),
             '#' if rest(at).starts_with('[') => {
                 let end = past_brackets(source, at + 1);
                 block = false;
-                if groups.last() == Some(&true)
-                    && let Some(given) = link_name_of(&source[at + 1..end - 1])
-                {
-                    link_name = Some(given);
+                // The body of the attribute ends before its closing bracket.
+                let body = source.get(at + 1..end.saturating_sub(1)).unwrap_or("");
+                if groups.last() == Some(&true) {
+                    // An attribute that a configuration holds back makes every
+                    // name after it conditional.
+                    if under_a_condition(body) {
+                        link_names = Some(link_names.map_or(Ok((Vec::new(), true)), |given| {
+                            given.map(|(names, _)| (names, true))
+                        }));
+                    } else if let Some(given) = link_names_of(body) {
+                        // Every link name of the attributes of a function is kept.
+                        link_names = Some(match (given, link_names) {
+                            (Ok((names, conditional)), Some(Ok((mut before, was)))) => {
+                                before.extend(names);
+                                Ok((before, was || conditional))
+                            }
+                            (given, _) => given,
+                        });
+                    }
                 }
                 at = end;
             }
             '{' => {
                 groups.push(std::mem::take(&mut block));
-                link_name = None;
+                link_names = None;
             }
             '(' | '[' => {
                 groups.push(false);
@@ -689,11 +712,6 @@ pub(super) fn crate_declarations(source: &str) -> Vec<Declared> {
                 block = false;
             }
             _ if c.is_alphabetic() || c == '_' => {
-                let start = at - c.len_utf8();
-                if let Some(after) = past_raw_string_at(source, start) {
-                    at = after;
-                    continue;
-                }
                 let (word, after) = past_word(source, start);
                 at = after;
                 let name = word.strip_prefix("r#").unwrap_or(word);
@@ -701,12 +719,12 @@ pub(super) fn crate_declarations(source: &str) -> Vec<Declared> {
                     block = opens_block(source, at);
                 } else if groups.last() == Some(&true) {
                     if name == "fn" {
-                        found.extend(function(source, at, &mut link_name));
-                    } else if name == "static" {
-                        link_name = None;
+                        found.extend(function(source, at, &mut link_names));
+                    } else if name == "static" || follows_bang(source, at) {
+                        // A static or a macro takes no link name to the next
+                        // function.
+                        link_names = None;
                     }
-                } else if matches!(word, "b" | "c") && rest(at).starts_with('"') {
-                    at = past_string(source, at + 1);
                 }
             }
             // Whitespace and comments lie between `extern` and its brace.
@@ -718,14 +736,16 @@ pub(super) fn crate_declarations(source: &str) -> Vec<Declared> {
 
 /// The function that starts at `at`, after the word `fn` of a block
 /// `extern`: its name, optional generic parameters and the list of its
-/// parameters. `link_name` is the link name that an attribute gave it, and
-/// it is used here. A function whose link name an attribute gives in a form
+/// parameters. `link_names` holds the link names that the attributes before
+/// it gave, and they are used here. It is declared under each of them, and
+/// under its own name when a link name holds only under a condition or when
+/// there is none. A function whose link name an attribute gives in a form
 /// that cannot be read states no declaration.
 fn function(
     source: &str,
     at: usize,
-    link_name: &mut Option<Result<String, ()>>,
-) -> Option<Declared> {
+    link_names: &mut Option<Result<(Vec<String>, bool), ()>>,
+) -> Vec<Declared> {
     let at = past_noise(source, at);
     let (word, at) = past_word(source, at);
     let own = word.strip_prefix("r#").unwrap_or(word);
@@ -739,21 +759,37 @@ fn function(
         .filter(|rest| rest.starts_with('('))
         .and_then(|_| past_parentheses(source, at + 1))
         .and_then(|(list, _)| parameters(&list));
-    let name = match link_name.take() {
-        Some(Ok(given)) => given,
-        Some(Err(())) => return None,
-        None if own.is_empty() => return None,
-        None => own.to_owned(),
+    let (mut names, conditional) = match link_names.take() {
+        Some(Ok((given, conditional))) => (given, conditional),
+        Some(Err(())) => return Vec::new(),
+        None => (Vec::new(), false),
     };
-    Some(Declared { name, parameters })
+    if (conditional || names.is_empty()) && !own.is_empty() {
+        names.push(own.to_owned());
+    }
+    names
+        .into_iter()
+        .map(|name| Declared { name, parameters })
+        .collect()
 }
 
-/// The link name that the body of an attribute gives, when it is
-/// `#[link_name = "..."]`: `Ok` for the name, and `Err` when the attribute
-/// is of that kind but its name cannot be read. `None` for any other
-/// attribute.
-fn link_name_of(body: &str) -> Option<Result<String, ()>> {
-    let head = body.trim_start().strip_prefix("link_name")?;
+/// The link names that the body of an attribute gives to a function, and
+/// whether one of them holds only under a condition: `Ok` for the name of
+/// `#[link_name = "..."]` and for that of `#[cfg_attr(condition, link_name =
+/// "...")]`, and `Err` when an attribute of either kind gives a name that
+/// cannot be read. `None` for any other attribute.
+fn link_names_of(body: &str) -> Option<Result<(Vec<String>, bool), ()>> {
+    let head = body.trim_start();
+    if let Some(tail) = head.strip_prefix("cfg_attr") {
+        if tail.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        // The attribute that holds under the condition follows the first
+        // comma that lies outside every group.
+        let rest = attribute_under(tail, 0)?;
+        return link_names_of(rest).map(|given| given.map(|(names, _)| (names, true)));
+    }
+    let head = head.strip_prefix("link_name")?;
     if head.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
         return None;
     }
@@ -762,11 +798,49 @@ fn link_name_of(body: &str) -> Option<Result<String, ()>> {
         return Some(Err(()));
     }
     at = past_noise(head, at + 1);
-    if !head.get(at..).is_some_and(|rest| rest.starts_with('"')) {
+    let Some((literal, _)) = string_literal(head, at) else {
         return Some(Err(()));
+    };
+    // The text of a raw literal is the name as it stands.
+    let raw = ["r\"", "r#\"", "br\"", "br#\"", "cr\"", "cr#\""]
+        .iter()
+        .any(|prefix| head[at..].starts_with(prefix));
+    let name = if raw {
+        literal.to_owned()
+    } else {
+        match unquote(literal) {
+            Ok(name) => name,
+            Err(()) => return Some(Err(())),
+        }
+    };
+    Some(Ok((vec![name], false)))
+}
+
+/// The attribute that follows the first comma outside every group of the
+/// list that opens after `at`, which follows the word `cfg_attr`. `None`
+/// when the list holds no comma or never closes.
+fn attribute_under(source: &str, at: usize) -> Option<&str> {
+    let open = past_noise(source, at);
+    if !source.get(open..)?.starts_with('(') {
+        return None;
     }
-    let end = past_string(head, at + 1);
-    Some(unquote(&head[at + 1..end.saturating_sub(1)]))
+    let (mut depth, mut at) = (0usize, open + 1);
+    loop {
+        at = past_noise(source, at);
+        let c = source.get(at..).and_then(|rest| rest.chars().next())?;
+        at += c.len_utf8();
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' if depth == 0 => return None,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return Some(&source[at..]),
+            _ => {
+                if let Some((_, after)) = string_literal(source, at - c.len_utf8()) {
+                    at = after;
+                }
+            }
+        }
+    }
 }
 
 /// The characters of the literal of a string that lies between its quotes.
@@ -841,20 +915,6 @@ fn past_word(source: &str, at: usize) -> (&str, usize) {
     (word, at + word.len())
 }
 
-/// The place after a literal of a raw string that starts at `at`, when one
-/// does: `r`, `br` or `cr`, any number of hashes and a quote.
-fn past_raw_string_at(source: &str, at: usize) -> Option<usize> {
-    let rest = &source[at..];
-    let tail = ["br", "cr", "r"]
-        .into_iter()
-        .find_map(|prefix| rest.strip_prefix(prefix))?;
-    let hashes = tail.bytes().take_while(|byte| *byte == b'#').count();
-    let after = at + rest.len() - tail.len() + hashes;
-    tail.get(hashes..)?
-        .starts_with('"')
-        .then(|| past_raw_string(source, after))
-}
-
 /// The place after the line comment whose second slash ends at `at`.
 fn past_line(source: &str, at: usize) -> usize {
     source[at..]
@@ -918,10 +978,12 @@ fn past_raw_string(source: &str, at: usize) -> usize {
 }
 
 /// The place after the character that follows an apostrophe at `at`: a
-/// literal of a character, or the name of a lifetime.
+/// literal of a character, or the name of a lifetime. An apostrophe that
+/// nothing follows ends the text.
 fn past_quote(source: &str, at: usize) -> usize {
-    let mut chars = source[at..].chars();
+    let mut chars = source.get(at..).unwrap_or("").chars();
     match chars.next() {
+        None => at,
         Some('\\') => source[at + 1..]
             .find('\'')
             .map_or(source.len(), |to| at + 1 + to + 1),
@@ -933,7 +995,7 @@ fn past_quote(source: &str, at: usize) -> usize {
                 .map(char::len_utf8)
                 .sum::<usize>()
         }
-        _ => at + 1,
+        Some(c) => at + c.len_utf8(),
     }
 }
 
@@ -948,6 +1010,12 @@ fn past_brackets(source: &str, at: usize) -> usize {
             return at;
         };
         at += c.len_utf8();
+        if matches!(c, '"' | 'r' | 'b' | 'c')
+            && let Some(after) = string_literal(source, at - c.len_utf8()).map(|(_, after)| after)
+        {
+            at = after;
+            continue;
+        }
         match c {
             '[' => depth += 1,
             ']' => {
@@ -956,7 +1024,6 @@ fn past_brackets(source: &str, at: usize) -> usize {
                     return at;
                 }
             }
-            '"' => at = past_string(source, at),
             '\'' => at = past_quote(source, at),
             _ => {}
         }
@@ -984,8 +1051,9 @@ fn past_angles(source: &str, at: usize) -> usize {
 }
 
 /// The text between a pair of parentheses, without its comments and
-/// whitespace, and the place after its closing one. `at` follows the opening
-/// one. `None` when the pair never closes.
+/// whitespace and with a literal of a string as one character, and the place
+/// after its closing one. `at` follows the opening one. `None` when the pair
+/// never closes.
 fn past_parentheses(source: &str, at: usize) -> Option<(String, usize)> {
     let (mut depth, mut list) = (0usize, String::new());
     let mut at = at;
@@ -993,6 +1061,13 @@ fn past_parentheses(source: &str, at: usize) -> Option<(String, usize)> {
         at = past_noise(source, at);
         let c = source.get(at..).and_then(|rest| rest.chars().next())?;
         at += c.len_utf8();
+        if matches!(c, '"' | 'r' | 'b' | 'c')
+            && let Some((_, after)) = string_literal(source, at - c.len_utf8())
+        {
+            at = after;
+            list.push('x');
+            continue;
+        }
         if c == ')' {
             if depth == 0 {
                 return Some((list, at));
@@ -1000,6 +1075,10 @@ fn past_parentheses(source: &str, at: usize) -> Option<(String, usize)> {
             depth -= 1;
         } else if c == '(' {
             depth += 1;
+        } else if c == '\'' {
+            at = past_quote(source, at);
+            list.push('x');
+            continue;
         }
         list.push(c);
     }
@@ -1008,10 +1087,10 @@ fn past_parentheses(source: &str, at: usize) -> Option<(String, usize)> {
 /// The number of parameters in a list of them that has no comments and no
 /// whitespace, or `None` when the function is variadic. A comma ends a
 /// parameter only outside the parentheses, the brackets, the braces and the
-/// angle brackets of a type.
+/// angle brackets of a type, and the operators of an expression of constant
+/// generics, which lie inside brackets, end none.
 fn parameters(list: &str) -> Option<usize> {
-    let (mut count, mut depth, mut angles, mut begun, mut at) =
-        (0usize, 0usize, 0usize, false, 0usize);
+    let (mut count, mut depth, mut angles, mut begun, mut at) = (0, 0usize, 0usize, false, 0usize);
     while at < list.len() {
         let rest = &list[at..];
         if rest.starts_with("...") && depth == 0 && angles == 0 {
@@ -1027,8 +1106,8 @@ fn parameters(list: &str) -> Option<usize> {
             }
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '<' => angles += 1,
-            '>' if !list[..at].ends_with('-') => angles = angles.saturating_sub(1),
+            '<' if depth == 0 => angles += 1,
+            '>' if depth == 0 && !list[..at].ends_with('-') => angles = angles.saturating_sub(1),
             _ => {}
         }
         begun = true;
@@ -1040,7 +1119,7 @@ fn parameters(list: &str) -> Option<usize> {
 /// The first place at or after `at` that is neither whitespace nor a
 /// comment. A comment that never ends runs to the end of the text.
 fn past_noise(source: &str, at: usize) -> usize {
-    let mut at = at;
+    let mut at = at.min(source.len());
     loop {
         let rest = &source[at..];
         at += rest.len() - rest.trim_start().len();
@@ -1053,6 +1132,53 @@ fn past_noise(source: &str, at: usize) -> usize {
             return at;
         }
     }
+}
+
+/// The text of a literal of a string that starts at `at` and the place after
+/// it, when one starts there: plain, byte, C or raw, with any number of
+/// hashes. The text lies between its quotes, with its escapes when it is not
+/// raw. A literal that never ends runs to the end of the text.
+fn string_literal(source: &str, at: usize) -> Option<(&str, usize)> {
+    let rest = source.get(at..)?;
+    if let Some(tail) = ["br", "cr", "r"]
+        .into_iter()
+        .find_map(|prefix| rest.strip_prefix(prefix))
+    {
+        let hashes = tail.bytes().take_while(|byte| *byte == b'#').count();
+        let tail = tail.get(hashes..).filter(|tail| tail.starts_with('"'))?;
+        let start = at + rest.len() - tail.len() + 1;
+        let close = format!("\"{}", "#".repeat(hashes));
+        let to = source[start..].find(&close)?;
+        return Some((&source[start..start + to], start + to + close.len()));
+    }
+    let tail = ["b", "c"]
+        .into_iter()
+        .find_map(|prefix| rest.strip_prefix(prefix))
+        .unwrap_or(rest);
+    if !tail.starts_with('"') {
+        return None;
+    }
+    let start = at + rest.len() - tail.len() + 1;
+    let end = past_string(source, start);
+    Some((source.get(start..end.saturating_sub(1)).unwrap_or(""), end))
+}
+
+/// Whether an exclamation mark follows `at`, so that the word before it
+/// names a macro.
+fn follows_bang(source: &str, at: usize) -> bool {
+    source
+        .get(past_noise(source, at)..)
+        .is_some_and(|rest| rest.starts_with('!'))
+}
+
+/// Whether an attribute holds its item back under a condition, as `cfg`,
+/// `all` and `any` state it.
+fn under_a_condition(body: &str) -> bool {
+    ["cfg", "all", "any"].iter().any(|word| {
+        body.trim_start()
+            .strip_prefix(word)
+            .is_some_and(|tail| tail.starts_with('('))
+    })
 }
 
 /// Whether the declarations of a name in the sources of the crates allow

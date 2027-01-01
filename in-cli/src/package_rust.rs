@@ -1999,6 +1999,139 @@ extern "C" {
     }
 
     #[test]
+    fn link_names_under_a_condition_and_the_operators_of_constant_generics_are_read() {
+        // The reader follows the attributes of a function wherever they give
+        // its link name.
+        let declared = super::boot::crate_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // libc gives most of its link names through `cfg_attr`. The function
+        // is then declared under that name and under its own.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg_attr(gnu_file_offset_bits64, link_name = "lseek64")]
+    pub fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
+    #[cfg_attr(target_os = "linux", link_name = "fallocate64")]
+    #[cfg(target_os = "linux")]
+    pub fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: off_t) -> c_int;
+}
+"#
+            ),
+            [
+                function("lseek64", Some(3)),
+                function("lseek", Some(3)),
+                function("fallocate64", Some(4)),
+                function("fallocate", Some(4)),
+            ]
+        );
+        // Every link name of the attributes of a function is kept.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "first"]
+    #[link_name = "second"]
+    pub fn twice_named(a: i64) -> i64;
+}
+"#
+            ),
+            [function("first", Some(1)), function("second", Some(1))]
+        );
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[cfg(unix)]
+    #[link_name = "under-cfg"]
+    fn named(a: i64, b: i64) -> i64;
+}
+"#
+            ),
+            [function("under-cfg", Some(2)), function("named", Some(2))]
+        );
+        // The operators of an expression of constant generics end no group.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    fn shl(a: [u8; SIZE << 2], b: u32) -> u32;
+    fn shr(a: [u8; SIZE >> 2], b: u32) -> u32;
+    fn both(a: [u8; (SIZE << 2) >> 1], b: u32) -> u32;
+}
+"#
+            ),
+            [
+                function("shl", Some(2)),
+                function("shr", Some(2)),
+                function("both", Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn literals_and_macros_in_a_block_extern_are_read_as_rust_reads_them() {
+        let declared = super::boot::crate_declarations;
+        let function = |name: &str, parameters: Option<usize>| super::boot::Declared {
+            name: name.to_owned(),
+            parameters,
+        };
+        // A parenthesis inside a string in the attribute of a parameter ends
+        // no group, and a quote is no group either.
+        assert_eq!(
+            declared(
+                r##"extern "C" {
+    fn paren(#[doc = ")"] a: i64, b: i32) -> i32;
+    fn raw(#[doc = r#""quoted" (x)"#] a: i64, b: i32) -> i32;
+    fn life(x: &'a str, y: &'b str) -> &'a str;
+    fn bytes(a: [u8; b"x".len()], b: u8) -> u8;
+}
+"##
+            ),
+            [
+                function("paren", Some(2)),
+                function("raw", Some(2)),
+                function("life", Some(2)),
+                function("bytes", Some(2)),
+            ]
+        );
+        // A macro takes no link name to the next function.
+        assert_eq!(
+            declared(
+                r#"extern "C" {
+    #[link_name = "kept"]
+    some_macro!();
+    fn next(a: i64);
+    #[link_name = "also-kept"]
+    other!(a, b);
+    pub fn last(b: i64, c: i64);
+}
+"#
+            ),
+            [function("next", Some(1)), function("last", Some(2))]
+        );
+        // A raw string is a link name, and a quote inside a raw string does
+        // not end the attribute that holds it.
+        assert_eq!(
+            declared(
+                r##"extern "C" {
+    #[doc = r#"a " b"#]
+    #[link_name = "real"]
+    fn real(a: i64);
+    #[link_name = r#"raw-name"#]
+    fn raw_fn(a: i64, b: i64);
+}
+"##
+            ),
+            [function("real", Some(1)), function("raw-name", Some(2))]
+        );
+        // A literal of a C string is a link name too.
+        assert_eq!(
+            declared(r#"extern "C" { #[link_name = c"x"] fn y(); fn z(a: i32); }"#),
+            [function("x", Some(0)), function("z", Some(1))]
+        );
+    }
+
+    #[test]
     fn what_a_comment_a_string_or_a_trait_states_is_no_declaration() {
         // The text is read as the compiler reads it.
         let declared = super::boot::crate_declarations;
@@ -2035,6 +2168,13 @@ trait Clock { fn now(&self, a: i64) -> i64; }
         // its end, and nothing is read from it that is not there.
         for (name, source) in [
             (r"nothing", r""),
+            // An attribute that never closes: on its bracket, on a character
+            // of several bytes and on an apostrophe.
+            (r"open attribute", r#"extern "C" { #["#),
+            (r"multibyte in an attribute", r#"extern "C" { #[doc = "é"#),
+            (r"apostrophe in an attribute", r#"extern "C" { #[doc = ""#),
+            (r"lone apostrophe", r"'"),
+            (r"apostrophe and punctuation", "'\u{2014}"),
             (r"slashes", r"//"),
             (r"comment", r"/*"),
             (r"comment with slash", r"/* /* */"),
@@ -2053,27 +2193,21 @@ trait Clock { fn now(&self, a: i64) -> i64; }
             (r"code point", r#"#[link_name = "\u{"#),
             (r"byte", r#"#[link_name = "\x4"#),
             (
-                r"link name of C",
-                r#"extern "C" { #[link_name = c"x"] fn y(); }"#,
-            ),
-            (
                 r"macro",
                 r#"macro_rules! m { () => { extern "C" { #[link_name = "lit"] fn $n($t: i64); } } }"#,
             ),
         ] {
             let found = super::boot::crate_declarations(source);
             assert!(
-                found
-                    .iter()
-                    .all(|found| found.parameters.is_none() || found.name == "z"),
-                "{name}"
+                found.iter().all(|found| found.parameters.is_none()),
+                "{name}: {found:?}"
             );
         }
         // A link name that an attribute gives in a form that cannot be read
         // states no declaration of the function that follows it.
         assert_eq!(
             super::boot::crate_declarations(
-                "extern \"C\" { #[link_name = c\"x\"] fn y(); fn z(a: i32); }"
+                r#"extern "C" { #[link_name = "\q"] fn y(); fn z(a: i32); }"#,
             ),
             [super::boot::Declared {
                 name: "z".to_owned(),
