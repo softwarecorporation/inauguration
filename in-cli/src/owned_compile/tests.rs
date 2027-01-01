@@ -3837,6 +3837,28 @@ fn rust_forwarded_mutable_alias_keeps_the_record_loan() {
 }
 
 #[test]
+#[test]
+fn rust_shared_optional_borrow_is_checked_without_other_moves() {
+    let head = "struct Row { n: i64 }
+        type Item = Row;
+        fn score(input: Option<&Item>) -> i64 { match input { Some(r) => r.n, None => 9 } }
+        fn main() -> i64 {
+            let mut row = Row { n: 42 };
+            let saved = Some(&row);";
+    check_rust_refusal(
+        &format!("{head} row = Row {{ n: 7 }}; score(saved) }}"),
+        "use of moved or uninitialized `saved`",
+        false,
+    );
+    check_rust_refusal(
+        &format!("{head} let moved = row; score(saved) }}"),
+        "use of moved or uninitialized `saved`",
+        false,
+    );
+    check_rust_execution_cases(&[(true, &format!("{head} score(saved) }}"))]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
