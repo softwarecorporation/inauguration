@@ -721,39 +721,52 @@ mod tests {
         );
         for source in [
             "proc main() =\n  3\n",
+            "proc main(): int = discard 42\n",
+            "proc main(): int =\n  discard\n    42\n",
             "proc main(): int =\n  42\n  discard\n",
             "proc main() = discarded\n",
             "proc main(): Custom =\n  3\n",
             "proc main(result:int): int =\n  result\n",
         ] {
             let declarations = parse(source);
-            assert!(
-                matches!(&declarations[0],Decl::Function{body,..} if matches!(&body[0],Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")))
-            );
+            let Decl::Function { body, .. } = &declarations[0] else {
+                panic!("{source}")
+            };
+            match source {
+                "proc main(): int = discard 42\n" | "proc main(): int =\n  discard\n    42\n" => {
+                    assert_eq!(
+                        body.as_slice(),
+                        [
+                            Stmt::Let("#nim-result".into(), Some(Typ::Int), Expr::IntLit(0)),
+                            Stmt::Expr(Expr::IntLit(42)),
+                            Stmt::Return(Some(Expr::Ident("#nim-result".into()))),
+                        ],
+                        "{source}"
+                    )
+                }
+                _ => assert!(
+                    matches!(&body[0], Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")),
+                    "{source}"
+                ),
+            }
         }
     }
 
     #[test]
-    fn nim_discarded_values_leave_result_storage_unchanged() {
-        for (source, assigned) in [
-            ("proc main(): int = discard 42\n", false),
-            ("proc main(): int =\n  discard\n    42\n", false),
-            ("proc main(): int =\n  discard 42\n  result = 7\n", true),
-        ] {
-            let declarations = parse(source);
-            let Decl::Function { body, .. } = &declarations[0] else {
-                panic!("{source}")
-            };
-            let mut expected = vec![
+    fn nim_discard_preserves_explicit_result_assignment() {
+        let declarations = parse("proc main(): int =\n  discard 42\n  result = 7\n");
+        let Decl::Function { body, .. } = &declarations[0] else {
+            panic!()
+        };
+        assert_eq!(
+            body.as_slice(),
+            [
                 Stmt::Let("#nim-result".into(), Some(Typ::Int), Expr::IntLit(0)),
                 Stmt::Expr(Expr::IntLit(42)),
-            ];
-            if assigned {
-                expected.push(Stmt::Assign("#nim-result".into(), Expr::IntLit(7)));
-            }
-            expected.push(Stmt::Return(Some(Expr::Ident("#nim-result".into()))));
-            assert_eq!(body, &expected, "{source}");
-        }
+                Stmt::Assign("#nim-result".into(), Expr::IntLit(7)),
+                Stmt::Return(Some(Expr::Ident("#nim-result".into()))),
+            ]
+        );
     }
 }
 
@@ -1836,6 +1849,19 @@ mod grouping_tests {
         );
         module
     }
+    #[test]
+    fn discarded_expressions_do_not_supply_the_implicit_result() {
+        executes("proc main(): int = discard 42\n", 0);
+        executes("proc main(): int =\n  discard\n    42\n", 0);
+        executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
+        executes("proc main(): int =\n  let x = 42\n  discard x\n", 0);
+        for expr in ["(f())", "f() + 1"] {
+            executes(
+                &format!("proc f(): int = 41\nproc main(): int =\n  discard {expr}\n"),
+                0,
+            );
+        }
+    }
     fn executes(source: &str, expected: i64) {
         let module = crate::typecheck::normalize_module(
             crate::parser_registry::ParserId::Nim,
@@ -1863,19 +1889,6 @@ mod grouping_tests {
         );
         executes("proc main(): auto =\n  discard # no operand\n  42\n", 42);
         executes("proc main(): int =\n  result = 42\n  discard\n", 42);
-    }
-    #[test]
-    fn discarded_expressions_do_not_supply_the_implicit_result() {
-        executes("proc main(): int = discard 42\n", 0);
-        executes("proc main(): int =\n  discard\n    42\n", 0);
-        executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
-        executes("proc main(): int =\n  let x = 42\n  discard x\n", 0);
-        for expr in ["(f())", "f() + 1"] {
-            executes(
-                &format!("proc f(): int = 41\nproc main(): int =\n  discard {expr}\n"),
-                0,
-            );
-        }
     }
     #[test]
     fn grouped_returns_and_explicit_binary_grouping_preserve_values() {
