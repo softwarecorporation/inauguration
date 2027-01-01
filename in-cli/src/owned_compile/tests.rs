@@ -2533,6 +2533,83 @@ fn rust_collect_copied_prefix_infers_vector_items_and_clamps_take() {
 }
 
 #[test]
+fn rust_collect_copied_prefix_requires_standard_iter() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    let numeric = "trait Local { fn iter(&self) -> i64; }
+        impl Local for Vec<i64> { fn iter(&self) -> i64 { 7 } }";
+    let tail = "trait Local { fn iter(&self) -> std::slice::Iter<'_, i64>; }
+        impl Local for Vec<i64> {
+            fn iter(&self) -> std::slice::Iter<'_, i64> { self[1..].iter() }
+        }";
+    let shadow = "macro_rules! vec { (0) => {
+        trait Local { fn iter(&self) -> i64; }
+        impl Local for [i64; 2] { fn iter(&self) -> i64 { 7 } }
+    }; }";
+    let prefix = "let shown = items.iter().take(1).copied().collect::<Vec<_>>(); shown[0]";
+    let mut unexpected = Vec::new();
+    for source in [
+        format!("fn main() -> i64 {{ {numeric} let items = vec![19i64, 42i64]; {prefix} }}"),
+        format!("fn main() -> i64 {{ {tail} let items = vec![19i64, 42i64]; {prefix} }}"),
+        format!("fn main() -> i64 {{ {shadow} vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
+        format!("{shadow} fn main() -> i64 {{ vec![0]; let items = [19i64, 42i64]; {prefix} }}"),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {numeric} 7 }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ {{ {numeric} 7 }} }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ fn ignored() -> i64 {{ let f = || {{ {numeric} 7 }}; f() }} }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+        format!(
+            "trait Outer {{ const N: i64 = {{ {numeric} 7 }}; }}
+                 fn main() -> i64 {{ let items = vec![19i64, 42i64]; {prefix} }}"
+        ),
+    ] {
+        let path = temp_path("prefix.rs");
+        let out = temp_path("prefix-native");
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        fs::remove_file(path).unwrap();
+        if report.success
+            || report.execution_started
+            || out.exists()
+            || !report.reason.as_deref().is_some_and(|reason| {
+                reason.contains("explicit type argument requires a supported source type")
+            })
+        {
+            unexpected.push((source, report.reason));
+            if out.exists() {
+                fs::remove_file(out).unwrap();
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
+fn rust_collect_copied_prefix_accepts_negative_integer_literals() {
+    check_rust_execution_cases(&[(
+        true,
+        "fn main() -> i64 {
+        let items = vec![-1i64, 42i64];
+        let shown = items.iter().take(2).copied().collect::<Vec<_>>();
+        if shown[0] == -1i64 { shown[1] } else { 9 }
+    }",
+    )]);
+}
+
+#[test]
 fn rust_grouped_module_imports_preserve_integer_parameter_widths() {
     check_rust_execution_cases(&[
         (
