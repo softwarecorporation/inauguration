@@ -726,9 +726,17 @@ pub(super) fn validate_copy_clone_impl(
         if let Typ::Named(ty) = signature
             && let Some(owner) = CopyOwner::from_signature(&ty)
         {
-            if !owner.arguments.is_empty() && implementation.generics.type_params().next().is_some()
-            {
-                // Bounds on generic impls can defer a diagnostic, never prove a copy.
+            // Bounds on generic impls can defer a diagnostic, never prove a copy.
+            // A bound on a lifetime, or a where clause beside one, limits the
+            // records the impl covers.
+            let conditional = implementation.generics.type_params().next().is_some()
+                || implementation
+                    .generics
+                    .lifetimes()
+                    .any(|lifetime| !lifetime.bounds.is_empty())
+                || (!implementation.generics.where_clause.is_empty()
+                    && implementation.generics.lifetimes().next().is_some());
+            if !owner.arguments.is_empty() && conditional {
                 obligations.possible_impls.push((owner, name));
             } else if name == "Copy" {
                 obligations.copies.push(owner);

@@ -4136,6 +4136,14 @@ fn rust_manual_copy_impls_are_read_as_copies() {
         ),
         (
             true,
+            "struct Holder<'a> { r: &'a i64 }
+             impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }
+             impl Copy for Holder<'_> {}
+             fn get(h: Holder) -> i64 { *h.r }
+             fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }",
+        ),
+        (
+            true,
             "use std::clone::Clone;
              struct Point { x: i64 }
              impl Clone for Point { fn clone(&self) -> Point { Point { x: self.x } } }
@@ -4211,6 +4219,22 @@ fn rust_manual_copy_impls_are_read_as_copies() {
          fn main() -> i64 { let a = S { x: 20 }; let b = a; a.x + b.x + 2 }",
     ] {
         check_rust_refusal(source, "use of moved or uninitialized `a`", false);
+    }
+    // A bound on the lifetime limits which records the impl covers, so the
+    // impl proves no copy: a record with a shorter lifetime still moves.
+    let head = "struct Holder<'a> { r: &'a i64 }
+        impl<'a> Clone for Holder<'a> { fn clone(&self) -> Holder<'a> { Holder { r: self.r } } }";
+    let tail = "fn get(h: Holder) -> i64 { *h.r }
+        fn main() -> i64 { let n = 20; let h = Holder { r: &n }; let k = h; get(h) + get(k) + 2 }";
+    for implementation in [
+        "impl<'a> Copy for Holder<'a> where 'a: 'static {}",
+        "impl<'a: 'static> Copy for Holder<'a> {}",
+    ] {
+        check_rust_refusal(
+            &format!("{head}\n{implementation}\n{tail}"),
+            "use of moved or uninitialized `h`",
+            false,
+        );
     }
 }
 
