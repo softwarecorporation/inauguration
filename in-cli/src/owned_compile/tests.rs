@@ -4085,10 +4085,11 @@ fn rust_result_let_else_rejects_unproven_calls_and_patterns() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_option_string_as_deref_preserves_borrows_and_eager_fallbacks() {
-    if !super::jit::host_supports_jit() || !native_backend::native_subset_host_available() {
-        return;
-    }
     let accepted = [
         r#"fn score(entry:Option<&str>)->i64{let Some(s)=entry else{return 4;};s.len() as i64}
            fn main()->i64{let a:Option<String>=None;let b:Option<String>=Some("λ".to_string());
@@ -9096,10 +9097,11 @@ fn native_staticlib_emits_wasm32_module() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn native_answer_entry_compiles_on_aarch64_host() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("answer.in");
     let out_path = temp_path("answer.bin");
     fs::write(
@@ -9125,10 +9127,11 @@ fn native_answer_entry_compiles_on_aarch64_host() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn native_polyglot_answer_entries_compile_on_aarch64_host() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let cases = [
         (
             "sample.js",
@@ -9185,10 +9188,11 @@ fn native_polyglot_answer_entries_compile_on_aarch64_host() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn report_has_empty_external_invocations() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("external.in");
     fs::write(&source_path, "fn main() -> void { return; }\n").unwrap();
 
@@ -9206,10 +9210,11 @@ fn report_has_empty_external_invocations() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn bare_source_without_entry_keeps_main_through_optimization() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("bare-main.in");
     fs::write(
         &source_path,
@@ -9240,10 +9245,11 @@ fn bare_source_without_entry_keeps_main_through_optimization() {
 /// bit pattern, so the JIT can report it; the exit status still cannot carry it
 /// and stays 0.
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn float_entry_reports_its_value_without_an_exit_status() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("float-main.in");
     fs::write(&source_path, "fn main() -> Float { return 2.5 + 3.5; }\n").unwrap();
 
@@ -9265,10 +9271,11 @@ fn float_entry_reports_its_value_without_an_exit_status() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn report_to_json_roundtrip_fields() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("json.in");
     fs::write(&source_path, "fn main() -> void { return; }\n").unwrap();
 
@@ -9326,10 +9333,11 @@ fn report_to_json_serialization_format() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn report_carries_core_identity_metadata() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("identity.in");
     fs::write(
         &source_path,
@@ -9355,10 +9363,11 @@ fn report_carries_core_identity_metadata() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn report_defaults_identity_metadata_without_source_identity() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("default-identity.in");
     fs::write(&source_path, "fn main() -> void { return; }\n").unwrap();
 
@@ -9380,10 +9389,11 @@ fn report_defaults_identity_metadata_without_source_identity() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn jit_execution_does_not_reuse_report_cache() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source_path = temp_path("cache.in");
     fs::write(&source_path, "fn main() -> void { return; }\n").unwrap();
     let first = compile_owned(&default_request(
@@ -10185,10 +10195,11 @@ fn owned_jit_refuses_reachable_declarations_without_implementations() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_jit_uses_runtime_builtin_result_types() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (typ, expression, expected) in [
         ("String", "\"\"", EvalValue::Str(String::new())),
         ("String", "\"é🙂\"", EvalValue::Str("é🙂".into())),
@@ -10245,10 +10256,11 @@ fn owned_jit_uses_runtime_builtin_result_types() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_jit_preserves_caught_scalar_payload_types() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (typ, value, expected) in [
         ("Int", "7", EvalValue::Int(7)),
         ("Bool", "true", EvalValue::Bool(true)),
@@ -10307,10 +10319,11 @@ fn owned_jit_rejects_constant_writes_in_exception_bodies() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_jit_preserves_error_type_through_calls_and_rethrows() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for profile in [
         crate::emit_profile::EmitProfile::Default,
         crate::emit_profile::EmitProfile::Lean,
@@ -10462,10 +10475,11 @@ fn owned_jit_reports_uncaught_errors_before_decoding_results() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_jit_stops_effects_after_throwing_calls() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for profile in [
         crate::emit_profile::EmitProfile::Default,
         crate::emit_profile::EmitProfile::Lean,
@@ -10493,10 +10507,11 @@ fn owned_jit_stops_effects_after_throwing_calls() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_jit_preserves_shadowed_bindings() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for profile in [
         crate::emit_profile::EmitProfile::Default,
         crate::emit_profile::EmitProfile::Lean,
@@ -10538,10 +10553,11 @@ fn owned_jit_preserves_shadowed_bindings() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn inlining_preserves_argument_call_evaluation() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for profile in [
         crate::emit_profile::EmitProfile::Default,
         crate::emit_profile::EmitProfile::Lean,
@@ -10622,10 +10638,11 @@ fn inlining_preserves_argument_call_evaluation() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn harden_jit_preserves_typed_float_results() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source = temp_path("harden-float.in");
     fs::write(
         &source,
@@ -10785,10 +10802,11 @@ fn owned_rust_integer_inference_keeps_valid_selfhost_compile_only() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_compile_only_reports_unsupported_global_data_without_execution() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("rust-static-ir-only.rs");
     fs::write(&path, "struct Bag { value: i64 } static VALUE: i64=make(); fn make() -> i64 { return 42; } fn main() -> Bag { return Bag { value: 42 }; }").unwrap();
     let report = compile_owned(&default_request(
@@ -10829,10 +10847,11 @@ fn owned_rust_compile_only_reports_unsupported_global_data_without_execution() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_compile_only_keeps_unsupported_type_contracts_without_executing() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let unsupported = "struct Row;trait Other{type Output;}impl Other for Row{type Output=i64;}trait Factory{type Output;fn make()->Self::Output;}impl Factory for Row{type Output=<Self as Other>::Output;fn make()->Self::Output{42}}fn main()->i64{<Row as Factory>::make()}";
     let invalid = "struct Row{x:i64}impl std::ops::Neg for Row{type Output=Self::Output;fn neg(self)->Self::Output{77}}fn main()->i64{-Row{x:42}}";
     let unused_invalid = format!(
@@ -10876,10 +10895,11 @@ fn owned_rust_compile_only_keeps_unsupported_type_contracts_without_executing() 
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_compile_only_preserves_unsupported_pattern_shadowing() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn helper(len:u64)->i64{let Ok(len)=usize::try_from(len)else{return 7;};let end:usize=len;end as i64}fn main()->i64{helper(42u64)}",
         "fn helper(len:u64,align:u64)->i64{let(Ok(align),Ok(len))=(usize::try_from(align.max(1)),usize::try_from(len))else{return 7;};let end:usize=len+align;end as i64}fn main()->i64{helper(41u64,1u64)}",
@@ -10906,10 +10926,11 @@ fn owned_rust_compile_only_preserves_unsupported_pattern_shadowing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_verifies_before_execution_or_emission() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, message) in [
         (
             "fn main() -> i64 { return missing_value; }",
@@ -10946,10 +10967,11 @@ fn owned_rust_verifies_before_execution_or_emission() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_inclusive_ranges_include_the_endpoint() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "fn main() -> i64 { let mut sum = 0; for i in 1..=3 { sum = sum + i; } return sum; }",
@@ -10996,10 +11018,11 @@ fn owned_rust_jit_inclusive_ranges_include_the_endpoint() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_loop_temporaries_preserve_user_names() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "fn main() -> i64 { let __for_items_0 = 100; let mut sum = 0; for item in [1, 2, 3] { sum = sum + item; } return __for_items_0 + sum; }",
@@ -11042,10 +11065,11 @@ fn owned_rust_jit_loop_temporaries_preserve_user_names() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_complement_preserves_operand_type() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "fn main() -> bool { let len = true; return !len; }",
@@ -11099,10 +11123,11 @@ fn owned_rust_jit_complement_preserves_operand_type() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_complement_refuses_nonintegral_operands() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() -> f64 { return !1.25; }",
         "fn main() -> String { return !\"text\"; }",
@@ -11129,10 +11154,11 @@ fn owned_rust_jit_complement_refuses_nonintegral_operands() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_in_jit_bitwise_complement_handles_negative_operands() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../conformance/types/bitwise-complement.in");
     let report = compile_owned(&default_request(
@@ -11146,10 +11172,11 @@ fn owned_in_jit_bitwise_complement_handles_negative_operands() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_preserves_conditional_returns_and_tail_values() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn answer(value: bool) -> i64 { if value { return 41; } return 42; } fn main() -> i64 { return answer(true) + answer(false); }",
         "fn answer(value: bool) -> i64 { if value { return 41; } else { let ignored = 99; } return 42; } fn main() -> i64 { return answer(true) + answer(false); }",
@@ -11192,10 +11219,11 @@ fn owned_rust_jit_preserves_conditional_returns_and_tail_values() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_refuses_missing_values() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() -> i64 { 42; }",
         "fn answer(value: i64) -> i64 { match value { 1 => 41, 2 => 42 } } fn main() -> i64 { answer(3) }",
@@ -11215,10 +11243,11 @@ fn owned_rust_jit_refuses_missing_values() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_unit_tails_execute_in_the_enclosing_function() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() { for item in 0..3 { let ignored = item; } }",
         "fn main() { while false { } }",
@@ -11243,10 +11272,11 @@ fn owned_rust_jit_unit_tails_execute_in_the_enclosing_function() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_tail_branches_preserve_primitive_result_types() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "fn answer(value: bool) -> f64 { if value { 1.25 } else { 2.75 } } fn main() -> f64 { answer(true) + answer(false) }",
@@ -11277,10 +11307,11 @@ fn owned_rust_jit_tail_branches_preserve_primitive_result_types() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_jit_match_guards_select_the_first_successful_arm() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() -> i64 { match true { true if false => 1, _ => 42 } }",
         "fn accepted(value: i64) -> bool { if value == 3 { return true; } else { return false; } } fn main() -> i64 { match 3 { value if value < 0 => 1, value if accepted(value) => value + 39, _ => 2 } }",
@@ -11303,10 +11334,11 @@ fn owned_rust_jit_match_guards_select_the_first_successful_arm() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_guarded_matches_share_lowering_across_frontends() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for fixture in ["match-guard-effects.in", "match-guard.icore"] {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../conformance/control-flow")
@@ -11323,10 +11355,11 @@ fn owned_guarded_matches_share_lowering_across_frontends() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_match_guards_require_boolean_conditions() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (suffix, source) in [
         (
             "rs",
@@ -11357,10 +11390,11 @@ fn owned_match_guards_require_boolean_conditions() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn raw_native_guard_lowering_preserves_effect_order() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source = include_str!("../../../conformance/control-flow/match-guard-effects.in");
     let module = crate::in_lang_parse::parse_in_source(source).unwrap();
     let request = default_request(
@@ -11374,10 +11408,11 @@ fn raw_native_guard_lowering_preserves_effect_order() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_user_range_is_not_replaced_by_numeric_iteration() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("rust-user-range.rs");
     fs::write(&path, "fn range(start: i64, end: i64) -> [i64; 2] { return [10, 20]; } fn main() -> i64 { let mut sum = 0; for item in range(1, 2) { sum = sum + item; } return sum; }").unwrap();
     let report = compile_owned(&default_request(
@@ -11393,10 +11428,11 @@ fn owned_rust_user_range_is_not_replaced_by_numeric_iteration() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_range_syntax_does_not_call_a_user_range_function() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("rust-range-syntax.rs");
     fs::write(&path, "fn range(start: i64, end: i64) -> i64 { return 99; } fn main() -> i64 { let mut sum = 0; for item in 1..4 { sum = sum + item; } return sum; }").unwrap();
     let report = compile_owned(&default_request(
@@ -11411,10 +11447,11 @@ fn owned_rust_range_syntax_does_not_call_a_user_range_function() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_noninlined_range_call_retains_its_array_abi() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("rust-range-array-abi.rs");
     fs::write(&path, "fn range(start: i64, end: i64) -> [i64; 2] { if start == 1 { return [10, 20]; } else { return [30, 40]; } } fn main() -> i64 { let mut sum = 0; for item in range(1, 2) { sum = sum + item; } return sum; }").unwrap();
     let report = compile_owned(&default_request(
@@ -11433,10 +11470,11 @@ fn owned_rust_noninlined_range_call_retains_its_array_abi() {
 
 #[test]
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn raw_x86_user_range_iterator_executes_the_function_result() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source = "fn range(start: i64, end: i64) -> [i64; 2] { if start == 1 { return [10, 20]; } else { return [30, 40]; } } fn main() -> i64 { let mut sum = 0; for item in range(1, 2) { sum = sum + item; } return sum; }";
     let module = crate::compiler::rust_front::parse_rust_source(source).unwrap();
     let request = default_request(
@@ -11450,10 +11488,11 @@ fn raw_x86_user_range_iterator_executes_the_function_result() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_open_ranges_iterate_from_their_start() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "fn main() -> i64 { for item in 1.. { return item; } return 2; }",
@@ -11491,10 +11530,11 @@ fn owned_rust_open_ranges_iterate_from_their_start() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_in_open_ranges_evaluate_the_start_once() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../conformance/control-flow/range-open-effects.in");
     let report = compile_owned(&default_request(
@@ -11508,10 +11548,11 @@ fn owned_in_open_ranges_evaluate_the_start_once() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_range_iterators_do_not_invent_missing_bounds() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (suffix, source) in [
         (
             "rs",
@@ -11549,10 +11590,11 @@ fn owned_range_iterators_do_not_invent_missing_bounds() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_array_repeats_preserve_count() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "fn main() -> i64 { let mut sum = 0; for value in [7; 3] { sum = sum + value; } return sum; }",
@@ -11615,10 +11657,11 @@ fn owned_rust_array_repeats_preserve_count() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_array_repeats_preserve_effect_order() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "var calls: Int = 0; fn step() -> Int { calls += 1; return calls; } fn main() -> Int { var sum: Int = 0; for value in array-repeat(step(), 3) { sum += value; } return sum + calls * 10; }",
@@ -11680,10 +11723,11 @@ fn owned_array_repeats_preserve_effect_order() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_array_repeat_counts_require_supported_constants() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() -> i64 { let count = 3; let mut sum = 0; for value in [7; count] { sum = sum + value; } return sum; }",
         "const COUNT: usize = 3; fn main() -> i64 { let COUNT = 1; let mut sum = 0; for value in [7; COUNT] { sum = sum + value; } return sum; }",
@@ -11705,10 +11749,11 @@ fn owned_array_repeat_counts_require_supported_constants() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_class_array_repeats_use_field_types() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../conformance/classes/class-array-repeat.in");
     let report = compile_owned(&default_request(
@@ -11722,10 +11767,11 @@ fn owned_class_array_repeats_use_field_types() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_scalar_struct_parameters_preserve_layout_and_stack_arguments() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "struct Pair {\n Int a\n Int b\n}\nfn score(pair: Pair, z: Int) -> Int { var sum: Int = 0; for i in 0..2 { sum += pair.a + pair.b; } return sum + z; }\nfn main() -> Int { let pair = Pair { a: 3, b: 4 }; return score(pair, 28); }",
         "struct Pair {\n Int a\n Int b\n}\nfn score(pair: Pair, z: Int) -> Int { var sum: Int = 0; for i in 0..2 { sum += pair.a + pair.b; } return sum + z; }\nfn main() -> Int { return score(Pair { a: 3, b: 4 }, 28); }",
@@ -11746,10 +11792,11 @@ fn owned_scalar_struct_parameters_preserve_layout_and_stack_arguments() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_compile_time_constants_copy_values_at_use() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             r#"fn decode(x: i64) -> i64 { x + 1 }
@@ -11865,10 +11912,11 @@ fn rust_text_constants_keep_their_borrow_in_branch_values() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_large_repeat_respects_native_frame_limits() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("large-repeat.rs");
     fs::write(&path, "fn main() -> i64 { let mut sum = 0; for value in [7; 600] { sum = sum + value; } return sum; }").unwrap();
     let report = compile_owned(&default_request(
@@ -11895,10 +11943,11 @@ fn owned_large_repeat_respects_native_frame_limits() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_indexed_compound_assignments_store_results() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (op, initial, rhs, expected) in [
         ("+", 7, 21, 28),
         ("-", 7, 2, 5),
@@ -11933,10 +11982,11 @@ fn owned_rust_indexed_compound_assignments_store_results() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_indexed_compound_stores_preserve_value_first_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         (
             "var calls: Int = 0;\nfn index() -> Int { calls += 1; return 0; }\nfn value() -> Int { calls += 1; return calls; }\nfn main() -> Int { let values: [Int] = [10]; index-modify-value-first(values, index(), value(), \"+\"); return values[0] * 10 + calls; }",
@@ -11978,10 +12028,11 @@ fn owned_indexed_compound_stores_preserve_value_first_effects() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_float_indexed_compound_assignment() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("float-indexed-compound.rs");
     fs::write(
         &path,
@@ -12000,10 +12051,11 @@ fn owned_rust_float_indexed_compound_assignment() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_field_compound_assignments_update_original_storage() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (op, initial, rhs, expected) in [
         ("+", 21, 21, 42),
         ("-", 21, 7, 14),
@@ -12038,10 +12090,11 @@ fn owned_rust_field_compound_assignments_update_original_storage() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_field_compounds_read_after_rhs_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("field-compound-effects.in");
     fs::write(&path, "struct Counter {\n Int value\n}\nvar counter: Counter = 0;\nfn value() -> Int { counter.value = 100; return 1; }\nfn main() -> Int { counter.value = 21; field-modify-value-first(counter, \"value\", value(), \"+\"); return counter.value; }").unwrap();
     let report = compile_owned(&default_request(
@@ -12056,10 +12109,11 @@ fn owned_field_compounds_read_after_rhs_effects() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_float_field_compound_assignment() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("float-field-compound.rs");
     fs::write(&path, "struct Counter { value: f64 } fn main() -> f64 { let mut counter = Counter { value: 1.5 }; counter.value += 2.0; counter.value }").unwrap();
     let report = compile_owned(&default_request(
@@ -12074,10 +12128,11 @@ fn owned_rust_float_field_compound_assignment() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_field_compound_throw_preserves_original_field() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("field-compound-throw.in");
     fs::write(&path, "struct Counter {\n Int value\n}\nvar counter: Counter = 0;\nfn value() -> Int { throw 5; }\nfn main() -> Int { counter.value = 21; try { field-modify-value-first(counter, \"value\", value(), \"+\"); return 9; } catch e { return counter.value + 21; } }").unwrap();
     let report = compile_owned(&default_request(
@@ -12092,10 +12147,11 @@ fn owned_field_compound_throw_preserves_original_field() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_boolean_bitwise_operations_preserve_boolean_results() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (source, expected) in [
         ("fn main() -> bool { true & false }", false),
         ("fn main() -> bool { true | false }", true),
@@ -12136,10 +12192,11 @@ fn owned_rust_boolean_bitwise_operations_preserve_boolean_results() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_boolean_bitwise_operators_evaluate_both_operands() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (op, left, right, negate) in [
         ("&", "false", "true", "!"),
         ("|", "true", "false", ""),
@@ -12170,10 +12227,11 @@ fn owned_boolean_bitwise_operators_evaluate_both_operands() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_bitwise_operands_do_not_mix_boolean_float_and_integer_types() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() -> bool { true & 1 }",
         "fn main() -> i64 { 1 | false }",
@@ -12220,10 +12278,11 @@ fn owned_bitwise_operands_do_not_mix_boolean_float_and_integer_types() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_for_loops_preserve_updates_and_control_flow() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for (source, expected) in [
             (
@@ -12283,10 +12342,11 @@ fn owned_c_for_loops_preserve_updates_and_control_flow() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_unsupported_loop_parts_are_refused_instead_of_dropped() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "int main() { for (int i = 0; i < 1; i++) { switch (i) { case 0: return 42; } } return 0; }",
@@ -12308,10 +12368,11 @@ fn owned_c_unsupported_loop_parts_are_refused_instead_of_dropped() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_global_storage_is_shared_and_zero_initialized() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "int value = 20; int helper() { value = 40; return 2; } int main() { helper(); return value + 2; }",
@@ -12343,10 +12404,11 @@ fn owned_c_global_storage_is_shared_and_zero_initialized() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_global_definitions_preserve_refusal_boundaries() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "const int value = 42; int main() { value = 0; return value; }",
@@ -12370,10 +12432,11 @@ fn owned_c_global_definitions_preserve_refusal_boundaries() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_cpp_compound_assignment_reads_target_after_rhs_once() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (op, expected) in [
         ("+", 43),
         ("-", 37),
@@ -12445,10 +12508,11 @@ fn owned_cpp_compound_assignment_reads_target_after_rhs_once() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_integer_literal_radices_reach_native_unchanged() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for literal in [
             "0x2A",
@@ -12496,10 +12560,11 @@ fn owned_c_integer_literal_radices_reach_native_unchanged() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_local_declarators_preserve_order_dependencies_and_scope() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "int value = 0; int helper() { value = 42; return 1; } int main() { int first = 0, ignored = helper(); return value; }",
@@ -12537,10 +12602,11 @@ fn owned_c_local_declarators_preserve_order_dependencies_and_scope() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_unsupported_later_declarators_are_not_discarded() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "int main() { int first = 42, *pointer = 0; return first; }",
@@ -12563,10 +12629,11 @@ fn owned_c_unsupported_later_declarators_are_not_discarded() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_numeric_boolean_conversions_preserve_control_flow_and_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "int main() { if (42) return 42; return 0; }",
@@ -12615,10 +12682,11 @@ fn owned_c_numeric_boolean_conversions_preserve_control_flow_and_effects() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_non_c_frontends_keep_strict_boolean_operands() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (extension, source) in [
         ("rs", "fn main() -> i64 { if 42 { return 42; } return 0; }"),
         (
@@ -12646,10 +12714,11 @@ fn owned_non_c_frontends_keep_strict_boolean_operands() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn raw_c_floating_conditions_preserve_zero_and_nan_truth_values() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (value, expected) in [
         (0.0, 0),
         (-0.0, 0),
@@ -12687,10 +12756,11 @@ fn raw_c_floating_conditions_preserve_zero_and_nan_truth_values() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn raw_c_boolean_stores_use_field_and_element_types() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "struct Flag { Bool value }\nfn main() -> Int { let flag: Flag = Flag { value: false }; flag.value = 2; if flag.value { return 42; } return 0; }",
         "fn main() -> Int { let flags = [false]; flags[0] = 2; if flags[0] { return 42; } return 0; }",
@@ -12710,10 +12780,11 @@ fn raw_c_boolean_stores_use_field_and_element_types() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_cpp_condition_initializers_keep_effects_bindings_and_scope() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "int value = 0; int helper() { value = 42; return 1; } int main() { if (int ignored = helper(); true) return value; return 0; }",
         "int value = 0; int helper() { value = 42; return 1; } int main() { if (helper(); 7) return value; return 0; }",
@@ -12738,10 +12809,11 @@ fn owned_cpp_condition_initializers_keep_effects_bindings_and_scope() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_cpp_scalar_conversion_does_not_guess_objects_or_references() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "struct Painting { operator bool() { return true; } }; Painting value; int main() { if (value) return 42; return 0; }",
         "struct Double { operator bool() { return true; } }; Double value; int main() { if (value) return 42; return 0; }",
@@ -12765,10 +12837,11 @@ fn owned_cpp_scalar_conversion_does_not_guess_objects_or_references() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_parameter_assignment_reuses_the_parameter_frame_slot() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "void reset(int value) { value = 0; } int main() { reset(1); return 42; }",
@@ -12796,10 +12869,11 @@ fn owned_c_parameter_assignment_reuses_the_parameter_frame_slot() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_stack_arguments_survive_later_argument_calls() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let source = r#"int helper(int a, int b, int c, int d, int e, int f, int g, int h, int i) {
     for (int n = 0; n < 1; n++) { return 2; }
     return 0;
@@ -12832,10 +12906,11 @@ int main() { return combine(0,0,0,0,0,0,0,0,4,helper(0,0,0,0,0,0,0,0,99)); }
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let params = (0..32)
         .map(|index| format!("int p{index}"))
         .collect::<Vec<_>>()
@@ -12879,10 +12954,11 @@ fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_decimal_floating_literals_reach_native_values() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "double value = 1.5; int main() { if (value > 1.0) return 42; return 0; }",
@@ -12928,10 +13004,11 @@ fn owned_c_decimal_floating_literals_reach_native_values() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_cpp_while_declarations_reevaluate_and_keep_scope() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "int calls = 0; int next() { calls++; if (calls < 3) return 1; return 0; } int main() { int sum = 0; while (int value = next()) { sum += 21; if (sum > 42) return 99; } return sum; }",
         "int calls = 0; int next() { calls++; if (calls < 3) return 1; return 0; } int main() { int iterations = 0; while (int value = next()) { iterations++; if (iterations > 2) return 99; continue; } return calls + 39; }",
@@ -12961,10 +13038,11 @@ fn owned_cpp_while_declarations_reevaluate_and_keep_scope() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_do_while_keeps_posttest_effects_continue_and_scope() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "int main() { int value = 0; do { value++; } while (0); return value + 41; }",
@@ -13001,10 +13079,11 @@ fn owned_c_do_while_keeps_posttest_effects_continue_and_scope() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_numeric_conversions_preserve_effects_and_truncate() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "double widen(int value) { return value; } int narrow(double value) { return value; } int main() { return narrow(widen(40) + 2.75); }",
@@ -13045,10 +13124,11 @@ fn owned_c_numeric_conversions_preserve_effects_and_truncate() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_numeric_casts_preserve_value_and_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "unsigned char value = 298; int main() { return value; }",
@@ -13127,11 +13207,12 @@ fn owned_c_numeric_casts_preserve_value_and_effects() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn raw_unsigned_word_operations_preserve_values_and_checked_failure_effects() {
     use crate::core_ir::Expr;
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (op, expected) in [("udiv", i64::MAX), ("urem", 1), ("lshr", i64::MAX)] {
         for zero in [false, true] {
             if zero && op == "lshr" {
@@ -13214,10 +13295,11 @@ fn owned_c_unsigned_expressions_refuse_unrepresented_mixed_integer_ranks() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_c_unsigned_integer_expressions_preserve_width_order_and_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for extension in ["c", "cpp"] {
         for source in [
             "int main(){unsigned int value=4294967295; if(value>0)return 42;return 7;}",
@@ -13287,6 +13369,10 @@ fn owned_c_numeric_casts_refuse_pointer_object_and_extended_types() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_primitive_from_executes_only_proven_conversions() {
     assert_primitive_conversions(&[
         (
@@ -13333,6 +13419,10 @@ fn rust_primitive_from_executes_only_proven_conversions() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_primitive_try_from_checks_before_casting_and_requires_source_identity() {
     assert_primitive_conversions(&[
         (
@@ -13598,9 +13688,6 @@ edition = "{edition}"
 }
 
 fn assert_primitive_conversions(cases: &[(&str, Option<i64>)]) {
-    if !super::jit::host_supports_jit() || !native_backend::native_subset_host_available() {
-        return;
-    }
     let path = temp_path("primitive-from.rs");
     let out = temp_path("primitive-from-native");
     for &(source, expected) in cases {
@@ -13638,10 +13725,11 @@ fn assert_primitive_conversions(cases: &[(&str, Option<i64>)]) {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_integer_casts_truncate_and_extend() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() -> i64 { let value: i64 = 298; return (value as u8) as i64; }",
         "fn main() -> i64 { let value: i64 = 170; return (value as i8) as i64 + 128; }",
@@ -13678,10 +13766,11 @@ fn owned_rust_integer_casts_truncate_and_extend() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_rust_floating_width_casts_round_and_keep_values() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main() -> i64 { let value = 16777217.0; if (value as f32) as f64 == 16777216.0 { return 42; } return 0; }",
         "fn main() -> i64 { let value: f64 = 16777217.0; if (value as f32) as f64 == 16777216.0 { return 42; } return 0; }",
@@ -13712,10 +13801,11 @@ fn owned_rust_floating_width_casts_round_and_keep_values() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_signed_shift_sources_preserve_sign_and_compound_updates() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (extension, source) in [
         (
             "in",
@@ -13756,10 +13846,11 @@ fn owned_signed_shift_sources_preserve_sign_and_compound_updates() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_in_index_compound_updates_evaluate_place_once_before_rhs() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         include_str!("../../../conformance/types/array-return-writable.in"),
         include_str!("../../../conformance/control-flow/in-index-compound-effects.in"),
@@ -13793,10 +13884,11 @@ fn owned_in_index_compound_updates_evaluate_place_once_before_rhs() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn owned_global_field_projection_does_not_discard_constructor_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for profile in [
         crate::emit_profile::EmitProfile::Default,
         crate::emit_profile::EmitProfile::Lean,
@@ -17075,10 +17167,11 @@ fn rust_callable_bounds_refuse_unproved_signatures_traits_and_explicit_anonymous
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn retained_neg_bounds_do_not_discharge_unrelated_or_wrong_source_obligations() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:std::ops::Neg<Output=i64>+MissingTrait>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
         "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:MissingTrait>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
@@ -17178,10 +17271,11 @@ fn retained_neg_post_inline_failure_aborts_before_execution() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn directory_rust_crate_root_is_parsed_once_and_retains_neg_binding() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let root = temp_path("retained-root-project");
     let src = root.join("src");
     fs::create_dir_all(&src).unwrap();
@@ -17849,10 +17943,11 @@ fn rust_concrete_aliases_and_scoped_imports_preserve_values() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_external_module_calls_preserve_function_namespaces_across_profiles() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (name, files) in [
         (
             "direct-child",
@@ -18412,10 +18507,11 @@ fn rust_fixed_array_external_count_errors_survive_unused_functions() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_constant_negation_preserves_cold_values_and_nominal_dispatch() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (name, source) in [
         (
             "cold-global",
@@ -18584,10 +18680,11 @@ fn rust_unused_alias_declarations_refuse_before_entry_pruning() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_unused_alias_declarations_preserve_valid_and_deferred_scopes() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "type A=B;type B=u8;fn main()->i64{42}",
         "fn unused(){{mod same{pub type A=u8;}type X=same::A;}{mod same{pub type A=u16;}type X=same::A;}}fn main()->i64{42}",
@@ -18625,10 +18722,11 @@ fn rust_unused_alias_declarations_preserve_valid_and_deferred_scopes() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_generic_alias_applications_execute_with_source_type_semantics() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "trait Trait{type Assoc<U>;}type A<T:Trait,U>=T::Assoc<U>;fn main()->i64{42}",
         "trait Trait{type Assoc<U>;}type Id<V>=V;type A<T:Trait,U>=T::Assoc<Id<U>>;fn main()->i64{42}",
@@ -18772,10 +18870,11 @@ fn rust_unused_generic_alias_parameters_refuse_before_entry_pruning() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_f32_values_preserve_source_width_and_rounding() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let a:f32=16777216.0;let b:f32=1.0;if a+b==16777216.0{42}else{7}}",
         "fn main()->i64{let a=16777216f32;let b=1f32;if a+b==16777216f32{42}else{7}}",
@@ -18820,10 +18919,11 @@ fn rust_f32_values_preserve_source_width_and_rounding() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_f32_aggregate_values_preserve_width() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let values:[f32;1]=[16777217.0];if values[0]==16777216.0{42}else{7}}",
         "fn main()->i64{let original=[1.0f32,16777217.0];let mut copied=original;copied[0]=2.0;if original[0]==1.0 && copied[0]==2.0 && original[1]==16777216.0 && copied[1]==16777216.0{42}else{7}}",
@@ -18907,10 +19007,11 @@ fn rust_f32_aggregate_values_preserve_width() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_f32_generic_call_contexts_preserve_precision() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn id<T>(x:T)->T{x}fn main()->i64{if id(1.0f32)==1.0f32{42}else{7}}",
         "fn id<T>(x:T)->T{x}fn main()->i64{let x:f32=id(16777217.0);if x==16777216.0{42}else{7}}",
@@ -18986,10 +19087,11 @@ fn rust_f32_generic_call_contexts_preserve_precision() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn invalid_or_unproven_captured_closures_refuse_before_execution() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let mut x=41;let mut f=||{x+=1;x};f()}",
         "fn main()->i64{let mut x=41;(||{x+=1;x})()}",
@@ -19062,10 +19164,11 @@ fn captured_environment_refusal_survives_native_normalization() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_captured_match_guards_preserve_scope_and_execute() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{match 42{n if (||n==42)()=>return 42,_=>return 7}}",
         "fn main()->i64{let threshold=40;let f=||->i64{match 42{n if n>threshold=>return 42,_=>return 7};};f()}",
@@ -19108,10 +19211,11 @@ fn rust_captured_match_guards_preserve_scope_and_execute() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "struct Row{compatible:bool,hit:bool}fn main()->i64{let rows=[Row{compatible:true,hit:false},Row{compatible:false,hit:true},Row{compatible:true,hit:true}];let n=rows.iter().filter(|m| m.compatible).count();if n as f64==2.0f64 && rows.iter().filter(|m:&&Row| m.hit&&!m.compatible).count()==1usize{42}else{7}}",
         "struct Row{compatible:bool,ms:u64,hit:bool}fn main()->i64{let rows=vec![Row{hit:true,ms:8,compatible:false},Row{compatible:true,ms:4,hit:false},Row{compatible:false,hit:false,ms:2},Row{ms:1,hit:false,compatible:true}];let n=rows.iter().filter(|m|m.compatible).count();let hits=rows.iter().filter(|m|m.hit).count();if n==2usize && hits==1usize{42}else{7}}",
@@ -19156,10 +19260,11 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_shared_iter_count_refuses_unproven_adapters() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for call in [
         "iter().filter(|m| **m > 1).count()",
         "iter_mut().count()",
@@ -19235,10 +19340,11 @@ fn rust_shared_len_casts_read_the_sequence_descriptor() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_integer_float_casts_preserve_precision_and_sign() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let values=vec![1u64,3,8];let count=values.len();let n=count;let index=(values.len()-1) as f64 * 0.5;if index==1.0 && n as f32==3.0f32{42}else{7}}",
         "fn main()->i64{let size=\"π猫\".len()|0x8000000000000000usize;if size as f64==9223372036854775808.0{42}else{7}}",
@@ -19308,10 +19414,11 @@ fn rust_integer_float_casts_preserve_precision_and_sign() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_integer_float_casts_preserve_default_integer_range_refusals() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let items=vec![1u64];let n=items.len();if false{let bad=(n-1i64)as f64;}42}",
         "fn main()->i64{let value=18446744073709551615;if false{let x=value as f32;}42}",
@@ -19353,10 +19460,11 @@ fn rust_integer_float_casts_preserve_default_integer_range_refusals() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_integer_literal_casts_infer_source_types_and_preserve_explicit_sources() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let value=2147483648 as i64;if value==2147483648i64{42}else{7}}",
         "fn main()->i64{let value=2147483648 as u32;if value==2147483648u32{42}else{7}}",
@@ -19411,10 +19519,11 @@ fn rust_integer_literal_casts_infer_source_types_and_preserve_explicit_sources()
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_integer_literal_casts_refuse_invalid_sources_before_execution() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let value=256 as u8;42}",
         "fn main()->i64{if false{let value=128 as i8;}42}",
@@ -19543,10 +19652,11 @@ fn rust_f64_round_resolves_only_owned_calls_and_evaluates_once() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_ieee_bit_conversions_preserve_transfers_and_effects() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let patterns32 = [
         0u32, 0x80000000, 1, 0x007fffff, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7f800001,
         0xff800001, 0x7fc12345, 0xffc12345,
@@ -19617,10 +19727,11 @@ fn rust_ieee_bit_conversions_preserve_transfers_and_effects() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_ieee_bit_conversions_refuse_invalid_primitive_sources() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         "fn main()->i64{let value=f32::from_bits(1i32);42}",
         "fn main()->i64{if false{let value=f32::from_bits(1usize);}42}",
@@ -19663,10 +19774,11 @@ fn rust_ieee_bit_conversions_refuse_invalid_primitive_sources() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_ieee_trait_static_calls_preserve_owned_scope_and_dispatch_priority() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         r#"fn value()->i64{42}trait First{fn value()->i64{7}}trait Second{fn value()->i64{9}}fn main()->i64{value()}"#,
         r#"fn main()->i64{42}trait Decoy{fn main()->i64{7}}"#,
@@ -19718,10 +19830,11 @@ fn rust_ieee_trait_static_calls_preserve_owned_scope_and_dispatch_priority() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_ieee_trait_static_calls_refuse_invalid_source_contracts() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for source in [
         r#"trait A{fn value()->f32;} trait B{fn value()->f32;} struct Item; impl A for Item{fn value()->f32{42.0}} impl B for Item{fn value()->f32{7.0}} fn main()->i64{if Item::value()==42.0{42}else{7}}"#,
         r#"mod source{pub trait Factory{fn value()->f32;} pub struct Item; impl Factory for Item{fn value()->f32{42.0}}} fn main()->i64{if source::Item::value()==42.0{42}else{7}}"#,
@@ -19808,10 +19921,11 @@ fn rust_retained_neg_result_casts_preserve_operand_effects_once() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_nested_function_aliases_preserve_lexical_callable_identity() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     let cases = [
         (
             "bool-function-address",
@@ -19894,10 +20008,11 @@ fn rust_nested_function_aliases_preserve_lexical_callable_identity() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    ignore = "requires the macOS arm64 host"
+)]
 fn rust_nested_function_qualification_preserves_privacy_and_conditional_refusal() {
-    if !native_backend::native_subset_host_available() {
-        return;
-    }
     for (name, source) in [
         (
             "private-function",
