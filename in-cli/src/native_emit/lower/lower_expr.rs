@@ -762,21 +762,30 @@ pub(crate) fn borrowed_field_place<'a>(
         .and_then(crate::core_ir::rust_references::aggregate_referent)
     {
         let fields = crate::native_emit::struct_layout::arm_fields(ctx.structs, &record)?;
-        let prefix = format!("{name}.");
-        let index = fields
-            .iter()
-            .position(|(field, _)| field == name || field.starts_with(&prefix))
-            .ok_or_else(|| format!("native-lower: unknown borrowed field `{record}.{name}`"))?;
-        let offset = index
-            .checked_mul(8)
-            .filter(|offset| *offset <= 4095)
-            .ok_or("native-lower: borrowed field exceeds AArch64 address offset subset")?;
+        let offset = borrowed_field_offset(&fields, &record, name)?;
         return Ok(Some((base, offset as u32)));
     }
     if let Expr::Field { base, name: parent } = base {
         return borrowed_field_place(ctx, base, &format!("{parent}.{name}"), functions);
     }
     Ok(None)
+}
+
+pub(crate) fn borrowed_field_offset(
+    fields: &[(String, Typ)],
+    record: &str,
+    name: &str,
+) -> Result<u16, String> {
+    let prefix = format!("{name}.");
+    let index = fields
+        .iter()
+        .position(|(field, _)| field == name || field.starts_with(&prefix))
+        .ok_or_else(|| format!("native-lower: unknown borrowed field `{record}.{name}`"))?;
+    let offset = index
+        .checked_mul(8)
+        .filter(|offset| *offset <= 4095)
+        .ok_or("native-lower: borrowed field exceeds AArch64 address offset subset")?;
+    Ok(offset as u16)
 }
 
 pub(crate) fn lower_field(

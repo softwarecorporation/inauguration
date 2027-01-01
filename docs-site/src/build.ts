@@ -96,6 +96,8 @@ export async function buildSite(
       if (code !== 0) {
         throw new Error(`docs-gen exited ${code}`);
       }
+      const matrix = "benchmarks/polyglot-compilers.json";
+      await cp(join(repoRoot, "docs", matrix), join(docsOut, matrix));
     })(),
 
     // Write static files

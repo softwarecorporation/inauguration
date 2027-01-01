@@ -7,7 +7,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INAUG_DIR="$(dirname "$SCRIPT_DIR")"
-BUILD_DIR="/tmp/component-metadata-check"
 IN_CLI="${IN_BIN:-$INAUG_DIR/in-cli/target/release/in}"
 
 echo "=== Component Metadata Check ==="
@@ -18,8 +17,8 @@ if [ ! -f "$IN_CLI" ]; then
     cargo build -q --release --manifest-path "$INAUG_DIR/in-cli/Cargo.toml"
 fi
 
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
+BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/in-component-metadata.XXXXXX")
+trap 'rm -rf "$BUILD_DIR"' EXIT
 
 # Create a minimal test component
 cat > "$BUILD_DIR/test-component.in" << 'EOF'
@@ -84,9 +83,10 @@ echo "  metadata sidecar exists: $META"
 
 # Validate JSON keys
 echo "[2] Validating metadata keys..."
-python3 -c "
+# Keep assertions active even when the caller sets PYTHONOPTIMIZE.
+python3 -I -c "
 import json, sys
-with open('$META') as f:
+with open(sys.argv[1]) as f:
     d = json.load(f)
 
 required = ['component', 'target', 'entry', 'code_sections', 'imports',
@@ -135,7 +135,7 @@ print(f'  capabilities: {len(caps)}')
 print(f'  schemas: {len(schemas)}')
 print(f'  deterministic: {d[\"deterministic\"]}')
 print(f'  checkpoint: {d[\"checkpoint\"]}')
-"
+" "$META"
 
 echo ""
 echo "=== Component metadata check PASSED ==="
