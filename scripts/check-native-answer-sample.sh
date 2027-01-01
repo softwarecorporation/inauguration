@@ -4,19 +4,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if [[ "$(uname -s)" != "Darwin" ]] || [[ "$(uname -m)" != "arm64" ]]; then
-  echo "native-answer-sample: skip (requires macOS aarch64)"
-  exit 0
-fi
+case "$(uname -s)/$(uname -m)" in
+  Darwin/arm64|Linux/x86_64) ;;
+  *) echo "native-answer-sample: skip (requires macOS arm64 or Linux x86-64)"; exit 0 ;;
+esac
 
-IN_CMD=("${IN_BIN:-in}")
-OUT="target/in/answer-sample"
-JSON="$(mktemp "${TMPDIR:-/tmp}/in-native-answer.XXXXXX")"
-trap 'rm -f "$JSON"' EXIT
+work=$(mktemp -d "${TMPDIR:-/tmp}/in-native-answer.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+OUT="$work/answer-sample"
+JSON="$work/compile.json"
 
-mkdir -p target/in
-
-"${IN_CMD[@]}" compile \
+"${IN_BIN:-in}" compile \
   --path apps/polyglot-sample/sample.in \
   --target native \
   --entry answer \
@@ -45,16 +43,8 @@ require(data.get("success") is True, f"native compile failed: {data.get('reason_
 require(binary.exists(), f"missing native executable: {binary}")
 
 eval_exit = data.get("eval_exit_code")
-if eval_exit == 42:
-    print("native-answer-sample ok: eval_exit_code=42")
-    sys.exit(0)
-
-status = subprocess.run([str(binary)], check=False)
-if status.returncode == 42:
-    print("native-answer-sample ok: binary exited 42")
-    sys.exit(0)
-
-raise SystemExit(
-    f"expected exit 42 (eval_exit_code={eval_exit!r}, binary={status.returncode})"
-)
+status = subprocess.run([str(binary.resolve())], check=False, timeout=10).returncode
+require(eval_exit in (None, 42) and status == 42,
+        f"expected exit 42 (eval_exit_code={eval_exit!r}, binary={status})")
+print("native-answer-sample ok: binary exited 42")
 PY

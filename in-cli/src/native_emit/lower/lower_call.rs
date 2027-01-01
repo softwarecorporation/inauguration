@@ -1394,8 +1394,9 @@ pub(crate) fn lower_struct_ptr_arg(
         emitter.emit_u32(aarch64::add_imm64(reg, reg, offset as u16));
         return Ok(reg + 1);
     }
-    if let Expr::Index { base, index } = arg {
-        super::lower_expr::lower_record_index_address(
+    let (root, field) = super::lower_util::field_root(arg);
+    if let Expr::Index { base, index } = root {
+        let fields = super::lower_expr::lower_record_index_address(
             emitter,
             ctx,
             base,
@@ -1405,9 +1406,14 @@ pub(crate) fn lower_struct_ptr_arg(
             pending_calls,
             fn_name,
         )?;
+        if !field.is_empty() {
+            let offset =
+                super::lower_expr::borrowed_field_offset(&fields, "array element", &field)?;
+            emitter.emit_u32(aarch64::add_imm64(reg, reg, offset));
+        }
         return Ok(reg + 1);
     }
-    if let Some((root, field)) = super::lower_util::field_path(arg)
+    if let Expr::Ident(root) = root
         && !field.is_empty()
     {
         if let Some((pointer, offset)) = ctx.receiver_field(root, &field) {
