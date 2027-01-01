@@ -3837,7 +3837,6 @@ fn rust_forwarded_mutable_alias_keeps_the_record_loan() {
 }
 
 #[test]
-#[test]
 fn rust_shared_optional_borrow_is_checked_without_other_moves() {
     let head = "struct Row { n: i64 }
         type Item = Row;
@@ -3858,7 +3857,6 @@ fn rust_shared_optional_borrow_is_checked_without_other_moves() {
     check_rust_execution_cases(&[(true, &format!("{head} score(saved) }}"))]);
 }
 
-#[test]
 #[test]
 fn rust_tuple_of_shared_borrows_holds_each_loan() {
     let head = "mod syntax { pub struct Name { pub n: i64 } pub struct Expr { pub n: i64 } }
