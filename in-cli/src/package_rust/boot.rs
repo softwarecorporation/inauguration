@@ -59,7 +59,8 @@ impl RustPackage {
     /// placeholders for its loader, and the image keeps them as its calls.
     /// A function that the Rust code of a crate calls and that no library
     /// of the build defines is imported through a stub of the program that
-    /// calls it, when the program declares it.
+    /// calls it, when the program declares it and counts as many arguments as
+    /// the crate declares.
     fn link_freestanding(
         &self,
         image: &mut X86_64CompileResult,
@@ -142,7 +143,7 @@ impl RustPackage {
                 self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations, names)?;
             let LinkedLibrary {
                 archive,
-                messages: _,
+                messages: cargo,
                 bridges: named,
                 providers: named_providers,
             } = library;
@@ -323,6 +324,10 @@ impl RustPackage {
                         ));
                     }
                     let report = strict;
+                    // The sources of the crates. Each states in plain text
+                    // how many arguments its code passes to a function it
+                    // calls.
+                    let sources = crate_sources(&cargo);
                     for name in live.keys() {
                         // The program must declare the function, and that
                         // declaration states its parameters and result.
@@ -339,6 +344,29 @@ impl RustPackage {
                             return Err(format!(
                                 "binding `{name}` is called from Rust code and must take Int parameters and return Int or Void to be imported"
                             ));
+                        }
+                        // A stub moves the arguments that lie on the stack as
+                        // the declaration of the program counts them. The
+                        // code of the crate passes the arguments that its own
+                        // declaration counts, so the two must agree.
+                        for count in sources
+                            .iter()
+                            .flat_map(|source| link_name_parameters(source, name))
+                        {
+                            match count {
+                                Some(count) if count == declaration.arguments => {}
+                                Some(count) => {
+                                    return Err(format!(
+                                        "Rust code of `{}` calls `{name}` with {count} arguments and the program declares {}; the declaration of the program must count the arguments that the crate declares, since the stub of an import moves the arguments that lie on the stack",
+                                        self.manifest.name, declaration.arguments
+                                    ));
+                                }
+                                None => {
+                                    return Err(format!(
+                                        "the declaration of `{name}` in the source of a dependency follows its attribute in a form the compiler cannot read; an import needs a function of an `extern` block in plain text"
+                                    ));
+                                }
+                            }
                         }
                         // The stub keeps the register of the frame and the
                         // alignment of the stack, and calls its provider. The
@@ -585,6 +613,323 @@ fn holds_a_call(bytes: &[u8]) -> bool {
     after.starts_with(prefix)
         && after[prefix.len()] == 0xFF
         && (after[prefix.len() + 1] == call || after[prefix.len() + 1] == jump)
+}
+
+/// The numbers of parameters of the declarations that give a function the
+/// link name `name` in the source of a crate. The toolchain states the
+/// signature of a declaration that is private to a crate in no other way.
+/// Each `#[link_name = "name"]` of the plain text of a source gives one
+/// entry: the number of parameters of the function it declares, or `None`
+/// when what follows the attribute cannot be read as such a declaration.
+pub(super) fn link_name_parameters(source: &str, name: &str) -> Vec<Option<usize>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = source[at..].find("link_name") {
+        let start = at + offset;
+        at = start + "link_name".len();
+        // The attribute that holds it is `#[link_name = "..."]`, at the start
+        // of its line or after another attribute or a block. Text that a
+        // comment or a string holds is no declaration.
+        let Some(head) = start.checked_sub(2).and_then(|at| source.get(at..start)) else {
+            continue;
+        };
+        if head != "#[" || !starts_a_declaration(&source[..start - 2]) {
+            continue;
+        }
+        let Some(after) = past_link_name(source, at, name) else {
+            continue;
+        };
+        found.push(declared_parameters(source, after));
+    }
+    found
+}
+
+/// Whether an attribute that follows `before` starts a declaration: its
+/// line holds nothing before the attribute but whitespace, comments that end
+/// and the end of another attribute or of a block. An attribute that lies in
+/// a comment is no declaration.
+fn starts_a_declaration(before: &str) -> bool {
+    let line = before
+        .rsplit_once('\n')
+        .map_or(before, |(_, last)| last)
+        .trim_start();
+    if line.starts_with("//") {
+        return false;
+    }
+    let Some(plain) = without_comments(line) else {
+        return false;
+    };
+    plain.is_empty() || plain.ends_with(['{', '}', ']', ';'])
+}
+
+/// The characters of `line` that are neither whitespace nor comments. `None`
+/// when a comment runs to the end of the line, so that what follows the line
+/// lies in that comment.
+fn without_comments(line: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut at = 0;
+    while at < line.len() {
+        let rest = &line[at..];
+        if rest.starts_with("/*") && past_block(&rest[2..]).is_none() {
+            return None;
+        }
+        at = past_blank(line, at);
+        let Some(c) = line.get(at..)?.chars().next() else {
+            break;
+        };
+        plain.push(c);
+        at += c.len_utf8();
+    }
+    Some(plain)
+}
+
+/// The place after the attribute `#[link_name = "name"]` whose name is
+/// `name`, when the text at `at` continues it. `None` when the attribute
+/// names another function or is not in that form.
+fn past_link_name(source: &str, at: usize, name: &str) -> Option<usize> {
+    let mut at = past_blank(source, at);
+    if !source.get(at..)?.starts_with('=') {
+        return None;
+    }
+    at = past_blank(source, at + 1);
+    if !source.get(at..)?.starts_with('"') {
+        return None;
+    }
+    // The closing quote, past the characters that a backslash escapes.
+    let mut end = at + 1;
+    loop {
+        let byte = *source.as_bytes().get(end)?;
+        end += 1;
+        match byte {
+            b'\\' => end += 1,
+            b'"' => break,
+            _ => {}
+        }
+    }
+    if &source[at + 1..end - 1] != name {
+        return None;
+    }
+    let at = past_blank(source, end);
+    (source.get(at..)?.starts_with(']')).then_some(at + 1)
+}
+
+/// The number of parameters of the function that the text at `at` declares
+/// after an attribute: other attributes, an optional `pub` and an optional
+/// `unsafe`, `fn`, a name, optional generic parameters and the list of the
+/// parameters. `None` when the text is not a declaration of that form.
+fn declared_parameters(source: &str, at: usize) -> Option<usize> {
+    let mut at = past_blank(source, at);
+    while source.get(at..)?.starts_with("#[") {
+        at = past_group(source, at + 1, b'[', b']')?;
+        at = past_blank(source, at);
+    }
+    for word in ["pub", "unsafe"] {
+        let after = past_blank(source, at);
+        let rest = source.get(after..)?;
+        if rest.starts_with(word)
+            && !rest[word.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            at = past_blank(source, after + word.len());
+        }
+    }
+    let rest = source.get(at..)?;
+    rest.strip_prefix("fn")
+        .filter(|rest| rest.starts_with(char::is_whitespace))?;
+    let at = past_blank(source, at + 2);
+    // The name of the function, which may be a raw identifier.
+    let rest = source.get(at..)?;
+    let name = rest.strip_prefix("r#").unwrap_or(rest);
+    let len = name
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(name.len());
+    let mut at = past_blank(source, at + rest.len() - name.len() + len);
+    if source.get(at..)?.starts_with('<') {
+        at = past_angles(source, at)?;
+        at = past_blank(source, at);
+    }
+    let end = past_group(source, at, b'(', b')')?;
+    Some(parameters(&source[at + 1..end - 1]))
+}
+
+/// The first place at or after `at` that is neither whitespace nor a
+/// comment. A comment that never ends runs to the end of the text.
+fn past_blank(source: &str, at: usize) -> usize {
+    let mut at = at.min(source.len());
+    loop {
+        let rest = &source[at..];
+        at += rest.len() - rest.trim_start().len();
+        let rest = &source[at..];
+        if let Some(line) = rest.strip_prefix("//") {
+            at += line.find('\n').unwrap_or(line.len());
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            at += 2 + past_block(body).unwrap_or(body.len());
+        } else {
+            return at;
+        }
+    }
+}
+
+/// The length of the body of a block comment, which starts after its `/*`,
+/// with the comments nested in it. `None` when the comment never ends.
+fn past_block(body: &str) -> Option<usize> {
+    let (mut depth, mut at) = (1usize, 0usize);
+    loop {
+        let rest = &body[at..];
+        let close = rest.find("*/")?;
+        match rest.find("/*").filter(|open| *open < close) {
+            Some(open) => {
+                depth += 1;
+                at += open + 2;
+            }
+            None => {
+                depth -= 1;
+                at += close + 2;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+        }
+    }
+}
+
+/// The place after the group that opens at `at`, with the groups of its
+/// kind that are nested in it and its comments left out. `None` when the
+/// group never closes.
+fn past_group(source: &str, at: usize, open: u8, close: u8) -> Option<usize> {
+    let (mut depth, mut at) = (0i32, at);
+    loop {
+        at += source
+            .get(at..)?
+            .find(|c: char| c == open as char || c == close as char || c == '/')?;
+        if source[at..].starts_with("//") || source[at..].starts_with("/*") {
+            at = past_blank(source, at);
+            continue;
+        }
+        if source[at..].starts_with(open as char) {
+            depth += 1;
+        } else if source[at..].starts_with(close as char) {
+            depth -= 1;
+        }
+        at += 1;
+        if depth == 0 {
+            return Some(at);
+        }
+    }
+}
+
+/// The place after the generic parameters that open at `at`. An arrow ends
+/// no group. `None` when they never close.
+fn past_angles(source: &str, at: usize) -> Option<usize> {
+    let (mut depth, mut at) = (0i32, at);
+    while let Some(to) = source[at..].find(['<', '>']) {
+        at += to;
+        if source[at..].starts_with('<') {
+            depth += 1;
+        } else if !source[..at].ends_with('-') {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at + 1);
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The number of parameters in the text between the parentheses of a
+/// declaration. A comma ends a parameter only outside the parentheses, the
+/// brackets, the braces and the angle brackets of a type, and outside
+/// comments.
+fn parameters(list: &str) -> usize {
+    let (mut count, mut depth, mut angles, mut begun) = (0usize, 0usize, 0usize, false);
+    let mut at = 0;
+    while at < list.len() {
+        if list[at..].starts_with("//") || list[at..].starts_with("/*") {
+            at = past_blank(list, at);
+            continue;
+        }
+        let c = list[at..].chars().next().expect("a character boundary");
+        match c {
+            ',' if depth == 0 && angles == 0 => {
+                count += usize::from(begun);
+                at += c.len_utf8();
+                begun = false;
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '<' => angles += 1,
+            '>' if !list[..at].ends_with('-') => angles = angles.saturating_sub(1),
+            _ => {}
+        }
+        begun |= !c.is_whitespace();
+        at += c.len_utf8();
+    }
+    count + usize::from(begun)
+}
+
+/// The text of the Rust files below the directory of the root file of each
+/// library that the messages of a Cargo run name, except the library that
+/// the package generates, which declares no link name. A declaration that a
+/// crate states in plain text lies in one of them.
+fn crate_sources(messages: &[u8]) -> Vec<String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for line in String::from_utf8_lossy(messages).lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(id) = message["package_id"].as_str() else {
+            continue;
+        };
+        if id.ends_with("#in-package-deps@0.0.0")
+            || message["reason"] != "compiler-artifact"
+            || message["target"]["kind"]
+                .as_array()
+                .is_none_or(|kinds| !kinds.iter().any(|kind| kind == "lib"))
+        {
+            continue;
+        }
+        let root = message["target"]["src_path"]
+            .as_str()
+            .and_then(|path| Path::new(path).parent())
+            .map(Path::to_path_buf);
+        if let Some(root) = root
+            && !roots.contains(&root)
+        {
+            roots.push(root);
+        }
+    }
+    let mut sources = Vec::new();
+    for root in &roots {
+        rust_files(root, &mut sources);
+    }
+    sources
+}
+
+/// The text of the files of Rust below `dir`. The directory where Cargo
+/// builds, the directories whose names begin with a dot and the directories
+/// that a link leads to are left out.
+fn rust_files(dir: &Path, sources: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if name != "target" && !name.starts_with('.') {
+                rust_files(&path, sources);
+            }
+        } else if path.extension().is_some_and(|extension| extension == "rs")
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            sources.push(text);
+        }
+    }
 }
 
 /// The names that `nm -A -P -g --defined-only` lists for an archive, each

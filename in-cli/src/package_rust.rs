@@ -1869,6 +1869,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_link_names_of_the_sources_of_a_crate_state_their_parameters() {
+        // The toolchain states the signature of a declaration that is private
+        // to a crate in no other way than the plain text of the crate.
+        let source = "// #[link_name = \"old\"] fn old(a: i64, b: i64) -> i64;\n\
+                      extern \"C\" {\n\
+                          // A comment, with a comma.\n\
+                          #[cfg(unix)]\n\
+                          #[link_name = \"tagged-report\"] /* another, with a comma */\n\
+                          pub unsafe fn tagged_report(x: i64) -> i64;\n\
+                          #[link_name = \"wide-hook\"]\n\
+                          fn wide_hook(a: i64, b: (i64, i64), c: HashMap<K, Vec<u8>, S>, d: Result<fn() -> u8, Error>, /* , */ e: &dyn Fn(i64) -> i64,) -> i64;\n\
+                          #[link_name = \"generic\"]\n\
+                          fn generic<T: Copy>(a: T, b: Vec<T>) -> T;\n\
+                          #[link_name = \"printf\"]\n\
+                          fn printf(format: *const u8, ...);\n\
+                          #[link_name = \"nothing\"]\n\
+                          fn nothing() -> i64;\n\
+                      }\n";
+        let counts = |name: &str| super::boot::link_name_parameters(source, name);
+        assert_eq!(counts("tagged-report"), [Some(1)]);
+        assert_eq!(counts("wide-hook"), [Some(5)]);
+        assert_eq!(counts("generic"), [Some(2)]);
+        assert_eq!(counts("printf"), [Some(2)]);
+        assert_eq!(counts("nothing"), [Some(0)]);
+        // A declaration that a comment holds and a name that no attribute
+        // gives are no declarations of the name.
+        assert!(counts("old").is_empty());
+        assert!(counts("absent").is_empty());
+        // An attribute of the name that a plain declaration does not follow
+        // is found, and its parameters cannot be read.
+        assert_eq!(
+            super::boot::link_name_parameters("#[link_name = \"woven\"]\nwoven!(a, b);\n", "woven"),
+            [None]
+        );
+        assert_eq!(
+            super::boot::link_name_parameters("#[link_name = \"cut\"]\nfn cut(a: i64,", "cut"),
+            [None]
+        );
+    }
+
     /// An archive with one member, as `ar` writes it: a header of 60 bytes
     /// with a name, a modification time, an owner, a group, a mode, a size and
     /// an ending, then the bytes of the member, padded to an even place.

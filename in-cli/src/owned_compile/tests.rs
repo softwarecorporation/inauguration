@@ -21614,6 +21614,58 @@ fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
 }
 
 #[test]
+fn sci_package_refuses_an_import_whose_declaration_counts_other_arguments() {
+    // The crate declares eight arguments. A stub moves the arguments that
+    // lie on the stack as the declaration of the program counts them: a
+    // program that declares seven would give the provider a register that the
+    // stub saves in the place of the eighth argument.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"wide-hook\"]\n    fn wide_hook(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { wide_hook(1, 2, 3, 4, 5, 6, 7, x) }\n}\n";
+    let program = |parameters: &str| {
+        format!(
+            "extern c fn wide-hook({parameters}) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int {{ return report(x); }}\n"
+        )
+    };
+    for (parameters, declared) in [
+        ("a: Int, b: Int, c: Int, d: Int, e: Int, f: Int", 7),
+        (
+            "a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int",
+            9,
+        ),
+    ] {
+        let error = compile_guest(
+            "sci-guest-other-count",
+            &[("guest", guest)],
+            &program(parameters),
+        )
+        .expect_err(
+            "the stub of an import cannot move arguments that the program does not declare",
+        );
+        assert!(
+            error.contains(&format!(
+                "calls `wide-hook` with 8 arguments and the program declares {declared}"
+            )),
+            "{error}"
+        );
+    }
+    // Declarations that agree give the import its stub.
+    let eight = "a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int";
+    let Some(image) =
+        compile_guest("sci-guest-eight", &[("guest", guest)], &program(eight)).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["wide-hook".to_owned()]
+    );
+}
+
+#[test]
 fn sci_package_imports_a_rust_jump_in_the_place_of_a_call() {
     // A compiler that builds without position independent code ends a
     // function that calls another one with a direct jump to it, of the

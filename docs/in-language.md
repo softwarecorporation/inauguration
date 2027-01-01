@@ -379,8 +379,10 @@ prints a warning for it. To have such a function checked, export it at the root
 of the crate.
 
 When a crate itself calls a function that no library of the build defines, the
-program must declare that function, with `Int` parameters and an `Int` or no
-result. The item of the crate that calls it has a name of its own and reaches
+program must declare that function, with as many `Int` parameters as the
+crate declares and an `Int` or no result. A declaration that counts another
+number of arguments than the crate declares in plain text is refused. The
+item of the crate that calls it has a name of its own and reaches
 the function through `#[link_name]`, because a declaration of the program may
 not name a private item of a dependency. A shared library image then imports
 it, and its loader binds the call as it binds a call made in the program. A name that a library of the build
