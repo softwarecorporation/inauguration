@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod declarations;
-pub(super) use declarations::uses_primitive_namespace;
+pub(super) use declarations::{expression_presence, uses_primitive_namespace};
 mod enum_variants;
 mod generic_aliases;
 mod source_signatures;
@@ -299,23 +299,6 @@ struct Scope {
     imports_try_from: bool,
 }
 impl Scope {
-    fn glob_sources(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
-        match tree {
-            syn::UseTree::Path(path) => {
-                prefix.push(path.ident.to_string());
-                Self::glob_sources(&path.tree, prefix, out);
-                prefix.pop();
-            }
-            syn::UseTree::Group(group) => {
-                for tree in &group.items {
-                    Self::glob_sources(tree, prefix, out);
-                }
-            }
-            syn::UseTree::Glob(_) => out.push(prefix.clone()),
-            _ => {}
-        }
-    }
-
     fn insert(&mut self, name: String, value: Binding) {
         let duplicate =
             !matches!(&value, Binding::Conditional) && !self.active_types.insert(name.clone());
@@ -437,7 +420,7 @@ impl Scope {
                         &mut leaves,
                     );
                     let mut globs = Vec::new();
-                    Self::glob_sources(&item.tree, &mut Vec::new(), &mut globs);
+                    imports::glob_sources(&item.tree, &mut Vec::new(), &mut globs);
                     scope.glob_sources.extend(globs.into_iter().map(|path| {
                         (
                             path,

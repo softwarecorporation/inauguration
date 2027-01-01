@@ -8,7 +8,7 @@ fn node<T>(value: &T) -> usize {
 fn active(attrs: &[syn::Attribute]) -> bool {
     attrs_presence(attrs) == Presence::Active
 }
-fn expression_presence(expr: &syn::Expr) -> Presence {
+pub(in crate::compiler::rust_front) fn expression_presence(expr: &syn::Expr) -> Presence {
     let attrs = match expr {
         syn::Expr::Array(expr) => &expr.attrs,
         syn::Expr::Assign(expr) => &expr.attrs,

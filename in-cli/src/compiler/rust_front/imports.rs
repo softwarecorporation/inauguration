@@ -3,6 +3,27 @@ use std::collections::HashMap;
 
 pub(super) type Import = Option<(Vec<String>, bool)>;
 
+pub(super) fn glob_sources(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            glob_sources(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                glob_sources(tree, prefix, out);
+            }
+        }
+        syn::UseTree::Glob(_) => out.push(prefix.clone()),
+        _ => {}
+    }
+}
+
 /// Record explicit leaves and return whether the tree contains a glob.
 /// Duplicate names stay ambiguous; globs do not invent explicit bindings.
 pub(super) fn import_leaves(

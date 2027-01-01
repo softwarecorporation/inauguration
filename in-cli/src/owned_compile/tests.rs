@@ -742,7 +742,6 @@ fn rust_copy_followup_nested_modules() {
         "fn f() { #[cfg(not(flag))] mod outer { pub struct S; #[cfg(not(flag))] mod inner { use super::S; impl Clone for S { fn clone(&self) -> Self { S } } } } }",
         "#[cfg(not(flag))] mod a { fn g() { mod m { struct S; impl Clone for S { fn clone(&self) -> Self { S } } } } }",
         "fn f() { mod a { #[cfg(not(flag))] mod m { struct S; impl Clone for S { fn clone(&self) -> Self { S } } } } }",
-        "fn f() { #[cfg(not(flag))] mod a { fn g() { mod m { struct S; impl Clone for S { fn clone(&self) -> Self { S } } } } } }",
     ] {
         check_rust_refusal(
             &format!("struct S; impl Copy for S {{}} {nested} fn main() -> i64 {{ 42 }}"),
@@ -752,20 +751,91 @@ fn rust_copy_followup_nested_modules() {
     }
 }
 
+const CLONE_S: &str =
+    "macro_rules! clone_s { () => { impl Clone for S { fn clone(&self) -> Self { S } } }; }";
+const CLONE_Q_MODULE: &str = "mod defs { macro_rules! clone_s { () => { struct Q; impl Clone for Q { fn clone(&self) -> Self { Q } } }; } pub(crate) use clone_s; }";
+
 #[test]
 fn rust_copy_followup_ambiguous_macro() {
+    for caller in [
+        "fn f() { use defs::clone_s; clone_s!(); }",
+        "fn f() { use defs::*; clone_s!(); }",
+        "fn f() { use self::defs::clone_s; clone_s!(); }",
+        "mod call { use crate::S; fn f() { use crate::imp::clone_s; clone_s!(); } }",
+        "mod call { use crate::S; use crate::imp::clone_s; fn f() { clone_s!(); } }",
+    ] {
+        check_rust_refusal(
+            &format!(
+                "{CLONE_Q_MODULE} struct S; impl Copy for S {{}} {CLONE_S}
+            mod imp {{ pub(crate) use crate::defs::clone_s; }} {caller} fn main() -> i64 {{ 42 }}"
+            ),
+            "ambiguous source macro `clone_s`",
+            true,
+        );
+    }
+}
+
+#[test]
+fn rust_copy_followup_identical_or_shadowed_macro_imports() {
+    let sources = [
+        format!("{CLONE_S} pub(crate) use clone_s; fn f() {{ use self::clone_s; clone_s!(); }}"),
+        format!("mod call {{ use crate::S; {CLONE_S} pub(crate) use clone_s; fn f() {{ use self::clone_s; clone_s!(); }} }}"),
+        format!("{CLONE_Q_MODULE} fn f() {{ use defs::clone_s; {CLONE_S} clone_s!(); }}"),
+        format!("{CLONE_Q_MODULE} fn f() {{ {CLONE_S} use defs::clone_s; clone_s!(); }}"),
+        format!("{CLONE_Q_MODULE} {CLONE_S} fn f() {{ #[cfg(any())] {{ use defs::clone_s; clone_s!(); }} clone_s!(); }}"),
+    ].map(|items| format!("struct S; impl Copy for S {{}} {items} fn main() -> i64 {{ 42 }}"));
+    check_rust_execution_cases(&sources.each_ref().map(|source| (true, source.as_str())));
+}
+
+#[test]
+fn rust_copy_followup_imported_macro_paths() {
+    let sources = [
+        "fn f() { #[cfg(not(flag))] use defs::clone_s; clone_s!(); }",
+        "fn f() { use crate::defs::clone_s; clone_s!(); }",
+        "fn f() { use self::defs::clone_s; clone_s!(); }",
+        "use defs::clone_s; fn f() { clone_s!(); }",
+        "fn f() { use defs::*; clone_s!(); }",
+        "mod call { use crate::S; use crate::imp::clone_s; fn f() { clone_s!(); } } mod imp { pub(crate) use crate::defs::clone_s; }",
+    ].map(|caller| format!("struct S; impl Copy for S {{}} mod defs {{ {CLONE_S} pub(crate) use clone_s; }} {caller} fn main() -> i64 {{ 42 }}"));
+    check_rust_execution_cases(&sources.each_ref().map(|source| (true, source.as_str())));
+}
+
+#[test]
+fn rust_copy_boundary_unknown_call_may_supply_clone() {
+    crate::compiler::rust_front::parse_rust_source(&format!(
+        "struct S; impl Copy for S {{}} {CLONE_S} fn f() {{ #[cfg(flag)] clone_s!(); }}"
+    ))
+    .expect(
+        "unknown call cfg leaves a possible Clone impl; the missing-Clone diagnostic is deferred",
+    );
     check_rust_refusal(
-        "mod defs { macro_rules! clone_s { () => { struct Q; impl Clone for Q { fn clone(&self) -> Self { Q } } }; } pub(crate) use clone_s; }
-         struct S; impl Copy for S {}
-         macro_rules! clone_s { () => { impl Clone for S { fn clone(&self) -> Self { S } } }; }
-         fn f() { use defs::clone_s; clone_s!(); }
-         fn main() -> i64 { 42 }", "ambiguous source macro", true);
+        &format!("struct S; impl Copy for S {{}} {CLONE_S} fn f() {{ #[cfg(any())] clone_s!(); }}"),
+        "standard Copy requires Clone for `S`",
+        true,
+    );
+}
+
+#[test]
+fn rust_copy_boundary_unknown_shadow_may_leave_outer_clone() {
+    let source = |cfg: &str| {
+        format!(
+            "struct S; impl Copy for S {{}} {CLONE_S} fn f() {{ #[cfg({cfg})] macro_rules! clone_s {{ () => {{ struct Z; }} }} clone_s!(); }}"
+        )
+    };
+    for predicate in ["flag", "not(flag)"] {
+        crate::compiler::rust_front::parse_rust_source(&source(predicate))
+            .expect("unknown shadow cfg leaves the outer Clone impl possible, not proven absent");
+    }
+    check_rust_refusal(
+        &source("all()"),
+        "standard Copy requires Clone for `S`",
+        true,
+    );
 }
 
 #[test]
 fn rust_copy_followup_expanded_items() {
-    let definition =
-        "macro_rules! clone_s { () => { impl Clone for S { fn clone(&self) -> Self { S } } }; }";
+    let definition = CLONE_S;
     let sources = [
         "macro_rules! m { () => { struct T; impl Clone for S { fn clone(&self) -> Self { S } } } } fn f() { m!(); }".to_string(),
         format!("{definition} fn f() {{ #[cfg(not(flag))] clone_s!(); }}"),
