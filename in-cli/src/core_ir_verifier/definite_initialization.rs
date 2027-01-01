@@ -185,11 +185,12 @@ impl State<'_> {
     // report a conflict only on a subsequent read, including through a copy.
     fn access(&mut self, source: &str, fields: &[String], write: bool) {
         for loan in &self.flow.loans {
-            // Two places under one source conflict unless neither contains
-            // the other: a field and its sibling, or records in two fields.
+            // Two places under one source conflict when one contains the
+            // other: a record and one of its fields, or the same field. A
+            // field and its sibling, or records in two fields, do not.
             if loan.source == source
                 && (write || loan.exclusive)
-                && !(fields.starts_with(&loan.fields[..]) || loan.fields.starts_with(fields))
+                && (fields.starts_with(&loan.fields[..]) || loan.fields.starts_with(fields))
             {
                 self.flow.unreadable.insert(loan.holder.clone());
             }
