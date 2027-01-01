@@ -932,6 +932,47 @@ fn expression_result(
             }
             return Ok(join(state, &normal));
         }
+        // A compound assignment to a field names its base and its field in
+        // two arguments. It reads and writes that field, not the record that
+        // holds it, so a loan on a sibling field stays.
+        Expr::Call { callee, args }
+            if let Expr::Ident(name) = callee.as_ref()
+                && name == crate::core_ir::FIELD_MODIFY_VALUE_FIRST
+                && let [base, Expr::StringLit(field), value, op] = args.as_slice() =>
+        {
+            if let Some(mut path) = field_path(base) {
+                path.push(field.clone());
+                read(&path, state, owner)?;
+                state.access(&path[0], &path[1..], false);
+            } else if !expression(
+                base,
+                state,
+                context,
+                owner,
+                loop_control.as_deref_mut(),
+                memo,
+            )? {
+                return Ok(false);
+            }
+            for part in [value, op] {
+                if !expression(
+                    part,
+                    state,
+                    context,
+                    owner,
+                    loop_control.as_deref_mut(),
+                    memo,
+                )? {
+                    return Ok(false);
+                }
+            }
+            if let Some((root, mut fields)) = borrowed_place(base) {
+                if field_path(base).is_some() {
+                    fields.push(field.clone());
+                }
+                state.access(root, &fields, true);
+            }
+        }
         _ => {
             let mut result = Ok(true);
             crate::core_ir::for_each_expr_child(value, &mut |child| {
@@ -974,16 +1015,9 @@ fn expression_result(
                 && let Expr::Call { callee, args } = value
                 && let Expr::Ident(name) = callee.as_ref()
                 && mutates_place(name)
-                && let Some((root, mut fields)) = args.first().and_then(borrowed_place)
+                && let Some((root, field)) = args.first().and_then(borrowed_place)
             {
-                // A compound assignment to a field names its base and its
-                // field in two arguments, so the field belongs to the place.
-                if name == crate::core_ir::FIELD_MODIFY_VALUE_FIRST
-                    && let Some(Expr::StringLit(field)) = args.get(1)
-                {
-                    fields.push(field.clone());
-                }
-                state.access(root, &fields, true);
+                state.access(root, &field, true);
             }
         }
     }
