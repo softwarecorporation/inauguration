@@ -54,6 +54,7 @@
   .doc-shell article {
     min-width: 0;
     max-width: 100%;
+    overflow-wrap: anywhere;
     padding: 24px;
   }
   .page-switcher {

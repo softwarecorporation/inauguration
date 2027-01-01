@@ -11,7 +11,7 @@ esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/in-native-answer.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-OUT="$work/answer"
+OUT="$work/answer-sample"
 JSON="$work/compile.json"
 
 "${IN_BIN:-in}" compile \
@@ -43,7 +43,7 @@ require(data.get("success") is True, f"native compile failed: {data.get('reason_
 require(binary.exists(), f"missing native executable: {binary}")
 
 eval_exit = data.get("eval_exit_code")
-status = subprocess.run([str(binary.resolve())], timeout=10).returncode
+status = subprocess.run([str(binary.resolve())], check=False, timeout=10).returncode
 require(eval_exit in (None, 42) and status == 42,
         f"expected exit 42 (eval_exit_code={eval_exit!r}, binary={status})")
 print("native-answer-sample ok: binary exited 42")

@@ -727,7 +727,19 @@ fn lift_borrowed_visitors(module: &mut UnifiedModule) {
             && matches!(params.as_slice(), [(_, Typ::Generic(hole))] if hole == "_")
             && matches!(ret, Typ::Generic(hole) if hole == "_")
             && matches!(body.last(), Some(Stmt::Return(None)))
-            && crate::lower_core::collect_free_vars(body, params).is_empty()
+            && {
+                // Lift only a callback that mentions no name other than its
+                // parameters and names declared inside it. Writes, assignment
+                // bases and nested closures all count as mentions.
+                let mut mentioned = HashSet::new();
+                crate::core_bindings::reserve_body(body, &mut mentioned);
+                let mut bound: HashSet<String> =
+                    params.iter().map(|(name, _)| name.clone()).collect();
+                crate::lower_core::collect_bound_names_in_body(body, &mut bound);
+                mentioned
+                    .into_iter()
+                    .all(|name| bound.contains(&name) || crate::core_ir::is_compiler_callee(&name))
+            }
         {
             // One underscore per earlier visitor keeps every name distinct.
             let mut name = String::from("#rust-visitor:");

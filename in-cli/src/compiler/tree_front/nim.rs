@@ -290,21 +290,6 @@ fn nim_attached_operand(src: &[u8], node: Node<'_>, value: Node<'_>) -> bool {
     value_line_start == line_start || value.start_byte() - value_line_start > indent
 }
 
-// The grammar parses `discard` as an expression and can put its operand in
-// the next statement. Only the bare form is a no-op.
-fn nim_bare_discard(src: &[u8], statements: &[Node<'_>], index: usize) -> bool {
-    let node = statements[index];
-    node.kind() == "expression_statement"
-        && node_txt(src, node) == "discard"
-        && (index == 0
-            || src[statements[index - 1].end_byte()..node.start_byte()]
-                .iter()
-                .any(|b| matches!(b, b'\n' | b'\r')))
-        && statements
-            .get(index + 1)
-            .is_none_or(|next| !nim_attached_operand(src, node, *next))
-}
-
 fn nim_prepare_return_tail(
     src: &[u8],
     node: Node<'_>,
@@ -350,6 +335,18 @@ fn nim_stmt(
         }
     });
     Some(statement)
+}
+
+// The bundled grammar emits `discard f()` as two expression statements.
+// A bare discard on its own line must not consume the next implicit result.
+fn nim_discard(src: &[u8], node: Node<'_>) -> bool {
+    node.kind() == "expression_statement" && node_txt(src, node) == "discard"
+}
+
+fn nim_discard_operand(src: &[u8], nodes: &[Node<'_>], index: usize) -> bool {
+    index > 0
+        && nim_discard(src, nodes[index - 1])
+        && nim_attached_operand(src, nodes[index - 1], nodes[index])
 }
 
 fn nim_proc_body(
@@ -406,7 +403,7 @@ fn nim_proc_body(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, child) in children.iter().copied().enumerate() {
-        if nim_bare_discard(src, &children, index) {
+        if nim_discard(src, child) {
             continue;
         }
         let Some(detached) =
@@ -544,7 +541,11 @@ fn nim_proc_body(
                     nim_result_expr(value, result_shadowed);
                 }
                 let typ = nim_prepare_expr(value, facts, &env);
-                if index + 1 == children.len() && value_result && typ != Some(Typ::Void) {
+                if nim_discard_operand(src, &children, index) {
+                    if matches!(typ, None | Some(Typ::Void)) {
+                        return unsupported("discard-operand");
+                    }
+                } else if index + 1 == children.len() && value_result && typ != Some(Typ::Void) {
                     if implicit_result_assigned {
                         return unsupported("discarded-value");
                     }
@@ -728,10 +729,44 @@ mod tests {
             "proc main(result:int): int =\n  result\n",
         ] {
             let declarations = parse(source);
-            assert!(
-                matches!(&declarations[0],Decl::Function{body,..} if matches!(&body[0],Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")))
-            );
+            let Decl::Function { body, .. } = &declarations[0] else {
+                panic!("{source}")
+            };
+            match source {
+                "proc main(): int = discard 42\n" | "proc main(): int =\n  discard\n    42\n" => {
+                    assert_eq!(
+                        body.as_slice(),
+                        [
+                            Stmt::Let("#nim-result".into(), Some(Typ::Int), Expr::IntLit(0)),
+                            Stmt::Expr(Expr::IntLit(42)),
+                            Stmt::Return(Some(Expr::Ident("#nim-result".into()))),
+                        ],
+                        "{source}"
+                    )
+                }
+                _ => assert!(
+                    matches!(&body[0], Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")),
+                    "{source}"
+                ),
+            }
         }
+    }
+
+    #[test]
+    fn nim_discard_preserves_explicit_result_assignment() {
+        let declarations = parse("proc main(): int =\n  discard 42\n  result = 7\n");
+        let Decl::Function { body, .. } = &declarations[0] else {
+            panic!()
+        };
+        assert_eq!(
+            body.as_slice(),
+            [
+                Stmt::Let("#nim-result".into(), Some(Typ::Int), Expr::IntLit(0)),
+                Stmt::Expr(Expr::IntLit(42)),
+                Stmt::Assign("#nim-result".into(), Expr::IntLit(7)),
+                Stmt::Return(Some(Expr::Ident("#nim-result".into()))),
+            ]
+        );
     }
 }
 
@@ -1136,7 +1171,7 @@ fn nim_auto_return(
         .filter(|node| node.kind() != "comment")
         .collect();
     for (index, node) in children.iter().copied().enumerate() {
-        if nim_bare_discard(src, &children, index) {
+        if nim_discard(src, node) {
             continue;
         }
         let detached = nim_prepare_return_tail(src, node, facts, &env, false, result_shadowed)?;
@@ -1207,7 +1242,11 @@ fn nim_auto_return(
             }
             Stmt::Expr(value) => {
                 let actual = nim_known_type(&value, facts, &env)?;
-                if index + 1 == children.len() && actual != Typ::Void {
+                if nim_discard_operand(src, &children, index) {
+                    if actual == Typ::Void {
+                        return None;
+                    }
+                } else if index + 1 == children.len() && actual != Typ::Void {
                     // Explicit implicit-result assignment disables expression
                     // body inference, even after a local shadows its spelling.
                     if result.is_some() {
@@ -1809,6 +1848,17 @@ mod grouping_tests {
             "{source}: {module:?}"
         );
         module
+    }
+    #[test]
+    fn discarded_expressions_do_not_supply_the_implicit_result() {
+        executes("proc main(): int = discard 42\n", 0);
+        executes("proc main(): int =\n  discard\n    42\n", 0);
+        executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
+        executes("proc main(): int =\n  let x = 42\n  discard x\n", 0);
+        executes(
+            "proc f(): int = 41\nproc main(): int =\n  discard f() + 1\n",
+            0,
+        );
     }
     fn executes(source: &str, expected: i64) {
         let module = crate::typecheck::normalize_module(

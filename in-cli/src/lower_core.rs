@@ -607,7 +607,7 @@ fn rewrite_field_refs_in_body(body: &mut [Stmt], fields: &HashSet<&str>) {
     }
 }
 
-fn collect_bound_names_in_body(body: &[Stmt], bound: &mut HashSet<String>) {
+pub(crate) fn collect_bound_names_in_body(body: &[Stmt], bound: &mut HashSet<String>) {
     for stmt in body {
         match stmt {
             Stmt::Declare(name, _) => {

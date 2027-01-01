@@ -161,6 +161,10 @@ fn zero(
             if rust_references::aggregate_referent(typ).is_some() {
                 return Some(Expr::IntLit(0));
             }
+            if matches!(reference.runtime, Typ::Array(_)) {
+                // Only the inactive header is stored. No source borrow exists.
+                return Some(sequence_literal(&reference.runtime, Expr::ArrayLit(vec![])));
+            }
             return zero(&reference.runtime, schema, active);
         }
         let fields = schema(name)?;
@@ -188,21 +192,20 @@ fn zero(
         Typ::Float => Expr::FloatLit(super::FloatVal(0.0)),
         Typ::String => Expr::StringLit(String::new()),
         Typ::Void => Expr::UnitLit,
-        Typ::Vector(_) => vector_literal(typ, Expr::ArrayLit(vec![])),
+        Typ::Vector(_) => sequence_literal(typ, Expr::ArrayLit(vec![])),
         _ => return None,
     })
 }
 
-// A spill before the aggregate store must materialize the vector header,
-// not a fixed array inferred from the literal's first element.
-fn vector_literal(typ: &Typ, literal: Expr) -> Expr {
+// Preserve the header kind and element type through spills, even for `[]`.
+fn sequence_literal(typ: &Typ, literal: Expr) -> Expr {
     Expr::Block {
         body: vec![super::Stmt::Let(
-            "#option-vector".into(),
+            "#option-sequence".into(),
             Some(typ.clone()),
             literal,
         )],
-        result: Some(Box::new(Expr::Ident("#option-vector".into()))),
+        result: Some(Box::new(Expr::Ident("#option-sequence".into()))),
     }
 }
 
@@ -990,7 +993,7 @@ pub(crate) fn constructor(
     let payload = if some {
         let source = args.remove(0);
         if matches!(payload_type, Typ::Vector(_)) && matches!(source, Expr::ArrayLit(_)) {
-            vector_literal(&payload_type, source)
+            sequence_literal(&payload_type, source)
         } else {
             source
         }
