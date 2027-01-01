@@ -358,7 +358,7 @@ impl RustPackage {
                             );
                         };
                         stubs.push((name.clone(), site));
-                        object_symbols.push((name, start));
+                        object_symbols.push((name.clone(), start));
                     }
                     fs::write(
                         dir.join("kernel.o"),

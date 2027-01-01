@@ -1736,6 +1736,22 @@ mod tests {
         assert!(calls.is_empty() && other.is_empty());
     }
 
+    /// An archive with one member, as `ar` writes it: a header of 60 bytes
+    /// with a name, a modification time, an owner, a group, a mode, a size and
+    /// an ending, then the bytes of the member, padded to an even place.
+    fn archive_member(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut member =
+            format!("{name:<16}{:<12}{:<6}{:<6}{:<8}", "0", "0", "0", "100644").into_bytes();
+        member.extend_from_slice(format!("{:<10}", data.len()).as_bytes());
+        member.extend_from_slice(b"`\n");
+        debug_assert_eq!(member.len(), 60);
+        member.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            member.push(b'\n');
+        }
+        member
+    }
+
     #[test]
     fn an_archive_index_names_its_symbols_without_a_tool() {
         let mut gnu = b"!<arch>\n".to_vec();
