@@ -104,6 +104,26 @@ mod textual_returns {
             ("parens.d", "int answer() { return(42); }", Some(42)),
         ]);
     }
+
+    #[test]
+    fn clojure_integer_forms() {
+        check(&[
+            ("hex.clj", "(defn answer [] 0x2A)", Some(42)),
+            ("big.clj", "(defn answer [] 42N)", Some(42)),
+            ("octal.clj", "(defn answer [] 007)", Some(7)),
+            ("radix.clj", "(defn answer [] 010)", Some(8)),
+            ("doc.clj", "(defn answer \"Returns []\" [] 37)", Some(37)),
+        ]);
+    }
+
+    #[test]
+    fn clojure_reader_controls() {
+        check(&[
+            ("plus.clj", "(defn answer [] +7)", Some(7)),
+            ("separator.clj", "(defn answer [] 1_000)", None),
+            ("invalid.clj", "(defn answer [] 08)", None),
+        ]);
+    }
 }
 
 #[cfg(feature = "parse-extended")]

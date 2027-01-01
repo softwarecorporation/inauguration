@@ -668,6 +668,53 @@ fn d_return_value(body: &str) -> Option<i32> {
     Some(product)
 }
 
+fn clojure_return_value(name: &str, source: &str) -> Option<i64> {
+    let header = source
+        .strip_prefix("(defn ")
+        .or_else(|| source.strip_prefix("(defn- "))?;
+    let header = header.trim_start();
+    let mut args = header.strip_prefix(name)?.trim_start();
+    // A docstring may itself contain [] or an escaped quote.
+    if let Some(doc) = args.strip_prefix('"') {
+        let mut chars = doc.chars();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => {
+                    chars.next()?;
+                }
+                _ => {}
+            }
+        }
+        args = chars.as_str().trim_start();
+    }
+    let body = args.strip_prefix("[]")?;
+    let (value, _) = body.split_once(')')?;
+    let value = value.trim();
+    let value = value.strip_suffix('N').unwrap_or(value);
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if digits.starts_with('0') {
+        (digits, 8)
+    } else {
+        return value.parse().ok();
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(digits, radix).ok()?;
+    i64::try_from(if value.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
+    .ok()
+}
+
 fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr> {
     let source = source.trim();
     let value = match id {
@@ -678,26 +725,12 @@ fn textual_integer_return(id: ParserId, name: &str, source: &str) -> Option<Expr
                 return None;
             }
             let (body, _) = body.split_once('}')?;
-            return Some(Expr::IntLit(i64::from(d_return_value(body)?)));
+            i64::from(d_return_value(body)?)
         }
-        ParserId::Clojure => {
-            let (header, body) = source.split_once("[]")?;
-            let function = header
-                .strip_prefix("(defn ")
-                .or_else(|| header.strip_prefix("(defn- "))?;
-            if function.trim() != name {
-                return None;
-            }
-            body.split_once(')')?.0
-        }
+        ParserId::Clojure => clojure_return_value(name, source)?,
         _ => return None,
-    }
-    .trim();
-    let digits = value.trim_start_matches(['+', '-']);
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    Some(Expr::IntLit(value.parse().ok()?))
+    };
+    Some(Expr::IntLit(value))
 }
 
 fn textual_fn(name: String, body_src: &str) -> Decl {
