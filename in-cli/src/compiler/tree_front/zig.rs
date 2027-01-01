@@ -1,6 +1,6 @@
 use super::extract::{
-    AstShape, ast_body, collect_kinds, extract_fn_nodes, first_named, last_named, named_descendant,
-    node_txt, normalize_entry, simple_bounded_body, strict_simple_bounded_body,
+    AstShape, ast_body, ast_defined_body, collect_kinds, extract_fn_nodes, first_named, last_named,
+    named_descendant, node_txt, normalize_entry, simple_bounded_body, strict_simple_bounded_body,
 };
 use crate::boundary_ir::{
     BoundaryField, BoundaryLayout, BoundaryModule, BoundaryOwnership, BoundaryRepr, BoundarySymbol,
@@ -414,23 +414,9 @@ fn zig_return_type(src: &[u8], fun: Node<'_>) -> Option<Typ> {
 }
 
 fn zig_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
-    // ponytail: check text stripped of braces; AST child count unreliable for zig blocks
     let txt = node_txt(src, body).trim();
-    if txt == "{}"
-        || txt
-            .strip_prefix('{')
-            .and_then(|s| s.strip_suffix('}'))
-            .is_some_and(|s| s.trim().is_empty())
-    {
-        return Vec::new();
-    }
-    // ponytail: skip strict_simple_bounded_body for block bodies
     if txt.starts_with('{') {
-        let stmts = ast_body(src, body, ZIG_AST);
-        if !stmts.is_empty() {
-            return stmts;
-        }
-        return Vec::new();
+        return ast_defined_body(src, body, ZIG_AST);
     }
     if let Some(stmts) = strict_simple_bounded_body(txt, "=") {
         return stmts;

@@ -1,19 +1,22 @@
 use super::*;
 use crate::core_ir::{Decl, Typ, UnifiedModule};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::jit::resolve_jit_entry;
 use super::util::artifact_stem;
 
 fn temp_path(name: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
-        "inauguration-owned-compile-{}-{}-{name}",
+        "inauguration-owned-compile-{}-{}-{}-{name}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ))
 }
 
@@ -1080,6 +1083,22 @@ fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
         fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
         fn main() -> i64 {
             Pair { second: record(4), first: record(2) };
+            unsafe { TRACE }
+        }
+    "#,
+    )]);
+}
+
+#[test]
+fn rust_discarded_initializer_runs_in_order_when_fields_match_declaration() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"
+        struct Pair { first: i64, second: i64 }
+        static mut TRACE: i64 = 0;
+        fn record(n: i64) -> i64 { unsafe { TRACE = TRACE * 10 + n; } n }
+        fn main() -> i64 {
+            Pair { first: record(4), second: record(2) };
             unsafe { TRACE }
         }
     "#,
@@ -3733,6 +3752,39 @@ fn rust_checked_i64_binary_methods_guard_bounds_and_divisors() {
 }
 
 #[test]
+fn rust_option_str_borrows_a_string_bound_by_an_enum_pattern() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"enum Command { Compile { out: String }, Skip }
+               fn read(s: Option<&str>) -> i64 {
+                   let Some(text) = s else { return 3; };
+                   36 + text.len() as i64
+               }
+               fn execute(cmd: Command) -> i64 {
+                   match cmd {
+                       Command::Compile { out } => read(Some(out.as_str())) + out.len() as i64,
+                       Command::Skip => 0,
+                   }
+               }
+               fn main() -> i64 { execute(Command::Compile { out: "πx".to_string() }) }"#,
+        ),
+        (
+            false,
+            "fn read(s:Option<String>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&'static str>)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()))} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+        (
+            false,
+            "fn read(s:Option<&str>,t:String)->i64{42} fn pass(s:String)->i64{read(Some(s.as_str()),s)} fn main()->i64{pass(\"x\".to_string())}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_option_as_deref_borrows_owned_strings_for_the_consuming_call() {
     check_rust_execution_cases(&[
         (
@@ -5376,6 +5428,148 @@ fn rust_generic_shared_slices_keep_each_callers_length_and_values() {
 }
 
 #[test]
+fn rust_optional_record_borrows_require_live_owners() {
+    if !native_backend::native_subset_host_available() {
+        return;
+    }
+    let saved = "struct Control<'a> { source: &'a i64, n: i64 }
+         fn apply(input: Option<&mut Control<'_>>) -> i64 {
+             match input { Some(c) => c.n, None => 9 }
+         }
+         fn main() -> i64 {
+             let value = 7i64;
+             let mut c = Control { source: &value, n: 19 };
+             let saved = Some(&mut c);";
+    let replace = "c = Control { source: &value, n: 23 };";
+    // The elided input proof cannot distinguish static from local storage.
+    // Even an actual static array stays unsupported until calls retain provenance.
+    let static_slice = "struct Row { n: i64 }
+         type Item = Row;
+         fn score(input: Option<&'static [Item]>) -> i64 {
+             match input { Some(rows) => rows[0].n, None => 9 }
+         }
+         fn main() -> i64 {
+             let rows = [Row { n: 42 }];
+             score(Some(&rows))
+         }";
+    for (source, reason) in [
+        (
+            format!("{saved} {replace} apply(saved) }}"),
+            "use of moved or uninitialized `saved",
+        ),
+        (
+            format!("{saved} let forwarded = saved; {replace} apply(forwarded) }}"),
+            "use of moved or uninitialized `forwarded",
+        ),
+        (
+            static_slice.to_owned(),
+            "alias borrow lacks an exact native representation",
+        ),
+    ] {
+        let path = temp_path("record-borrow.rs");
+        let out = temp_path("record-borrow-native");
+        fs::write(&path, &source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Native,
+            Some("main"),
+            Some(out.clone()),
+        ));
+        fs::remove_file(path).unwrap();
+        let emitted = out.exists();
+        if emitted {
+            fs::remove_file(out).unwrap();
+        }
+        assert!(
+            !report.success
+                && !report.execution_started
+                && !emitted
+                && report
+                    .reason
+                    .as_deref()
+                    .is_some_and(|message| message.contains(reason)),
+            "{source}: {report:?}"
+        );
+    }
+    let valid = format!(
+        "{saved} let forwarded = saved; let old = apply(forwarded); {replace} old + c.n }}"
+    );
+    check_rust_execution_cases(&[(true, &valid)]);
+}
+
+#[test]
+fn rust_optional_borrow_of_lifetime_record_preserves_mutability() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            "struct Control<'a> { source: &'a i64, n: i64 }
+            fn apply(input: Option<&mut Control<'_>>) -> i64 {
+                match input { Some(c) => { c.n += 2; c.n }, None => 9 }
+            }
+            fn main() -> i64 {
+                let value = 7i64; let mut c = Control { source: &value, n: 19 };
+                let changed = apply(Some(&mut c)); changed + c.n
+            }",
+        ),
+        (
+            false,
+            "struct Control<'a> { source: &'a i64, n: i64 }
+            fn apply(input: Option<&mut Control<'_>>) -> i64 { 42 }
+            fn main() -> i64 {
+                let value = 7i64; let c = Control { source: &value, n: 19 };
+                apply(Some(&c))
+            }",
+        ),
+    ]);
+}
+
+#[test]
+fn rust_optional_borrows_preserve_record_owners() {
+    check_rust_execution_cases(&[
+        // Only AArch64 supports slice headers in record fields.
+        #[cfg(target_arch = "aarch64")]
+        (
+            true,
+            "struct Row { n: i64 }
+            type Item = Row;
+            fn score(input: Option<&[Item]>) -> i64 {
+                match input { Some(rows) => rows[0].n + rows[1].n, None => 9 }
+            }
+            fn read(rows: &[Item]) -> i64 { score(Some(rows)) }
+            fn main() -> i64 { read(&[Row { n: 17 }, Row { n: 25 }]) }",
+        ),
+        (
+            false,
+            "struct Row { n: i64 } struct Other { n: i64 }
+            type Item = Row;
+            fn score(input: Option<&[Item]>) -> i64 { 42 }
+            fn read(rows: &[Other]) -> i64 { score(Some(rows)) }
+            fn main() -> i64 { read(&[Other { n: 17 }]) }",
+        ),
+        (
+            true,
+            "mod syntax { pub struct Name { pub n: i64 } pub struct Expr { pub n: i64 } }
+            fn score(pair: Option<(&syntax::Name, &syntax::Expr)>) -> i64 {
+                match pair { Some(p) => p.0.n + p.1.n, None => 9 }
+            }
+            fn main() -> i64 {
+                let name = syntax::Name { n: 17 }; let expr = syntax::Expr { n: 25 };
+                score(Some((&name, &expr)))
+            }",
+        ),
+        (
+            false,
+            "mod syntax { pub struct Name { pub n: i64 } pub struct Expr { pub n: i64 } }
+            fn score(pair: Option<(&syntax::Name, &syntax::Expr)>) -> i64 { 42 }
+            fn main() -> i64 {
+                let name = syntax::Name { n: 17 }; let expr = syntax::Expr { n: 25 };
+                score(Some((&expr, &name)))
+            }",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_optional_shared_slice_preserves_alias_element_widths() {
     check_rust_execution_cases(&[
         // Only AArch64 supports slice headers in record fields.
@@ -5423,6 +5617,13 @@ fn rust_optional_shared_slice_preserves_alias_element_widths() {
             fn score(resolved: Option<&[Item]>) -> i64 { 42 }
             fn read(items: &[u8]) -> i64 { score(Some(items)) }
             fn main() -> i64 { read(&[19u8, 23u8]) }",
+        ),
+        (
+            false,
+            "type Item = Option<u16>;
+            fn score(resolved: Option<&[Item]>) -> i64 { 42 }
+            fn read(items: &[Option<u8>]) -> i64 { score(Some(items)) }
+            fn main() -> i64 { read(&[Some(19u8), Some(23u8)]) }",
         ),
         (
             false,
