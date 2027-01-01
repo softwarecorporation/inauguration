@@ -21614,6 +21614,29 @@ fn sci_package_ignores_the_wording_of_the_linker_in_a_path() {
 }
 
 #[test]
+fn sci_package_imports_a_rust_call_under_a_link_name_longer_than_readelf_prints() {
+    // A listing of readelf that is not wide cuts a name of more than
+    // twenty-two characters to its first seventeen and `[...]`, and the
+    // import was looked up under that cut name.
+    let guest = "#![no_std]\nextern \"C\" {\n    #[link_name = \"a_long_import_name_over_22_chars\"]\n    fn loader_hook(x: i64) -> i64;\n}\n#[no_mangle]\npub extern \"C\" fn report(x: i64) -> i64 {\n    unsafe { loader_hook(x) }\n}\n";
+    let program = "extern c fn a_long_import_name_over_22_chars(x: Int) -> Int;\nextern c fn report(x: Int) -> Int;\nfn lib-entry(x: Int) -> Int { return report(x); }\n";
+    let Some(image) = compile_guest("sci-guest-long-name", &[("guest", guest)], program).unwrap()
+    else {
+        return;
+    };
+    let [_, _, _, _, exported, exports, imported, imports] = parse_sci_header(&image);
+    assert_eq!(
+        sci_names(&image, exports, exported),
+        ["lib-entry".to_owned()]
+    );
+    // The import has the whole link name.
+    assert_eq!(
+        sci_names(&image, imports, imported),
+        ["a_long_import_name_over_22_chars".to_owned()]
+    );
+}
+
+#[test]
 fn sci_package_imports_a_rust_call_through_a_low_register() {
     // A compiler may load the address of a function into rax and then call
     // it, or jump to it in the place of a call, with an instruction of two

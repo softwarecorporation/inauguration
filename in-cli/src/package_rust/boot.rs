@@ -296,9 +296,11 @@ impl RustPackage {
                     // relocations shows what the live code of the image
                     // references and the image does not define. Sections that
                     // nothing reaches are gone from it, and so are their
-                    // references. No diagnostic is read.
+                    // references. No diagnostic is read. The listing is wide:
+                    // a narrow one cuts a name of more than twenty-two
+                    // characters to its first seventeen and `[...]`.
                     run(linker(&inputs).args(["--unresolved-symbols=ignore-all", "--emit-relocs"]))?;
-                    let listed = run(binutils("readelf").args(["-r"]).arg("kernel.elf"))?;
+                    let listed = run(binutils("readelf").args(["-r", "-W"]).arg("kernel.elf"))?;
                     // The instruction that holds a relocation tells whether it
                     // is a call.
                     let image_text = dir.join("text.bin");
