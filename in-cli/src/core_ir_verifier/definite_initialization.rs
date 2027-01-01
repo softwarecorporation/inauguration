@@ -1,8 +1,10 @@
 //! Source-local initialization proof for explicit declarations and Rust moves.
 //! This is separate from type inference and from MIR register definition checks.
 use super::*;
-use crate::compiler::rust_front::result_fields;
+use crate::compiler::rust_front::{self, result_fields};
 use crate::core_ir::{MatchPattern, rust_options, rust_references};
+
+const FORMAT_ARGUMENT: &str = rust_front::FORMAT_ARGUMENT;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Loan {
@@ -145,6 +147,13 @@ impl State<'_> {
         inferred: bool,
         facts: &ModuleFacts<'_>,
     ) {
+        if let Some(dest) = dest
+            && dest.starts_with(FORMAT_ARGUMENT)
+        {
+            // A nested format! call reuses these names. The borrow a temporary
+            // holds ends with its own call.
+            self.flow.loans.retain(|loan| loan.holder != dest);
+        }
         match value {
             Expr::Block {
                 result: Some(tail), ..
@@ -200,6 +209,25 @@ impl State<'_> {
             Expr::Field { .. } if self.moving_calls.is_some() => {
                 if let Some((root, field)) = borrowed_place(value) {
                     self.access(root, field, true);
+                }
+            }
+            // An explicit format! argument keeps the place it reads borrowed
+            // until the call's result has been built. Binding its temporary
+            // moves nothing, so a later argument that moves the place leaves
+            // the temporary unreadable instead of the place.
+            _ if dest.is_some_and(|dest| dest.starts_with(FORMAT_ARGUMENT))
+                && let Some((root, field)) = borrowed_place(value)
+                && (typ.is_some_and(|t| consumes_value(t, facts))
+                    || matches!(self.types.get(root), Some(Typ::Vector(_)))) =>
+            {
+                self.access(root, field, false);
+                if let Some(dest) = dest {
+                    self.flow.loans.insert(Loan {
+                        source: root.into(),
+                        field: field.map(str::to_owned),
+                        holder: dest.into(),
+                        exclusive: false,
+                    });
                 }
             }
             Expr::Ident(source)
@@ -417,6 +445,19 @@ fn unsupported(owner: &str, feature: &str) -> String {
 fn read(name: &str, state: &State, owner: &str) -> Result<(), String> {
     if state.flow.unreadable.contains(name) {
         if state.moving_calls.is_some() {
+            if name.starts_with(FORMAT_ARGUMENT) {
+                return Err(
+                    match state.flow.loans.iter().find(|loan| loan.holder == name) {
+                        Some(loan) => format!(
+                            "format! moves `{}` in `{owner}` while an earlier argument still borrows it",
+                            loan.source
+                        ),
+                        None => format!(
+                            "a later format! argument reassigns a value an earlier argument borrows in `{owner}`"
+                        ),
+                    },
+                );
+            }
             return Err(format!(
                 "use of moved or uninitialized `{name}` in `{owner}`"
             ));

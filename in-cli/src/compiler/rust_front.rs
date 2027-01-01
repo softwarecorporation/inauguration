@@ -38,6 +38,9 @@ pub(crate) const STRING_FROM: &str = "#rust-string-from";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
 pub(crate) const FORMAT_HEX: &str = "#rust-format-lower-hex";
 pub(crate) const MATCH_TEXT: &str = "#rust-match-text";
+/// Prefix of the binding that holds one explicit `format!` argument from its
+/// evaluation until the call's result has been built.
+pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -5856,7 +5859,7 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             if width.is_some() {
                 arg
             } else {
-                let name = format!("#format-arg-{}", body.len());
+                let name = format!("{FORMAT_ARGUMENT}{}", body.len());
                 body.push(Stmt::Let(name.clone(), None, format_value(arg)));
                 Expr::Ident(name)
             }
