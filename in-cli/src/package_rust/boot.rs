@@ -138,15 +138,19 @@ impl RustPackage {
         let mut definitions: HashMap<String, usize> = HashMap::new();
         let mut bridges: BTreeMap<String, String> = BTreeMap::new();
         let mut providers = Vec::new();
+        // The messages of the last Cargo run. They name the root file of
+        // each library that it built.
+        let mut cargo: Vec<u8> = Vec::new();
         if !self.crates.is_empty() {
             let library =
                 self.checked_library(&lock, &dir, BOOT_TARGET, true, declarations, names)?;
             let LinkedLibrary {
                 archive,
-                messages: cargo,
+                messages: built,
                 bridges: named,
                 providers: named_providers,
             } = library;
+            cargo = built;
             // GNU binutils reads the ELF archive on every host. It lists the
             // library as the last Cargo run left it, bridges included, once
             // for each member that defines a symbol.
