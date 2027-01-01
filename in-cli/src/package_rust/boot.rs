@@ -297,27 +297,34 @@ impl RustPackage {
                     // references. No diagnostic is read.
                     run(linker(&inputs).args(["--unresolved-symbols=ignore-all", "--emit-relocs"]))?;
                     let listed = run(binutils("readelf").args(["-r"]).arg("kernel.elf"))?;
-                    let live = live_references(&String::from_utf8_lossy(&listed));
-                    if live.is_empty() {
+                    // The instruction that holds a relocation tells whether it
+                    // is a call.
+                    let image_text = dir.join("text.bin");
+                    run(binutils("objcopy")
+                        .args(["-O", "binary", "-j", ".text", "kernel.elf"])
+                        .arg(&image_text))?;
+                    let code = fs::read(&image_text).map_err(io)?;
+                    let (live, other) =
+                        live_references(&String::from_utf8_lossy(&listed), &code, text);
+                    if live.is_empty() && other.is_empty() {
                         return Err(strict);
                     }
+                    // A reference to a name other than in a call is refused,
+                    // whichever name comes first.
+                    if let Some((name, kinds)) = other.first_key_value() {
+                        return Err(format!(
+                            "Rust code of `{}` refers to `{name}` with a relocation that is no call ({}); only a call to a function that the program declares can be imported",
+                            self.manifest.name,
+                            kinds.iter().cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
                     let report = strict;
-                    for (name, kinds) in live {
-                        // Only a call can become an import of a function. A
-                        // reference to a cell of data has another relocation,
-                        // and a stub would answer as code where data is read.
-                        if !kinds.iter().all(|kind| kind == "R_X86_64_PLT32") {
-                            return Err(format!(
-                                "Rust code of `{}` refers to `{name}` with a relocation that is no call ({}); only a call to a function that the program declares can be imported",
-                                self.manifest.name,
-                                kinds.iter().cloned().collect::<Vec<_>>().join(", ")
-                            ));
-                        }
+                    for name in live.keys() {
                         // The program must declare the function, and that
                         // declaration states its parameters and result.
                         let Some(declaration) = declarations
                             .iter()
-                            .find(|declaration| declaration.name == name)
+                            .find(|declaration| declaration.name == *name)
                         else {
                             return Err(format!(
                                 "Rust code of `{}` calls `{name}`, which no library of the build defines; declare it in the program to import it\n{report}",
@@ -433,11 +440,29 @@ pub(super) fn import_stub(arguments: usize) -> (Vec<u8>, usize) {
 
 /// The references that the linked program keeps to symbols that it does not
 /// define, as `readelf -r` lists the relocations of an image that was linked
-/// with them: each name with the types of its relocations. A symbol that the
-/// image defines has an address in its entry. One that nothing defines has
-/// none.
-pub(super) fn live_references(listed: &str) -> BTreeMap<String, BTreeSet<String>> {
-    let mut live: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+/// with them. `text` is the section of its code and `base` the address of
+/// that section. A symbol that the image defines has an address in its
+/// entry. One that nothing defines has none.
+///
+/// The first map holds the names that are called; the second those that are
+/// referred to in any other way. The type of a relocation does not tell the
+/// two apart: a call through the table of addresses has the type of a load
+/// from it. The instruction does. A call is `call rel32`, which ends in the
+/// byte `0xE8`, or a call through the table, which ends in the bytes
+/// `0xFF 0x15`, each before the four bytes of the relocation.
+pub(super) fn live_references(
+    listed: &str,
+    text: &[u8],
+    base: u64,
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<String>>,
+) {
+    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut other: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // The width of the columns differs between versions of the tool.
+    let hexadecimal =
+        |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_hexdigit());
     for line in listed.lines() {
         let mut fields = line.split_whitespace();
         let offset = fields.next();
@@ -449,20 +474,29 @@ pub(super) fn live_references(listed: &str) -> BTreeMap<String, BTreeSet<String>
         else {
             continue;
         };
-        // The width of the columns differs between versions of the tool.
-        let hexadecimal =
-            |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_hexdigit());
-        if hexadecimal(offset)
-            && kind.starts_with("R_X86_64_")
-            && hexadecimal(value)
-            && !value.bytes().any(|byte| byte != b'0')
-        {
-            live.entry(name.to_owned())
-                .or_default()
-                .insert(kind.to_owned());
+        if !hexadecimal(offset) || !kind.starts_with("R_X86_64_") {
+            continue;
         }
+        let Ok(at) = u64::from_str_radix(offset, 16) else {
+            continue;
+        };
+        let called = if value.bytes().any(|byte| byte != b'0') {
+            continue;
+        } else {
+            usize::try_from(at.saturating_sub(base))
+                .ok()
+                .and_then(|at| at.checked_sub(2))
+                .and_then(|at| text.get(at..at + 2))
+                .is_some_and(|bytes| bytes == [0xFF, 0x15] || bytes[1] == 0xE8)
+        };
+        let entry = if called {
+            calls.entry(name.to_owned())
+        } else {
+            other.entry(name.to_owned())
+        };
+        entry.or_default().insert(kind.to_owned());
     }
-    live
+    (calls, other)
 }
 
 /// A dependency that exports a declared name, with the spelling of the C

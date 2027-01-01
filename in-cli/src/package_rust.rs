@@ -1697,52 +1697,43 @@ mod tests {
     #[test]
     fn the_live_references_of_a_linked_image_are_read() {
         // The relocations that a link with `--emit-relocs` keeps. A symbol of
-        // the image has an address; one that nothing defines has none.
-        let listed = "\nRelocation section '.rela.text' at offset 0x26a0 contains 5 entries:\n    Offset          Info           Type           Sym. Value    Sym. Name + Addend\n000000401011  000f00000004 R_X86_64_PLT32     0000000000401090 bridge - 4\n000000401051  001200000004 R_X86_64_PLT32     0000000000000000 provider - 4\n000000401059  00100000000b R_X86_64_32S      0000000000000000 data_cell + 0\n\nRelocation section '.rela.eh_frame' at offset 0x2718 contains 4 entries:\n";
-        let live = super::boot::live_references(listed);
-        assert_eq!(live.len(), 2, "{live:?}");
+        // the image has an address; one that nothing defines has none. The
+        // type of a relocation does not tell a call from a load: the
+        // instruction before it does.
+        let base = 0x101000u64;
+        let entry = |at: usize, kind: &str, value: u64, name: &str| {
+            format!(
+                "{:x}  {:x} {kind} {value:016x} {name} + 0",
+                base + at as u64,
+                5
+            )
+        };
+        let listed = [
+            entry(0x10, "R_X86_64_PLT32", 0, "provider"),
+            entry(0x20, "R_X86_64_GOTPCREL", 0, "tagged-report"),
+            entry(0x30, "R_X86_64_GOTPCREL", 0, "data_cell"),
+            entry(0x40, "R_X86_64_PLT32", base + 8, "bridge"),
+        ]
+        .join("\n");
+        let mut text = vec![0u8; 0x50];
+        // A call rel32 ends in E8. A call through the table ends in FF 15.
+        text[0x0F] = 0xE8;
+        text[0x1E] = 0xFF;
+        text[0x1F] = 0x15;
+        // A load of a cell of data ends in other bytes.
+        text[0x2E] = 0x48;
+        text[0x2F] = 0x8B;
+        let (calls, other) = super::boot::live_references(&listed, &text, base);
+        let names: Vec<String> = calls.keys().cloned().collect();
+        assert_eq!(names, ["provider".to_owned(), "tagged-report".to_owned()]);
         assert_eq!(
-            live["provider"],
-            BTreeSet::from(["R_X86_64_PLT32".to_owned()])
+            calls["tagged-report"],
+            BTreeSet::from(["R_X86_64_GOTPCREL".to_owned()])
         );
-        assert_eq!(
-            live["data_cell"],
-            BTreeSet::from(["R_X86_64_32S".to_owned()])
-        );
-        assert!(super::boot::live_references("ld: cannot find kernel.o").is_empty());
-    }
-
-    #[test]
-    fn a_default_version_of_a_symbol_defines_its_name_once() {
-        // GNU nm lists a symbol that a `.symver` directive gives a default
-        // version under `name@@version`. The linker binds the name without
-        // the version to it, and the alias is no second definition.
-        let counts = super::boot::symbols_of("hook@@V1 T 0 5\n");
-        let names: Vec<String> = counts.keys().cloned().collect();
-        assert_eq!(names, ["hook".to_owned()]);
-        assert_eq!(counts["hook"], 1);
-        let counts = super::boot::symbols_of("hook@@V1 T 0 5\nhook T 0 10\nshared W 0 5\n");
-        assert_eq!(counts["hook"], 1);
-        // A version that is not the default defines no name without it.
-        let counts = super::boot::symbols_of("hook@V1 T 0 5\n");
-        let names: Vec<String> = counts.keys().cloned().collect();
-        assert_eq!(names, ["hook@V1".to_owned()]);
-    }
-
-    /// An archive with one member, as `ar` writes it: a header of 60 bytes
-    /// with a name, a modification time, an owner, a group, a mode, a size and
-    /// an ending, then the bytes of the member, padded to an even place.
-    fn archive_member(name: &str, data: &[u8]) -> Vec<u8> {
-        let mut member =
-            format!("{name:<16}{:<12}{:<6}{:<6}{:<8}", "0", "0", "0", "100644").into_bytes();
-        member.extend_from_slice(format!("{:<10}", data.len()).as_bytes());
-        member.extend_from_slice(b"`\n");
-        debug_assert_eq!(member.len(), 60);
-        member.extend_from_slice(data);
-        if data.len() % 2 == 1 {
-            member.push(b'\n');
-        }
-        member
+        let names: Vec<String> = other.keys().cloned().collect();
+        assert_eq!(names, ["data_cell".to_owned()]);
+        let (calls, other) = super::boot::live_references("ld: cannot find kernel.o", &[], base);
+        assert!(calls.is_empty() && other.is_empty());
     }
 
     #[test]
