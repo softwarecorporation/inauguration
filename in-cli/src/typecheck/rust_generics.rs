@@ -2159,6 +2159,26 @@ mod implicit_argument_tests {
         }
     }
     #[test]
+    fn option_extension_supplies_the_element_type_before_generic_slice_coercion() {
+        for (item, invalid) in [("i64", false), ("u64", true)] {
+            let source = format!(
+                "fn item()->Option<{item}>{{Some(42{item})}}
+                 fn visit<T>(xs:&mut [i64],_:T)->i64{{xs[0]}}
+                 fn main()->i64{{let mut xs=Vec::new();xs.extend(item());visit(&mut xs,true)}}"
+            );
+            let module = source_module(&source).unwrap();
+            let module =
+                super::super::normalize_module(crate::parser_registry::ParserId::Rust, &module);
+            let proofs = super::super::TypeChecker::new().typed_proof_nodes(&module.decls);
+            assert_eq!(
+                proofs.values().any(ResolutionFailure::is_invalid),
+                invalid,
+                "{source}: {proofs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unresolved_closure_arguments_do_not_invent_or_hide_generic_contradictions() {
         for (call, invalid) in [
             ("choose(row,17i64,25i64)", false),

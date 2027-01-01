@@ -257,10 +257,15 @@ fn expression(
             }
             return;
         }
-        if let (Expr::Ident(name), Some(Typ::Vector(item) | Typ::Array(item))) =
-            (destination, source_type)
-        {
-            constrain(name, *item, candidates, constraints);
+        if let Expr::Ident(name) = destination {
+            let item = match source_type {
+                Some(Typ::Vector(item) | Typ::Array(item)) => Some(*item),
+                Some(Typ::Named(ty)) => crate::core_ir::rust_options::payload(&ty),
+                _ => None,
+            };
+            if let Some(item) = item {
+                constrain(name, item, candidates, constraints);
+            }
         }
         if let (Expr::Ident(name), Some(Typ::Vector(item))) = (source, destination_type) {
             constrain(name, *item, candidates, constraints);
