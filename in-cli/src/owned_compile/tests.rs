@@ -3805,6 +3805,24 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_move_and_borrow_controls_execute_with_the_expected_value() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn take(value:String){} fn main()->i64 {let a=String::from("gone"); let b=String::from("hi"); take({a}); b.len() as i64+40}"#,
+        ),
+        (
+            true,
+            "fn relay(x:&i64)->&i64{x} fn main()->i64{let n=42i64; *relay(&n)}",
+        ),
+        (
+            true,
+            "fn add(x:i64)->i64{x+2} fn main()->i64{let n=40u8; add(n as i64)}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
@@ -5981,6 +5999,43 @@ fn rust_split_once_preserves_both_views_and_overlapping_matches() {
             false,
             r#"fn pair(t:&str)->Option<(&str,String)>{t.split_once(":")}
                fn main()->i64{let p=pair("a:b");42}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_split_on_a_chained_receiver_keeps_its_literal_pattern() {
+    // trim() lends a view of its receiver, so a split chained on it borrows
+    // the same text as a split on a name and its pair stays readable.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn pair(t:&str)->Option<i64>{let (a,b)=t.trim().split_once('{')?;Some(1)}
+               fn main()->i64{pair("ab{cd").unwrap_or(0)+41}"#,
+        ),
+        (
+            true,
+            r#"fn pair(t:&str)->Option<i64>{
+                   let (a,b)=t.trim().split_once('{')?;
+                   Some((a.len()*10+b.len()) as i64)
+               }
+               fn main()->i64{pair("abcd{ef").unwrap_or(0)}"#,
+        ),
+        (
+            true,
+            r#"fn pair(t:&str)->Option<i64>{
+                   let s=t.trim();
+                   let (a,b)=s.split_once('{')?;
+                   Some((a.len()*10+b.len()) as i64)
+               }
+               fn main()->i64{pair("abcd{ef").unwrap_or(0)}"#,
+        ),
+        // The String to_string() returns is dropped at the end of its
+        // statement, so the pair it lent cannot be read after it.
+        (
+            false,
+            r#"fn pair(t:&str)->Option<i64>{let (a,b)=t.to_string().split_once('{')?;Some(a.len() as i64)}
+               fn main()->i64{pair("ab{cd").unwrap_or(0)}"#,
         ),
     ]);
 }
