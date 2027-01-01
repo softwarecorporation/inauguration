@@ -461,12 +461,26 @@ fn int_literal(raw: &str, negative: bool) -> Option<i32> {
 }
 
 pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> Option<Stmt> {
-    use crate::core_ir::Expr;
+    struct Operand {
+        value: Expr,
+        long: bool,
+    }
 
-    fn operation(lhs: Expr, op: &str, rhs: Expr) -> Option<Expr> {
+    fn literal(raw: &str, negative: bool) -> Option<Operand> {
+        let n = integer_magnitude(raw.strip_suffix('L').unwrap_or(raw))?;
+        let n = if negative { -n } else { n };
+        Some(Operand {
+            value: Expr::IntLit(n),
+            long: raw.ends_with('L') || i32::try_from(n).is_err(),
+        })
+    }
+
+    fn operation(lhs: Operand, op: &str, rhs: Operand) -> Option<Operand> {
+        let long = lhs.long || rhs.long;
+        let (lhs, rhs) = (lhs.value, rhs.value);
         // Fold at Kotlin width so a divisor that wraps to zero stays unsafe.
         if let (Expr::IntLit(a), Expr::IntLit(b)) = (&lhs, &rhs) {
-            let (a, b) = (*a as i32, *b as i32);
+            let (a, b) = (*a, *b);
             let value = match op {
                 "+" => a.wrapping_add(b),
                 "-" => a.wrapping_sub(b),
@@ -475,61 +489,89 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
                 "%" if b != 0 => a.wrapping_rem(b),
                 _ => return None,
             };
-            return Some(Expr::IntLit(value.into()));
+            return Some(Operand {
+                value: Expr::IntLit(if long { value } else { i64::from(value as i32) }),
+                long,
+            });
         }
-        match op {
-            "+" | "-" | "*" => (),
-            "/" | "%" if matches!(rhs, Expr::IntLit(n) if n != 0) => (),
-            _ => return None,
-        }
-        // Overflow belongs to each Int operation, before a parent division.
-        crate::core_ir::integer_cast_expr(
-            Expr::Binary {
+        let value = match (op, &rhs) {
+            // Avoid native signed division overflow for Long.MIN_VALUE / -1.
+            ("/", Expr::IntLit(-1)) if long => Expr::Binary {
+                op: "-".into(),
+                lhs: Box::new(Expr::IntLit(0)),
+                rhs: Box::new(lhs),
+            },
+            ("%", Expr::IntLit(-1)) if long => Expr::IntLit(0),
+            ("/" | "%", Expr::IntLit(0)) => return None,
+            ("/" | "%", Expr::IntLit(_)) | ("+" | "-" | "*", _) => Expr::Binary {
                 op: op.into(),
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             },
-            "int-cast-i32",
-        )
+            _ => return None,
+        };
+        // Overflow belongs to each Int operation, before a parent division.
+        let value = if long {
+            value
+        } else {
+            crate::core_ir::integer_cast_expr(value, "int-cast-i32")?
+        };
+        Some(Operand { value, long })
     }
 
-    fn operand(src: &[u8], stmt: Option<Node<'_>>, node: Node<'_>) -> Option<Expr> {
+    fn operand(src: &[u8], stmt: Option<Node<'_>>, node: Node<'_>) -> Option<Operand> {
         match node.kind() {
-            "number_literal" => Some(Expr::IntLit(
-                int_literal(node_txt(src, node), false)?.into(),
-            )),
+            "number_literal" => literal(node_txt(src, node), false),
             "unary_expression" => {
                 let arg = node.child_by_field_name("argument")?;
                 match node.child_by_field_name("operator")?.kind() {
                     "+" => operand(src, stmt, arg),
-                    "-" if arg.kind() == "number_literal" => {
-                        Some(Expr::IntLit(int_literal(node_txt(src, arg), true)?.into()))
-                    }
-                    "-" => operation(Expr::IntLit(0), "-", operand(src, stmt, arg)?),
+                    "-" if arg.kind() == "number_literal" => literal(node_txt(src, arg), true),
+                    "-" => operation(literal("0", false)?, "-", operand(src, stmt, arg)?),
                     _ => None,
                 }
             }
             "identifier" => {
                 let name = node_txt(src, node);
-                let decl = local_decl(src, stmt?, name)?;
+                let stmt = stmt?;
+                let decl = local_decl(src, stmt, name)?;
                 let var = first_named(decl, "variable_declaration")?;
                 let ty = first_named(var, "user_type").map(|ty| node_txt(src, ty));
                 // Only fold self-contained initializers. A write in a nested
                 // branch or on a later loop iteration invalidates a var proof.
                 let init = super::extract::last_named(decl)?;
                 let constant = operand(src, None, init);
-                match (ty, &constant) {
-                    (None, Some(_)) if var.named_child_count() == 1 => (),
-                    (Some("Byte" | "Short" | "Int"), _) => (),
+                let long = match (ty, &constant) {
+                    (None, Some(n)) if var.named_child_count() == 1 => n.long,
+                    (Some("Byte" | "Short" | "Int"), _) => false,
+                    (Some("Long"), _) => true,
                     _ => return None,
-                }
-                if let Some(value) = constant
-                    && (decl.child(0)?.kind() == "val"
-                        || !writes_local(src, decl.parent()?, true, &|written| written == decl))
+                };
+                let known = if decl.child(0)?.kind() == "val"
+                    || !writes_local(src, decl.parent()?, true, &|written| written == decl)
                 {
-                    return Some(value);
-                }
-                Some(Expr::Ident(name.into()))
+                    constant
+                } else if stmt.parent() == decl.parent() {
+                    // Only a direct assignment in this block dominates the use.
+                    // Stop at the first possible write, including branches and loops.
+                    std::iter::successors(stmt.prev_named_sibling(), |n| n.prev_named_sibling())
+                        .take_while(|n| *n != decl)
+                        .find(|n| writes_local(src, *n, true, &|written| written == decl))
+                        .filter(|n| {
+                            n.kind() == "assignment"
+                                && n.child_by_field_name("operator")
+                                    .is_some_and(|op| op.kind() == "=")
+                                && n.child_by_field_name("left")
+                                    .is_some_and(|id| node_txt(src, id) == name)
+                        })
+                        .and_then(|n| operand(src, None, n.child_by_field_name("right")?))
+                } else {
+                    None
+                };
+                Some(Operand {
+                    value: known.map_or_else(|| Expr::Ident(name.into()), |n| n.value),
+                    long,
+                })
             }
             "parenthesized_expression" if node.named_child_count() == 1 => {
                 operand(src, stmt, node.named_child(0)?)
@@ -551,22 +593,23 @@ pub(super) fn compound_assignment(src: &[u8], stmt: Node<'_>, op: Node<'_>) -> O
     }
     let var = first_named(decl, "variable_declaration")?;
     let op = op.kind().strip_suffix('=')?;
-    let lhs = Expr::Ident(name.into());
     let rhs = operand(src, Some(stmt), stmt.child_by_field_name("right")?)?;
-    let value = match first_named(var, "user_type").map(|ty| node_txt(src, ty)) {
-        Some("Long") if matches!(op, "+" | "-" | "*") => Expr::Binary {
-            op: op.into(),
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        },
-        Some("Int") => operation(lhs, op, rhs)?,
+    let long = match first_named(var, "user_type").map(|ty| node_txt(src, ty)) {
+        Some("Long") => true,
+        Some("Int") => false,
         None if var.named_child_count() == 1 => {
-            int_literal(node_txt(src, first_named(decl, "number_literal")?), false)?;
-            operation(lhs, op, rhs)?
+            operand(src, None, super::extract::last_named(decl)?)?.long
         }
         _ => return None,
     };
-    Some(Stmt::Assign(name.into(), value))
+    if rhs.long && !long {
+        return None;
+    }
+    let lhs = Operand {
+        value: Expr::Ident(name.into()),
+        long,
+    };
+    Some(Stmt::Assign(name.into(), operation(lhs, op, rhs)?.value))
 }
 
 fn local_decl<'a>(src: &[u8], stmt: Node<'a>, name: &str) -> Option<Node<'a>> {

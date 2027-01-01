@@ -599,6 +599,7 @@ fn polyglot_kotlin_compound_divisors() {
     for (local, update, expected) in [
         ("val y: Byte = (2)", "/=", 4),
         ("val y: Short = (2)", "/=", 4),
+        ("var y: Int = 0; y = 2", "/=", 4),
         ("var y: Int = 2; if (false) { y = 0 }", "/=", 4),
         ("var y: Int = 2; if ((false)) { y = 0 }", "/=", 4),
         ("val y: Int = -2", "/=", -4),
@@ -648,6 +649,7 @@ fn polyglot_kotlin_compound_divisors() {
     // Kotlin compiles these and throws at runtime. None can yield an integer.
     for body in [
         "var y: Int = 2; y = 0; x /= y",
+        "var y: Int = 0; y = 2; if (x > 0) { y = 0 }; x /= y",
         "var y: Int = 2; if (x > 0) { y = 0 }; x /= y",
         "var y: Int = 2; if (false) else { y = 0 }; x /= y",
         "val y: Int = (1 - 1); x /= y",
@@ -717,6 +719,26 @@ fn polyglot_kotlin_compound_width() {
     );
     assert!(ok, "{report}");
     assert_eq!(report["eval_result"]["Int"], 2147483648_i64);
+    for (body, expected) in [
+        ("var x = 1L; x += 2147483648L", 2147483649_i64),
+        ("var x: Long = 4294967298; x /= 2L", 2147483649),
+        ("var x: Long = 4294967298; x %= 7", 6),
+        (
+            "var x = 1L; val y: Long = 2147483647; x += (y + 1) / 2",
+            1073741825,
+        ),
+        (
+            "var x = 1L; val y: Int = 2147483647; x += (y + 1) / 2",
+            -1073741823,
+        ),
+    ] {
+        let (ok, report) = polyglot_report(
+            "long.kt",
+            &format!("fun answer(): Long {{ {body}; return x }}"),
+        );
+        assert!(ok, "{body}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{body}");
+    }
 }
 
 #[test]
