@@ -1102,6 +1102,80 @@ fn generic_record_programs() -> [(String, String, String, String); 2] {
     })
 }
 
+// These tests build Linux x86-64 ELF executables and run them on the host.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_native_record(source: &str, expected: Result<i32, &str>) {
+    let path = temp_path("generic-record.rs");
+    let out = temp_path("generic-record-native");
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Native,
+        Some("main"),
+        Some(out.clone()),
+    ));
+    fs::remove_file(path).unwrap();
+    match expected {
+        Ok(value) => {
+            assert!(report.success, "{source}: {report:?}");
+            let status = std::process::Command::new(&out).status().unwrap();
+            fs::remove_file(out).unwrap();
+            assert_eq!(status.code(), Some(value % 256), "{source}");
+        }
+        Err(error) => {
+            assert!(!report.success && !out.exists(), "{source}: {report:?}");
+            assert_eq!(
+                report.reason_code.as_deref(),
+                Some("native-lowering-failed")
+            );
+            assert_eq!(report.error.as_deref(), Some(error), "{source}");
+        }
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_parameter_without_a_return_layout() {
+    // Both bodies survive inlining, so the callee must unpack the record.
+    for body in [
+        "if p.a>0 { p.a*10+p.b } else { 0 }",
+        "let a=p.a; let b=p.b; let x=a*10; let y=x+b; let z=y+0; let w=z+0; return w;",
+    ] {
+        check_native_record(
+            &format!(
+                "struct Pair<T>{{a:T,b:T}}
+            fn total(p:Pair<i64>)->i64{{ {body} }}
+            fn main()->i64{{let p=Pair{{a:4,b:2}}; total(p)}}"
+            ),
+            Ok(42),
+        );
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_returns_refuse_unsubstituted_nested_field() {
+    check_native_record(
+        "struct Inner<T>{v:T}
+        struct Outer<T>{inner:Inner<T>}
+        fn make()->Outer<i64>{Outer{inner:Inner{v:7}}}
+        fn main()->i64{let o=make();o.inner.v}",
+        Err("x86_64-lower: struct argument needs a known scalar-field layout"),
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rust_generic_record_returns_refuse_reference_argument() {
+    check_native_record(
+        "struct Pair<T>{a:T,b:T}
+        static mut X:i64=3;
+        fn make()->Pair<&i64>{Pair{a:&X,b:&X}}
+        fn main()->i64{let p=make(); unsafe {*p.a} }",
+        Err("x86_64-lower: struct value needs a known scalar-field layout"),
+    );
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn rust_generic_record_returns_preserve_initializer_order() {
@@ -1123,20 +1197,7 @@ fn rust_generic_record_returns_preserve_initializer_order() {
                 [(reverse, 42), (forward, 24), (read_back, 2442)]
             });
     for (source, expected) in cases.chain([(nested.into(), 4242), (negative.into(), 105)]) {
-        let path = temp_path("generic-record.rs");
-        let out = temp_path("generic-record-native");
-        fs::write(&path, &source).unwrap();
-        let report = compile_owned(&default_request(
-            path.clone(),
-            CompileTarget::Native,
-            Some("main"),
-            Some(out.clone()),
-        ));
-        fs::remove_file(path).unwrap();
-        assert!(report.success, "{source}: {report:?}");
-        let status = std::process::Command::new(&out).status().unwrap();
-        fs::remove_file(out).unwrap();
-        assert_eq!(status.code(), Some(expected % 256), "{source}");
+        check_native_record(&source, Ok(expected));
     }
 }
 

@@ -1119,11 +1119,10 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
             _ => None,
         })
         .collect();
-    // Return types retain their concrete arguments, while the declaration
-    // and an inferred constructor use the bare record name. Keep each
-    // specialization separate so callers use the same layout as the callee.
+    // Signatures retain concrete arguments even when an inferred constructor
+    // uses the bare record name. Collect both sides of the call ABI.
     let mut declarations = HashMap::new();
-    let mut returns = Vec::new();
+    let mut instances = Vec::new();
     for decl in &module.decls {
         match decl {
             Decl::Struct {
@@ -1133,16 +1132,19 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
             } => {
                 declarations.insert(name.as_str(), (type_params, fields));
             }
-            Decl::Function {
-                ret: Typ::Named(name),
-                ..
-            } if name.ends_with('>') => {
-                returns.push(name.as_str());
+            Decl::Function { params, ret, .. } => {
+                for typ in params.iter().map(|(_, typ)| typ).chain([ret]) {
+                    if let Typ::Named(name) = typ
+                        && name.ends_with('>')
+                    {
+                        instances.push(name.as_str());
+                    }
+                }
             }
             _ => {}
         }
     }
-    while let Some(instance) = returns.pop() {
+    while let Some(instance) = instances.pop() {
         if structs.contains_key(instance) {
             continue;
         }
@@ -1185,7 +1187,7 @@ fn collect_structs(module: &UnifiedModule) -> HashMap<String, Vec<(String, Typ)>
             {
                 let argument = types[index];
                 if argument.ends_with('>') {
-                    returns.push(argument);
+                    instances.push(argument);
                 }
                 *typ = Typ::Named(argument.into()).canonical();
             }
@@ -1408,10 +1410,18 @@ fn lower_function(
     flat_record_array_fields(structs, &func.ret)?;
     for (_, typ) in &func.params {
         record_array_fields(structs, typ)?;
-    }
-
-    for (_, typ) in &func.params {
         super::lower::ensure_unit_sequence_layout(typ)?;
+        // Reject unsupported specializations before allocating parameter slots.
+        if let Typ::Named(name) = crate::core_ir::rust_references::dereferenced(typ)
+            && structs.contains_key(&name)
+            && (x86_64::is_32bit()
+                || crate::native_emit::struct_layout::x86_fields(structs, &name).is_err())
+        {
+            return Err(
+                "x86_64-lower: struct parameter needs a supported scalar-field 64-bit layout"
+                    .into(),
+            );
+        }
     }
     // Validate return type and store for use in Return handling
     let _ret_is_struct = matches!(&func.ret, Typ::Named(_) | Typ::Array(_));
@@ -1487,16 +1497,6 @@ fn lower_function(
     if !is_interrupt {
         for (i, (name, typ)) in func.params.iter().enumerate() {
             if let Some(StackSlot::Struct { fields }) = ctx.locals.get(name).cloned() {
-                let Typ::Named(struct_name) = crate::core_ir::rust_references::dereferenced(typ)
-                else {
-                    unreachable!()
-                };
-                if x86_64::is_32bit()
-                    || crate::native_emit::struct_layout::x86_fields(ctx.structs, &struct_name)
-                        .is_err()
-                {
-                    return Err("x86_64-lower: struct parameter needs a supported scalar-field 64-bit layout".into());
-                }
                 let pointer_slot = ctx.alloc_slot();
                 if name == "self"
                     || crate::core_ir::rust_references::aggregate_referent(typ).is_some()
@@ -1752,31 +1752,7 @@ fn lower_stmt(
                                 .into(),
                         );
                     }
-                    let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, name)?;
-                    let fields: HashMap<_, _> = schema
-                        .iter()
-                        .rev()
-                        .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
-                        .collect();
-                    let concrete;
-                    let value = if let Expr::StructInit {
-                        name: owner,
-                        fields,
-                    } = expr
-                        && owner != name
-                        && owner == super::lower::base_struct_name(name)
-                    {
-                        concrete = Expr::StructInit {
-                            name: name.clone(),
-                            fields: fields.clone(),
-                        };
-                        &concrete
-                    } else {
-                        expr
-                    };
-                    store_struct_value(emitter, ctx, value, &fields, pending_calls)?;
-                    let mut offsets: Vec<_> = fields.values().copied().collect();
-                    offsets.sort_unstable_by(|a, b| b.cmp(a));
+                    let offsets = stage_record_value(emitter, ctx, name, expr, pending_calls)?;
                     lower_heap_array(emitter, ctx, &offsets, pending_calls)?;
                     emitter.emit_insns(&x86_64::add_rmi8(RAX, 16));
                 } else if let Typ::Named(name) = &ret_typ {
@@ -4591,18 +4567,8 @@ fn lower_call_args(
                     "x86_64-lower: struct argument needs a scalar-field 64-bit layout".into(),
                 );
             }
-            let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, &name)?;
-            let fields: HashMap<_, _> = schema
-                .iter()
-                .rev()
-                .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
-                .collect();
-            store_struct_value(emitter, ctx, arg, &fields, pending_calls)?;
-            let base = fields
-                .values()
-                .copied()
-                .max()
-                .unwrap_or_else(|| ctx.alloc_slot());
+            let offsets = stage_record_value(emitter, ctx, &name, arg, pending_calls)?;
+            let base = offsets.first().copied().unwrap_or_else(|| ctx.alloc_slot());
             emitter.emit_insns(&x86_64::mov_rr(RAX, RBP));
             emitter.emit_insns(&x86_64::sub_rmi32(RAX, base as i32 + 8));
         } else if let Some((param_name, Typ::Named(struct_name))) =
@@ -5193,6 +5159,55 @@ fn lower_call_expr(
         emitter.emit_insns(&x86_64::mov_rr(target_reg, RAX));
     }
     Ok(())
+}
+
+fn stage_record_value(
+    emitter: &mut CodeEmitter,
+    ctx: &mut LowerCtx<'_>,
+    name: &str,
+    expr: &Expr,
+    pending_calls: &mut Vec<PendingCall>,
+) -> Result<Vec<u32>, String> {
+    let schema = crate::native_emit::struct_layout::x86_fields(ctx.structs, name)?;
+    let fields: HashMap<_, _> = schema
+        .iter()
+        .rev()
+        .map(|(field, _)| (field.clone(), ctx.alloc_slot()))
+        .collect();
+    let offsets = schema.iter().map(|(field, _)| fields[field]).collect();
+    let base = super::lower::base_struct_name(name);
+    if base != name {
+        if let Expr::StructInit {
+            name: owner,
+            fields: values,
+        } = expr
+            && owner == base
+        {
+            let concrete = Expr::StructInit {
+                name: name.into(),
+                fields: values.clone(),
+            };
+            store_struct_value(emitter, ctx, &concrete, &fields, pending_calls)?;
+            return Ok(offsets);
+        }
+        // An inferred local already has field slots, but its bare declaration
+        // has no concrete layout. Copy only an exact match into fresh ABI slots.
+        if let Expr::Ident(local) = expr
+            && matches!(ctx.scalar_types.get(local), Some(Typ::Named(owner)) if owner == base)
+            && let Some(StackSlot::Struct { fields: source }) = ctx.locals.get(local)
+            && !ctx.receiver_pointers.contains_key(local)
+            && source.len() == fields.len()
+            && fields.keys().all(|field| source.contains_key(field))
+        {
+            for (field, _) in &schema {
+                emitter.emit_insns(&x86_64::ldr64(RAX, source[field] as u16));
+                emitter.emit_insns(&x86_64::str64(RAX, fields[field] as u16));
+            }
+            return Ok(offsets);
+        }
+    }
+    store_struct_value(emitter, ctx, expr, &fields, pending_calls)?;
+    Ok(offsets)
 }
 
 fn store_struct_value(
