@@ -2911,17 +2911,28 @@ impl TypeChecker {
                     // yet. False leaves the call to another receiver's own type.
                     own.then_some(string_receiver)
                 };
-                let own_as_str = match args.as_slice() {
-                    // The call inside was already refused as a program's own
-                    // as_str. Keep the text match's own reason for it.
-                    [Expr::Ident(name)] if refused_as_str(name) => Some(true),
-                    [receiver] => own_as_str(receiver),
-                    _ => None,
+                // The call inside may already carry the refusal of a program's
+                // own as_str. The text match then keeps its own reason for it.
+                let refused_inside =
+                    matches!(args.as_slice(), [Expr::Ident(name)] if refused_as_str(name));
+                let own_as_str = if refused_inside {
+                    Some(true)
+                } else {
+                    match args.as_slice() {
+                        [receiver] => own_as_str(receiver),
+                        _ => None,
+                    }
                 };
                 if own_as_str == Some(true) {
                     // The compiler cannot yet bind a method on the built-in
                     // String type. Refuse rather than use the built-in borrow
                     // in place of the program's own method.
+                    if refused_inside {
+                        // Two refusals would report the shorter message, which
+                        // is the call's. Drop it, so the text match's reason
+                        // is the one reported.
+                        args.clear();
+                    }
                     *name = ResolutionFailure::Unsupported(
                         "a defined as_str method on a String cannot yet be called for a text match"
                             .into(),
