@@ -8050,6 +8050,33 @@ fn rust_owned_text_moves_but_a_shared_string_view_does_not() {
 }
 
 #[test]
+fn rust_generic_vector_argument_reports_conflicting_element_types() {
+    let path = temp_path("vector-element-conflict.rs");
+    fs::write(
+        &path,
+        "fn visit<T>(xs:Vec<i64>,_:T)->i64{xs[0]}
+         fn main()->i64{let mut xs=Vec::new();xs.push(1u8);visit(xs,true)}",
+    )
+    .unwrap();
+    for target in [CompileTarget::Jit, CompileTarget::Native] {
+        let report = compile_owned(&default_request(path.clone(), target, Some("main"), None));
+        assert!(!report.success && !report.execution_started, "{report:?}");
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some("rust-invalid-associated-type"),
+            "{report:?}"
+        );
+        assert!(
+            report.reason.as_deref().is_some_and(
+                |reason| reason.contains("conflicting Rust vector element types: u8 and i64")
+            ),
+            "{report:?}"
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
     check_rust_execution_cases(&[
         (true, "fn emit(n:i64,out:&mut Vec<i64>,base:i64){if n>0{emit(n-1,out,base);}out.push(base+n);}

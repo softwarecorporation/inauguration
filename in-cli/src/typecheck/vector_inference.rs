@@ -1,5 +1,5 @@
 use super::{Facts, TypeChecker, closure_inference, resolved_closure_type};
-use crate::core_ir::{Expr, Stmt, Typ};
+use crate::core_ir::{Expr, Stmt, Typ, type_proofs};
 use std::collections::HashMap;
 
 pub(super) fn infer(
@@ -102,8 +102,29 @@ fn constrain(
     constraints
         .entry(source.clone())
         .and_modify(|existing| {
-            if let Some(previous) = existing {
-                *existing = super::rust_arrays::merge_element(previous, &typ, 1).ok();
+            if let Some(previous) = existing
+                && type_proofs::failure_in_type(previous).is_none()
+            {
+                *existing = match super::rust_arrays::merge_element(previous, &typ, 1) {
+                    Ok(item) => Some(item),
+                    Err(type_proofs::ResolutionFailure::Invalid(_)) => {
+                        let label = |ty: &Typ| match ty {
+                            Typ::Named(name) => crate::core_ir::rust_integer_type_name(name)
+                                .unwrap_or(name)
+                                .to_owned(),
+                            _ => format!("{ty:?}"),
+                        };
+                        Some(
+                            type_proofs::ResolutionFailure::Invalid(format!(
+                                "conflicting Rust vector element types: {} and {}",
+                                label(previous),
+                                label(&typ)
+                            ))
+                            .typ(),
+                        )
+                    }
+                    Err(type_proofs::ResolutionFailure::Unsupported(_)) => None,
+                };
             }
         })
         .or_insert(Some(typ));
