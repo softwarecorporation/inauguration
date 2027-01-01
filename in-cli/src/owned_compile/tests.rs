@@ -1070,6 +1070,111 @@ fn rust_invalid_standard_impls_fail_without_a_copy_use() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+fn generic_record_programs() -> [(String, String, String); 2] {
+    [
+        ("struct Pair<T>{a:T,b:T}", "Pair<i64>"),
+        ("struct Pair<const N:usize>{a:i64,b:i64}", "Pair<2>"),
+    ]
+    .map(|(declaration, result)| {
+        let trace = |fields: &str| {
+            format!(
+                r#"{declaration}
+                static mut TRACE:i64=0;
+                fn record(n:i64)->i64 {{ unsafe {{ TRACE=TRACE*10+n; }} n }}
+                fn make()->{result} {{ Pair {{ {fields} }} }}
+                fn main()->i64 {{ make(); unsafe {{ TRACE }} }}"#
+            )
+        };
+        let read_back = format!(
+            "{declaration} fn make()->{result} {{ Pair {{ b:2, a:4 }} }}
+             fn main()->i64 {{ let pair = make(); pair.a*10 + pair.b }}"
+        );
+        (
+            trace("b:record(4),a:record(2)"),
+            trace("a:record(2),b:record(4)"),
+            read_back,
+        )
+    })
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn rust_generic_record_returns_preserve_initializer_order() {
+    for (reverse, forward, read_back) in generic_record_programs() {
+        for (source, expected) in [(reverse, 42), (forward, 24), (read_back, 42)] {
+            let path = temp_path("generic-record.rs");
+            let out = temp_path("generic-record-native");
+            fs::write(&path, &source).unwrap();
+            let report = compile_owned(&default_request(
+                path.clone(),
+                CompileTarget::Native,
+                Some("main"),
+                Some(out.clone()),
+            ));
+            fs::remove_file(path).unwrap();
+            assert!(report.success, "{source}: {report:?}");
+            let status = std::process::Command::new(&out).status().unwrap();
+            fs::remove_file(out).unwrap();
+            assert_eq!(status.code(), Some(expected), "{source}");
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn rust_generic_record_returns_jit_execution_boundary() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    let jit = |source: &str| {
+        let path = temp_path("generic-record.rs");
+        fs::write(&path, source).unwrap();
+        let report = compile_owned(&default_request(
+            path.clone(),
+            CompileTarget::Jit,
+            Some("main"),
+            None,
+        ));
+        fs::remove_file(path).unwrap();
+        report
+    };
+    let [
+        (typed_reverse, typed_forward, typed_read),
+        (const_reverse, const_forward, const_read),
+    ] = generic_record_programs();
+    for source in [typed_reverse, typed_forward, const_reverse, const_forward] {
+        let report = jit(&source);
+        assert!(
+            report.success && !report.execution_started,
+            "{source}: {report:?}"
+        );
+        assert_eq!(
+            report.reason_code.as_deref(),
+            Some("jit-compiled-only"),
+            "{report:?}"
+        );
+        assert_eq!(report.eval_result, None);
+        assert_eq!(report.eval_exit_code, None);
+    }
+    let typed = jit(&typed_read);
+    assert!(!typed.success && !typed.execution_started, "{typed:?}");
+    assert!(
+        typed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("jit-verification-failed")
+                && error.contains("field `b` in struct `Pair`: expected T, got Int")),
+        "{typed:?}"
+    );
+    let concrete = jit(&const_read);
+    assert!(
+        concrete.success && concrete.execution_started,
+        "{concrete:?}"
+    );
+    assert_eq!(concrete.eval_result, Some(EvalValue::Int(42)));
+}
+
 #[test]
 fn rust_discarded_initializer_preserves_field_effects_in_source_order() {
     check_rust_execution_cases(&[(
