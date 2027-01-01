@@ -362,6 +362,7 @@ pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
             );
         }
     }
+    let mut captures = std::collections::BTreeSet::new();
     crate::core_opt::map_decl_exprs_mut(&mut module.decls, &mut |expr| {
         if let Expr::Call { callee, args } = expr
             && let Expr::Ident(marker) = callee.as_mut()
@@ -388,6 +389,11 @@ pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
                 })
             {
                 if names.contains(constructor) {
+                    if marker == MAP_ERR_CAPTURE
+                        && let Some(Typ::Named(name)) = stored
+                    {
+                        captures.insert(name.clone());
+                    }
                     *expr = mapped;
                 } else {
                     *marker = crate::core_ir::type_proofs::ResolutionFailure::Unsupported(format!(
@@ -403,6 +409,20 @@ pub(crate) fn resolve_mappings(module: &mut UnifiedModule) {
             }
         }
     });
+    // These captures appear after the frontend registered explicit Result
+    // bindings. A shared schema must still have exactly one declaration.
+    for decl in &module.decls {
+        if let Decl::Struct { name, .. } = decl {
+            captures.remove(name);
+        }
+    }
+    for name in captures {
+        module.decls.push(Decl::Struct {
+            fields: collections::result_fields(&name).expect("checked stored Result"),
+            name,
+            type_params: vec![],
+        });
+    }
 }
 
 fn mapped_throw(owner: &str, constructor: &str, error: Expr) -> Vec<Stmt> {
