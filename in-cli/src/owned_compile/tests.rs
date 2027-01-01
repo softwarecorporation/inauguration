@@ -413,6 +413,40 @@ fn invalid_source_utf8_identifies_in_import() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[track_caller]
+fn assert_refusal_reason(report: &OwnedCompileReport, code: &str, diagnostic: &str) {
+    assert_eq!(report.reason_code.as_deref(), Some(code), "{report:?}");
+    assert!(
+        report
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains(diagnostic)),
+        "expected {diagnostic:?}: {report:?}"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum RustRefusal {
+    Lowering(&'static str),
+    InvalidType(&'static str),
+    Unresolved(&'static str),
+}
+
+impl RustRefusal {
+    #[track_caller]
+    fn check(self, report: &OwnedCompileReport, target: CompileTarget) {
+        let (code, diagnostic) = match self {
+            Self::Lowering(message) => match target {
+                CompileTarget::Jit => ("jit-failed", message),
+                CompileTarget::Native => ("native-lowering-failed", message),
+            },
+            Self::InvalidType(message) => ("rust-invalid-associated-type", message),
+            Self::Unresolved(message) => ("verify-unresolved-symbol", message),
+        };
+        assert_refusal_reason(report, code, diagnostic);
+    }
+}
+
 fn check_rust_refusal(source: &str, diagnostic: &str, declaration: bool) {
     let path = temp_path("refusal.rs");
     fs::write(&path, source).unwrap();
@@ -4090,7 +4124,7 @@ fn rust_result_let_else_rejects_unproven_calls_and_patterns() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_option_string_as_deref_preserves_borrows_and_eager_fallbacks() {
     let accepted = [
@@ -9131,10 +9165,16 @@ fn native_answer_entry_compiles_on_aarch64_host() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "requires the macOS arm64 host"
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    )),
+    ignore = "requires native artifact emission"
 )]
-fn native_polyglot_answer_entries_compile_on_aarch64_host() {
+fn native_polyglot_answer_entries_compile_for_host() {
     let cases = [
         (
             "sample.js",
@@ -9300,6 +9340,7 @@ fn report_to_json_roundtrip_fields() {
         None,
         None,
     ));
+    assert!(report.success, "{report:?}");
     let json = report_to_json(&report).unwrap();
     assert!(json.contains("\"schema_version\": 1"));
     assert!(json.contains("\"owned\": true"));
@@ -9426,6 +9467,7 @@ fn jit_execution_does_not_reuse_report_cache() {
         None,
         None,
     ));
+    assert!(first.success && first.execution_started, "{first:?}");
     assert!(!first.cache_hit);
     let second = compile_owned(&default_request(
         source_path.clone(),
@@ -9433,6 +9475,7 @@ fn jit_execution_does_not_reuse_report_cache() {
         None,
         None,
     ));
+    assert!(second.success && second.execution_started, "{second:?}");
     assert!(!second.cache_hit);
     assert_eq!(first.success, second.success);
     fs::remove_file(source_path).unwrap();
@@ -10220,7 +10263,14 @@ fn owned_jit_refuses_reachable_declarations_without_implementations() {
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
+)]
+#[cfg_attr(
+    all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")),
     ignore = "the x86-64 JIT runtime lacks __inrt_str_substr"
 )]
 fn owned_jit_uses_runtime_builtin_result_types() {
@@ -10452,7 +10502,7 @@ fn native_backends_reject_dynamic_call_targets() {
             let error = result.expect_err("dynamic call cannot silently return zero");
             assert!(error.contains("dynamic call target unsupported"), "{error}");
         }
-        if native_backend::native_subset_host_available() {
+        if super::jit::host_supports_jit() {
             let request = default_request(
                 PathBuf::from("dynamic-call.in"),
                 CompileTarget::Jit,
@@ -11299,9 +11349,12 @@ fn owned_rust_jit_preserves_conditional_returns_and_tail_values() {
     ignore = "requires a supported JIT host"
 )]
 fn owned_rust_jit_refuses_missing_values() {
-    for source in [
-        "fn main() -> i64 { 42; }",
-        "fn answer(value: i64) -> i64 { match value { 1 => 41, 2 => 42 } } fn main() -> i64 { answer(3) }",
+    for (source, diagnostic) in [
+        ("fn main() -> i64 { 42; }", "missing return value in `main`"),
+        (
+            "fn answer(value: i64) -> i64 { match value { 1 => 41, 2 => 42 } } fn main() -> i64 { answer(3) }",
+            "missing return value in `answer`",
+        ),
     ] {
         let path = temp_path("rust-missing-value.rs");
         fs::write(&path, source).unwrap();
@@ -11312,6 +11365,7 @@ fn owned_rust_jit_refuses_missing_values() {
             None,
         ));
         fs::remove_file(&path).unwrap();
+        assert_refusal_reason(&report, "verify-return-type-mismatch", diagnostic);
         assert!(!report.success, "{source}: {report:?}");
         assert_eq!(report.eval_result, None);
     }
@@ -11450,19 +11504,30 @@ fn owned_guarded_matches_share_lowering_across_frontends() {
     ignore = "requires a supported JIT host"
 )]
 fn owned_match_guards_require_boolean_conditions() {
-    for (suffix, source) in [
+    for (suffix, source, code, diagnostic) in [
         (
             "rs",
             "fn bad() -> bool { return 1; } fn main() -> i64 { match true { true if bad() => 1, _ => 42 } }",
+            "verify-return-type-mismatch",
+            "return type mismatch in `bad`: expected Bool, got Int",
         ),
-        ("rs", "fn main() -> i64 { if 1 { 42 } else { 0 } }"),
+        (
+            "rs",
+            "fn main() -> i64 { if 1 { 42 } else { 0 } }",
+            "verify-type-mismatch",
+            "if condition in `main` expected Bool, got Int",
+        ),
         (
             "rs",
             "fn main() -> i64 { match 3 { value if 1 => 1, _ => 42 } }",
+            "verify-type-mismatch",
+            "if condition in `main` expected Bool, got Int",
         ),
         (
             "in",
             "fn main() -> Int { match 3 { value if 1 { return 1; } _ { return 42; } } }",
+            "verify-type-mismatch",
+            "if condition in `main` expected Bool, got Int",
         ),
     ] {
         let path = temp_path(&format!("invalid-guard.{suffix}"));
@@ -11474,6 +11539,7 @@ fn owned_match_guards_require_boolean_conditions() {
             None,
         ));
         fs::remove_file(path).unwrap();
+        assert_refusal_reason(&report, code, diagnostic);
         assert!(!report.success, "{report:?}");
         assert_eq!(report.eval_result, None);
     }
@@ -11667,26 +11733,36 @@ fn owned_in_open_ranges_evaluate_the_start_once() {
     ignore = "requires a supported JIT host"
 )]
 fn owned_range_iterators_do_not_invent_missing_bounds() {
-    for (suffix, source) in [
+    for (suffix, source, code, diagnostic) in [
         (
             "rs",
             "fn main() -> i64 { for item in ..3 { return item; } return 42; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `range-to`",
         ),
         (
             "rs",
             "fn main() -> i64 { for item in ..=3 { return item; } return 42; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `range-to-inclusive`",
         ),
         (
             "rs",
             "fn main() -> i64 { for item in .. { return item; } return 42; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `range-full`",
         ),
         (
             "in",
             "fn main() -> Int { for item in ..3 { return item; } return 42; }",
+            "frontend-parse-failed",
+            "a range iterator needs a start value",
         ),
         (
             "in",
             "fn main() -> Int { for item in 1..= { return item; } return 42; }",
+            "frontend-parse-failed",
+            "an inclusive range needs an end value",
         ),
     ] {
         let path = temp_path(&format!("invalid-range.{suffix}"));
@@ -11698,6 +11774,7 @@ fn owned_range_iterators_do_not_invent_missing_bounds() {
             None,
         ));
         fs::remove_file(&path).unwrap();
+        assert_refusal_reason(&report, code, diagnostic);
         assert!(!report.success, "{source}: {report:?}");
         assert_eq!(report.eval_result, None);
     }
@@ -11851,11 +11928,27 @@ fn owned_array_repeats_preserve_effect_order() {
     ignore = "requires a supported JIT host"
 )]
 fn owned_array_repeat_counts_require_supported_constants() {
-    for source in [
-        "fn main() -> i64 { let count = 3; let mut sum = 0; for value in [7; count] { sum = sum + value; } return sum; }",
-        "const COUNT: usize = 3; fn main() -> i64 { let COUNT = 1; let mut sum = 0; for value in [7; COUNT] { sum = sum + value; } return sum; }",
-        "fn main() -> i64 { let mut sum = 0; for value in [7; -1] { sum = sum + value; } return sum; }",
-        "fn main() -> i64 { let mut sum = 0; for value in [7; 4097] { sum = sum + value; } return sum; }",
+    for (source, code, diagnostic) in [
+        (
+            "fn main() -> i64 { let count = 3; let mut sum = 0; for value in [7; count] { sum = sum + value; } return sum; }",
+            "rust-invalid-associated-type",
+            "fixed-array length refers to a runtime local value",
+        ),
+        (
+            "const COUNT: usize = 3; fn main() -> i64 { let COUNT = 1; let mut sum = 0; for value in [7; COUNT] { sum = sum + value; } return sum; }",
+            "rust-invalid-associated-type",
+            "fixed-array length refers to a runtime local value",
+        ),
+        (
+            "fn main() -> i64 { let mut sum = 0; for value in [7; -1] { sum = sum + value; } return sum; }",
+            "rust-invalid-associated-type",
+            "integer literal is outside its Rust source type range",
+        ),
+        (
+            "fn main() -> i64 { let mut sum = 0; for value in [7; 4097] { sum = sum + value; } return sum; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `__unsupported_array_repeat_count`",
+        ),
     ] {
         let path = temp_path("unsupported-repeat-count.rs");
         fs::write(&path, source).unwrap();
@@ -11866,6 +11959,7 @@ fn owned_array_repeat_counts_require_supported_constants() {
             None,
         ));
         fs::remove_file(&path).unwrap();
+        assert_refusal_reason(&report, code, diagnostic);
         assert!(!report.success, "{source}: {report:?}");
         assert_eq!(report.eval_result, None);
     }
@@ -12051,7 +12145,7 @@ fn rust_text_constants_keep_their_borrow_in_branch_values() {
     )),
     ignore = "requires a supported JIT host"
 )]
-fn owned_large_repeat_respects_native_frame_limits() {
+fn owned_large_repeat_exceeds_the_arm64_frame_limit_but_fits_on_x86_64() {
     let path = temp_path("large-repeat.rs");
     fs::write(&path, "fn main() -> i64 { let mut sum = 0; for value in [7; 600] { sum = sum + value; } return sum; }").unwrap();
     let report = compile_owned(&default_request(
@@ -12061,6 +12155,8 @@ fn owned_large_repeat_respects_native_frame_limits() {
         None,
     ));
     fs::remove_file(path).unwrap();
+    // The array alone needs 4,800 bytes: above arm64's 4,095-byte immediate
+    // limit, but within the x86-64 lowerer's 16-bit slot offsets.
     if cfg!(target_arch = "aarch64") {
         assert!(!report.success, "{report:?}");
         assert!(
@@ -12397,11 +12493,27 @@ fn owned_boolean_bitwise_operators_evaluate_both_operands() {
     ignore = "requires a supported JIT host"
 )]
 fn owned_bitwise_operands_do_not_mix_boolean_float_and_integer_types() {
-    for source in [
-        "fn main() -> bool { true & 1 }",
-        "fn main() -> i64 { 1 | false }",
-        "fn main() -> i64 { 1.5 ^ 2.0 }",
-        "fn main() -> i64 { true << false }",
+    for (source, code, diagnostic) in [
+        (
+            "fn main() -> bool { true & 1 }",
+            "verify-type-mismatch",
+            "binary `&` in `main` needs matching Int or Bool operands",
+        ),
+        (
+            "fn main() -> i64 { 1 | false }",
+            "verify-type-mismatch",
+            "binary `|` in `main` needs matching Int or Bool operands",
+        ),
+        (
+            "fn main() -> i64 { 1.5 ^ 2.0 }",
+            "rust-invalid-associated-type",
+            "Rust float source widths do not match",
+        ),
+        (
+            "fn main() -> i64 { true << false }",
+            "verify-type-mismatch",
+            "binary operand in `main` expected Int, got Bool",
+        ),
     ] {
         let path = temp_path("invalid-bitwise.rs");
         fs::write(&path, source).unwrap();
@@ -12412,6 +12524,7 @@ fn owned_bitwise_operands_do_not_mix_boolean_float_and_integer_types() {
             None,
         ));
         fs::remove_file(path).unwrap();
+        assert_refusal_reason(&report, code, diagnostic);
         assert!(!report.success, "{source}: {report:?}");
         assert_eq!(report.eval_result, None);
     }
@@ -12519,9 +12632,20 @@ fn owned_c_for_loops_preserve_updates_and_control_flow() {
 )]
 fn owned_c_unsupported_loop_parts_are_refused_instead_of_dropped() {
     for extension in ["c", "cpp"] {
-        for source in [
-            "int main() { for (int i = 0; i < 1; i++) { switch (i) { case 0: return 42; } } return 0; }",
-            "int main() { int values[1]; for (int i = 0; i < 1; values[i]++) { return 42; } return 0; }",
+        for (source, diagnostic) in [
+            (
+                "int main() { for (int i = 0; i < 1; i++) { switch (i) { case 0: return 42; } } return 0; }",
+                "unresolved function call `__unsupported_c_switch_statement`",
+            ),
+            (
+                "int main() { int values[1]; for (int i = 0; i < 1; values[i]++) { return 42; } return 0; }",
+                "unresolved function call `__unsupported_c_declaration`",
+            ),
+            // Exercise the indexed update without an unsupported array declaration.
+            (
+                "int main() { for (int i = 0; i < 1; (&i)[0]++) { return 42; } return 0; }",
+                "unresolved function call `__unsupported_c_for`",
+            ),
         ] {
             let path = temp_path(&format!("unsupported-c-for.{extension}"));
             fs::write(&path, source).unwrap();
@@ -12532,6 +12656,7 @@ fn owned_c_unsupported_loop_parts_are_refused_instead_of_dropped() {
                 None,
             ));
             fs::remove_file(path).unwrap();
+            assert_refusal_reason(&report, "verify-unresolved-symbol", diagnostic);
             assert!(!report.success, "{extension}: {source}: {report:?}");
             assert_eq!(report.eval_result, None);
         }
@@ -12587,11 +12712,27 @@ fn owned_c_global_storage_is_shared_and_zero_initialized() {
 )]
 fn owned_c_global_definitions_preserve_refusal_boundaries() {
     for extension in ["c", "cpp"] {
-        for source in [
-            "const int value = 42; int main() { value = 0; return value; }",
-            "extern int value; int main() { return value; }",
-            "int helper() { return 42; } int value = helper(); int main() { return value; }",
-            "int values[2]; int main() { return 42; }",
+        for (source, code, diagnostic) in [
+            (
+                "const int value = 42; int main() { value = 0; return value; }",
+                "verify-immutable-global",
+                "cannot assign to constant global `value`",
+            ),
+            (
+                "extern int value; int main() { return value; }",
+                "verify-unresolved-symbol",
+                "unresolved identifier `value`",
+            ),
+            (
+                "int helper() { return 42; } int value = helper(); int main() { return value; }",
+                "jit-failed",
+                "unsupported native initializer for global `value`",
+            ),
+            (
+                "int values[2]; int main() { return 42; }",
+                "frontend-parse-failed",
+                "unsupported C-like global declarator `values[2]`",
+            ),
         ] {
             let path = temp_path(&format!("unsupported-c-global.{extension}"));
             fs::write(&path, source).unwrap();
@@ -12602,6 +12743,7 @@ fn owned_c_global_definitions_preserve_refusal_boundaries() {
                 None,
             ));
             fs::remove_file(path).unwrap();
+            assert_refusal_reason(&report, code, diagnostic);
             assert!(!report.success, "{extension}: {source}: {report:?}");
             assert_eq!(report.eval_result, None);
         }
@@ -12811,6 +12953,11 @@ fn owned_c_unsupported_later_declarators_are_not_discarded() {
                 None,
             ));
             fs::remove_file(path).unwrap();
+            assert_refusal_reason(
+                &report,
+                "verify-unresolved-symbol",
+                "unresolved function call `__unsupported_c_declaration`",
+            );
             assert!(!report.success, "{extension}: {source}: {report:?}");
             assert_eq!(report.eval_result, None);
         }
@@ -12882,16 +13029,26 @@ fn owned_c_numeric_boolean_conversions_preserve_control_flow_and_effects() {
     ignore = "requires a supported JIT host"
 )]
 fn owned_non_c_frontends_keep_strict_boolean_operands() {
-    for (extension, source) in [
-        ("rs", "fn main() -> i64 { if 42 { return 42; } return 0; }"),
+    for (extension, source, diagnostic) in [
+        (
+            "rs",
+            "fn main() -> i64 { if 42 { return 42; } return 0; }",
+            "if condition in `main` expected Bool, got Int",
+        ),
         (
             "rs",
             "fn main() -> i64 { if 1 && 2 { return 42; } return 0; }",
+            "binary operand in `main` expected Bool, got Int",
         ),
-        ("in", "fn main() -> Int { if 42 { return 42; } return 0; }"),
+        (
+            "in",
+            "fn main() -> Int { if 42 { return 42; } return 0; }",
+            "if condition in `main` expected Bool, got Int",
+        ),
         (
             "in",
             "fn main() -> Int { let value: Bool = 2; if value { return 42; } return 0; }",
+            "type mismatch for `value` in `main`: expected Bool, got Int",
         ),
     ] {
         let path = temp_path(&format!("strict-bool.{extension}"));
@@ -12903,6 +13060,7 @@ fn owned_non_c_frontends_keep_strict_boolean_operands() {
             None,
         ));
         fs::remove_file(path).unwrap();
+        assert_refusal_reason(&report, "verify-type-mismatch", diagnostic);
         assert!(!report.success, "{extension}: {source}: {report:?}");
         assert_eq!(report.eval_result, None);
     }
@@ -13021,13 +13179,37 @@ fn owned_cpp_condition_initializers_keep_effects_bindings_and_scope() {
     ignore = "requires a supported JIT host"
 )]
 fn owned_cpp_scalar_conversion_does_not_guess_objects_or_references() {
-    for source in [
-        "struct Painting { operator bool() { return true; } }; Painting value; int main() { if (value) return 42; return 0; }",
-        "struct Double { operator bool() { return true; } }; Double value; int main() { if (value) return 42; return 0; }",
-        "struct Bool { operator bool() { return true; } }; Bool value; int main() { if (value) return 42; return 0; }",
-        "struct u8 { operator bool() { return true; } }; u8 value; int main() { if (value) return 42; return 0; }",
-        "void clear(bool &value) { value = false; } int main() { bool value = true; clear(value); return value; }",
-        "long double value = 1; int main() { if (value / 2) return 42; return 0; }",
+    for (source, code, diagnostic) in [
+        (
+            "struct Painting { operator bool() { return true; } }; Painting value; int main() { if (value) return 42; return 0; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `unsupported-c-boolean-conversion`",
+        ),
+        (
+            "struct Double { operator bool() { return true; } }; Double value; int main() { if (value) return 42; return 0; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `unsupported-c-boolean-conversion`",
+        ),
+        (
+            "struct Bool { operator bool() { return true; } }; Bool value; int main() { if (value) return 42; return 0; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `unsupported-c-boolean-conversion`",
+        ),
+        (
+            "struct u8 { operator bool() { return true; } }; u8 value; int main() { if (value) return 42; return 0; }",
+            "verify-unresolved-symbol",
+            "unresolved function call `unsupported-c-boolean-conversion`",
+        ),
+        (
+            "void clear(bool &value) { value = false; } int main() { bool value = true; clear(value); return value; }",
+            "verify-type-mismatch",
+            "type mismatch for assignment `value` in `clear`: expected reference bool, got Bool",
+        ),
+        (
+            "long double value = 1; int main() { if (value / 2) return 42; return 0; }",
+            "verify-type-mismatch",
+            "global `value` initializer expected long double, got Int",
+        ),
     ] {
         let path = temp_path("cpp-non-scalar-conversion.cpp");
         fs::write(&path, source).unwrap();
@@ -13038,6 +13220,7 @@ fn owned_cpp_scalar_conversion_does_not_guess_objects_or_references() {
             None,
         ));
         fs::remove_file(path).unwrap();
+        assert_refusal_reason(&report, code, diagnostic);
         assert!(!report.success, "{source}: {report:?}");
         assert_eq!(report.eval_result, None);
     }
@@ -13120,10 +13303,17 @@ int main() { return combine(0,0,0,0,0,0,0,0,4,helper(0,0,0,0,0,0,0,0,99)); }
 
 #[test]
 #[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
+)]
+#[cfg_attr(
+    all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")),
     ignore = "x86-64 lowering refuses a call to combine with 32 arguments"
 )]
-fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
+fn owned_native_calls_stage_32_scalar_words() {
     let params = (0..32)
         .map(|index| format!("int p{index}"))
         .collect::<Vec<_>>()
@@ -13135,6 +13325,18 @@ fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
     let scalar = format!(
         "int combine({params}) {{ for (int i = 0; i < 1; i++) {{ return p0 + p31; }} return 0; }} int main() {{ return combine({args}); }}"
     );
+    check_many_argument_words("c", &scalar);
+}
+
+#[test]
+#[cfg_attr(
+    not(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )),
+    ignore = "requires a supported JIT host"
+)]
+fn owned_native_calls_stage_ten_field_aggregate() {
     let fields = (0..10)
         .map(|index| format!("Int f{index}"))
         .collect::<Vec<_>>()
@@ -13151,19 +13353,21 @@ fn owned_native_calls_stage_many_scalar_and_aggregate_words() {
     let aggregate = format!(
         "struct Wide {{\n{fields}\n}}\nfn combine(value: Wide) -> Int {{ for i in 0..1 {{ return value.f0 + value.f9; }} return 0; }}\nfn main() -> Int {{ let value: Wide = Wide {{ {values} }}; return combine(value); }}"
     );
-    for (extension, source) in [("c", scalar), ("in", aggregate)] {
-        let path = temp_path(&format!("many-argument-words.{extension}"));
-        fs::write(&path, &source).unwrap();
-        let report = compile_owned(&default_request(
-            path.clone(),
-            CompileTarget::Jit,
-            Some("main"),
-            None,
-        ));
-        fs::remove_file(path).unwrap();
-        assert!(report.success, "{source}: {report:?}");
-        assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
-    }
+    check_many_argument_words("in", &aggregate);
+}
+
+fn check_many_argument_words(extension: &str, source: &str) {
+    let path = temp_path(&format!("many-argument-words.{extension}"));
+    fs::write(&path, source).unwrap();
+    let report = compile_owned(&default_request(
+        path.clone(),
+        CompileTarget::Jit,
+        Some("main"),
+        None,
+    ));
+    fs::remove_file(path).unwrap();
+    assert!(report.success, "{source}: {report:?}");
+    assert_eq!(report.eval_result, Some(EvalValue::Int(42)), "{source}");
 }
 
 #[test]
@@ -13608,7 +13812,7 @@ fn owned_c_numeric_casts_refuse_pointer_object_and_extended_types() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_primitive_from_executes_only_proven_conversions() {
     assert_primitive_conversions(&[
@@ -13661,7 +13865,7 @@ fn rust_primitive_from_executes_only_proven_conversions() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_primitive_try_from_checks_before_casting_and_requires_source_identity() {
     assert_primitive_conversions(&[
@@ -17430,13 +17634,34 @@ fn rust_callable_bounds_refuse_unproved_signatures_traits_and_explicit_anonymous
     ignore = "requires a supported JIT host"
 )]
 fn retained_neg_bounds_do_not_discharge_unrelated_or_wrong_source_obligations() {
-    for source in [
-        "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:std::ops::Neg<Output=i64>+MissingTrait>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
-        "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:MissingTrait>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
-        "trait Neg{type Output;}struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:Neg<Output=i64>>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
-        "fn negate<T:std::ops::Neg<Output=u64>>(value:T)->u64{-value}fn main()->i64{negate(42i64) as i64}",
-        "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i32;fn neg(self)->i32{42}}fn negate<T:std::ops::Neg<Output=i32>>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
-        "fn negate<T:std::ops::Neg<Output=T>>(value:T)->T{-value}fn main()->i64{negate(42u64) as i64}",
+    let bounds = RustRefusal::Lowering(
+        "explicit generic bounds, lifetimes and const parameters require constraint resolution",
+    );
+    for (source, refusal) in [
+        (
+            "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:std::ops::Neg<Output=i64>+MissingTrait>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
+            bounds,
+        ),
+        (
+            "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:MissingTrait>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
+            bounds,
+        ),
+        (
+            "trait Neg{type Output;}struct Row{x:i64}impl std::ops::Neg for Row{type Output=i64;fn neg(self)->i64{77}}fn negate<T:Neg<Output=i64>>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
+            RustRefusal::InvalidType("nominal type requires 0..=0 type arguments, found 1"),
+        ),
+        (
+            "fn negate<T:std::ops::Neg<Output=u64>>(value:T)->u64{-value}fn main()->i64{negate(42i64) as i64}",
+            RustRefusal::InvalidType("tuple fields have different source types"),
+        ),
+        (
+            "struct Row{x:i64}impl std::ops::Neg for Row{type Output=i32;fn neg(self)->i32{42}}fn negate<T:std::ops::Neg<Output=i32>>(value:T)->i64{-value}fn main()->i64{negate(Row{x:42})}",
+            RustRefusal::InvalidType("Rust source type conflicts with its destination"),
+        ),
+        (
+            "fn negate<T:std::ops::Neg<Output=T>>(value:T)->T{-value}fn main()->i64{negate(42u64) as i64}",
+            bounds,
+        ),
     ] {
         let path = temp_path("retained-neg-bound-unproved.rs");
         fs::write(&path, source).unwrap();
@@ -17447,6 +17672,7 @@ fn retained_neg_bounds_do_not_discharge_unrelated_or_wrong_source_obligations() 
                     default_request(path.clone(), target, Some("main"), Some(artifact.clone()));
                 request.profile = profile;
                 let report = compile_owned(&request);
+                refusal.check(&report, target);
                 assert!(
                     !report.success && !report.execution_started && report.eval_result.is_none(),
                     "{source} {target:?} {profile:?}: {report:?}"
@@ -18209,7 +18435,7 @@ fn rust_concrete_aliases_and_scoped_imports_preserve_values() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_external_module_calls_preserve_function_namespaces_across_profiles() {
     for (name, files) in [
@@ -18776,7 +19002,7 @@ fn rust_fixed_array_external_count_errors_survive_unused_functions() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_constant_negation_preserves_cold_values_and_nominal_dispatch() {
     for (name, source) in [
@@ -18952,7 +19178,7 @@ fn rust_unused_alias_declarations_refuse_before_entry_pruning() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_unused_alias_declarations_preserve_valid_and_deferred_scopes() {
     for source in [
@@ -18997,7 +19223,7 @@ fn rust_unused_alias_declarations_preserve_valid_and_deferred_scopes() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_generic_alias_applications_execute_with_source_type_semantics() {
     for source in [
@@ -19148,7 +19374,7 @@ fn rust_unused_generic_alias_parameters_refuse_before_entry_pruning() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_f32_values_preserve_source_width_and_rounding() {
     for source in [
@@ -19200,7 +19426,7 @@ fn rust_f32_values_preserve_source_width_and_rounding() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_f32_aggregate_values_preserve_width() {
     for source in [
@@ -19291,7 +19517,7 @@ fn rust_f32_aggregate_values_preserve_width() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_f32_generic_call_contexts_preserve_precision() {
     for source in [
@@ -19377,26 +19603,79 @@ fn rust_f32_generic_call_contexts_preserve_precision() {
     ignore = "requires a supported JIT host"
 )]
 fn invalid_or_unproven_captured_closures_refuse_before_execution() {
-    for source in [
-        "fn main()->i64{let mut x=41;let mut f=||{x+=1;x};f()}",
-        "fn main()->i64{let mut x=41;(||{x+=1;x})()}",
-        "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64)+f(12u32)}",
-        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let y=7i64;f(3i64)+f(&y)}",
-        "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64);if false{f(true);}42}",
-        "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64);if false{f(1i64,2i64);}42}",
-        "fn main()->i64{let bias=8i64;let f=|x,y|{if y{return x^bias;}x};let id=|g|g;let other=id(f);f(3i64,true);if false{other(23i64,0u8);}42}",
-        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let pass=|g|g;let other=pass(f);let y=7i64;f(3i64);if false{other(&y);}42}",
-        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let id=|v|v;let y=7i64;let a=f(3i64);match id(0i64){z if f(&y)>z=>a,_=>42}}",
-        "fn main()->i64{let bias=8;let f=|x|x^bias;let _:u32=bias;f(34i64)}",
-        "fn main()->i64{let bias=8;let f=|x|x^bias;f(34)}",
-        "fn main()->i64{let mut bias=8i64;let f=|x|x^bias;bias=9;f(3i64)}",
-        "fn main()->i64{let bias=8i64;let alias=&bias;let f=|x|x^bias;f(3i64)}",
-        "fn main()->i64{let bias=8i64;let f=|x|{let value=x^bias;&value};let _r=f(34i64);42}",
-        "fn main()->i64{let bias=8i64;let f=|x|{let value=x^bias;(&value,3i64)};let _r=f(34i64);42}",
-        "fn main()->i64{let bias=8i64;let f=|x|->i64{let y=x^bias;&y};let _r=f(34i64);42}",
-        "fn main()->i64{let bias=8i64;let f=|x|x^bias;let y:u32=f(34i64);y as i64}",
-        "fn main()->i64{let f={let bias=8i64;|x|x^bias};f(34i64)}",
-        "fn main()->i64{let make=||{let bias=8i64;|x|x^bias};let f=make();f(34i64)}",
+    let capture =
+        RustRefusal::Lowering("captured closure requires a stable read-only scalar environment");
+    for (source, refusal) in [
+        (
+            "fn main()->i64{let mut x=41;let mut f=||{x+=1;x};f()}",
+            capture,
+        ),
+        ("fn main()->i64{let mut x=41;(||{x+=1;x})()}", capture),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64)+f(12u32)}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|x^bias;let y=7i64;f(3i64)+f(&y)}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64);if false{f(true);}42}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|x^bias;f(3i64);if false{f(1i64,2i64);}42}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x,y|{if y{return x^bias;}x};let id=|g|g;let other=id(f);f(3i64,true);if false{other(23i64,0u8);}42}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|x^bias;let pass=|g|g;let other=pass(f);let y=7i64;f(3i64);if false{other(&y);}42}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|x^bias;let id=|v|v;let y=7i64;let a=f(3i64);match id(0i64){z if f(&y)>z=>a,_=>42}}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8;let f=|x|x^bias;let _:u32=bias;f(34i64)}",
+            capture,
+        ),
+        ("fn main()->i64{let bias=8;let f=|x|x^bias;f(34)}", capture),
+        (
+            "fn main()->i64{let mut bias=8i64;let f=|x|x^bias;bias=9;f(3i64)}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let alias=&bias;let f=|x|x^bias;f(3i64)}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|{let value=x^bias;&value};let _r=f(34i64);42}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|{let value=x^bias;(&value,3i64)};let _r=f(34i64);42}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|->i64{let y=x^bias;&y};let _r=f(34i64);42}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let bias=8i64;let f=|x|x^bias;let y:u32=f(34i64);y as i64}",
+            RustRefusal::InvalidType("incompatible Rust integer kinds: expected u32, found i64"),
+        ),
+        (
+            "fn main()->i64{let f={let bias=8i64;|x|x^bias};f(34i64)}",
+            capture,
+        ),
+        (
+            "fn main()->i64{let make=||{let bias=8i64;|x|x^bias};let f=make();f(34i64)}",
+            capture,
+        ),
     ] {
         let path = temp_path("refused-capture.rs");
         fs::write(&path, source).unwrap();
@@ -19407,6 +19686,7 @@ fn invalid_or_unproven_captured_closures_refuse_before_execution() {
                     default_request(path.clone(), target, Some("main"), Some(out.clone()));
                 request.profile = profile;
                 let report = compile_owned(&request);
+                refusal.check(&report, target);
                 assert!(!report.success, "{source}: {report:?}");
                 assert!(!report.execution_started, "{report:?}");
                 assert_eq!(report.eval_result, None);
@@ -19454,7 +19734,7 @@ fn captured_environment_refusal_survives_native_normalization() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_captured_match_guards_preserve_scope_and_execute() {
     for source in [
@@ -19504,7 +19784,7 @@ fn rust_captured_match_guards_preserve_scope_and_execute() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
     for source in [
@@ -19559,14 +19839,37 @@ fn rust_shared_iter_count_preserves_usize_and_receiver_effects() {
     ignore = "requires a supported JIT host"
 )]
 fn rust_shared_iter_count_refuses_unproven_adapters() {
-    for call in [
-        "iter().filter(|m| **m > 1).count()",
-        "iter_mut().count()",
-        "iter().copied().count()",
-        "iter::<u8>().count()",
-        "iter().count::<u8>()",
-        "iter().count(9)",
-        "count()",
+    for (call, refusal) in [
+        (
+            "iter().filter(|m| **m > 1).count()",
+            RustRefusal::Unresolved("unresolved function call `#receiver-method:count`"),
+        ),
+        (
+            "iter_mut().count()",
+            RustRefusal::Unresolved("unresolved function call `Vec::count`"),
+        ),
+        (
+            "iter().copied().count()",
+            RustRefusal::Unresolved("unresolved function call `Vec::count`"),
+        ),
+        (
+            "iter::<u8>().count()",
+            RustRefusal::Lowering(
+                "generic source function `#receiver-method:iter#mutable-place` is not owned",
+            ),
+        ),
+        (
+            "iter().count::<u8>()",
+            RustRefusal::Lowering("generic source function `#receiver-method:count` is not owned"),
+        ),
+        (
+            "iter().count(9)",
+            RustRefusal::Unresolved("unresolved function call `Vec::count`"),
+        ),
+        (
+            "count()",
+            RustRefusal::Unresolved("unresolved function call `Vec::count`"),
+        ),
     ] {
         let path = temp_path("unsupported-count.rs");
         fs::write(
@@ -19582,6 +19885,7 @@ fn rust_shared_iter_count_refuses_unproven_adapters() {
                 Some("main"),
                 Some(out.clone()),
             ));
+            refusal.check(&report, target);
             assert!(
                 !report.success && !report.execution_started && !out.exists(),
                 "{call}: {report:?}"
@@ -19639,7 +19943,7 @@ fn rust_shared_len_casts_read_the_sequence_descriptor() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_integer_float_casts_preserve_precision_and_sign() {
     for source in [
@@ -19765,7 +20069,7 @@ fn rust_integer_float_casts_preserve_default_integer_range_refusals() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_integer_literal_casts_infer_source_types_and_preserve_explicit_sources() {
     for source in [
@@ -19963,7 +20267,7 @@ fn rust_f64_round_resolves_only_owned_calls_and_evaluates_once() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_ieee_bit_conversions_preserve_transfers_and_effects() {
     let patterns32 = [
@@ -20091,7 +20395,7 @@ fn rust_ieee_bit_conversions_refuse_invalid_primitive_sources() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_ieee_trait_static_calls_preserve_owned_scope_and_dispatch_priority() {
     for source in [
@@ -20244,7 +20548,7 @@ fn rust_retained_neg_result_casts_preserve_operand_effects_once() {
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )),
-    ignore = "requires a host-native executable backend"
+    ignore = "requires runnable macOS arm64 Mach-O or Linux x86-64 ELF output"
 )]
 fn rust_nested_function_aliases_preserve_lexical_callable_identity() {
     let cases = [

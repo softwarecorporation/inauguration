@@ -10591,6 +10591,7 @@ mod external_callable_nominal_identity_tests {
             for target in [CompileTarget::Jit, CompileTarget::Native] {
                 if target == CompileTarget::Native
                     && !crate::native_backend::native_subset_host_available()
+                    && !crate::native_emit::NativeLinkage::Executable.host_uses_x86_64_elf()
                 {
                     continue;
                 }
