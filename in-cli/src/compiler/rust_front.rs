@@ -34,7 +34,11 @@ mod vector_borrows;
 
 pub(crate) use collections::result_fields;
 pub(crate) const STRING_FROM: &str = "#rust-string-from";
+pub(crate) const STATIC_RESULT: &str = "#rust-static-result";
 pub(crate) const FORMAT_VALUE: &str = "#rust-format-value";
+/// Prefix of the binding that holds one explicit `format!` argument from its
+/// evaluation until the call's result has been built.
+pub(crate) const FORMAT_ARGUMENT: &str = "#format-arg-";
 const STRING_NEW: &str = "#rust-string-new";
 const SOURCE_STRING: &str = "#rust-source-signature:std:string:String";
 
@@ -2974,6 +2978,29 @@ fn lower_fn(mut f: syn::ItemFn, implementation: Option<&syn::ItemImpl>) -> Decl 
         body.insert(0, failure);
     }
     mark_option_reborrow(&f.sig, &params, &ret, &mut body);
+    // Elided output lifetimes still borrow the input, even for a literal body.
+    // Preserve explicit independence before lifetime erasure, but never trust
+    // a static annotation alone when the body could forward the argument.
+    if let [(param, _)] = params.as_slice()
+        && let syn::ReturnType::Type(_, output) = &f.sig.output
+        && let syn::Type::Reference(reference) = output.as_ref()
+        && reference
+            .lifetime
+            .as_ref()
+            .is_some_and(|lt| lt.ident == "static")
+    {
+        let mut used = HashSet::new();
+        crate::core_bindings::reserve_body(&body, &mut used);
+        if !used.contains(param) {
+            body.insert(
+                0,
+                Stmt::Expr(Expr::Unary {
+                    op: STATIC_RESULT.into(),
+                    expr: Box::new(Expr::UnitLit),
+                }),
+            );
+        }
+    }
     match signature {
         Ok(signature) => body.insert(
             0,
@@ -5788,7 +5815,7 @@ fn lower_format(mac: &syn::Macro, locals: &mut HashMap<String, String>) -> Optio
             }
             // Explicit arguments run once in source order, before any implicit
             // capture, even when the capture appears first in the template.
-            let name = format!("#format-arg-{}", body.len());
+            let name = format!("{FORMAT_ARGUMENT}{}", body.len());
             let arg = lower_expr_in_position(&arg, locals, ExprPosition::SharedPlace);
             body.push(Stmt::Let(name.clone(), None, format_value(arg)));
             Expr::Ident(name)

@@ -3632,6 +3632,24 @@ fn check_rust_execution_cases(cases: &[(bool, &str)]) {
 }
 
 #[test]
+fn rust_move_and_borrow_controls_execute_with_the_expected_value() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn take(value:String){} fn main()->i64 {let a=String::from("gone"); let b=String::from("hi"); take({a}); b.len() as i64+40}"#,
+        ),
+        (
+            true,
+            "fn relay(x:&i64)->&i64{x} fn main()->i64{let n=42i64; *relay(&n)}",
+        ),
+        (
+            true,
+            "fn add(x:i64)->i64{x+2} fn main()->i64{let n=40u8; add(n as i64)}",
+        ),
+    ]);
+}
+
+#[test]
 fn rust_loop_exits_and_back_edges_preserve_bindings_and_moves() {
     check_rust_execution_cases(&[
         (
@@ -4839,6 +4857,70 @@ fn rust_format_captures_read_text_and_unsigned_indices() {
 }
 
 #[test]
+fn rust_format_borrows_span_the_whole_call() {
+    if !super::jit::host_supports_jit() {
+        return;
+    }
+    // Rust borrows each format! argument until every argument has been
+    // evaluated, so a later argument cannot move what an earlier one borrows.
+    for source in [
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let text = format!("{}{}", s, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+        r#"fn take(s: String) -> String { s }
+           fn main() -> i64 {
+               let s = String::from("hi");
+               let r = &s;
+               let text = format!("{}{}", r, take(s));
+               if text == "hihi" { 42 } else { 0 }
+           }"#,
+    ] {
+        check_rust_refusal(
+            source,
+            "format! moves `s` in `main` while an earlier argument still borrows it",
+            false,
+        );
+    }
+    // Formatting borrows, so the String is still readable once the call ends,
+    // also when the call is nested inside a later argument. An owned copy made
+    // before the move is the only formatted value.
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"fn main() -> i64 {
+               let s = String::from("hi");
+               let n = 2usize;
+               let text = format!("{}{}", s, n);
+               if text == "hi2" && s == "hi" { 42 } else { 0 }
+           }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let n = 2usize;
+                   let text = format!("{}{}", format!("{}{}", s, n), take(s));
+                   if text == "hi2hi" { 42 } else { 0 }
+               }"#,
+        ),
+        (
+            true,
+            r#"fn take(s: String) -> String { s }
+               fn main() -> i64 {
+                   let s = String::from("hi");
+                   let owned = String::from(&s);
+                   let text = format!("{}{}", owned, take(s));
+                   if text == "hihi" { 42 } else { 0 }
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
 fn rust_index_parsing_retains_the_target_width_and_eager_option_argument() {
     check_rust_execution_cases(&[
         (
@@ -5760,6 +5842,260 @@ fn rust_format_displays_buffers_from_borrowed_text() {
 }
 
 #[test]
+fn rust_pathbuf_static_results_do_not_borrow_the_argument() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::{Path, PathBuf};
+               fn fixed(_: &PathBuf) -> &'static Path { Path::new("fixed") }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let r=fixed(&p); let moved=p;
+                   if format!("{}",r.display())=="fixed" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::{Path, PathBuf};
+               fn fixed(_: &PathBuf) -> &'static Path { Path::new("fixed") }
+               fn main()->i64 {
+                   let mut p=PathBuf::from("dir"); let r=fixed(&p); p=PathBuf::from("new");
+                   if format!("{}{}",r.display(),p.display())=="fixednew" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn label(_: &PathBuf) -> &'static str { "dir" }
+               fn main()->i64 {
+                   let p=PathBuf::from("other"); let r=label(&p); let moved=p;
+                   if format!("{}",r)=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+    // Elision ties the result to the argument even if the body returns a literal.
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn label(_: &PathBuf) -> &str { "dir" }
+           fn main()->i64 {
+               let p=PathBuf::from("other"); let r=label(&p); let moved=p;
+               if format!("{}",r)=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `r`",
+        false,
+    );
+}
+
+#[test]
+fn rust_pathbuf_projections_keep_only_the_selected_loan() {
+    for binding in [
+        "let t=(&p,1i64); let r=t.0;",
+        "let t=(&p,1i64); let (r,n)=t;",
+        "let h=Holder{path:&p}; let r=h.path;",
+        "let h=Holder{path:&p}; let r=&**h.path;",
+        "let t=(&p,1i64); let r=&**t.0;",
+        "let holder=Holder{path:&p}; let h=&holder; let r=&**h.path;",
+        "let h=Holder{path:&p}; let h2=Holder{path:h.path}; let r=&**h2.path;",
+        "let t=(Holder{path:&p},1i64); let r=&**t.0.path;",
+        "let opt=Some(Holder{path:&p}); let Some(h)=opt else{return 0;}; let r=&**h.path;",
+    ] {
+        check_rust_refusal(
+            &format!(
+                r#"use std::path::PathBuf;
+                struct Holder<'a> {{ path: &'a PathBuf }}
+                fn main()->i64 {{
+                    let p=PathBuf::from("dir"); {binding} let moved=p;
+                    if format!("{{}}",r.display())=="dir" {{42}} else {{0}}
+                }}"#
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           struct Holder<'a> { path: &'a PathBuf }
+           fn main()->i64 {
+               let mut p=PathBuf::from("dir"); let holder=Holder{path:&p}; let h=&holder;
+               let r=&**h.path; p=PathBuf::from("new");
+               if format!("{}",r.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `r`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("first"); let q=PathBuf::from("second");
+               let pair=(&p,&q); let r=pair.1; let moved=p;
+               if format!("{}",r.display())=="second" {42} else {0}
+           }"#,
+    )]);
+}
+
+#[test]
+fn rust_pathbuf_projected_loans_ignore_shadowed_owner_moves() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let h=Holder{path:&p}; let r=&**h.path;
+                   {let p=PathBuf::from("b"); let moved=p;}
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let t=(&p,1i64); let r=&**t.0;
+                   {let p=PathBuf::from("b"); let moved=p;}
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_pathbuf_projection_borrows_original_owner_until_last_use() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let h=Holder{path:&p}; let r=&**h.path;
+                   let text=format!("{}",r.display()); let moved=p;
+                   if text=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let q=PathBuf::from("new");
+                   let mut h=Holder{path:&p}; let r=&**h.path; h.path=&q;
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+        (
+            true,
+            r#"use std::path::PathBuf;
+               struct Holder<'a> { path: &'a PathBuf }
+               fn main()->i64 {
+                   let p=PathBuf::from("dir"); let q=PathBuf::from("other");
+                   let t=(Holder{path:&p},Holder{path:&q}); let r=&**t.0.path; let moved=q;
+                   if format!("{}",r.display())=="dir" {42} else {0}
+               }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn rust_pathbuf_let_else_preserves_payload_loan() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let opt=Some(&p);
+               let Some(r)=opt else{return 0;};let copy=r;
+               if format!("{}",copy.display())=="dir"{42}else{0}}"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let opt=Some(&p);
+               let Some(r)=opt else{return 0;};let copy=r;let moved=p;
+               if format!("{}",copy.display())=="dir"{42}else{0}}"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+}
+
+#[test]
+fn rust_pathbuf_match_preserves_both_returned_loans() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let q=PathBuf::from("alt");
+               let opt=Some(&p);let r=match opt{Some(x)=>x,None=>&q};
+               if format!("{}",r.display())=="dir"{42}else{0}}"#,
+    )]);
+    for owner in ["p", "q"] {
+        check_rust_refusal(
+            &format!(
+                r#"use std::path::PathBuf;
+               fn main()->i64{{let p=PathBuf::from("dir");let q=PathBuf::from("alt");
+                   let opt=Some(&p);let r=match opt{{Some(x)=>x,None=>&q}};let moved={owner};
+                   if format!("{{}}",r.display())=="dir"{{42}}else{{0}}}}"#
+            ),
+            "use of moved or uninitialized `r`",
+            false,
+        );
+    }
+}
+
+#[test]
+fn rust_pathbuf_tuple_match_preserves_selected_loan() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let t=(&p,1i64);
+               let text=match t{(x,_)=>format!("{}",x.display()),_=>String::new()};
+               if text=="dir"{42}else{0}}"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64{let p=PathBuf::from("dir");let t=(&p,1i64);
+               let text=match t{(x,_)=>{let moved=p;format!("{}",x.display())},_=>String::new()};
+               if text=="dir"{42}else{0}}"#,
+        "use of moved or uninitialized `x`",
+        false,
+    );
+}
+
+#[test]
+fn rust_pathbuf_reborrow_preserves_display_and_owner() {
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&**r;
+               let text=format!("{}",copy.display()); let moved=p;
+               if text=="dir" {42} else {0}
+           }"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&**r; let moved=p;
+               if format!("{}",copy.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+    check_rust_execution_cases(&[(
+        true,
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&*r;
+               let text=format!("{}",copy.display()); let moved=p;
+               if text=="dir" {42} else {0}
+           }"#,
+    )]);
+    check_rust_refusal(
+        r#"use std::path::PathBuf;
+           fn main()->i64 {
+               let p=PathBuf::from("dir"); let r=&p; let copy=&*r; let moved=p;
+               if format!("{}",copy.display())=="dir" {42} else {0}
+           }"#,
+        "use of moved or uninitialized `copy`",
+        false,
+    );
+}
+
+#[test]
 fn rust_format_path_buffer_moves_but_display_only_borrows() {
     if !native_backend::native_subset_host_available() {
         return;
@@ -5865,6 +6201,35 @@ fn rust_first_propagates_borrowed_record_fields() {
            fn score(items:&[Item])->i64{match read(items){Some(n)=>n,None=>11}}
            fn main()->i64{score(&[Item{value:31},Item{value:9}])+score(&[])}"#,
     )]);
+}
+
+#[test]
+fn rust_pathbuf_display_resolves_after_closure_lifting() {
+    check_rust_execution_cases(&[
+        (
+            true,
+            r#"use std::path::Path;
+               fn main()->i64{let fallback=||Path::new(".");let path=fallback();
+                   if format!("{}",path.display())=="."{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("custom")}}
+               fn main()->i64{let fallback=||Path{n:1};let path=fallback();
+                   if format!("{}",path.display())=="custom"{42}else{0}}"#,
+        ),
+        (
+            true,
+            r#"struct Path{n:i64} impl Path{fn display(&self)->String{String::from("direct")}}
+               fn main()->i64{let path=Path{n:1};
+                   if format!("{}",path.display())=="direct"{42}else{0}}"#,
+        ),
+        (
+            false,
+            r#"struct Path{n:i64} fn main()->i64{let fallback=||Path{n:1};let path=fallback();
+                   let text=format!("{}",path.display());42}"#,
+        ),
+    ]);
 }
 
 #[test]

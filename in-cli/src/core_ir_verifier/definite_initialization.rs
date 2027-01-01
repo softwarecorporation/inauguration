@@ -1,14 +1,17 @@
 //! Source-local initialization proof for explicit declarations and Rust moves.
 //! This is separate from type inference and from MIR register definition checks.
 use super::*;
-use crate::compiler::rust_front::result_fields;
+use crate::compiler::rust_front::{self, result_fields};
 use crate::core_ir::{MatchPattern, rust_options, rust_references};
+
+const FORMAT_ARGUMENT: &str = rust_front::FORMAT_ARGUMENT;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Loan {
     source: String,
     field: Option<String>,
     holder: String,
+    holder_path: Vec<String>,
     exclusive: bool,
 }
 
@@ -16,12 +19,14 @@ struct Loan {
 struct State<'a> {
     types: HashMap<String, Typ>,
     moving_calls: Option<&'a HashSet<&'a str>>,
+    static_results: Option<&'a HashSet<String>>,
     flow: Flow,
 }
 
 #[derive(Clone, Default)]
 struct Flow {
     unreadable: HashSet<String>,
+    moved_fields: HashSet<Vec<String>>,
     loans: HashSet<Loan>,
     // A move cancels readability, but never permits a second initialization.
     write_once: HashMap<String, bool>,
@@ -31,7 +36,14 @@ impl Flow {
     // Each set tracks facts true on at least one path. Only bindings in the
     // enclosing scope can survive a branch, continue or break.
     fn merge(&mut self, other: &Self, scope: &HashMap<String, Typ>) -> bool {
-        let before = (self.unreadable.len(), self.loans.len());
+        let before = self.unreadable.len() + self.loans.len() + self.moved_fields.len();
+        self.moved_fields.extend(
+            other
+                .moved_fields
+                .iter()
+                .filter(|path| scope.contains_key(&path[0]))
+                .cloned(),
+        );
         self.unreadable.extend(
             other
                 .unreadable
@@ -46,7 +58,8 @@ impl Flow {
                 .filter(|l| scope.contains_key(&l.holder))
                 .cloned(),
         );
-        let mut changed = before != (self.unreadable.len(), self.loans.len());
+        let mut changed =
+            before != self.unreadable.len() + self.loans.len() + self.moved_fields.len();
         for (name, written) in &other.write_once {
             if scope.contains_key(name) {
                 let seen = self.write_once.entry(name.clone()).or_default();
@@ -85,6 +98,11 @@ fn mutable_record(typ: &Typ) -> bool {
         .is_some_and(|r| r.mutable && matches!(r.referent, Typ::Named(_))))
 }
 
+fn carries_shared_loans(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
+    rust_references::shared_view(typ)
+        || matches!(typ, Typ::Named(owner) if facts.structs.contains_key(owner.as_str()))
+}
+
 fn mutates_place(name: &str) -> bool {
     matches!(
         name,
@@ -97,6 +115,19 @@ fn mutates_place(name: &str) -> bool {
             | crate::core_ir::FIELD_MODIFY_VALUE_FIRST
             | crate::core_ir::FIELD_MODIFY_PLACE_FIRST
     )
+}
+
+// Only named projections can be moved independently of their siblings.
+fn field_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Ident(root) => Some(vec![root.clone()]),
+        Expr::Field { base, name } => {
+            let mut path = field_path(base)?;
+            path.push(name.clone());
+            Some(path)
+        }
+        _ => None,
+    }
 }
 
 // Sibling fields are disjoint, but an index can alias any other index.
@@ -127,7 +158,13 @@ impl State<'_> {
                 && (write || loan.exclusive)
                 && !matches!((field, loan.field.as_deref()), (Some(a), Some(b)) if a != b)
             {
-                self.flow.unreadable.insert(loan.holder.clone());
+                if loan.holder_path.is_empty() {
+                    self.flow.unreadable.insert(loan.holder.clone());
+                } else {
+                    let mut path = vec![loan.holder.clone()];
+                    path.extend_from_slice(&loan.holder_path);
+                    self.flow.moved_fields.insert(path);
+                }
             }
         }
     }
@@ -142,6 +179,13 @@ impl State<'_> {
         inferred: bool,
         facts: &ModuleFacts<'_>,
     ) {
+        if let Some(dest) = dest
+            && dest.starts_with(FORMAT_ARGUMENT)
+        {
+            // A nested format! call reuses these names. The borrow a temporary
+            // holds ends with its own call.
+            self.flow.loans.retain(|loan| loan.holder != dest);
+        }
         match value {
             Expr::Block {
                 result: Some(tail), ..
@@ -154,10 +198,57 @@ impl State<'_> {
                 self.transfer(dest, typ, then_expr, inferred, facts);
                 self.transfer(dest, typ, else_expr, inferred, facts);
             }
-            Expr::MatchValue { arms, .. } => {
+            Expr::MatchValue { scrutinee, arms } => {
                 for arm in arms {
-                    self.transfer(dest, typ, &arm.value, inferred, facts);
+                    // The join has discarded the arm's bindings. Recreate their
+                    // projections while transferring the returned value only.
+                    if let Some(holder) = dest
+                        && !self.flow.loans.is_empty()
+                        && let Ok(mut branch) =
+                            pattern_state(&arm.pattern, scrutinee, self, facts, holder)
+                    {
+                        branch.transfer(dest, typ, &arm.value, inferred, facts);
+                        self.flow.merge(&branch.flow, &self.types);
+                        self.flow.loans.extend(
+                            branch
+                                .flow
+                                .loans
+                                .into_iter()
+                                .filter(|loan| loan.holder == holder),
+                        );
+                    } else {
+                        self.transfer(dest, typ, &arm.value, inferred, facts);
+                    }
                 }
+            }
+            // An explicit format! argument keeps the place it reads borrowed
+            // until the call's result has been built. Binding its temporary
+            // moves nothing, so a later argument that moves the place leaves
+            // the temporary unreadable instead of the place.
+            _ if dest.is_some_and(|dest| dest.starts_with(FORMAT_ARGUMENT))
+                && let Some((root, field)) = borrowed_place(value)
+                && (typ.is_some_and(|t| consumes_value(t, facts))
+                    || matches!(self.types.get(root), Some(Typ::Vector(_)))) =>
+            {
+                self.access(root, field, false);
+                if let Some(dest) = dest {
+                    self.flow.loans.insert(Loan {
+                        source: root.into(),
+                        field: field.map(str::to_owned),
+                        holder: dest.into(),
+                        holder_path: Vec::new(),
+                        exclusive: false,
+                    });
+                }
+            }
+            Expr::Field { .. }
+                if let Some(field_type) = expr_type(value, facts, &self.types)
+                    && consumes_value(&field_type, facts)
+                    && (dest.is_some() || typ.is_none_or(|expected| expected == &field_type))
+                    && let Some(path) = field_path(value) =>
+            {
+                self.access(&path[0], Some(&path[1]), true);
+                self.flow.moved_fields.insert(path);
             }
             Expr::Ident(source)
                 if self.types.get(source).is_some_and(|t| {
@@ -167,27 +258,35 @@ impl State<'_> {
             {
                 self.access(source, None, true);
                 if let Some(dest) = dest {
-                    self.inherit_loans(dest, source, None);
+                    self.inherit_loans(dest, &[], source, &[], None);
                 }
                 self.flow.unreadable.insert(source.clone());
             }
             _ => {
                 if let (Some(dest), Some(typ)) = (dest, typ) {
-                    self.bind_view(dest, typ, value, inferred);
+                    self.bind_view(dest, &[], typ, value, inferred, facts);
                 }
             }
         }
     }
 
-    fn inherit_loans(&mut self, holder: &str, alias: &str, field: Option<&str>) {
-        // Store original places at every hop, including all alternatives at a join.
+    fn inherit_loans(
+        &mut self,
+        holder: &str,
+        holder_path: &[String],
+        alias: &str,
+        projection: &[String],
+        field: Option<&str>,
+    ) {
+        // Rebase the selected subtree, keeping sibling loans disjoint.
         let copies: Vec<_> = self
             .flow
             .loans
             .iter()
-            .filter(|loan| loan.holder == alias)
+            .filter(|loan| loan.holder == alias && loan.holder_path.starts_with(projection))
             .map(|loan| Loan {
                 holder: holder.into(),
+                holder_path: [holder_path, &loan.holder_path[projection.len()..]].concat(),
                 field: loan.field.clone().or_else(|| field.map(str::to_owned)),
                 ..loan.clone()
             })
@@ -195,8 +294,50 @@ impl State<'_> {
         self.flow.loans.extend(copies);
     }
 
-    fn bind_view(&mut self, holder: &str, typ: &Typ, value: &Expr, inferred: bool) {
+    fn bind_view(
+        &mut self,
+        holder: &str,
+        holder_path: &[String],
+        typ: &Typ,
+        value: &Expr,
+        inferred: bool,
+        facts: &ModuleFacts<'_>,
+    ) {
         let Typ::Named(name) = typ else { return };
+        let place = match value {
+            Expr::Unary { op, expr } if op == rust_references::PATH_VIEW => expr.as_ref(),
+            _ => value,
+        };
+        if let Some(path) = field_path(place) {
+            self.inherit_loans(holder, holder_path, &path[0], &path[1..], None);
+            if path.len() == 1 && array_borrow(typ) == Some(true) && inferred {
+                self.flow.unreadable.insert(path[0].clone());
+            }
+            return;
+        }
+        if let Expr::StructInit { name, fields } = value {
+            if let Some(payload) = rust_options::payload(name) {
+                // Option patterns bind the payload directly. Keep the existing
+                // mutable-reference move rules below for bare borrows.
+                if !rust_references::has_reference_proof(&payload) {
+                    if let [(_, Expr::BoolLit(true)), (_, inner)] = fields.as_slice() {
+                        self.bind_view(holder, holder_path, &payload, inner, inferred, facts);
+                    }
+                    return;
+                }
+            } else {
+                for (field, item) in fields {
+                    if let Some(typ) = expr_type(item, facts, &self.types)
+                        && carries_shared_loans(&typ, facts)
+                    {
+                        let mut path = holder_path.to_vec();
+                        path.push(field.clone());
+                        self.bind_view(holder, &path, &typ, item, false, facts);
+                    }
+                }
+                return;
+            }
+        }
         let array = array_borrow(typ);
         let direct = rust_references::decode(name);
         let mutable = if let Some(view) = &direct {
@@ -211,15 +352,10 @@ impl State<'_> {
             view.mutable
         };
         let source = match value {
-            Expr::Ident(alias) => {
-                self.inherit_loans(holder, alias, None);
-                if array == Some(true) && inferred {
-                    self.flow.unreadable.insert(alias.clone());
-                }
-                return;
-            }
             Expr::Unary { op, expr }
-                if direct.is_some() && rust_references::value_kind(op).is_some() =>
+                if direct.is_some()
+                    && (rust_references::value_kind(op).is_some()
+                        || op == rust_references::PATH_VIEW) =>
             {
                 expr.as_ref()
             }
@@ -236,13 +372,23 @@ impl State<'_> {
                     && mutable
                     && let Expr::Ident(id) = inner
                 {
+                    self.inherit_loans(holder, holder_path, id, &[], None);
                     self.access(id, None, true);
                     self.flow.unreadable.insert(id.clone());
                     return;
                 }
                 inner
             }
-            Expr::Call { args, .. } if args.len() == 1 => &args[0],
+            Expr::Call { callee, args } if args.len() == 1 => {
+                if let Expr::Ident(name) = callee.as_ref()
+                    && self
+                        .static_results
+                        .is_some_and(|calls| calls.contains(name))
+                {
+                    return;
+                }
+                &args[0]
+            }
             _ => return,
         };
         let Some((root, field)) = borrowed_place(source) else {
@@ -252,8 +398,11 @@ impl State<'_> {
             .types
             .get(root)
             .is_some_and(rust_references::shared_view)
+            || (field.is_none()
+                && rust_references::aggregate_referent(typ).is_some()
+                && rust_references::shared_view(typ))
         {
-            self.inherit_loans(holder, root, field);
+            self.inherit_loans(holder, holder_path, root, &[], field);
         }
         if array.is_none()
             && field.is_none()
@@ -268,6 +417,7 @@ impl State<'_> {
             source: root.into(),
             field: field.map(str::to_owned),
             holder: holder.into(),
+            holder_path: holder_path.to_vec(),
             exclusive: mutable,
         });
     }
@@ -362,9 +512,34 @@ fn unsupported(owner: &str, feature: &str) -> String {
         "definite-initialization-unsupported: `{owner}` contains {feature} with explicit declarations"
     )
 }
-fn read(name: &str, state: &State, owner: &str) -> Result<(), String> {
+fn read(path: &[String], state: &State, owner: &str) -> Result<(), String> {
+    let name = &path[0];
+    if let Some(moved) = state
+        .flow
+        .moved_fields
+        .iter()
+        .find(|moved| moved.starts_with(path) || path.starts_with(moved))
+    {
+        return Err(format!(
+            "use of moved or uninitialized `{}` in `{owner}`",
+            moved.join(".")
+        ));
+    }
     if state.flow.unreadable.contains(name) {
         if state.moving_calls.is_some() {
+            if name.starts_with(FORMAT_ARGUMENT) {
+                return Err(
+                    match state.flow.loans.iter().find(|loan| loan.holder == *name) {
+                        Some(loan) => format!(
+                            "format! moves `{}` in `{owner}` while an earlier argument still borrows it",
+                            loan.source
+                        ),
+                        None => format!(
+                            "a later format! argument reassigns a value an earlier argument borrows in `{owner}`"
+                        ),
+                    },
+                );
+            }
             return Err(format!(
                 "use of moved or uninitialized `{name}` in `{owner}`"
             ));
@@ -381,13 +556,34 @@ fn expression(
     state: &mut State,
     context: &CompletionContext<'_, '_>,
     owner: &str,
+    loop_control: Option<&mut LoopControl<'_>>,
+    memo: &mut LoopMemo,
+) -> Result<bool, String> {
+    expression_result(value, None, state, context, owner, loop_control, memo)
+}
+
+// Only result positions inherit the consuming parameter. Move each result
+// before joining the loans of mutually exclusive branches.
+fn expression_result(
+    value: &Expr,
+    consume: Option<&Typ>,
+    state: &mut State,
+    context: &CompletionContext<'_, '_>,
+    owner: &str,
     mut loop_control: Option<&mut LoopControl<'_>>,
     memo: &mut LoopMemo,
 ) -> Result<bool, String> {
     match value {
         Expr::Ident(name) => {
-            read(name, state, owner)?;
+            read(std::slice::from_ref(name), state, owner)?;
             state.access(name, None, false);
+        }
+        Expr::Field { .. }
+            if !state.flow.moved_fields.is_empty()
+                && let Some(path) = field_path(value) =>
+        {
+            read(&path, state, owner)?;
+            state.access(&path[0], None, false);
         }
         Expr::StructInit { name, fields }
             if state.moving_calls.is_some()
@@ -431,8 +627,10 @@ fn expression(
                         ));
                     }
                 }
-                if !expression(
+                let parameter = signature.params.get(index).map(|(_, typ)| typ);
+                if !expression_result(
                     arg,
+                    parameter.filter(|typ| consumes_value(typ, context.facts)),
                     state,
                     context,
                     owner,
@@ -441,7 +639,7 @@ fn expression(
                 )? {
                     return Ok(false);
                 }
-                let Some((_, typ)) = signature.params.get(index) else {
+                let Some(typ) = parameter else {
                     continue;
                 };
                 if let Some(mutable) = array_borrow(typ)
@@ -466,11 +664,6 @@ fn expression(
                         }
                         borrowed.insert(place.to_owned());
                     }
-                }
-                // A by-value argument moves at its evaluation point. Later
-                // arguments in the same call see the updated binding state.
-                if consumes_value(typ, context.facts) {
-                    state.transfer(None, Some(typ), arg, false, context.facts);
                 }
             }
             // An implicit mutable receiver is activated after its arguments.
@@ -497,7 +690,15 @@ fn expression(
                 return Ok(false);
             }
             if let Some(value) = result
-                && !expression(value, &mut inner, context, owner, loop_control, memo)?
+                && !expression_result(
+                    value,
+                    consume,
+                    &mut inner,
+                    context,
+                    owner,
+                    loop_control,
+                    memo,
+                )?
             {
                 return Ok(false);
             }
@@ -523,8 +724,9 @@ fn expression(
             let right_live = truth != Some(true);
             let mut left = state.clone();
             let mut right = state.clone();
-            let left_normal = expression(
+            let left_normal = expression_result(
                 then_expr,
+                consume,
                 &mut left,
                 context,
                 owner,
@@ -535,8 +737,9 @@ fn expression(
                 },
                 memo,
             )?;
-            let right_normal = expression(
+            let right_normal = expression_result(
                 else_expr,
+                consume,
                 &mut right,
                 context,
                 owner,
@@ -597,7 +800,8 @@ fn expression(
             }
             let mut normal = Vec::new();
             for arm in arms {
-                let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
+                let mut branch =
+                    pattern_state(&arm.pattern, scrutinee, state, context.facts, owner)?;
                 if let Some(guard) = &arm.guard
                     && !expression(
                         guard,
@@ -616,8 +820,9 @@ fn expression(
                     state.flow.merge(&branch.flow, &state.types);
                 }
                 if arm.guard.as_ref().and_then(|expr| state.condition(expr)) != Some(false)
-                    && expression(
+                    && expression_result(
                         &arm.value,
+                        consume,
                         &mut branch,
                         context,
                         owner,
@@ -672,7 +877,11 @@ fn expression(
             }
         }
     }
-    Ok(completion_expr(value, &state.types, context).has(Completion::NORMAL))
+    let normal = completion_expr(value, &state.types, context).has(Completion::NORMAL);
+    if normal && consume.is_some() {
+        state.transfer(None, consume, value, false, context.facts);
+    }
+    Ok(normal)
 }
 /// The state inside a match arm. A binding of the pattern is initialized by
 /// the match itself. Its type comes from the scrutinee when the engine knows
@@ -682,21 +891,52 @@ fn pattern_state<'a>(
     pattern: &str,
     scrutinee: &Expr,
     state: &State<'a>,
-    context: &CompletionContext<'_, '_>,
+    facts: &ModuleFacts<'_>,
     owner: &str,
 ) -> Result<State<'a>, String> {
     let pattern = MatchPattern::parse(pattern).map_err(|error| {
         format!("definite-initialization-unsupported: match pattern in `{owner}`: {error}")
     })?;
-    let bindings = match expr_type(scrutinee, context.facts, &state.types) {
+    let bindings = match expr_type(scrutinee, facts, &state.types) {
         Some(typ) => pattern
-            .typed_bindings(&typ, &|name| context.facts.structs.get(name).copied())
+            .typed_bindings(&typ, &|name| facts.structs.get(name).copied())
             .unwrap_or_else(|_| untyped_bindings(&pattern)),
         None => untyped_bindings(&pattern),
     };
     let mut result = state.clone();
     for (name, typ) in bindings {
         result.flow.unreadable.remove(&name);
+        if let Expr::Ident(alias) = scrutinee
+            && carries_shared_loans(&typ, facts)
+        {
+            if matches!(state.types.get(alias), Some(Typ::Named(ty)) if rust_options::payload(ty).is_some())
+            {
+                result.inherit_loans(&name, &[], alias, &[], None);
+            } else if let MatchPattern::StructPat { fields, .. } = &pattern {
+                for (field, binding) in fields {
+                    if matches!(binding, MatchPattern::IdentPat(id) if id == &name) {
+                        result.inherit_loans(&name, &[], alias, std::slice::from_ref(field), None);
+                    }
+                }
+            } else if let MatchPattern::TuplePat(items) = &pattern
+                && let Some(index) = items
+                    .iter()
+                    .position(|item| matches!(item, MatchPattern::IdentPat(id) if id == &name))
+                && let Some(typ) = state.types.get(alias)
+            {
+                let suffix = items[..index].contains(&MatchPattern::RestPat);
+                let slot = if suffix {
+                    items.len() - 1 - index
+                } else {
+                    index
+                };
+                if let Some((field, _)) =
+                    crate::core_ir::tuples::let_field(typ, slot as i64, suffix)
+                {
+                    result.inherit_loans(&name, &[], alias, &[field], None);
+                }
+            }
+        }
         result.types.insert(name, typ);
     }
     Ok(result)
@@ -795,6 +1035,7 @@ fn statement(
             if let Some(typ) = typ {
                 state.types.insert(name.clone(), typ);
             }
+            state.flow.moved_fields.retain(|path| path[0] != *name);
             state.flow.unreadable.remove(name);
             Ok(true)
         }
@@ -818,6 +1059,7 @@ fn statement(
                 let typ = state.types.get(name).cloned();
                 state.transfer(Some(name), typ.as_ref(), value, false, context.facts);
             }
+            state.flow.moved_fields.retain(|path| path[0] != *name);
             state.flow.unreadable.remove(name);
             Ok(true)
         }
@@ -921,7 +1163,24 @@ fn statement(
             Ok(join(state, &normal))
         }
         Stmt::FieldAssign { base, name, value } => {
-            if !expression(
+            let mut target = None;
+            if !state.flow.moved_fields.is_empty()
+                && let Some(mut path) = field_path(base)
+            {
+                path.push(name.clone());
+                // Writing a field restores it, but its parent must still exist.
+                if state.flow.unreadable.contains(&path[0])
+                    || state
+                        .flow
+                        .moved_fields
+                        .iter()
+                        .any(|p| path.len() > p.len() && path.starts_with(p))
+                {
+                    read(&path, state, owner)?;
+                }
+                state.access(&path[0], None, false);
+                target = Some(path);
+            } else if !expression(
                 base,
                 state,
                 context,
@@ -932,6 +1191,12 @@ fn statement(
                 return Ok(false);
             }
             let normal = expression(value, state, context, owner, loop_control, memo)?;
+            if let Some(path) = target {
+                state
+                    .flow
+                    .moved_fields
+                    .retain(|moved| !moved.starts_with(&path));
+            }
             if let Some((root, field)) = borrowed_place(base) {
                 state.access(root, field.or(Some(name)), true);
             }
@@ -1100,7 +1365,8 @@ fn statement(
             }
             let mut normal = Vec::new();
             for arm in arms {
-                let mut branch = pattern_state(&arm.pattern, scrutinee, state, context, owner)?;
+                let mut branch =
+                    pattern_state(&arm.pattern, scrutinee, state, context.facts, owner)?;
                 if let Some(guard) = &arm.guard
                     && !expression(
                         guard,
@@ -1195,6 +1461,17 @@ fn consumes_value(typ: &Typ, facts: &ModuleFacts<'_>) -> bool {
 /// providers are still present. A move cancels initialization until assignment.
 pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
     use crate::core_ir::type_proofs::ResolutionFailure;
+    let mut static_results = HashSet::new();
+    for decl in &mut module.decls {
+        if let Decl::Function { name, body, .. } = decl
+            && let Some(index) = body.iter().position(|stmt| {
+                matches!(stmt, Stmt::Expr(Expr::Unary { op, .. }) if op == rust_front::STATIC_RESULT)
+            })
+        {
+            body.remove(index);
+            static_results.insert(name.clone());
+        }
+    }
     let option_views = module.decls.iter().any(|decl| {
         matches!(decl, Decl::Struct { name, .. } if rust_options::payload(name)
             .is_some_and(|typ| rust_references::has_reference_proof(&typ)))
@@ -1267,6 +1544,7 @@ pub(crate) fn retain_rust_move_proofs(module: &mut UnifiedModule) {
         let mut state = State {
             types: params.iter().cloned().collect(),
             moving_calls: Some(&moving_calls),
+            static_results: Some(&static_results),
             ..State::default()
         };
         let context = context.get_or_init(|| CompletionContext::new(module, &facts));
@@ -1519,6 +1797,64 @@ mod tests {
                 error.contains("moved or uninitialized `s`"),
                 "{argument}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn consuming_branches_move_only_the_unborrowed_string() {
+        for argument in [
+            "if flag { t } else { r = &t; s }",
+            "{ match flag { true => t, false => { r = &t; s } } }",
+        ] {
+            rust_contract(&format!(
+                "fn take(value: String) {{}}
+                 fn apply(flag: bool, s: String, t: String) -> i64 {{
+                     let mut r = &s;
+                     take({argument});
+                     r.len() as i64
+                 }}"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn wrapping_a_named_mutable_reference_preserves_the_loan_and_moves_it() {
+        let check = |tail: &str| {
+            rust_contract(&format!(
+                "fn main()->i64 {{ let mut v=vec![42u8]; let r=&mut v[0];
+                let saved=Some(r); let forwarded=saved; {tail} }}"
+            ))
+        };
+        check("let n=forwarded.is_some(); v.push(7); if n {42} else {0}").unwrap();
+        for (tail, name) in [
+            ("*r as i64", "r"),
+            (
+                "v.push(7); if forwarded.is_some() {42} else {0}",
+                "forwarded",
+            ),
+        ] {
+            let error = check(tail).unwrap_err();
+            assert!(
+                error.contains(&format!("moved or uninitialized `{name}`")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_a_field_preserves_its_siblings_only() {
+        let check = |tail: &str| {
+            rust_contract(&format!(
+                "struct Pair {{ a:String, b:String }} fn take(value:String) {{}}
+             fn apply(mut p:Pair)->i64 {{ take({{ p.a }}); {tail} }}"
+            ))
+        };
+        check("p.b.len() as i64").unwrap();
+        check(r#"p.a=String::from("ok"); let whole=p; whole.a.len() as i64"#).unwrap();
+        for tail in ["p.a.len() as i64", "let whole=p; whole.b.len() as i64"] {
+            let error = check(tail).unwrap_err();
+            assert!(error.contains("moved or uninitialized `p.a`"), "{error}");
         }
     }
 
