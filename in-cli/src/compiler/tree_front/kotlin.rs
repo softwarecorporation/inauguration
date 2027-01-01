@@ -367,6 +367,10 @@ fn kotlin_params<'a>(src: &[u8], fun: Node<'a>) -> Vec<(String, Typ)> {
 }
 
 fn kotlin_body(src: &[u8], body: Node<'_>) -> Vec<Stmt> {
+    // Generic expression unwrapping would retain only the subject of `when`.
+    if named_descendant(body, "when_expression").is_some() {
+        return vec![super::extract::refused_stmt("Kotlin when expression")];
+    }
     if writes_local(src, body, false, &|decl| {
         decl.child(0).is_some_and(|token| token.kind() == "val") && decl.named_child_count() > 1
     }) {

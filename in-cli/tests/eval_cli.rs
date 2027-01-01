@@ -281,17 +281,28 @@ fn polyglot_kotlin_field_writes_never_return_stale_values() {
         ),
     ] {
         let (ok, report) = polyglot_report("field-write.kt", source);
-        if ok {
-            assert_eq!(report["eval_result"]["Int"], expected, "{source}");
-        } else {
-            assert!(
-                report["eval_result"].is_null()
-                    && report["error"]
-                        .as_str()
-                        .is_some_and(|e| e.contains("Kotlin assignment target")),
-                "{report}"
-            );
-        }
+        assert!(ok, "{source}: {report}");
+        assert_eq!(report["eval_result"]["Int"], expected, "{source}");
+    }
+}
+
+#[cfg(feature = "parse-extended")]
+#[test]
+fn polyglot_kotlin_when_preserves_branch_effects() {
+    let (ok, report) = polyglot_report(
+        "branch.kt",
+        "fun answer(): Int { var x = 2; when (x) { 2 -> x = 7; else -> x = 1 }; return x }",
+    );
+    if ok {
+        assert_eq!(report["eval_result"]["Int"], 7);
+    } else {
+        assert!(
+            report["eval_result"].is_null()
+                && report["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("Kotlin when")),
+            "{report}"
+        );
     }
 }
 

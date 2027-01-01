@@ -1083,6 +1083,21 @@ pub(super) fn ast_stmt(
             && try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language())
         {
             if op.kind() == "=" {
+                if let Some(left) = stmt.child_by_field_name("left")
+                    && left.kind() == "navigation_expression"
+                    && left.child(1).is_some_and(|token| token.kind() == ".")
+                    && let Some(Expr::Field { base, name }) = ast_member_expr(src, left, shape)
+                    && matches!(*base, Expr::Ident(_))
+                    && let Some(value) = stmt
+                        .child_by_field_name("right")
+                        .and_then(|n| ast_expr(src, n, shape))
+                {
+                    return Some(Stmt::FieldAssign {
+                        base: *base,
+                        name,
+                        value,
+                    });
+                }
                 return Some(
                     ast_assignment(src, stmt, shape, locals)
                         .unwrap_or_else(|| refused_stmt("Kotlin assignment target or value")),
@@ -1661,6 +1676,24 @@ fn ast_while(
     shape: AstShape,
     locals: &HashSet<String>,
 ) -> Option<Stmt> {
+    #[cfg(feature = "parse-extended")]
+    if try_lang_for(ParserId::Kotlin).as_ref() == Some(&*stmt.language()) {
+        let condition = stmt.child_by_field_name("condition")?;
+        let body = stmt
+            .named_children(&mut stmt.walk())
+            .find(|n| !n.is_extra() && n.start_byte() >= condition.end_byte());
+        let Some(body) = body.filter(|n| matches!(n.kind(), "block" | "assignment")) else {
+            return Some(refused_stmt("Kotlin while body"));
+        };
+        let Some(cond) = ast_expr(src, condition, shape) else {
+            return Some(refused_stmt("Kotlin while condition"));
+        };
+        return Some(Stmt::Loop {
+            kind: crate::core_ir::LoopKind::While,
+            cond: Some(cond),
+            body: ast_stmt_or_body(src, body, shape, &mut locals.clone()),
+        });
+    }
     let cond = stmt
         .child_by_field_name("condition")
         .and_then(|n| ast_expr(src, n, shape))
@@ -3772,6 +3805,7 @@ fun main() {
     while (value < 4) {
         value = value + 1
     }
+    while (value < 6) /* step */ value = value + 1
     return
 }
 "#;
@@ -3818,7 +3852,9 @@ fun main() {
                     Stmt::Loop { cond: Some(Expr::Binary { op, .. }), body, .. }
                         if op == "<" && body.len() == 1
                 ));
-                assert!(matches!(&body[5], Stmt::Return(None)));
+                assert!(matches!(&body[5], Stmt::Loop { body, .. }
+                    if matches!(body.as_slice(), [Stmt::Assign(name, Expr::Binary { op, .. })] if name == "value" && op == "+")));
+                assert!(matches!(&body[6], Stmt::Return(None)));
             }
             _ => panic!("expected function"),
         }
