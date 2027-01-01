@@ -550,6 +550,9 @@ def records(offset, count):
 assert sorted(records(exports, ne)) == [(b'kernel-entry', 0)], ne
 sites = dict(records(imports, ni))
 hooks = [b'wide-hook-7', b'wide-hook-8', b'wide-hook-9', b'wide-hook-10', b'frame-hook']
+# Each hook has one record of its own. A name that the image listed twice
+# would hide in the dictionary.
+assert ni == len(hooks), ni
 assert sorted(sites) == sorted(hooks), sites
 # Play the loader: each provider follows the image, which starts at its base.
 at = entry - 64 + len(image)
