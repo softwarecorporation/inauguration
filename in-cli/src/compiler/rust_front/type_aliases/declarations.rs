@@ -286,14 +286,12 @@ impl Prepared {
                 continue;
             };
             let presence = item_presence(item);
-            if presence == Presence::Inactive
-                || (!block && presence == Presence::Conditional)
-                || module.content.is_none()
-            {
+            if presence == Presence::Inactive || module.content.is_none() {
                 continue;
             }
             let mut path = self.module.clone();
-            path.push(if block {
+            // Conditional alternatives must not overwrite an active namesake.
+            path.push(if block || presence == Presence::Conditional {
                 self.next_module += 1;
                 format!("#lexical-{}:{}", self.next_module, module.ident)
             } else {

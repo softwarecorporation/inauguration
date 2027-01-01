@@ -649,10 +649,52 @@ fn invoke(
     Err("no source macro rule matches invocation".into())
 }
 
-// A statement macro may produce executable code. Replace it only when the
-// complete expansion consists of implementations, never just a parsed prefix.
+// Only explicit re-exports give a textual macro a path. Collect these before
+// visiting functions: unlike textual scope, imports are not ordered by use.
+fn macro_paths(items: &[syn::Item], prefix: &str, paths: &mut Scope) {
+    let mut local = Scope::new();
+    for item in items
+        .iter()
+        .filter(|item| item_presence(item) == Presence::Active)
+    {
+        match item {
+            syn::Item::Macro(m) if m.mac.path.is_ident("macro_rules") => {
+                if let Some(name) = &m.ident {
+                    local.insert(name.to_string(), Rc::new(rules(m.mac.tokens.clone())));
+                }
+            }
+            syn::Item::Use(u)
+                if u.leading_colon.is_none()
+                    && (prefix == "self"
+                        || matches!(&u.vis, syn::Visibility::Restricted(v) if v.path.is_ident("crate") || v.path.is_ident("super"))) =>
+            {
+                let mut leaves = HashMap::new();
+                super::imports::import_leaves(&u.tree, &[], false, &mut leaves);
+                for (alias, target) in leaves {
+                    if let Some((path, _)) = target
+                        && let [name] = path.as_slice()
+                        && let Some(def) = local.get(name)
+                    {
+                        paths.insert(format!("{prefix}::{alias}"), def.clone());
+                    }
+                }
+            }
+            syn::Item::Mod(m) if prefix == "self" => {
+                if let Some((_, nested)) = &m.content {
+                    macro_paths(nested, &m.ident.to_string(), paths);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Never replace executable statements with a partially parsed item prefix.
 struct BlockImpls<'a> {
     scope: &'a Scope,
+    paths: &'a Scope,
+    imports: &'a Scope,
+    error: &'a mut Option<String>,
     budget: &'a mut usize,
     hygiene: &'a mut Hygiene,
 }
@@ -661,12 +703,29 @@ impl VisitMut for BlockImpls<'_> {
         if !block.stmts.iter().any(|stmt| {
             matches!(
                 stmt,
-                syn::Stmt::Macro(_) | syn::Stmt::Item(syn::Item::Macro(_))
+                syn::Stmt::Macro(_) | syn::Stmt::Item(syn::Item::Macro(_) | syn::Item::Use(_))
             )
         }) {
             return syn::visit_mut::visit_block_mut(self, block);
         }
         let mut scope = std::borrow::Cow::Borrowed(self.scope);
+        let mut imports = std::borrow::Cow::Borrowed(self.imports);
+        let mut leaves = HashMap::new();
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(syn::Item::Use(u)) = stmt
+                && attrs_presence(&u.attrs) == Presence::Active
+            {
+                super::imports::import_leaves(&u.tree, &[], u.leading_colon.is_some(), &mut leaves);
+            }
+        }
+        for (alias, target) in leaves {
+            if let Some((path, false)) = target
+                && let Some(def) = self.paths.get(&path.join("::"))
+            {
+                imports.to_mut().insert(alias, def.clone());
+            }
+        }
+        let mut shadows = HashMap::<String, syn::Attribute>::new();
         for mut stmt in std::mem::take(&mut block.stmts) {
             match &stmt {
                 syn::Stmt::Item(syn::Item::Macro(item))
@@ -676,29 +735,66 @@ impl VisitMut for BlockImpls<'_> {
                         let name = self.hygiene.original(name).to_string();
                         match attrs_presence(&item.attrs) {
                             Presence::Active => {
+                                shadows.remove(&name);
                                 scope
                                     .to_mut()
                                     .insert(name, Rc::new(rules(item.mac.tokens.clone())));
                             }
                             Presence::Conditional => {
-                                scope.to_mut().remove(&name);
+                                if let [attr] = item.attrs.as_slice()
+                                    && attr.path().is_ident("cfg")
+                                    && let Ok(pred) = attr.parse_args::<syn::Meta>()
+                                {
+                                    shadows.insert(name, syn::parse_quote!(#[cfg(not(#pred))]));
+                                } else {
+                                    scope.to_mut().remove(&name);
+                                }
                             }
                             Presence::Inactive => {}
                         }
                     }
                 }
-                syn::Stmt::Macro(call) if attrs_presence(&call.attrs) == Presence::Active => {
-                    if let Some(name) = call.mac.path.get_ident()
-                        && let Some(definition) =
-                            scope.get(&self.hygiene.original(name).to_string())
+                syn::Stmt::Macro(call) if attrs_presence(&call.attrs) != Presence::Inactive => {
+                    let path = &call.mac.path;
+                    let name = path
+                        .segments
+                        .iter()
+                        .map(|s| self.hygiene.original(&s.ident).to_string())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let definition = if path.leading_colon.is_some() {
+                        None
+                    } else if path.get_ident().is_some() {
+                        match (scope.get(&name), imports.get(&name)) {
+                            (Some(_), Some(_)) => {
+                                *self.error = Some(format!("ambiguous source macro `{name}`"));
+                                return;
+                            }
+                            (textual, imported) => textual.or(imported),
+                        }
+                    } else {
+                        self.paths.get(&name)
+                    };
+                    if let Some(definition) = definition
                         && let Ok(rules) = definition.as_ref()
                         && *self.budget > 0
                     {
                         *self.budget -= 1;
-                        if let Ok(output) = invoke(rules, call.mac.tokens.clone(), self.hygiene)
-                            && !output.is_empty()
-                            && output.iter().all(|item| matches!(item, syn::Item::Impl(_)))
+                        if let Ok(mut output) = invoke(rules, call.mac.tokens.clone(), self.hygiene)
+                            && output.iter().any(|item| matches!(item, syn::Item::Impl(_)))
+                            && output.iter().all(|item| {
+                                matches!(item, syn::Item::Impl(_) | syn::Item::Struct(_))
+                            })
                         {
+                            for item in &mut output {
+                                let attrs = match item {
+                                    syn::Item::Impl(i) => &mut i.attrs,
+                                    syn::Item::Struct(s) => &mut s.attrs,
+                                    _ => unreachable!(),
+                                };
+                                attrs.extend(call.attrs.iter().cloned());
+                                attrs.extend(shadows.get(&name).cloned());
+                            }
                             block.stmts.extend(output.into_iter().map(syn::Stmt::Item));
                             continue;
                         }
@@ -706,6 +802,9 @@ impl VisitMut for BlockImpls<'_> {
                 }
                 _ => BlockImpls {
                     scope: &scope,
+                    paths: self.paths,
+                    imports: &imports,
+                    error: self.error,
                     budget: self.budget,
                     hygiene: self.hygiene,
                 }
@@ -724,6 +823,8 @@ fn items(
     hygiene: &mut Hygiene,
 ) -> Result<Scope, String> {
     let mut scope = inherited.clone();
+    let mut paths = Scope::new();
+    macro_paths(items, "self", &mut paths);
     let mut exports = Scope::new();
     let mut pending: VecDeque<_> = std::mem::take(items).into();
     while let Some(mut item) = pending.pop_front() {
@@ -796,15 +897,21 @@ fn items(
                     }
                 }
             }
-            _ if active && presence == Presence::Active => {
+            _ => {
+                let mut error = None;
                 BlockImpls {
                     scope: &scope,
+                    paths: &paths,
+                    imports: &Scope::new(),
+                    error: &mut error,
                     budget,
                     hygiene,
                 }
                 .visit_item_mut(&mut item);
+                if let Some(error) = error {
+                    return Err(error);
+                }
             }
-            _ => {}
         }
         items.push(item);
     }
