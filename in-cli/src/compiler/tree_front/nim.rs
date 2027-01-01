@@ -311,14 +311,35 @@ fn nim_prepare_return_tail(
 
 fn nim_stmt(
     src: &[u8],
-    node: Node<'_>,
+    nodes: &[Node<'_>],
+    index: usize,
     locals: &mut std::collections::HashSet<String>,
-) -> Option<Stmt> {
+) -> Option<(Stmt, bool)> {
+    let node = nodes[index];
     if node.kind() == "return_statement" {
-        return match nim_return_child(src, node) {
-            Some((value, true)) => nim_expr(src, value).map(|value| Stmt::Return(Some(value))),
-            _ => Some(Stmt::Return(None)),
+        let value = match nim_return_child(src, node) {
+            Some((value, true)) => Some(nim_expr(src, value)?),
+            _ => None,
         };
+        return Some((Stmt::Return(value), false));
+    }
+    // The grammar groups `discard (f())` as one call, unlike `discard f()`.
+    // Only unwrap a standalone keyword with one positional operand.
+    if node.kind() == "expression_statement"
+        && let Some(call) = node.child_by_field_name("value")
+        && call.kind() == "call"
+        && let Some(name) = call.child_by_field_name("name")
+        && name.start_byte() == call.start_byte()
+        && node_txt(src, name) == "discard"
+    {
+        let args = call.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let mut operands = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+        let operand = operands.next()?;
+        if operands.next().is_some() {
+            return None;
+        }
+        return Some((Stmt::Expr(nim_expr(src, operand)?), true));
     }
     let mut statement = ast_stmt(src, node, NIM_AST, locals)?;
     if let Stmt::Let(name, annotation, _) = &mut statement {
@@ -334,7 +355,7 @@ fn nim_stmt(
             *name = nim_identifier(name);
         }
     });
-    Some(statement)
+    Some((statement, nim_discard_operand(src, nodes, index)))
 }
 
 // The bundled grammar emits `discard f()` as two expression statements.
@@ -453,7 +474,7 @@ fn nim_proc_body(
         ) {
             return unsupported("statement");
         }
-        let Some(mut stmt) = nim_stmt(src, child, &mut locals) else {
+        let Some((mut stmt, discarded)) = nim_stmt(src, &children, index, &mut locals) else {
             return unsupported("statement");
         };
         match &mut stmt {
@@ -541,7 +562,7 @@ fn nim_proc_body(
                     nim_result_expr(value, result_shadowed);
                 }
                 let typ = nim_prepare_expr(value, facts, &env);
-                if nim_discard_operand(src, &children, index) {
+                if discarded {
                     if matches!(typ, None | Some(Typ::Void)) {
                         return unsupported("discard-operand");
                     }
@@ -750,6 +771,20 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn nim_discard_requires_a_value_inside_parentheses() {
+        let declarations = parse("proc f() = discard\nproc main(): int =\n  discard (f())\n");
+        let Decl::Function { body, .. } = &declarations[1] else {
+            panic!()
+        };
+        assert_eq!(
+            body.as_slice(),
+            [Stmt::Expr(Expr::Ident(
+                "#unsupported-nim-discard-operand".into()
+            ))]
+        );
     }
 
     #[test]
@@ -1200,7 +1235,8 @@ fn nim_auto_return(
         ) {
             return None;
         }
-        match nim_stmt(src, node, &mut locals)? {
+        let (stmt, discarded) = nim_stmt(src, &children, index, &mut locals)?;
+        match stmt {
             Stmt::Let(name, _, mut value) => {
                 if !declared_locals.insert(name.clone()) {
                     return None;
@@ -1242,7 +1278,7 @@ fn nim_auto_return(
             }
             Stmt::Expr(value) => {
                 let actual = nim_known_type(&value, facts, &env)?;
-                if nim_discard_operand(src, &children, index) {
+                if discarded {
                     if actual == Typ::Void {
                         return None;
                     }
@@ -1851,6 +1887,14 @@ mod grouping_tests {
     }
     #[test]
     fn discarded_expressions_do_not_supply_the_implicit_result() {
+        executes(
+            "proc f(): int = 41\nproc main(): int =\n  discard (f())\n",
+            0,
+        );
+        executes(
+            "proc f(): int = 41\nproc main(): auto =\n  discard (f())\n  7\n",
+            7,
+        );
         executes("proc main(): int = discard 42\n", 0);
         executes("proc main(): int =\n  discard\n    42\n", 0);
         executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
