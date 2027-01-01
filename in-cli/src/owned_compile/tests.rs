@@ -15231,6 +15231,82 @@ fn owned_raw_native_calls_emit_freestanding_objects_and_refuse_bad_contracts() {
     fs::remove_file(artifact).unwrap();
 }
 
+fn guest_record_source(fields: &str) -> String {
+    format!(
+        r#"struct Pair {{ a:i64, b:i64 }}
+        static mut TRACE:i64=0;
+        fn record(n:i64)->i64 {{ unsafe {{ TRACE=TRACE*10+n; }} n }}
+        fn make()->Pair {{ Pair {{ {fields} }} }}
+        fn generic_trace()->i64 {{ make(); unsafe {{ TRACE }} }}"#
+    )
+}
+
+#[test]
+fn guest_record_return_requires_declared_sci_allocator_and_failure_handler() {
+    let source = guest_record_source("b:record(4),a:record(2)");
+    let parsed = crate::compiler::rust_front::parse_rust_source(&source).unwrap();
+    let mut module =
+        crate::typecheck::normalize_module(crate::parser_registry::ParserId::Rust, &parsed);
+    crate::lower_core::desugar_module(&mut module);
+    let error =
+        crate::native_emit::sci::emit_sci_binary(&module, "generic_trace", 0x40000000).unwrap_err();
+    assert!(
+        error.contains("allocator") && error.contains("failure handler"),
+        "{error}"
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn guest_record_return_runs_freestanding_initializer_in_source_order() {
+    let dir = temp_path("guest-record");
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("guest.rs");
+    let object = dir.join("guest.o");
+    let harness = dir.join("harness.c");
+    let executable = dir.join("trace");
+    fs::write(
+        &harness,
+        "extern long generic_trace(void); int main(void) { return (int)generic_trace(); }",
+    )
+    .unwrap();
+    let mut request = default_request(
+        source.clone(),
+        CompileTarget::Native,
+        Some("generic_trace"),
+        Some(object.clone()),
+    );
+    request.target_triple = Some("x86_64-unknown-none".into());
+    request.linkage = NativeLinkage::StaticLib;
+    for (fields, expected) in [
+        ("b:record(4),a:record(2)", 42),
+        ("a:record(2),b:record(4)", 24),
+    ] {
+        fs::write(&source, guest_record_source(fields)).unwrap();
+        let report = compile_owned(&request);
+        assert!(
+            report.success && report.degradations.is_empty(),
+            "{report:?}"
+        );
+        let link = std::process::Command::new("cc")
+            .arg("-no-pie")
+            .arg(&harness)
+            .arg(&object)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let status = std::process::Command::new(&executable).status().unwrap();
+        assert_eq!(status.code(), Some(expected), "{fields}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn owned_word_port_io_emits_real_x86_instructions_and_checks_contracts() {
     let source = temp_path("word-port-io.in");

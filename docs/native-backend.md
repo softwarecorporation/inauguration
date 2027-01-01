@@ -47,6 +47,14 @@ does not reach. It rejects generated heap array allocation because target
 allocator and failure-handler declarations are not yet supported. Explicit
 source-authored external calls remain SCI imports.
 
+**Record return allocation.** Returning a fresh record of scalar fields can
+avoid a writable language error slot, but the record still needs storage that
+outlives the callee. The freestanding object leaves allocation and failure
+handling to the linker. SCI needs versioned declarations for both services,
+collision checks, loader authorization, and bounded storage with teardown and
+failure isolation per guest. A host-linked object test does not establish that
+an SCI loader provides those services.
+
 Older compiler versions emitted `malloc` and `abort` for generated allocation
 and could also emit `memcpy` for array copies. The proposed replacement uses
 explicitly namespaced, versioned services rather than libc names. Symbol names

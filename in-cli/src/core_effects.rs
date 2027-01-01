@@ -1,5 +1,5 @@
 //! Track fallible calls and caught payload aliases for native error lowering.
-use crate::core_ir::{Expr, Stmt};
+use crate::core_ir::{Expr, Stmt, Typ};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Native integer division/remainder spellings that have a checked failure path.
@@ -19,26 +19,58 @@ pub(crate) fn fallible_functions<'a>(
     >,
 ) -> HashSet<String> {
     let functions: Vec<_> = functions.into_iter().collect();
-    let declared: HashSet<_> = functions.iter().map(|(name, _, _, _)| *name).collect();
+    let declared: HashMap<_, _> = functions
+        .iter()
+        .map(|(name, _, ret, _)| (*name, *ret))
+        .collect();
     let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut fallible = HashSet::new();
     let mut queue = VecDeque::new();
     for (name, body, ret, params) in functions {
         let mut calls = HashSet::new();
+        let result = ret.canonical();
         let aggregate = matches!(
-            ret.canonical(),
-            crate::core_ir::Typ::String
-                | crate::core_ir::Typ::Array(_)
-                | crate::core_ir::Typ::Vector(_)
-                | crate::core_ir::Typ::Named(_)
+            result,
+            Typ::String | Typ::Array(_) | Typ::Vector(_) | Typ::Named(_)
         );
-        let body_fallible = scan_body(body, &mut calls, aggregate)
+        // A direct initializer of scalar values needs no payload pointer
+        // check. Still visit every call so a throwing callee reaches callers.
+        let scalar = |typ: &Typ| {
+            matches!(
+                typ.canonical(),
+                Typ::Int | Typ::Bool | Typ::Float | Typ::String
+            )
+        };
+        let atom = |value: &Expr| match value {
+            Expr::IntLit(_) | Expr::BoolLit(_) | Expr::FloatLit(_) | Expr::StringLit(_) => true,
+            Expr::Ident(id) => params.iter().any(|(param, typ)| param == id && scalar(typ)),
+            _ => false,
+        };
+        let direct = match (&result, body) {
+            (Typ::Named(record), [Stmt::Return(Some(Expr::StructInit { name, fields }))])
+                if name == record =>
+            {
+                fields.iter().all(|(_, value)| {
+                    let Expr::Call { callee, args } = value else {
+                        return atom(value);
+                    };
+                    let Expr::Ident(target) = callee.as_ref() else {
+                        return false;
+                    };
+                    declared.get(target.as_str()).is_some_and(|ret| scalar(ret))
+                        && args.iter().all(atom)
+                })
+            }
+            _ => false,
+        };
+        let body_fallible = scan_body(body, &mut calls, aggregate && !direct)
             || calls.iter().any(|callee| {
-                matches!(*callee, "invoke" | "invoke1" | "invoke2") && !declared.contains(callee)
+                matches!(*callee, "invoke" | "invoke1" | "invoke2")
+                    && !declared.contains_key(callee)
             });
         // Aggregate pointer checks in parameter unpacking and copies also fail before the body.
         let pointer_checks = aggregate
-            && (matches!(ret.canonical(), crate::core_ir::Typ::Named(_))
+            && ((matches!(result, Typ::Named(_)) && !direct)
                 || params
                     .iter()
                     .any(|(_, typ)| matches!(typ.canonical(), crate::core_ir::Typ::Named(_))));
@@ -293,6 +325,45 @@ pub(crate) fn error_type_tag(typ: &crate::core_ir::Typ) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_record_return_keeps_checked_operations_and_throwing_calls() {
+        let record = Typ::Named("Cell".into());
+        let init = |value| {
+            [Stmt::Return(Some(Expr::StructInit {
+                name: "Cell".into(),
+                fields: vec![("value".into(), value)],
+            }))]
+        };
+        let pure = init(Expr::Ident("n".into()));
+        let division = init(Expr::Binary {
+            op: "/".into(),
+            lhs: Box::new(Expr::IntLit(42)),
+            rhs: Box::new(Expr::Ident("n".into())),
+        });
+        let throwing = init(Expr::Call {
+            callee: Box::new(Expr::Ident("fail".into())),
+            args: vec![],
+        });
+        let scalar = [("n".into(), Typ::Int)];
+        let pointer = [("cell".into(), record.clone())];
+        assert_eq!(
+            fallible_functions([
+                ("pure", pure.as_slice(), &record, scalar.as_slice()),
+                ("divide", &division, &record, &scalar),
+                ("unpack", &init(Expr::IntLit(42)), &record, &pointer),
+                ("fail", &[Stmt::Throw(Expr::IntLit(1))], &Typ::Int, &[]),
+                ("relay", &throwing, &record, &[]),
+            ]),
+            HashSet::from([
+                "divide".into(),
+                "unpack".into(),
+                "fail".into(),
+                "relay".into()
+            ])
+        );
+    }
+
     #[test]
     fn raw_native_calls_do_not_require_a_language_error_carrier() {
         let module = crate::in_lang_parse::parse_in_source("fn target(value:Int)->Int{return value+1;}\nfn raw()->Int{return invoke-native1(target,41);}\nfn raw_alias()->Int{return invoke_native1(target,41);}\nfn checked()->Int{return invoke1(target,41);}\nfn main()->Int{return raw();}").unwrap();

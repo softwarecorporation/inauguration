@@ -5223,11 +5223,15 @@ fn store_struct_value(
     } else {
         lower_call_argument(emitter, ctx, expr, RAX, pending_calls)?;
     }
-    emitter.emit_insns(&x86_64::cmp_rmi8(RAX, 1));
-    let valid = emitter.len();
-    emitter.emit_insns(&x86_64::jcc_near(0x07, 0));
-    emit_failure_return(emitter, ctx)?;
-    emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+    // lower_call_argument builds an initializer in a fresh frame slot and
+    // returns its address. Only externally supplied addresses can be invalid.
+    if !matches!(expr, Expr::StructInit { .. }) {
+        emitter.emit_insns(&x86_64::cmp_rmi8(RAX, 1));
+        let valid = emitter.len();
+        emitter.emit_insns(&x86_64::jcc_near(0x07, 0));
+        emit_failure_return(emitter, ctx)?;
+        emitter.patch_u32(valid + 2, emitter.len() - valid - 6);
+    }
 
     for (index, offset) in offsets.into_iter().enumerate() {
         emitter.emit_insns(&x86_64::mov_r_m(RCX, RAX, (index * 8) as i32));
