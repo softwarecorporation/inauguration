@@ -721,6 +721,8 @@ mod tests {
         );
         for source in [
             "proc main() =\n  3\n",
+            "proc main(): int =\n  42\n  discard\n",
+            "proc main() = discarded\n",
             "proc main(): Custom =\n  3\n",
             "proc main(result:int): int =\n  result\n",
         ] {
@@ -728,6 +730,29 @@ mod tests {
             assert!(
                 matches!(&declarations[0],Decl::Function{body,..} if matches!(&body[0],Stmt::Expr(Expr::Ident(name)) if name.starts_with("#unsupported-nim-")))
             );
+        }
+    }
+
+    #[test]
+    fn nim_discarded_values_leave_result_storage_unchanged() {
+        for (source, assigned) in [
+            ("proc main(): int = discard 42\n", false),
+            ("proc main(): int =\n  discard\n    42\n", false),
+            ("proc main(): int =\n  discard 42\n  result = 7\n", true),
+        ] {
+            let declarations = parse(source);
+            let Decl::Function { body, .. } = &declarations[0] else {
+                panic!("{source}")
+            };
+            let mut expected = vec![
+                Stmt::Let("#nim-result".into(), Some(Typ::Int), Expr::IntLit(0)),
+                Stmt::Expr(Expr::IntLit(42)),
+            ];
+            if assigned {
+                expected.push(Stmt::Assign("#nim-result".into(), Expr::IntLit(7)));
+            }
+            expected.push(Stmt::Return(Some(Expr::Ident("#nim-result".into()))));
+            assert_eq!(body, &expected, "{source}");
         }
     }
 }
@@ -1827,6 +1852,28 @@ mod grouping_tests {
                 crate::native_emit::inisa::eval_module(&module, "main").unwrap(),
                 expected,
                 "{source} {profile:?}"
+            );
+        }
+    }
+    #[test]
+    fn bare_discard_preserves_the_next_statement_and_the_result() {
+        executes(
+            "proc empty() = discard\nproc main(): int =\n  empty()\n  42\n",
+            42,
+        );
+        executes("proc main(): auto =\n  discard # no operand\n  42\n", 42);
+        executes("proc main(): int =\n  result = 42\n  discard\n", 42);
+    }
+    #[test]
+    fn discarded_expressions_do_not_supply_the_implicit_result() {
+        executes("proc main(): int = discard 42\n", 0);
+        executes("proc main(): int =\n  discard\n    42\n", 0);
+        executes("proc main(): int =\n  discard 42\n  result = 7\n", 7);
+        executes("proc main(): int =\n  let x = 42\n  discard x\n", 0);
+        for expr in ["(f())", "f() + 1"] {
+            executes(
+                &format!("proc f(): int = 41\nproc main(): int =\n  discard {expr}\n"),
+                0,
             );
         }
     }
