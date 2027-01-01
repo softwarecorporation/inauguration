@@ -103,6 +103,7 @@ macro_rules! cfg_visitors {
         cfg_visitors!($mode, visit_impl_item, item: syn::ImplItem, impl_item_presence(item));
         cfg_visitors!($mode, visit_trait_item, item: syn::TraitItem, trait_item_presence(item));
         cfg_visitors!($mode, visit_arm, arm: syn::Arm, attrs_presence(&arm.attrs));
+        cfg_visitors!($mode, visit_field_value, field: syn::FieldValue, attrs_presence(&field.attrs));
     };
     ($mode:ident, $method:ident, $node:ident: $ty:ty, $presence:expr) => {
         fn $method(&mut self, $node: &'ast $ty) {
@@ -139,11 +140,6 @@ macro_rules! presence_visitors {
         fn visit_field_pat(&mut self, field: &'ast syn::FieldPat) {
             if active(&field.attrs) {
                 visit::visit_field_pat(self, field);
-            }
-        }
-        fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
-            if active(&field.attrs) {
-                visit::visit_field_value(self, field);
             }
         }
         fn visit_variant(&mut self, variant: &'ast syn::Variant) {

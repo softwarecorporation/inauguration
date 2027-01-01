@@ -603,6 +603,30 @@ fn rust_copy_cfg_raw_extern_copy() {
 }
 
 #[test]
+fn rust_copy_followup_conditional_field() {
+    crate::compiler::rust_front::parse_rust_source(
+        "struct S; impl Copy for S {} struct Holder { x: () }
+         fn f() { let _ = Holder {
+             #[cfg(not(flag))] x: { impl Clone for S { fn clone(&self) -> Self { S } } },
+             #[cfg(flag)] x: (),
+         }; }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn rust_copy_followup_inactive_field() {
+    check_rust_refusal(
+        "struct S; impl Copy for S {} struct Holder {}
+         #[cfg(not(flag))] fn f() { let _ = Holder {
+             #[cfg(any())] x: { impl Clone for S { fn clone(&self) -> Self { S } } },
+         }; }",
+        "standard Copy requires Clone",
+        true,
+    );
+}
+
+#[test]
 fn rust_copy_cfg_block() {
     crate::compiler::rust_front::parse_rust_source("struct S; impl Copy for S {} fn f() { #[cfg(not(flag))] { impl Clone for S { fn clone(&self)->Self { S } } } }").unwrap();
 }
