@@ -60,7 +60,7 @@ struct VectorParam {
     vector: Typ,
 }
 
-fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
+fn helper(decl: &Decl, file: &syn::File, records: &HashSet<&str>) -> Option<(String, VectorParam)> {
     let Decl::Function {
         name,
         params,
@@ -90,6 +90,17 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     let input = &signature.parameters[index];
     let vector = payload(input, "#rust-source-signature:ref-mut")?;
     let element = payload(&vector, VECTOR)?;
+    // A record has the same vector header, but its elements are not scalar
+    // slots. Keep the exact declared identity for forwarding and length reads.
+    let element = match &element {
+        Typ::Named(tag)
+            if let Some(identity) = core_ir::source_types::nominal_identity(tag)
+                && records.contains(identity) =>
+        {
+            Typ::Named(identity.into())
+        }
+        _ => type_aliases::owned_vector_scalar(element).ok()?,
+    };
     // Only later operands are checked for overlap with the exclusive borrow.
     // Earlier arguments must still be scalars, never a slice into the owner.
     for (_, typ) in &params[index + 1..] {
@@ -103,15 +114,26 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     if !signature.ordinary_rust_form()
         || signature.result != *ret
         || (*ret != Typ::Void && !core_ir::rust_arrays::scalar(ret))
-        || !(element == Typ::Bool
-            || core_ir::rust_floats::kind(&element).is_some()
-            || matches!(&element, Typ::Named(n) if core_ir::rust_integer_type_name(n).is_some()))
     {
         return None;
     }
-    let f = file.items.iter().find_map(|item| match item {
+    let mut items = &file.items;
+    let mut leaf = name.as_str();
+    while let Some((part, rest)) = leaf.split_once("::") {
+        leaf = rest;
+        items = items.iter().find_map(|item| match item {
+            syn::Item::Mod(m)
+                if m.ident == part
+                    && type_aliases::item_presence(item) == type_aliases::Presence::Active =>
+            {
+                Some(&m.content.as_ref()?.1)
+            }
+            _ => None,
+        })?;
+    }
+    let f = items.iter().find_map(|item| match item {
         syn::Item::Fn(f)
-            if f.sig.ident == name
+            if f.sig.ident == leaf
                 && type_aliases::item_presence(item) == type_aliases::Presence::Active =>
         {
             Some(f)
@@ -121,6 +143,23 @@ fn helper(decl: &Decl, file: &syn::File) -> Option<(String, VectorParam)> {
     let syn::FnArg::Typed(arg) = f.sig.inputs.get(index)? else {
         return None;
     };
+    // Only project callers of aggregate helpers with a direct header read or
+    // forwarding call. An iterator or whole-vector replacement still needs the
+    // original contract, even if its signature alone looks like a header borrow.
+    if !core_ir::rust_arrays::scalar(&element) {
+        let [syn::Stmt::Expr(expr, _)] = f.block.stmts.as_slice() else {
+            return None;
+        };
+        let expr = match expr {
+            syn::Expr::Return(ret) => ret.expr.as_deref()?,
+            expr => expr,
+        };
+        match expr {
+            syn::Expr::MethodCall(call) if call.method == "len" || call.method == "capacity" => {}
+            syn::Expr::Call(_) => {}
+            _ => return None,
+        }
+    }
     (matches!(f.vis, syn::Visibility::Inherited)
         && f.sig.constness.is_none()
         && matches!(&*arg.pat, syn::Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none()))
@@ -231,7 +270,19 @@ fn project_place(
 
 pub(super) fn lower(decls: &mut [Decl], constructors: &[Decl], root: Option<&syn::File>) {
     if let Some(file) = root {
-        let helpers: HashMap<_, _> = decls.iter().filter_map(|d| helper(d, file)).collect();
+        let records = decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Struct {
+                    name, type_params, ..
+                } if type_params.is_empty() => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let helpers: HashMap<_, _> = decls
+            .iter()
+            .filter_map(|d| helper(d, file, &records))
+            .collect();
         project(decls, constructors, &helpers);
     }
     core_opt::map_decl_exprs_mut(decls, &mut |value| {
@@ -297,6 +348,14 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
             places.insert(param.clone());
             *param = header(param);
         }
+        // Header access does not prove that a push or index can use scalar slots.
+        let scalar_place = |place: &Expr| {
+            let Expr::Ident(id) = place else { return false };
+            let vector = owners
+                .get(id)
+                .or_else(|| forwarded.as_ref().filter(|(p, _)| p == id).map(|(_, t)| *t));
+            matches!(vector, Some(Typ::Vector(item)) if core_ir::rust_arrays::scalar(item))
+        };
         let mut valid = true;
         let mut unmatched = 0usize;
         for stmt in &mut *body {
@@ -336,7 +395,7 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                 *id = header(id);
             }
             core_opt::map_stmt_exprs_mut(stmt, &mut |expr| match expr {
-                Expr::Index { base, index } => {
+                Expr::Index { base, index } if scalar_place(base) => {
                     project_place(base, Some(index), &places, helpers);
                 }
                 Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(n) if helpers.contains_key(n)) =>
@@ -372,6 +431,12 @@ fn project(decls: &mut [Decl], constructors: &[Decl], helpers: &HashMap<String, 
                     let Some((receiver, rest)) = args.split_first_mut() else {
                         return;
                     };
+                    if !matches!(core_ir::receiver_name(method), Some("len" | "capacity"))
+                        && matches!(receiver, Expr::Ident(id) if places.contains(id))
+                        && !scalar_place(receiver)
+                    {
+                        return;
+                    }
                     if matches!(method.as_str(), EXTEND_LE_BYTES | EXTEND_UTF8) {
                         valid &= matches!(receiver, Expr::Field { .. })
                             || project_place(receiver, rest.first_mut(), &places, helpers);

@@ -1,6 +1,6 @@
 //! Extension-gated mixed `.in` source with explicit, scalar Rust regions.
 
-use crate::core_ir::{Decl, UnifiedModule};
+use crate::core_ir::{Decl, Typ, UnifiedModule};
 use crate::in_lang_parse::util::{is_ident_continue, is_ident_start};
 use std::collections::HashSet;
 use std::path::Path;
@@ -25,13 +25,22 @@ pub(crate) fn is_inx(path: &Path) -> bool {
 }
 
 pub fn parse_inx_file(path: &Path) -> Result<UnifiedModule, String> {
+    parse_file(path, true)
+}
+
+pub(crate) fn parse_file(path: &Path, require_main: bool) -> Result<UnifiedModule, String> {
     if !is_inx(path) {
         return Err(".inx: mixed syntax requires the .inx extension".into());
     }
     let source = std::fs::read_to_string(path)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
     let parts = parse_regions(path, &source)?;
-    crate::in_lang_parse::module::parse_in_with_foreign(path, &parts.in_source, parts.foreign)
+    crate::in_lang_parse::module::parse_in_with_foreign(
+        path,
+        &parts.in_source,
+        parts.foreign,
+        require_main,
+    )
 }
 
 pub(crate) struct MixedSource<'a> {
@@ -48,8 +57,29 @@ pub(crate) fn parse_regions<'a>(path: &Path, source: &'a str) -> Result<MixedSou
         let mut file =
             syn::parse_file(&rust_source).map_err(|error| format!(".inx Rust syntax: {error}"))?;
         RustNames.visit_file_mut(&mut file);
-        validate_rust(&file)?;
-        let artifact = super::rust_front::lower_rust_file(
+        let surface = crate::in_lang_parse::parse_in_surface_info(&in_source)?;
+        let mut functions = HashSet::new();
+        let bindings = surface
+            .externs
+            .into_iter()
+            .filter(|b| b.language == "c")
+            .chain(crate::package_extern::package_bindings(
+                path,
+                &surface.semantic_imports,
+            ))
+            .filter(|b| {
+                matches!(b.ret, Some(Typ::Int | Typ::Bool))
+                    && b.params
+                        .iter()
+                        .all(|(_, typ)| matches!(typ, Typ::Int | Typ::Bool))
+                    && !crate::core_ir_verifier::is_intrinsic(&b.name)
+                    && !matches!(b.name.as_str(), "alloc" | "malloc" | "calloc" | "realloc")
+                    && functions.insert(b.name.clone())
+            })
+            .map(|b| crate::in_lang_parse::surface::binding_decl(&b))
+            .collect::<Vec<_>>();
+        validate_rust(&file, functions)?;
+        let mut artifact = super::rust_front::lower_rust_file(
             file,
             "inx",
             path.parent().unwrap_or(Path::new(".")),
@@ -60,13 +90,17 @@ pub(crate) fn parse_regions<'a>(path: &Path, source: &'a str) -> Result<MixedSou
             return Err(".inx: Rust metadata-dependent declarations are unsupported".into());
         }
         // Resolve Rust's scalar proofs before crossing into `.in` inference, not by erasing them.
-        let module = crate::typecheck::normalize_module(
+        // The .in parser owns these declarations. Borrow their signatures only for Rust checking.
+        let rust_count = artifact.semantic.decls.len();
+        artifact.semantic.decls.extend(bindings);
+        let mut module = crate::typecheck::normalize_module(
             crate::parser_registry::ParserId::Rust,
             &artifact.semantic,
         );
         crate::typecheck::typecheck_module(&module, crate::typecheck::ModuleKind::Library)
             .and_then(|()| crate::core_ir_verifier::check_execution_contracts(&module))
             .map_err(|error| format!(".inx Rust: {error}"))?;
+        module.decls.truncate(rust_count);
         module.decls
     };
     Ok(MixedSource {
@@ -294,11 +328,10 @@ fn scalar_type(typ: &syn::Type) -> bool {
         && plain_path(&path.path).is_some_and(|name| matches!(name.as_str(), "i64" | "bool")))
 }
 
-fn validate_rust(file: &syn::File) -> Result<(), String> {
+fn validate_rust(file: &syn::File, mut functions: HashSet<String>) -> Result<(), String> {
     if !file.attrs.is_empty() || file.items.is_empty() {
         return Err(".inx: Rust regions require plain scalar functions".into());
     }
-    let mut functions = HashSet::new();
     for item in &file.items {
         let syn::Item::Fn(function) = item else {
             return Err(".inx: unsupported Rust declaration; expected a scalar function".into());
@@ -567,7 +600,7 @@ impl<'ast> Visit<'ast> for ScalarBody<'_> {
         if supported {
             syn::visit::visit_expr(self, expression);
         } else {
-            self.fail("expected i64/bool expressions or direct calls to region functions");
+            self.fail("expected i64/bool expressions or direct calls to region functions or scalar bindings");
         }
     }
 }
@@ -641,10 +674,42 @@ mod tests {
         assert!(split_regions(source).unwrap_err().contains("Rust syntax"));
     }
 
+    #[test]
+    fn rust_calls_a_scalar_c_binding_from_the_same_file() {
+        let source = "extern c fn in_buffer_adler2_adler32_slice(address: Int, capacity: Int, count: Int) -> Int;
+rust {
+    fn checksum(p: i64) -> i64 { in_buffer_adler2_adler32_slice(p, 24, 24) }
+}
+fn lib-entry(p: Int) -> Int { return checksum(p) }";
+        let parts = parse_regions(Path::new("reference.inx"), source).unwrap();
+        assert_eq!(parts.foreign.len(), 1);
+    }
+
+    #[test]
+    fn scalar_bindings_preserve_types_and_call_restrictions() {
+        let path = Path::new("test.inx");
+        let valid =
+            "extern c fn check(p: Int) -> Bool;\nrust { fn ok(p: i64) -> bool { check(p) } }";
+        parse_regions(path, valid).unwrap();
+        for bad in [
+            valid.replace("Int", "String"),
+            valid.replace("Int", "Bool"),
+            valid.replace("Bool", "Int"),
+            valid.replace("check(p)", "check()"),
+            valid.replace("check(p)", "let check = p; check(p)"),
+            valid.replace("check(p)", "other::check(p)"),
+            valid.replace("extern c", "extern rust"),
+            valid.replace("check", "alloc"),
+            valid.replace("check", "load64"),
+        ] {
+            assert!(parse_regions(path, &bad).is_err(), "accepted {bad}");
+        }
+    }
+
     fn validate_source(rust_source: &str) -> Result<(), String> {
         let mut file = syn::parse_file(rust_source).map_err(|error| error.to_string())?;
         RustNames.visit_file_mut(&mut file);
-        validate_rust(&file)
+        validate_rust(&file, HashSet::new())
     }
 
     #[test]

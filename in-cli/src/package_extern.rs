@@ -158,13 +158,6 @@ pub fn package_import_decls_for_semantic_import(
 }
 
 pub fn package_import_bindings_for_source(source_path: &Path) -> Vec<InExternBinding> {
-    let Ok((root, manifest)) =
-        crate::package_manifest::load_package_manifest_from_source(source_path)
-    else {
-        return Vec::new();
-    };
-    let lock = crate::package_lock::discover_package_lock(&root.root)
-        .and_then(|lock_root| crate::package_lock::load_package_lock(&lock_root.lock_path).ok());
     let source_text = match fs::read_to_string(source_path) {
         Ok(s) => s,
         Err(e) => {
@@ -178,8 +171,22 @@ pub fn package_import_bindings_for_source(source_path: &Path) -> Vec<InExternBin
     let Ok(surface) = crate::in_lang_parse::parse_in_surface_info(&source_text) else {
         return Vec::new();
     };
+    package_bindings(source_path, &surface.semantic_imports)
+}
+
+pub(crate) fn package_bindings(source_path: &Path, imports: &[String]) -> Vec<InExternBinding> {
+    if imports.is_empty() {
+        return Vec::new();
+    }
+    let Ok((root, manifest)) =
+        crate::package_manifest::load_package_manifest_from_source(source_path)
+    else {
+        return Vec::new();
+    };
+    let lock = crate::package_lock::discover_package_lock(&root.root)
+        .and_then(|lock_root| crate::package_lock::load_package_lock(&lock_root.lock_path).ok());
     let mut bindings = Vec::new();
-    for import in &surface.semantic_imports {
+    for import in imports {
         bindings.extend(package_import_bindings_for_semantic_import(
             import,
             &root.root,

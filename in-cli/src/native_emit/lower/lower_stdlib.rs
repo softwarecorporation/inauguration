@@ -205,6 +205,10 @@ pub(crate) fn emit_vec_push_words(
     words: usize,
 ) -> Result<(), String> {
     emitter.emit_u32(aarch64::add_imm64(0, aarch64::REG_SP, header_offset as u16));
+    if words == 1 {
+        emitter.emit_u32(aarch64::ldr64(1, aarch64::REG_SP, source_offset));
+        return emit_stdlib_wrapper_register_call(emitter, ctx, "in_vec_push", 0);
+    }
     emitter.emit_u32(aarch64::add_imm64(1, aarch64::REG_SP, source_offset as u16));
     emitter.emit_insns(&aarch64::load_i64(2, words as i64));
     emit_stdlib_wrapper_register_call(emitter, ctx, "in_vec_push_words", 0)

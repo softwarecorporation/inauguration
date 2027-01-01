@@ -8704,6 +8704,35 @@ fn rust_owned_text_moves_but_a_shared_string_view_does_not() {
 }
 
 #[test]
+fn rust_vector_helpers_forward_record_headers() {
+    check_rust_execution_cases(&[
+        (true, "struct Stmt { n:i64 }
+            fn count(out:&mut Vec<Stmt>)->usize { out.len() }
+            fn relay(out:&mut Vec<Stmt>)->usize { count(out) }
+            fn main()->i64 { let mut v:Vec<Stmt>=vec![Stmt{n:7},Stmt{n:9}]; 40+relay(&mut v) as i64 }"),
+        (true, "enum Stmt { Declare(i64), Continue }
+            fn size(body:&mut Vec<Stmt>)->usize { body.capacity() }
+            fn relay(body:&mut Vec<Stmt>)->usize { size(body) }
+            fn main()->i64 { let mut body:Vec<Stmt>=Vec::new();
+                if relay(&mut body)==0 {42} else {1} }"),
+        (false, "struct A { n:i64 } struct B { n:i64 }
+            fn count(out:&mut Vec<A>)->usize { out.len() }
+            fn main()->i64 { let mut v:Vec<B>=vec![B{n:7}]; 41+count(&mut v) as i64 }"),
+        (false, "struct A { n:i64 } fn count(out:&mut Vec<A>)->usize { out.len() }
+            fn main()->i64 { let v:Vec<A>=vec![A{n:7}]; 41+count(&mut v) as i64 }"),
+        (false, "struct A { n:i64 } fn push(out:&mut Vec<A>) { out.push(A{n:9}); }
+            fn main()->i64 { let mut v:Vec<A>=vec![A{n:7}]; push(&mut v); 42 }"),
+        (false, "struct A { n:i64 } fn first(out:&mut Vec<A>)->i64 { out[0].n }
+            fn main()->i64 { let mut v:Vec<A>=vec![A{n:42}]; first(&mut v) }"),
+        (true, "fn count(out:&mut Vec<String>)->usize { out.len() }
+            fn main()->i64 { let mut v:Vec<String>=Vec::new(); 42+count(&mut v) as i64 }"),
+        (true, "mod inner { fn put(v:&mut Vec<i64>){v.push(42);}
+            pub fn run()->i64{let mut v=Vec::new();put(&mut v);v[0]} }
+            fn main()->i64{inner::run()}"),
+    ]);
+}
+
+#[test]
 fn rust_vector_helpers_reborrow_the_same_header_at_the_declared_position() {
     check_rust_execution_cases(&[
         (true, "fn emit(n:i64,out:&mut Vec<i64>,base:i64){if n>0{emit(n-1,out,base);}out.push(base+n);}

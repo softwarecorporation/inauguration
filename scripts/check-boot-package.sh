@@ -37,14 +37,29 @@ build() {
         --linkage static-lib --out "$tmp/kernel.bin"
 }
 execute() {
-    python3 - "$tmp/kernel.bin" <<'PY'
+    python3 - "$tmp/kernel.bin" "$@" <<'PY'
 import struct, subprocess, sys
-image = open(sys.argv[1], 'rb').read()
-size, table = struct.unpack_from('<QQ', image, 4096 + 32)
-assert table == 0x101100 + size
-assert b'kernel-entry\0' in image[table-0x100000:]
-base, length = struct.unpack_from('<QQ', image, 4096 + 64)
-assert base + length == 0x100000 + len(image)
+if len(sys.argv) == 2:
+    image = open(sys.argv[1], 'rb').read()
+    size, table = struct.unpack_from('<QQ', image, 4096 + 32)
+    assert table == 0x101100 + size
+    assert b'kernel-entry\0' in image[table-0x100000:]
+    base, length = struct.unpack_from('<QQ', image, 4096 + 64)
+    assert base + length == 0x100000 + len(image)
+else:
+    image = open(sys.argv[2], 'rb').read()
+    magic, _, entry, size, ne, exports, ni, imports = struct.unpack_from('<8Q', image)
+    assert magic == 0x5343490000000002 and entry == 0x101000 and size == len(image)
+    def records(offset, count):
+        for i in range(count):
+            name, site = struct.unpack_from('<QQ', image, offset + 16*i)
+            yield image[name:image.index(b'\0', name)], site
+    assert dict(records(exports, ne))[b'kernel-entry'] == 0
+    assert ni == 1
+    (name, site), = records(imports, ni)
+    assert name == b'host_hook' and image[64+site:69+site] == b'\xe8\0\0\0\0'
+    # The trampoline already calls 0x101000. Put the SCI text there without its header.
+    open(sys.argv[1], 'wb').write(open(sys.argv[3], 'rb').read() + image[64:])
 guest = subprocess.run(['qemu-system-x86_64', '-kernel', sys.argv[1], '-m', '32M',
     '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot',
     '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04'], capture_output=True, timeout=10)
@@ -54,6 +69,17 @@ PY
 }
 build
 execute
+cat > "$tmp/library.inx" <<'EOF'
+extern c fn rust_add(x: Int, y: Int) -> Int;
+extern c fn host_hook(x: Int) -> Int;
+rust { fn add(x: i64, y: i64) -> i64 { rust_add(x, y) } }
+var bias: Int = 23;
+fn kernel-entry(x: Int) -> Int { return add(x, bias); }
+fn hook(x: Int) -> Int { return host_hook(x); }
+EOF
+"$IN" compile --path "$tmp/library.inx" --entry kernel-entry --emit sci \
+    --base 0x100fc0 --target native --target-triple x86_64-unknown-none --out "$tmp/library.sci"
+execute "$tmp/library.sci" "$tmp/trampoline"
 cat >> "$tmp/inauguration.package" <<'EOF'
   adjust:
     kind: cpp

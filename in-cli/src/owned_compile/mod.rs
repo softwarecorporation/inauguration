@@ -348,14 +348,19 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             // Component declarations don't have a `main` entry point.
             let err_str = err.to_string();
             if err_str.contains("missing required `fn main`")
-                && primary_path.extension().is_some_and(|e| e == "in")
+                && crate::package_rust::is_package_source(primary_path)
                 && (request.linkage == NativeLinkage::StaticLib
                     || request
                         .target_triple
                         .as_deref()
                         .is_some_and(|t| t.ends_with("-none")))
             {
-                match in_lang_parse::parse_in_library_file(&request.path) {
+                let library = if crate::compiler::inx::is_inx(primary_path) {
+                    crate::compiler::inx::parse_file(primary_path, false)
+                } else {
+                    in_lang_parse::parse_in_library_file(primary_path)
+                };
+                match library {
                     Ok(module) => module,
                     Err(lib_err) => {
                         let reason = lib_err;
@@ -913,7 +918,16 @@ pub fn compile_owned(request: &OwnedCompileRequest) -> OwnedCompileReport {
             }
         };
         crate::native_emit::x86_64::set_32bit(false);
-        match crate::native_emit::sci::emit_sci_image(&module, entry_name, base) {
+        let package = if triple == "x86_64-unknown-none"
+            && crate::package_rust::depends_on_rust(primary_path)
+        {
+            crate::package_rust::RustPackage::resolve_boot(primary_path)
+        } else {
+            Ok(None)
+        };
+        match package.and_then(|package| {
+            crate::native_emit::sci::emit_package_image(&module, entry_name, base, package.as_ref())
+        }) {
             Ok(image) => {
                 if let Err(err) = std::fs::write(out_path, &image.bytes) {
                     let err = format!("write SCI binary `{}`: {err}", out_path.display());
